@@ -364,14 +364,13 @@ describe("offline case files", () => {
     it("fails verification when the own receipt cannot be decoded, and says the answers cannot be read", async () => {
       const { file } = await fixture();
       const forged = structuredClone(file);
-      // A signature entry whose keyid is not a string makes dsseVerify throw, so verifyCaseFile takes its
-      // "well-formed receipt bundle" catch instead of crashing. A merely empty bundle only fails the
-      // signature check, it does not reach that catch.
+      // A signature entry whose keyid is not a string: the envelope is malformed, so the receipt fails its signature
+      // check and nothing in it can be read.
       forged.pack.receipt = { envelope: { payloadType: "application/vnd.in-toto+json", payload: "e30=", signatures: [{ keyid: 42, sig: "AAAA" }] } } as never;
       const result = verifyCaseFile(forged);
       expect(result.ok).toBe(false);
       expect(named(result, `receipt ${file.receiptId} verifies`).ok).toBe(false);
-      expect(named(result, `receipt ${file.receiptId} verifies`).detail).toContain("well-formed receipt bundle");
+      expect(named(result, `receipt ${file.receiptId} verifies`).detail).toContain("receipt signature (issuer key)");
       const answers = named(result, "ten answers match the signed receipt and the unsigned ledger snapshot");
       expect(answers.ok).toBe(false);
       expect(answers.detail).toBe("the receipt cannot be read");
