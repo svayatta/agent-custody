@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Download counts on the landing page.** Under the hero's actions, one line gives the last week's downloads from npm (both packages) and PyPI, counting CI and mirrors, and the GitHub stars, with the date the week ends. It is fixed text: each release refreshes it (`CONTRIBUTING.md`), and a site test fails when its date is older than the latest release.
+
 ## 0.16.14 — 2026-11-24
 
 - **ERC-8004 admission entries bound to their registry.** An `{ "erc8004": { "agentRegistry", "agentId" } }` list entry may add `"registry": "<url>"`, the registry that must vouch for the link. Only a `verified` passport that names that registry (compared in one spelling) matches it, so a door that trusts two registries no longer lets one sign a passport carrying the ERC-8004 identity of the other's agent and put its own agent on the entry. `registry` is optional: an entry without it matches the link whichever trusted registry vouched for it, as before.
