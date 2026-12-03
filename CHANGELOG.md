@@ -11,6 +11,7 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
   - A passport counts only under a signature with a nonce, so it cannot be replayed at a door that sets `requireNonce: false`. Such a signature makes it `unbound`. A verified `SignatureCheck` carries `nonce`.
   - The default nonce store holds at most a hundredth of `maxNonces` for one agent and key, so one signer cannot fill it and leave every other agent `unavailable`.
   - `verifyPassport` refuses a time to check at that does not parse. Before, an expired passport passed.
+  - The stock Envoy config sends the door `x-agent-custody-passport`, and the stock nginx config sends it the client's `Host` with its port, so an authz door behind either can check a passport and the `@authority` a signature covers.
 
 - **Download counts on the landing page.** Under the hero's actions, one line gives the last week's downloads from npm (both packages) and PyPI, counting CI and mirrors, and the GitHub stars, with the date the week ends. It is fixed text: each release refreshes it (`CONTRIBUTING.md`), and a site test fails when its date is older than the latest release.
 
