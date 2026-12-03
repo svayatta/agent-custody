@@ -67,6 +67,17 @@ describe("the landing page (#335)", () => {
   });
 });
 
+describe("the landing page's download line", () => {
+  // The line is fixed text, so it goes stale unless each release refreshes it: its date may not be older than the latest release.
+  it("is dated no earlier than the latest release in the CHANGELOG and says the counts include CI", () => {
+    const landing = read("site/.vitepress/theme/Landing.vue");
+    const asOf = /const stats = \{ asOf: "([^"]+)"/.exec(landing)![1]!;
+    const released = /^## \d+\.\d+\.\d+ — (\d{4}-\d{2}-\d{2})$/m.exec(read("CHANGELOG.md"))![1]!;
+    expect(Date.parse(`${asOf} UTC`)).toBeGreaterThanOrEqual(Date.parse(`${released}T00:00:00Z`));
+    expect(landing).toMatch(/<p class="note stats">[^\n]*counting CI and mirrors/);
+  });
+});
+
 describe("the verifier (#337)", () => {
   const v = read("site/.vitepress/theme/Verifier.vue");
   it("starts with a file and the issuer key, and puts the rest under Optional inputs", () => {
