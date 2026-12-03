@@ -18,6 +18,8 @@ Everything below asks who could make that claim false, and what stops them.
 | **the upstream** (the tool, API, or MCP server) | its own key if it signs results, its own records | to deny it served a result, or to claim it served a different one |
 | **the log operator** (us, for the hosted log) | the log's signing key, every tenant's leaf hashes, token hashes | to rewrite a tenant's tree, to show different histories to different verifiers, to read receipt contents |
 | **the witness** (a second operator) | its own key | to countersign a rewritten history, or to refuse a true one |
+| **an agent at a door** (any client of a site the door protects) | whatever it sends: headers, a passport someone else holds, signatures by keys it made | to be admitted as a registered agent it is not, to act without a receipt, to lock other agents out |
+| **a registry tenant** (an organisation that registers agents) | its portal account, its agents' did:keys and proofs | to vouch for a key it does not hold, to keep agents working after it is disabled, to read what the registry knows |
 | **a network attacker** | the wire between any two of the above | to replay, drop, or alter appends and results |
 | **a verifier** (auditor, counsel, regulator) | public keys and receipts they were handed | to be misled by any of the above |
 
@@ -115,6 +117,29 @@ Each row names the attacker, the move, the defence, and whether the defence is a
 | Steal a tenant token | Tokens are bearer secrets; a stolen one appends noise to that tenant's log until revoked. Rate limits bound the damage per second; the tenant's usage shows it. | deployment |
 | Escape a per-address limit by forging `X-Forwarded-For` | Behind the proxy the deployment runs, the limiter keys on the address the proxy appended, the rightmost entry, never on one the client supplied. | deployment |
 
+### At the door: passports and agent signatures
+
+A [passport](agent-registry.md) is public: the registry serves it to anyone. It admits an agent as `verified` only together with an RFC 9421 signature, made on that one request by the did:key the passport names.
+
+| attack | defence | kind |
+| --- | --- | --- |
+| Present another agent's passport | It counts only under a signature by the did:key it names, over `@authority`, `@method`, `@path`, `@query`, the passport header, and on a write a `Content-Digest` the door checks against the body. Under any other signature it is `wrong-sender` and the arrival is `claimed`. | evidence: the passport and the outcome are in the receipt |
+| Replay a signed request | A nonce is required for a passport to count, whatever `requireNonce` says, and the door keeps it for the did:key until the signature could no longer be accepted, also for a passport not yet valid. Nonces live in one process's memory (the Worker: a Durable Object every isolate reaches), so two doors, or one restart, accept a nonce once each, within `maxAgeSeconds`. | deployment: one door process, or a shared store |
+| Register a key whose signatures anyone can forge | A did:key or Ed25519 key of small order, off the curve, or not canonically encoded is refused wherever a key is decoded: at registration, in a passport, in a grant, in a request signature, in a directory, and by the three verifiers. | evidence |
+| Make a check throw, so the door answers 500 with no receipt | Envelope fields are type-checked before any check reads them, and any exception inside the signature check is `invalid`. | evidence |
+| Fill the nonce store so other agents are refused | One agent and key holds at most a hundredth of `maxNonces`; past that only its own signatures are `unavailable`. A did:key that no trusted grant or passport names keeps no nonce at all. | deployment: the default store |
+| A registry vouches for another registry's agents | A trusted key can be bound to one registry URL, compared in canonical form, and a passport it signed that names another registry is `invalid`. A key listed twice, or bound and bare, stops the door at start. | deployment: bind the keys |
+| Claim capabilities, a version, or endpoints the agent does not have | The registry signs that the owner said so, and checks none of it. A site's policy decides what a claim is worth; an [egress witness](egress.md) is what shows the endpoints an agent really calls. | not defended: the owner's word |
+| Keep using an agent after it is revoked, or its tenant disabled | No new passport is issued, and the public entry shows the status. The passport the agent holds works until its `expiresAt`, because the door asks the registry nothing; `--passport-seconds` is that delay. | deployment: passport lifetime |
+
+### By a registry tenant
+
+| attack | defence | kind |
+| --- | --- | --- |
+| Register a key it does not hold | Registration needs a signature by the key over the registry's URL, the tenant, and the did:key, so a proof for one tenant or registry is refused by another. The proof does not expire: whoever holds it can register that key again for that tenant. | deployment |
+| Take another tenant's agent or key | Every write checks the owner, and a key is live for one agent at a time. | deployment |
+| Read the registry's secrets through an error | The ERC-8004 RPC URL may not carry credentials, and a failed chain read answers a fixed message. | deployment |
+
 ### On the portal accounts
 
 The portal is not part of the evidence: it publishes policy names and mints log tokens. A stolen account can mint a token, so the portal limits who may.
@@ -138,6 +163,7 @@ Stated plainly, because a security review that finds these itself will not belie
 - **Truth of what the upstream did** when the upstream does not sign. The receipt proves what the gateway sent and what it got back, on the gateway's word.
 - **The operator's key custody.** A stolen gateway key signs receipts the verifier cannot tell from real ones; the log still bounds when they were created.
 - **Availability.** A log that is down withholds pre-committed calls. That is the designed behaviour and it is a denial of service on the agent. Run the log with the runbook's monitoring, and expect a tenant to ask for the SLA.
+- **Revocation at the door before a passport expires.** The door asks the registry nothing when a request arrives, so a revoked agent's passport works until its `expiresAt`.
 - **Post-quantum adversaries.** Issue #11.
 - **A dishonest log operator with a dishonest witness.** Two colluding parties can present a consistent false history. The defence is choosing them independently.
 
