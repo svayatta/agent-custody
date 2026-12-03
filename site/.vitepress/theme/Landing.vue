@@ -21,6 +21,10 @@ const commands = ["npm install -g @agent-custody/receipts", "agent-custody init 
 const command = commands.join("\n");
 const auditCommand = "npx -y @agent-custody/receipts audit-sessions";
 const setupHref = "/guide/getting-started#claude-code-in-one-command";
+// Download counts for the week before `asOf`, from api.npmjs.org (both packages added), pypistats.org, and the GitHub
+// API. They are fixed text, refreshed at each release (CONTRIBUTING.md), so the build fetches nothing.
+const stats = { asOf: "2 December 2026", npm: 1133, pypi: 521, stars: 118 };
+const fmt = (n: number) => n.toLocaleString("en-GB");
 
 // The Copy button shows "Copied" for 1.5 seconds. The id says which of the two command boxes was used.
 // When the browser refuses the clipboard, the button says "Copy failed" and a note asks the visitor to select the text.
@@ -134,6 +138,7 @@ const limits = [
               <a class="btn" :href="setupHref">Set up Claude Code</a>
               <a class="btn quiet" href="/guide/incident-replay">See the incident replay</a>
             </div>
+            <p class="note stats">In the week to {{ stats.asOf }}: {{ fmt(stats.npm) }} downloads from <a href="https://www.npmjs.com/package/@agent-custody/receipts">npm</a> and {{ fmt(stats.pypi) }} from <a href="https://pypi.org/project/agent-custody/">PyPI</a>, counting CI and mirrors. {{ stats.stars }} stars on <a :href="repo">GitHub</a>.</p>
           </div>
 
           <article class="denied" aria-label="A Claude Code tool call that the deny list refused">
@@ -291,6 +296,7 @@ h2 { font-size: clamp(var(--text-xl), 4vw, var(--text-2xl)); line-height: 1.15; 
 .visual :deep(.flow) { margin: 0; }
 .lede { font-size: var(--text-lg); color: var(--ink2); margin: 0 0 32px; max-width: 34em; }
 .hero .ctas { margin-top: 24px; }
+.hero .stats { margin-top: 20px; }
 .ctas { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
 .cmd { display: flex; align-items: center; gap: 12px; background: var(--term); color: var(--term-ink); border-radius: var(--radius-md); padding: 12px 12px 12px 16px; font: var(--text-sm) var(--mono); max-width: 560px; }
 .cmd .prompt { color: #a8a29e; flex: none; }
@@ -344,7 +350,7 @@ h2 { font-size: clamp(var(--text-xl), 4vw, var(--text-2xl)); line-height: 1.15; 
 .termbar .prompt { color: #a8a29e; flex: none; }
 .h3 { font-size: var(--text-md); font-weight: 600; margin: 0 0 14px; }
 .caption { font-size: var(--text-sm); color: var(--ink2); margin: 12px 0 0; }
-.caption a, .after a { color: var(--accent); font-weight: 500; }
+.caption a, .after a, .stats a { color: var(--accent); font-weight: 500; }
 .caption code { font-size: .95em; }
 .after { margin: 24px 0 0; font-size: var(--text-md); color: var(--ink2); max-width: 70ch; }
 .ctas.after { margin-top: 32px; }
