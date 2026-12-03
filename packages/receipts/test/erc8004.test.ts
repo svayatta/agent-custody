@@ -126,6 +126,33 @@ describe("an ERC-8004 link", () => {
     chain.setDown(false);
   });
 
+  it("refuses at start an RPC URL with a user name or password, and does not repeat it", () => {
+    // fetch refuses such a URL with an error that names it whole, and the check's error reaches the tenant: the
+    // provider's secret would go to every tenant that links a token
+    for (const url of ["https://:PROJECT_SECRET@rpc.example.test/v3/p", "https://user:PROJECT_SECRET@rpc.example.test/", "https://PROJECT_SECRET@rpc.example.test/"]) {
+      let message = "";
+      try {
+        createErc8004Resolver({ rpc: { [CHAIN]: url } });
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message, url).toContain("carries a user name or password");
+      expect(message, url).not.toContain("PROJECT_SECRET");
+    }
+  });
+
+  it("tells the tenant only that the RPC could not be reached, and logs the detail with the URL cut to its origin", async () => {
+    // a provider's key is often the URL's path; the detail of a failed fetch may name the URL
+    const keyed = "https://rpc.example.test/v3/PATH_SECRET";
+    const logged: string[] = [];
+    const failing = createErc8004Resolver({ rpc: { [CHAIN]: keyed }, log: (m) => logged.push(m), fetch: async (u) => { throw new TypeError(`fetch failed for ${String(u)}`, { cause: new Error("connect ECONNREFUSED 192.0.2.1:443") }); } });
+    expect(await failing.check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toEqual({ ok: false, error: "the chain's RPC could not be reached" });
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("https://rpc.example.test");
+    expect(logged[0]).toContain("ECONNREFUSED");
+    expect(logged[0]).not.toContain("PATH_SECRET");
+  });
+
   it("never lets an IPFS path climb out of the gateway's /ipfs/ path", async () => {
     for (const [id, uri] of [
       ["32", "ipfs://bafy/../../.well-known/x"],

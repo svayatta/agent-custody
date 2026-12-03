@@ -58,7 +58,9 @@ curl -b session.txt -H 'content-type: application/json' https://app.example/api/
 
 The proof is the key's Ed25519 signature over the registry's URL, the tenant, and the did:key (`registrationProof` in code), so it registers that key with that tenant at that registry only. Without it, a tenant could register a did:key it saw in a grant or a signature and choose that agent's capabilities. A key rotation needs the new key's proof.
 
-The answer has the registry entry and a first passport. Every key belongs to one live agent, which the database enforces, and a tenant has at most 100 agents that are not revoked. An expired agent counts until it is revoked. `POST /api/agents/<id>` changes the name, contact, capabilities, key, or expiry, and `POST /api/agents/<id>/revoke` revokes the agent for good. Each is in the tenant's audit trail. The [hosted reference](../../../site/reference/hosted.md) lists every route.
+The answer has the registry entry and a first passport. Every key belongs to one live agent, which the database enforces, and a tenant has at most 100 agents that are not revoked. An expired agent counts until it is revoked. `POST /api/agents/<id>` changes the name, contact, capabilities, key, or expiry, and `POST /api/agents/<id>/revoke` revokes the agent for good. Each is in the tenant's audit trail, written in the same transaction as the change, so neither lands without the other.
+
+When the operator disables the tenant (`log-admin tenant disable`), its agents leave the registry: no passports (`410`, `status: "disabled"`), no place in the search, and each entry shows only its id, owner, `status: "disabled"`, `revokedAt`, and `expiresAt`. The tenant's admins can no longer register, change, or revoke an agent (`403`); they can still list them. The registry reads the tenant through the tenancy's ten-second cache, so a disable reaches every portal instance within ten seconds, and a tenant that no longer exists counts as disabled. A passport issued before the disable works until it expires, as after a revocation. The [hosted reference](../../../site/reference/hosted.md) lists every route.
 
 In code, `didKeyOf(publicKey)` gives a key's did:key.
 
@@ -83,6 +85,8 @@ The portal reads a chain only with an RPC URL for it, from the environment:
 export BASE_RPC="https://…"   # a provider's URL often carries its key
 agent-custody portal … --registry-key-env REGISTRY_KEY --erc8004-rpc-env 8453=BASE_RPC [--ipfs-gateway https://ipfs.io]
 ```
+
+The portal refuses to start on an RPC URL with a user name or password (`https://:secret@…`), because a failed request names such a URL whole. Put the provider's key in the path, as most providers' URLs do. When the RPC cannot be reached, the owner is told only "the chain's RPC could not be reached"; the detail goes to the portal's log, with the URL cut to its origin.
 
 The owner adds `"erc8004": { "agentRegistry": "eip155:8453:0x…", "agentId": "7" }` to `POST /api/agents` or `POST /api/agents/<id>`. `agentId` is the token id in decimal. Before it stores the link, the registry reads, at one block:
 
@@ -114,9 +118,9 @@ What the link does not do: it reads the ERC-8004 Identity Registry only, not its
 | path | what |
 | --- | --- |
 | `GET /.well-known/agent-custody-registry.json` | the registry's key document: its URL, the passport type and header, how long a passport lives, the chain ids whose ERC-8004 registries it reads (`erc8004Chains`), and its keys (`keyid`, `alg`, `publicKeyPem`, `validFrom`) |
-| `GET /registry/agents/<id>` | the agent's entry: name, owner, contact, capabilities, its key as a did:key and as an Ed25519 JWK (`kid` is the did:key, `exp` the registration's expiry), `status` (`active`, `revoked`, or `expired`), and `erc8004`, the linked identity as last checked (with `error` when the last check failed) or null |
-| `GET /registry/agents?capability=&owner=&limit=&after=` | the active agents that hold a capability (or belong to an owner), by id, a page of up to 100 at a time; see [admission lists](admission-lists.md#find-agents-in-the-registry) |
-| `GET /registry/agents/<id>/passport` | a fresh passport for an active agent; `410` for a revoked or expired one |
+| `GET /registry/agents/<id>` | for an active agent, its entry: name, owner, contact, capabilities, its key as a did:key and as an Ed25519 JWK (`kid` is the did:key, `exp` the registration's expiry), `status: "active"`, its version, history, and declared endpoints, and `erc8004`, the linked identity as last checked (with `error` when the last check failed) or null. For any other agent, only `id`, `owner`, `status` (`revoked`, `expired`, or `disabled` when the operator disabled its owner), `revokedAt`, and `expiresAt`: no contact, keys, history, endpoints, or ERC-8004 link |
+| `GET /registry/agents?capability=&owner=&limit=&after=` | the active agents that hold a capability (or belong to an owner), never one of a disabled owner, by id, a page of up to 100 at a time; see [admission lists](admission-lists.md#find-agents-in-the-registry) |
+| `GET /registry/agents/<id>/passport` | a fresh passport for an active agent; `410` with its `status` for a revoked, expired, or disabled one |
 
 These reads need no session. Each address gets a burst of 120 of them (search, entries, and passports together) and then one every 2 seconds; past that the registry answers `429` with `Retry-After`.
 

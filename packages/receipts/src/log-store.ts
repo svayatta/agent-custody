@@ -292,10 +292,10 @@ export class PostgresTenancy {
     return this.ready;
   }
 
-  /** Writes one audit entry. `detail` never holds a secret or a token. */
-  async record(actor: string | undefined, action: AuditEntry["action"], tenantId: string | null, detail: Record<string, unknown>): Promise<void> {
+  /** Writes one audit entry; through `q`, inside the caller's transaction on the same database, when given. `detail` never holds a secret or a token. */
+  async record(actor: string | undefined, action: AuditEntry["action"], tenantId: string | null, detail: Record<string, unknown>, q: PostgresLike["query"] = (t, v) => this.client.query(t, v)): Promise<void> {
     await this.init();
-    await this.client.query(`INSERT INTO ${this.prefix}audit (actor, action, tenant_id, detail) VALUES ($1, $2, $3, $4)`, [actor ?? "unattributed", action, tenantId, JSON.stringify(detail)]);
+    await q(`INSERT INTO ${this.prefix}audit (actor, action, tenant_id, detail) VALUES ($1, $2, $3, $4)`, [actor ?? "unattributed", action, tenantId, JSON.stringify(detail)]);
   }
 
   /** Administrative actions, newest first; for one tenant when given, and only entries older than the id `before` when given. What the admin page shows and a tenant's export carries. */
