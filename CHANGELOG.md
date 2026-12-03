@@ -4,6 +4,14 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.
+  - A did:key or PEM Ed25519 key whose signatures anyone can forge is refused wherever a key is decoded: at registration, in a passport, in a grant's `agentKey`, in a request signature, and in a Web Bot Auth directory. Such keys are points of small order (the neutral point accepts one constant signature for every message), points off the curve, and non-canonical encodings. Before, a tenant could register such a key with a constant "proof", and anyone could then sign requests that a door admitted as that agent, `verified`. `weakEd25519Fault(raw)` is exported. The browser and Python verifiers refuse the same keys in a grant's did:key agent, and the conformance vectors have a case for one (`gateway-did-key-small-order-resigned`); the vectors are regenerated.
+  - A passport or grant envelope whose signatures are not objects with string `keyid` and `sig`, or whose `payloadType` is not a string, is `malformed envelope`. Before, `dsseVerify` threw, and the door answered 500 and wrote no receipt for anyone who sent one.
+  - A `Signature-Input` whose `created` or `expires` lies outside the range of a date is `invalid`. Before, the verifier threw while writing its error, with the same 500. Any exception inside the Web Bot Auth check is now `invalid`.
+  - A passport counts only under a signature with a nonce, so it cannot be replayed at a door that sets `requireNonce: false`. Such a signature makes it `unbound`. A verified `SignatureCheck` carries `nonce`.
+  - The default nonce store holds at most a hundredth of `maxNonces` for one agent and key, so one signer cannot fill it and leave every other agent `unavailable`.
+  - `verifyPassport` refuses a time to check at that does not parse. Before, an expired passport passed.
+
 - **Download counts on the landing page.** Under the hero's actions, one line gives the last week's downloads from npm (both packages) and PyPI, counting CI and mirrors, and the GitHub stars, with the date the week ends. It is fixed text: each release refreshes it (`CONTRIBUTING.md`), and a site test fails when its date is older than the latest release.
 
 ## 0.16.14 — 2026-11-24

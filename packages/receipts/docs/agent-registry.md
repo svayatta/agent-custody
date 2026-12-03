@@ -23,7 +23,7 @@ A passport is a DSSE envelope of type `application/vnd.agent-custody.passport+js
 }
 ```
 
-- `agent` is the agent's own Ed25519 key, written as a [did:key](https://w3c-ccg.github.io/did-key-spec/). The agent holds the private key; the registry never sees it.
+- `agent` is the agent's own Ed25519 key, written as a [did:key](https://w3c-ccg.github.io/did-key-spec/). The agent holds the private key; the registry never sees it. A key whose signatures anyone could forge (a point of small order, a point off the curve, or a non-canonical encoding) is refused wherever a did:key is decoded: at registration, in a passport, and in a request's signature.
 - `owner` is the portal tenant that registered the agent. `contact` is how a site reaches the agent's operator.
 - `capabilities` are the organisation's own words for what the agent does: lowercase letters, digits, and `. _ : -`, at most 32. The registry does not check them. A site's policy decides what they are worth.
 - `agentVersion`, when the owner registered one: the agent's version, `MAJOR.MINOR.PATCH`, numbers only. `version` is the passport format's own.
@@ -169,13 +169,13 @@ when {
 | what arrived | `passport.outcome` | `class` |
 | --- | --- | --- |
 | a passport from a trusted registry, in its window, under a signature by its did:key that covers all of the above | `verified` | `verified` |
-| the same, with a signature that leaves out a component above, or a `Content-Digest` that is not of the body | `unbound` | `claimed` |
+| the same, with a signature that leaves out a component above, carries no nonce, or has a `Content-Digest` that is not of the body | `unbound` | `claimed` |
 | the same passport under another key's signature, or with no signature | `wrong-sender` | `claimed` |
 | a passport from another registry, edited, expired, or a header that is not a passport | `invalid` | `claimed` |
 | a passport at a door with no `trustedRegistryKeys` | `unchecked` | `claimed` |
 | a grant and a passport | recorded | decided by the grant alone |
 
-A replayed request is refused as any Web Bot Auth signature is: the nonce is kept for the passport's did:key, whatever grant the request also carries, so the second use is `invalid`, and the arrival is `claimed`. The nonce is kept too for a passport that is not yet valid at the door, because the registry's clock is ahead, so the request cannot be sent again once its window opens. The signature covers `@query`, so the request cannot be sent again with another query either.
+A passport counts only under a signature with a nonce, even at a door whose `webBotAuth` sets `requireNonce: false`: a passport is public, so without one the request could be sent again until the signature expired. A replayed request is refused as any Web Bot Auth signature is: the nonce is kept for the passport's did:key, whatever grant the request also carries, so the second use is `invalid`, and the arrival is `claimed`. The nonce is kept too for a passport that is not yet valid at the door, because the registry's clock is ahead, so the request cannot be sent again once its window opens. The signature covers `@query`, so the request cannot be sent again with another query either.
 
 ## What the receipt shows
 

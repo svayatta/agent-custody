@@ -400,7 +400,7 @@ describe("the agent registry on the portal", () => {
       req.end(body);
     });
     /** what the door's signature check reports for a signature by `key` that covered everything a passport needs */
-    const bound = (key: KeyPair) => ({ outcome: "verified" as const, agent: didKeyOf(key.publicKey), keyid: didKeyOf(key.publicKey), label: "sig1", covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] });
+    const bound = (key: KeyPair) => ({ outcome: "verified" as const, agent: didKeyOf(key.publicKey), keyid: didKeyOf(key.publicKey), label: "sig1", nonce: true, covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] });
 
     beforeAll(async () => {
       origin = await startOrigin();

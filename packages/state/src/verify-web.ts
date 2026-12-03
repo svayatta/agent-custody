@@ -156,6 +156,23 @@ export function delegationHasParent(env: Envelope): boolean {
   return decodeDelegationPayload(env)?.parent !== undefined;
 }
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const P25519 = 2n ** 255n - 19n;
+const SMALL_ORDER_Y = new Set([0n, 1n, P25519 - 1n, 0x7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7n, 0x05fc536d880238b13933c6d305acdfd5f098eff289f4c345b027b2c28f95e826n]);
+const modP = (a: bigint) => ((a % P25519) + P25519) % P25519;
+function powP(b: bigint, e: bigint): bigint {
+  let r = 1n;
+  for (b = modP(b); e > 0n; e >>= 1n, b = modP(b * b)) if (e & 1n) r = modP(r * b);
+  return r;
+}
+/** Mirrors weakEd25519Fault in the package: true for 32 key bytes whose signatures anyone could forge. */
+function weakEd25519(raw: number[]): boolean {
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? raw[i]! & 0x7f : raw[i]!);
+  if (y >= P25519 || SMALL_ORDER_Y.has(y)) return true;
+  const d = modP(-121665n * powP(121666n, P25519 - 2n));
+  const x2 = modP((y * y - 1n) * powP(d * y * y + 1n, P25519 - 2n));
+  return x2 !== 0n && powP(x2, (P25519 - 1n) / 2n) !== 1n;
+}
 /** Mirrors didKeyAgentFault in the package: why a did:key agent does not check out, or null. */
 async function didKeyAgentFault(did: string, agentKey: unknown): Promise<string | null> {
   const text = did.slice(9);
@@ -168,7 +185,7 @@ async function didKeyAgentFault(did: string, agentKey: unknown): Promise<string 
     for (let i = bytes.length - 1; i >= 0; i--) { carry += bytes[i]! * 58; bytes[i] = carry & 0xff; carry >>= 8; }
     for (; carry; carry >>= 8) bytes.unshift(carry & 0xff);
   }
-  if (!good || bytes.length !== 34 || bytes[0] !== 0xed || bytes[1] !== 0x01) return "the grant's did:key agent does not decode to an Ed25519 key";
+  if (!good || bytes.length !== 34 || bytes[0] !== 0xed || bytes[1] !== 0x01 || weakEd25519(bytes.slice(2))) return "the grant's did:key agent does not decode to an Ed25519 key";
   if (agentKey === undefined) return null;
   let raw: Bytes;
   try { raw = new Uint8Array(await subtle().exportKey("raw", (await publicKeyFromPem(agentKey as string)).key)); } catch { return "the grant's agentKey is not a public key"; }

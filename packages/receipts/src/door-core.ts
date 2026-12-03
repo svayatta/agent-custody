@@ -300,7 +300,7 @@ export const PASSPORT_COVERED = ["@method", "@path", "@query", PASSPORT_HEADER] 
  * The passport check for an arrival. `signer` is the did:key whose signature on this request the door verified, with
  * the components it covered; `contentDigest` is true when a `Content-Digest` field matched the body the door read.
  */
-function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[] | undefined, at: string, signer: { agent: string; covered?: string[] } | undefined, contentDigest: boolean | undefined, registryUrls: Record<string, string> = {}): ArrivalPassport | undefined {
+function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[] | undefined, at: string, signer: { agent: string; covered?: string[]; nonce?: boolean } | undefined, contentDigest: boolean | undefined, registryUrls: Record<string, string> = {}): ArrivalPassport | undefined {
   const raw = req.headers[PASSPORT_HEADER];
   if (raw === undefined) return undefined;
   const env = parsePassportHeader(req.headers);
@@ -317,6 +317,8 @@ function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[
   const writes = !SAFE_METHODS.has(method);
   const missing = [...PASSPORT_COVERED, ...(writes ? ["content-digest"] : [])].filter((c) => !signer.covered?.includes(c));
   if (missing.length) return { outcome: "unbound", error: `the signature does not cover ${missing.join(", ")}, which bind the passport to this request`, ...named };
+  // a passport is public, so a signature without a nonce could be sent again with it until it expires
+  if (!signer.nonce) return { outcome: "unbound", error: "the signature carries no nonce, so the door cannot refuse it a second time", ...named };
   if (writes && !contentDigest) return { outcome: "unbound", error: "the Content-Digest the signature covers does not match the body the door read, or the door did not read the body" };
   return { outcome: "verified", ...named, registryKeyid: v.keyid, agentId: p.agentId, name: p.name, owner: p.owner, capabilities: p.capabilities, ...(p.agentVersion ? { agentVersion: p.agentVersion } : {}), ...(p.endpoints ? { endpoints: p.endpoints } : {}), ...(p.erc8004 ? { erc8004: p.erc8004 } : {}), expiresAt: p.expiresAt, digest: v.digest, envelope: env };
 }
@@ -503,7 +505,7 @@ export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route
   // only on the last line, with a verified grant for that did:key. Everywhere else it is invalid, so that no policy
   // takes it for a checked identity.
   const didSigner = signer?.agent.startsWith(DID_KEY_PREFIX) ? signer : undefined;
-  const passport = checkPassport(req, method, registry, at, didSigner ? { agent: didSigner.agent, ...(sig.outcome === "verified" && sig.covered ? { covered: sig.covered } : {}) } : undefined, contentDigest, registryUrls);
+  const passport = checkPassport(req, method, registry, at, didSigner ? { agent: didSigner.agent, ...(sig.outcome === "verified" ? { nonce: sig.nonce === true, ...(sig.covered ? { covered: sig.covered } : {}) } : {}) } : undefined, contentDigest, registryUrls);
   const admitted = passport?.outcome === "verified";
   const norm = normalizePath(url.pathname);
   const baseOf = (s: SignatureCheck) => ({

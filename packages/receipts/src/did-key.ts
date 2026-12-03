@@ -2,7 +2,7 @@
 // multicodec prefix for ed25519-pub (0xed 0x01) and the 32-byte public key. The identifier is the key: anyone can
 // derive the key from it, and nothing about it says who holds the key or whether a principal trusts it.
 import { createPublicKey, type KeyObject } from "node:crypto";
-import { keyidOf, publicKeyFromPem, type PublicKeyRef } from "./crypto.ts";
+import { keyidOf, publicKeyFromPem, weakEd25519Fault, type PublicKeyRef } from "./crypto.ts";
 
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const ED25519_PUB = [0xed, 0x01];
@@ -57,6 +57,8 @@ export function publicKeyFromDidKey(did: string): PublicKeyRef {
   const bytes = base58btcDecode(did.slice(DID_KEY_PREFIX.length + 1));
   if (bytes[0] !== ED25519_PUB[0] || bytes[1] !== ED25519_PUB[1]) throw new Error("the did:key does not name an Ed25519 key (multicodec 0xed01)");
   if (bytes.length !== 34) throw new Error(`the did:key's Ed25519 key is ${bytes.length - 2} bytes, not 32`);
+  const fault = weakEd25519Fault(bytes.subarray(2));
+  if (fault) throw new Error(fault.replace("the Ed25519 public key", "the did:key's Ed25519 key"));
   const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(bytes.subarray(2)).toString("base64url") }, format: "jwk" });
   return { publicKey, keyid: keyidOf(publicKey) };
 }

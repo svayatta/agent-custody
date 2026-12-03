@@ -716,6 +716,18 @@ def _delegation_chain(env: Any, principal_keys: list[PublicKey]) -> tuple[Option
 
 
 _BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_P25519 = 2**255 - 19
+_SMALL_ORDER_Y = {0, 1, _P25519 - 1, 0x7A03AC9277FDC74EC6CC392CFA53202A0F67100D760B3CBA4FD84D3D706A17C7, 0x05FC536D880238B13933C6D305ACDFD5F098EFF289F4C345B027B2C28F95E826}
+
+
+def _weak_ed25519(raw: bytes) -> bool:
+    """Mirrors weakEd25519Fault in the package: 32 key bytes whose signatures anyone could forge."""
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= _P25519 or y in _SMALL_ORDER_Y:
+        return True
+    d = (-121665 * pow(121666, _P25519 - 2, _P25519)) % _P25519
+    x2 = (y * y - 1) * pow(d * y * y + 1, _P25519 - 2, _P25519) % _P25519
+    return x2 != 0 and pow(x2, (_P25519 - 1) // 2, _P25519) != 1
 
 
 def _did_key_fault(link: dict) -> str:
@@ -730,7 +742,7 @@ def _did_key_fault(link: dict) -> str:
         for c in text:
             n = n * 58 + _BASE58.index(c)
     raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
-    if len(raw) != 34 or raw[:2] != b"\xed\x01":
+    if len(raw) != 34 or raw[:2] != b"\xed\x01" or _weak_ed25519(raw[2:]):
         return "the did:key agent does not decode to an Ed25519 key"
     if "agentKey" not in link:
         return ""

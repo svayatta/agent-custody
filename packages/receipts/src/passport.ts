@@ -91,7 +91,7 @@ export function verifyPassport(env: Envelope, registryKeys: PublicKeyRef[], at: 
   const r = passportSignedBy(env, registryKeys);
   if (!r.ok) return r;
   const t = Date.parse(at);
-  if (t < Date.parse(r.passport.issuedAt) || t > Date.parse(r.passport.expiresAt)) return { ok: false, error: `the passport is valid from ${r.passport.issuedAt} to ${r.passport.expiresAt}` };
+  if (!(t >= Date.parse(r.passport.issuedAt) && t <= Date.parse(r.passport.expiresAt))) return { ok: false, error: `the passport is valid from ${r.passport.issuedAt} to ${r.passport.expiresAt}` };
   return r;
 }
 

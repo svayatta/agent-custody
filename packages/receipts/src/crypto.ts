@@ -81,7 +81,36 @@ export function publicKeyToPem(publicKey: KeyObject): string {
 
 export function publicKeyFromPem(pem: string): PublicKeyRef {
   const publicKey = createPublicKey(pem);
+  if (publicKey.asymmetricKeyType === "ed25519") {
+    const fault = weakEd25519Fault(Buffer.from(publicKey.export({ format: "jwk" }).x as string, "base64url"));
+    if (fault) throw new Error(fault);
+  }
   return { publicKey, keyid: keyidOf(publicKey) };
+}
+
+// Ed25519 public keys whose signatures anyone can forge, or that have more than one encoding: a y of 2^255-19 or more,
+// a point not on the curve, or a point of small order (the y values below, sign bit aside), as libsodium refuses.
+const P25519 = 2n ** 255n - 19n;
+const SMALL_ORDER_Y = new Set([0n, 1n, P25519 - 1n, 0x7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7n, 0x05fc536d880238b13933c6d305acdfd5f098eff289f4c345b027b2c28f95e826n]);
+const modP = (a: bigint) => ((a % P25519) + P25519) % P25519;
+function powP(b: bigint, e: bigint): bigint {
+  let r = 1n;
+  for (b = modP(b); e > 0n; e >>= 1n, b = modP(b * b)) if (e & 1n) r = modP(r * b);
+  return r;
+}
+const D25519 = modP(-121665n * powP(121666n, P25519 - 2n));
+
+/** Why a raw 32-byte Ed25519 public key must not be trusted, or null when it is an ordinary key. */
+export function weakEd25519Fault(raw: Uint8Array): string | null {
+  if (raw.length !== 32) return `an Ed25519 public key is 32 bytes, not ${raw.length}`;
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? raw[i]! & 0x7f : raw[i]!);
+  if (y >= P25519) return "the Ed25519 public key is not canonically encoded";
+  if (SMALL_ORDER_Y.has(y)) return "the Ed25519 public key is a point of small order, whose signatures anyone can forge";
+  // on the curve when x^2 = (y^2 - 1) / (d y^2 + 1) has a square root (Euler's criterion)
+  const x2 = modP((y * y - 1n) * powP(D25519 * y * y + 1n, P25519 - 2n));
+  if (x2 !== 0n && powP(x2, (P25519 - 1n) / 2n) !== 1n) return "the Ed25519 public key is not a point on the curve";
+  return null;
 }
 
 // ---- DSSE (https://github.com/secure-systems-lab/dsse) ----
@@ -116,8 +145,14 @@ export function dsseCountersign(env: Envelope, kp: KeyPair): Envelope {
 }
 
 /** Every trusted key whose signature on the envelope verifies, by keyid. Empty when none does. */
+// An envelope can come from anyone (a request header, a file): every field the checks read must have its type first.
+function wellFormed(env: Envelope): boolean {
+  return !!env && typeof env === "object" && typeof env.payloadType === "string" && typeof env.payload === "string" && Array.isArray(env.signatures)
+    && env.signatures.every((s) => !!s && typeof s === "object" && typeof s.keyid === "string" && typeof s.sig === "string");
+}
+
 export function dsseVerifiers(env: Envelope, trusted: PublicKeyRef[]): string[] {
-  if (!env || typeof env.payload !== "string" || !Array.isArray(env.signatures)) return [];
+  if (!wellFormed(env)) return [];
   const payload = Buffer.from(env.payload, "base64");
   const data = pae(env.payloadType, payload);
   const out: string[] = [];
@@ -134,7 +169,7 @@ export type DsseVerifyResult =
 
 /** Verifies the envelope against any of the given trusted keys, matched by keyid. */
 export function dsseVerify(env: Envelope, trusted: PublicKeyRef[]): DsseVerifyResult {
-  if (!env || typeof env.payload !== "string" || !Array.isArray(env.signatures) || env.signatures.length === 0) {
+  if (!wellFormed(env) || env.signatures.length === 0) {
     return { ok: false, error: "malformed envelope" };
   }
   const payload = Buffer.from(env.payload, "base64");
