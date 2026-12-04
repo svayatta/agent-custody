@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: approval requests and consumption.** Found in a review of the approval path.
+  - A request file in `approvals.requests.dir` counts only when its id and its argument digest are those of the call it holds. `readApprovalRequest` and `listApprovalRequests` skip any other file, `approveApprovalRequest`, `approvalRequestPayload`, `signApprovalRequest`, and `denyApprovalRequest` refuse it with an error that names it, and the gateway opens the request again on the next call. The directory is untrusted storage, and the request id now binds what an approver sees.
+  - An approver signs only the statement built from the request's call. `approvalRequestPayload` takes `trusted` (required) and `maxLifetimeSeconds`, and never returns a payload copied from the directory: under a two-person rule it checks the first signature as `signApprovalRequest` does, requires that its payload is exactly the statement of the call, and throws otherwise. The console's `POST /api/approvals/prepare` answers 409 in that case. `signApprovalRequest` also refuses a payload that is not exactly the statement. A caller of `approvalRequestPayload` must now pass `trusted`.
+  - A first signature that expires before the second approver signs no longer blocks its request. The gateway opens the request again on the next call and its refusal says that the last approval expired before every approver signed. `approveApprovalRequest` and the console drop the expired signature and start a new approval. Before, the request stayed pending and refused every signature until someone deleted the file.
+  - `consumeApproval` synchronizes the consumption record, `usedDir`, each directory it creates, and the directory that holds the first of them. Before, it opened and synchronized every directory up to the filesystem root, so an approval failed where the process cannot open or synchronize one of them, such as a container with a read-only root filesystem.
+
 ## 0.16.15 — 2026-12-04
 
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.

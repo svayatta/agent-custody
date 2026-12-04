@@ -456,7 +456,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const max = cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
       const seconds = body.expiresInSeconds;
       if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds <= 0 || seconds > max) throw new HttpError(400, `expiresInSeconds is a whole number of seconds from 1 to ${max}, the gateway's approvals.maxLifetimeSeconds`);
-      return decided(() => approvalRequestPayload(dir, requestIdOf(body), { expiresAt: new Date(Date.now() + seconds * 1000).toISOString() }));
+      return decided(() => approvalRequestPayload(dir, requestIdOf(body), { expiresAt: new Date(Date.now() + seconds * 1000).toISOString(), trusted: approverKeys(cfg), maxLifetimeSeconds: max }));
     },
 
     "POST /api/approvals/sign": async (req, _url, by) => {

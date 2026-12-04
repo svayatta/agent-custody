@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createApproval } from "../src/approval.ts";
 import { APPROVAL_REQUEST_META_KEY } from "../src/approval-requests.ts";
 import { loadConfig } from "../src/config.ts";
 import { serveConsole, type RunningConsole } from "../src/console.ts";
@@ -102,6 +103,25 @@ describe("the console's approvals", () => {
     expect(forged.status).toBe(409);
     expect((await call("/api/approvals")).body.requests.find((r: { requestId: string }) => r.requestId === requestId).status).toBe("pending");
     expect((await refund(1300)).isError).toBe(true);
+  });
+
+  it("gives the page nothing to sign for a request file that was changed in the store", async () => {
+    const requestId = requestOf(await refund(1500));
+    const file = join(loadConfig(fx.configFile).approvals!.requests!.dir, `${requestId}.json`);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    const other = { ...written.binding, args: { customer_id: "cust_123", amount: 999_999 } };
+    // a signed payload beside a pending request is not what the page signs
+    writeFileSync(file, JSON.stringify({ ...written, envelope: createApproval(approver, { ...other, expiresAt: new Date(Date.now() + 600_000).toISOString() }) }));
+    const planted = await call("/api/approvals/prepare", { requestId, expiresInSeconds: 600 });
+    expect(planted.status).toBe(409);
+    expect(planted.body.pae).toBeUndefined();
+    // arguments that are not the ones the request id names are not shown, and not signed
+    writeFileSync(file, JSON.stringify({ ...written, binding: other }));
+    expect((await call("/api/approvals")).body.requests.some((r: { requestId: string }) => r.requestId === requestId)).toBe(false);
+    const changed = await call("/api/approvals/prepare", { requestId, expiresInSeconds: 600 });
+    expect(changed.status).toBe(409);
+    expect(changed.body.error).toContain("is not a request for the call that its id names");
+    expect((await refund(1500)).isError).toBe(true);
   });
 
   it("refuses an expiry longer than the gateway accepts, and records a denial that the gateway reports without its free text", async () => {

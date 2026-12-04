@@ -2,11 +2,13 @@
 // here; an approver reviews it and signs it with their own key (`agent-custody approvals approve`); the same call sent
 // again picks the signed envelope up. The directory is untrusted storage: the gateway verifies every envelope it takes
 // from it exactly as it verifies one an agent sends in `_meta`, so a write to it can do no more than an agent can.
+// A request file is used only when its id and its digest are those of the call it holds, and an approver signs only
+// the statement built from that call.
 import { randomUUID, sign } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { APPROVAL_TYPE, approvalConsumed, approvalStatement, verifyApproval, type ApprovalBinding } from "./approval.ts";
+import { APPROVAL_TYPE, approvalConsumed, approvalStatement, verifyApproval, type Approval, type ApprovalBinding } from "./approval.ts";
 import { canonicalize, digestOf, pae, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 
 /** Where a refusal names the request it opened: `{ requestId, status }` in the result's `_meta`. */
@@ -47,7 +49,7 @@ export function approvalRequestId(binding: ApprovalBinding): string {
 
 const fileOf = (dir: string, requestId: string) => join(dir, `${RequestId.parse(requestId)}.json`);
 
-/** The request, or undefined when there is none or the file is not a request. */
+/** The request, or undefined when there is none or the file is not a request: its id and its digest must be those of the call it holds. */
 export function readApprovalRequest(dir: string, requestId: string): ApprovalRequest | undefined {
   let text: string;
   try {
@@ -57,7 +59,9 @@ export function readApprovalRequest(dir: string, requestId: string): ApprovalReq
   }
   try {
     const parsed = RequestSchema.safeParse(JSON.parse(text));
-    return parsed.success && parsed.data.requestId === requestId ? parsed.data : undefined;
+    if (!parsed.success || parsed.data.requestId !== requestId) return undefined;
+    const binding = parsed.data.binding as ApprovalBinding;
+    return approvalRequestId(binding) === requestId && digestOf(binding.args) === parsed.data.argsDigest ? parsed.data : undefined;
   } catch {
     return undefined;
   }
@@ -94,8 +98,8 @@ export type ApprovalPickup =
 /**
  * The gateway's side, for a protected call that came without an approval. An approved request whose envelope `usable`
  * accepts, and that `usedDir` has not consumed, gives its envelope. A pending or denied request is reported as it is.
- * Anything else (no request, a file that is not one, an approval used or no longer accepted) opens a new pending
- * request; `previous` says why an approved one was not taken.
+ * Anything else (no request, a file that is not one, an approval used or no longer accepted, a partial approval that
+ * expired) opens a new pending request; `previous` says why the approval of the last one was not taken.
  */
 export function pickupApproval(
   dir: string,
@@ -111,7 +115,8 @@ export function pickupApproval(
   let previous: string | undefined;
   // a denial's reason is the file's free text: the gateway reports that the call was denied, not what the file says
   if (found?.status === "denied") return { requestId, status: "denied" };
-  if (found?.status === "pending" && found.requiredApprovers === requiredApprovers) return { requestId, status: "pending" };
+  if (found && lapsed(found, at)) previous = "expired before every approver signed";
+  else if (found?.status === "pending" && found.requiredApprovers === requiredApprovers) return { requestId, status: "pending" };
   if (found?.status === "approved" && found.envelope) {
     const env = found.envelope as Envelope;
     const id = approvalIdOf(env);
@@ -133,11 +138,47 @@ function approvalIdOf(env: Envelope): string | undefined {
   }
 }
 
-function pending(dir: string, requestId: string): ApprovalRequest {
+// A partial approval past its expiry can never be completed. The expiry is read without a signature check, because
+// the only effect is that the envelope is dropped.
+function lapsed(request: ApprovalRequest, at: string): boolean {
+  const expiresAt = request.status === "pending" ? approvalRequestExpiresAt(request) : undefined;
+  return expiresAt !== undefined && Date.parse(at) >= Date.parse(expiresAt);
+}
+
+function pending(dir: string, requestId: string, at: string): ApprovalRequest {
   const request = readApprovalRequest(dir, requestId);
-  if (!request) throw new Error(`no approval request ${requestId} in ${dir}`);
+  if (!request) {
+    throw new Error(existsSync(fileOf(dir, requestId))
+      ? `the file of approval request ${requestId} in ${dir} is not a request for the call that its id names; delete it, and the gateway opens the request again on the next call`
+      : `no approval request ${requestId} in ${dir}`);
+  }
   if (request.status !== "pending") throw new Error(`approval request ${requestId} is already ${request.status}`);
-  return request;
+  if (!lapsed(request, at)) return request;
+  const { envelope: _expired, ...open } = request;
+  return open;
+}
+
+/** The bytes an approver signs: the statement of `binding`, with the id and the window of the approval it continues. */
+function statementOf(binding: ApprovalBinding, of: { approvalId?: string; issuedAt: string; expiresAt: string }): string {
+  return Buffer.from(canonicalize(approvalStatement({ ...binding, ...(of.approvalId ? { approvalId: of.approvalId } : {}), issuedAt: of.issuedAt, expiresAt: of.expiresAt }))).toString("base64");
+}
+
+/**
+ * The approval a pending request already carries, or undefined when it carries none. The directory is untrusted, so the
+ * envelope must pass the gateway's checks for this request's call, and its payload must be exactly the statement of
+ * that call. Anything else throws.
+ */
+function carried(request: ApprovalRequest, trusted: PublicKeyRef[], checks: { at: string; minApprovers: 1; maxLifetimeSeconds?: number }): Approval | undefined {
+  if (!request.envelope) return undefined;
+  const { requestId } = request;
+  const refuse = (why: string): never => {
+    throw new Error(`approval request ${requestId} ${why}; delete it, and the gateway opens it again on the next call`);
+  };
+  if (request.requiredApprovers < 2) return refuse("needs one approver, yet carries a signature");
+  const first = verifyApproval(request.envelope, trusted, request.binding as ApprovalBinding, checks);
+  if (!first.ok) return refuse(`carries a signature that does not stand (${first.error})`);
+  if (statementOf(request.binding as ApprovalBinding, first.approval) !== request.envelope.payload) return refuse("carries a signature that does not stand (its payload is not the statement of this call)");
+  return first.approval;
 }
 
 /**
@@ -148,7 +189,7 @@ function pending(dir: string, requestId: string): ApprovalRequest {
  */
 export function approveApprovalRequest(dir: string, requestId: string, key: KeyPair, opts: { expiresAt: string; trusted: PublicKeyRef[]; at?: string; maxLifetimeSeconds?: number }): ApprovalRequest {
   const at = opts.at ?? new Date().toISOString();
-  const p = approvalRequestPayload(dir, requestId, { expiresAt: opts.expiresAt, at });
+  const p = approvalRequestPayload(dir, requestId, { ...opts, at });
   const sig = sign(null, Buffer.from(p.pae, "base64"), key.privateKey).toString("base64");
   return signApprovalRequest(dir, requestId, { payload: p.payload, keyid: key.keyid, sig }, opts.trusted, { at, ...(opts.maxLifetimeSeconds !== undefined ? { maxLifetimeSeconds: opts.maxLifetimeSeconds } : {}) });
 }
@@ -170,41 +211,43 @@ function signed(dir: string, request: ApprovalRequest, envelope: Envelope, at: s
 
 /**
  * What an approver signs for a pending request, when the signing happens elsewhere (the console signs in the browser):
- * the payload already signed once under a two-person rule, or a new statement expiring at `expiresAt`, and the DSSE
- * bytes a signature is made over. Nothing is written until `signApprovalRequest` gets a signature that verifies.
+ * the statement of the request's call, and the DSSE bytes a signature is made over. The statement is always built from
+ * the request's call, never copied from the directory: it expires at `expiresAt`, or it repeats the id and the window
+ * of the approval already signed once under a two-person rule, after that approval passes the checks of
+ * `signApprovalRequest`. Nothing is written until `signApprovalRequest` gets a signature that verifies.
  */
-export function approvalRequestPayload(dir: string, requestId: string, opts: { expiresAt: string; at?: string }): { payloadType: string; payload: string; pae: string; signedBy: string[] } {
-  const request = pending(dir, requestId);
-  const payload = request.envelope?.payload ?? Buffer.from(canonicalize(approvalStatement({ ...(request.binding as ApprovalBinding), issuedAt: opts.at ?? new Date().toISOString(), expiresAt: opts.expiresAt }))).toString("base64");
+export function approvalRequestPayload(dir: string, requestId: string, opts: { expiresAt: string; trusted: PublicKeyRef[]; at?: string; maxLifetimeSeconds?: number }): { payloadType: string; payload: string; pae: string; signedBy: string[] } {
+  const at = opts.at ?? new Date().toISOString();
+  const request = pending(dir, requestId, at);
+  const first = carried(request, opts.trusted, { at, minApprovers: 1, ...(opts.maxLifetimeSeconds !== undefined ? { maxLifetimeSeconds: opts.maxLifetimeSeconds } : {}) });
+  const payload = statementOf(request.binding as ApprovalBinding, first ?? { issuedAt: at, expiresAt: opts.expiresAt });
   return { payloadType: APPROVAL_TYPE, payload, pae: pae(APPROVAL_TYPE, Buffer.from(payload, "base64")).toString("base64"), signedBy: request.envelope?.signatures.map((s) => s.keyid) ?? [] };
 }
 
 /**
- * Add a signature. It is kept only if it verifies with a trusted key and its payload binds this request's exact call,
- * inside the lifetime cap: the same checks the gateway makes. A countersignature is added only to an envelope whose
- * signature already passes them: the directory is untrusted, and a payload planted there must never get a second
- * signature for a call nobody reviewed.
+ * Add a signature. It is kept only if it verifies with a trusted key and its payload is the statement of this request's
+ * exact call, inside the lifetime cap: the same checks the gateway makes. A countersignature is added only to an
+ * envelope whose signature already passes them: the directory is untrusted, and a payload planted there must never get
+ * a second signature for a call nobody reviewed. A partial approval that expired is dropped, and the signature is the
+ * first of a new one.
  */
 export function signApprovalRequest(dir: string, requestId: string, sig: { payload: string; keyid: string; sig: string }, trusted: PublicKeyRef[], opts: { at?: string; maxLifetimeSeconds?: number } = {}): ApprovalRequest {
-  const request = pending(dir, requestId);
   const at = opts.at ?? new Date().toISOString();
+  const request = pending(dir, requestId, at);
   const checks = { at, minApprovers: 1 as const, ...(opts.maxLifetimeSeconds !== undefined ? { maxLifetimeSeconds: opts.maxLifetimeSeconds } : {}) };
-  if (request.envelope) {
-    if (request.requiredApprovers < 2) throw new Error(`approval request ${requestId} needs one approver, yet carries a signature; delete it, and the gateway opens it again on the next call`);
-    const first = verifyApproval(request.envelope, trusted, request.binding as ApprovalBinding, checks);
-    if (!first.ok) throw new Error(`approval request ${requestId} carries a signature that does not stand (${first.error}); delete it, and the gateway opens it again on the next call`);
-  }
+  carried(request, trusted, checks);
   if (request.envelope && sig.payload !== request.envelope.payload) throw new Error(`approval request ${requestId} already carries a signed payload, and this signature is over another one`);
   if (request.envelope?.signatures.some((s) => s.keyid === sig.keyid)) throw new Error(`approval request ${requestId} is already signed with key ${sig.keyid}; a second approver must use a different key`);
   const one: Envelope = { payloadType: APPROVAL_TYPE, payload: sig.payload, signatures: [{ keyid: sig.keyid, sig: sig.sig }] };
   const checked = verifyApproval(one, trusted, request.binding as ApprovalBinding, checks);
   if (!checked.ok) throw new Error(`the signature was not accepted: ${checked.error}`);
+  if (statementOf(request.binding as ApprovalBinding, checked.approval) !== sig.payload) throw new Error("the signature was not accepted: its payload is not the statement of this call");
   return signed(dir, request, request.envelope ? { ...(request.envelope as Envelope), signatures: [...request.envelope.signatures, one.signatures[0]!] } : one, at);
 }
 
 /** The approver's side: refuse the request. The gateway keeps refusing that exact call, and says so, until the request is deleted. */
 export function denyApprovalRequest(dir: string, requestId: string, opts: { reason?: string; at?: string } = {}): ApprovalRequest {
-  const request = pending(dir, requestId);
-  const { envelope: _signedSoFar, ...rest } = request;
-  return write(dir, { ...rest, status: "denied", decidedAt: opts.at ?? new Date().toISOString(), ...(opts.reason ? { reason: opts.reason.slice(0, 1000) } : {}) });
+  const at = opts.at ?? new Date().toISOString();
+  const { envelope: _signedSoFar, ...rest } = pending(dir, requestId, at);
+  return write(dir, { ...rest, status: "denied", decidedAt: at, ...(opts.reason ? { reason: opts.reason.slice(0, 1000) } : {}) });
 }
