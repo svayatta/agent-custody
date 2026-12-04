@@ -56,7 +56,7 @@ interface PolicyDecision { decision: "allow" | "deny"; reasons: string[]; errors
 
 ### `decide(event)`
 
-Evaluates the policy for a call, records nothing. `null` when no policy is configured.
+Evaluates the policy for a call, records nothing. `null` when no policy is configured. It does not throw: a call the evaluator throws on, such as one with a `BigInt` argument, is a `deny` with the error in `errors`, as at the gateway.
 
 ```ts
 issuer.decide({ tool: "stripe.refund", args: { customer_id: "cust_123", amount: 5_000_000 } });

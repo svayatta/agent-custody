@@ -55,7 +55,7 @@ import { initClaudeCode } from "./claude-init.ts";
 import { initRefunds, runRefunds, STRIPE_KEY_ENV } from "./refunds-init.ts";
 import { denyReport, formatDenyReport } from "./deny-report.ts";
 import { fileURLToPath } from "node:url";
-import { handleHookEvent, type HookInput } from "./sdk/claude.ts";
+import { runHook } from "./claude-hook.ts";
 import { auditExtends, formatReport, verifyBundle, type VerifyOptions } from "./verify.ts";
 import { CLEAR_WARNING, exportReceipts, formatReceiptExport as formatExportLines } from "./export.ts";
 import { formatSummaryMarkdown, receiptFiles, summarizeReceipts } from "./pr-summary.ts";
@@ -207,7 +207,10 @@ const USAGE = `agent-custody <command>
           a read-only preview: which of your past Claude Code tool calls the policy would have denied, from the transcripts; writes nothing
   report  --config <sdk.json>                      the calls that the policy would have denied, from the receipts: tool, command or path, rule, receipt id;
                                                    a receipt that does not verify is counted apart. Exits 1 when any receipt does not verify
-  hook    [--config <sdk.json>]        Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG)
+  hook    [--config <sdk.json>] [--enforce] [--check]
+                                       Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG). --enforce blocks a
+                                       denied call whatever mode the config has. A hook that cannot decide refuses the call, unless the
+                                       config says observe. --check reads no event: it says whether the hook can decide, and exits 1 if not
   serve   --config <sdk.json> [--port 8788] [--host 127.0.0.1]   the SDK as a local HTTP API for agents in other languages
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
@@ -673,15 +676,8 @@ async function main(argv: string[]): Promise<number> {
       console.log(formatDenyReport(report));
       return report.unverified.length ? 1 : 0;
     }
-    case "hook": {
-      const { values } = parseArgs({ args: rest, options: { config: { type: "string" } } });
-      const configPath = values.config ?? process.env.AGENT_CUSTODY_CONFIG;
-      if (!configPath) throw new Error("hook needs --config or AGENT_CUSTODY_CONFIG");
-      const input = JSON.parse(readFileSync(0, "utf8")) as HookInput;
-      const out = await handleHookEvent(createSdkIssuer(loadSdkConfig(configPath)), input);
-      console.log(JSON.stringify(out));
-      return 0;
-    }
+    case "hook":
+      return runHook(rest);
     case "serve": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, port: { type: "string", default: "8788" }, host: { type: "string", default: "127.0.0.1" } } });
       if (!values.config) throw new Error("serve needs --config");

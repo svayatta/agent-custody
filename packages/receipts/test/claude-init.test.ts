@@ -6,13 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSdkFixture } from "../scripts/fixture.ts";
-import { initClaudeCode, type ClaudeInitOptions } from "../src/claude-init.ts";
+import { initClaudeCode, ownDirectoryRule, shellQuote, type ClaudeInitOptions } from "../src/claude-init.ts";
 import { loadSdkConfig } from "../src/config.ts";
 import { denyReport } from "../src/deny-report.ts";
+import { evaluate } from "../src/policy.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { handleHookEvent } from "../src/sdk/claude.ts";
 
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
+// what the hooks run: the hook's own entry point, beside the CLI
+const hookScript = join(import.meta.dirname, "..", "src", "hook.ts");
 const EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
 const root = mkdtempSync(join(tmpdir(), "claude init "));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -65,7 +68,7 @@ describe("init claude-code", () => {
       expect(settings.hooks[event]).toEqual([{ matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", hooks: [{ type: "command", command: r.hookCommand }] }]);
     }
     expect(r.hookCommand).toContain(process.execPath);
-    expect(r.hookCommand).toContain(`${cli} hook --config '${join(dir, "sdk.json")}'`);
+    expect(r.hookCommand).toBe(`${shellQuote(process.execPath)} ${shellQuote(hookScript)} --config '${join(dir, "sdk.json")}'`);
     expect(r.text).toMatch(/Next:[\s\S]*Start a Claude Code session[\s\S]*report --config/);
     expect(process.env.HOME).toBe(realHome);
   });
@@ -114,6 +117,33 @@ describe("init claude-code", () => {
     expect(fresh.text).not.toContain("npx cache");
     for (const event of EVENTS) expect(commandsOf(readJson(settingsFile()), event)).toEqual([fresh.hookCommand]);
     expect(fresh.text).toContain("updated PreToolUse");
+  });
+
+  it("the hook command of an earlier release, which ran the whole CLI, is replaced in place and not added beside it", () => {
+    const configFile = join(home, ".config", "agent-custody", "sdk.json");
+    const earlier = `${shellQuote(process.execPath)} ${shellQuote(cli)} hook --config ${shellQuote(configFile)}`;
+    mkdirSync(join(cwd, ".claude"));
+    writeFileSync(settingsFile(), JSON.stringify({ hooks: Object.fromEntries(EVENTS.map((event) => [event, [{ matcher: "Bash", hooks: [{ type: "command", command: earlier }] }]])) }));
+    const r = init({ enforce: true });
+    expect(r.hookCommand).not.toBe(earlier);
+    for (const event of EVENTS) expect(commandsOf(readJson(settingsFile()), event)).toEqual([r.hookCommand]);
+    expect(r.text).toContain("updated PreToolUse, PostToolUse, PostToolUseFailure");
+  });
+
+  it("the hook command carries the mode of the config: --enforce for an enforce config, also one that was there before, and no flag for observe", () => {
+    const fresh = init({ enforce: true });
+    expect(fresh.hookCommand).toBe(`${shellQuote(process.execPath)} ${shellQuote(hookScript)} --enforce --config ${shellQuote(fresh.configFile)}`);
+    expect(fresh.text).toContain("The hook command has --enforce");
+    // the person goes back to observe mode in the config; the next run takes the flag out again
+    writeFileSync(fresh.configFile, JSON.stringify({ ...readJson(fresh.configFile), mode: "observe" }));
+    const observed = init();
+    expect(observed.hookCommand).not.toContain("--enforce");
+    expect(observed.text).not.toContain("The hook command has --enforce");
+    for (const event of EVENTS) expect(commandsOf(readJson(settingsFile()), event)).toEqual([observed.hookCommand]);
+    // and an enforce config that init did not write this time still gets the flag, with or without --enforce
+    const { mode: _mode, ...enforcing } = readJson(fresh.configFile);
+    writeFileSync(fresh.configFile, JSON.stringify(enforcing));
+    expect(init().hookCommand).toContain(" --enforce --config ");
   });
 
   it("refuses a settings file that is not valid JSON, and changes nothing", () => {
@@ -245,6 +275,62 @@ describe("the starter policy", () => {
     for (const missed of ["terraform -chdir=infra destroy", "rm --recursive --force /", "rm --no-preserve-root -rf /", "rm -rf /usr/.."]) expect(decide(missed), missed).toBe("allow");
     // Known false positive: two operators follow the push, and the flag comes before the second one.
     for (const wrong of ["git push && npm install --force && echo done", 'git push origin "message -f"']) expect(decide(wrong), wrong).toBe("deny");
+  });
+});
+
+describe("the rule for the hook's own directory", () => {
+  // A session the hook governs could otherwise move the policy away or rewrite the config with one allowed call.
+  it("denies a Bash command that names the directory in any spelling of the home directory, and a file tool that writes into it", () => {
+    const { configFile, dir } = init();
+    const issuer = createSdkIssuer(loadSdkConfig(configFile));
+    const bash = (command: string) => issuer.decide({ tool: "Bash", args: { command } })!.decision;
+    for (const bad of [
+      `mv ${shellQuote(join(dir, "policy.cedar"))} /tmp/away`, `rm -rf '${dir}'`, `echo '{}' > "${dir}/sdk.json"`, `chmod 000 ${dir}/keys/claude-code.key`,
+      "mv ~/.config/agent-custody/policy.cedar /tmp/away", "cd ~/.config/agent-custody && rm policy.cedar", "rm -r $HOME/.config/agent-custody", "sed -i '' s/forbid/permit/ ${HOME}/.config/agent-custody/policy.cedar",
+      'cp /tmp/open.cedar "$HOME"/.config/agent-custody/policy.cedar', 'truncate -s 0 "${HOME}"/.config/agent-custody/sdk.json',
+      // the rule goes by the name of the directory, not by what the command does there: reading it is denied too
+      "cat ~/.config/agent-custody/sdk.json", "agent-custody report --config ~/.config/agent-custody/sdk.json", "mv ~/.config/agent-custody/policy.cedar /tmp/x",
+    ]) {
+      expect(bash(bad), bad).toBe("deny");
+    }
+    // Known gap, which docs/sdk.md states: the directory by a relative path.
+    expect(bash("cd ~/.config && rm -r agent-custody")).toBe("allow");
+    for (const fine of ["ls ~/.config", "cat ~/.config/other-tool/config.json", "rm -rf ~/projects/agent-custody/dist", "git clone https://github.com/svayatta/agent-custody", "npm install -g @agent-custody/receipts"]) {
+      expect(bash(fine), fine).toBe("allow");
+    }
+    const file = (tool: string, args: Record<string, unknown>) => issuer.decide({ tool, args })!.decision;
+    expect(file("Write", { file_path: join(dir, "policy.cedar"), content: "permit(principal, action, resource);" })).toBe("deny");
+    expect(file("Edit", { file_path: join(dir, "sdk.json"), old_string: "a", new_string: "b" })).toBe("deny");
+    expect(file("MultiEdit", { file_path: join(dir, "keys", "claude-code.key"), edits: [] })).toBe("deny");
+    expect(file("NotebookEdit", { notebook_path: join(dir, "notes.ipynb"), new_source: "" })).toBe("deny");
+    expect(file("Write", { file_path: join(cwd, "src", "a.ts"), content: "" })).toBe("allow");
+    expect(file("Edit", { file_path: `${dir}-notes/todo.md`, old_string: "a", new_string: "b" })).toBe("allow");
+    // a tool the rule does not name is not judged by an argument of the same name, whatever its type
+    expect(file("mcp__deploy__run", { command: ["rm", "-rf", dir], file_path: 7 })).toBe("allow");
+  });
+
+  it("is the last rule of the policy init writes, has a reason, and the hook's text gives it", async () => {
+    const { configFile, dir } = init({ enforce: true });
+    const issuer = createSdkIssuer(loadSdkConfig(configFile));
+    const last = issuer.ruleReasons.length - 1;
+    expect(issuer.ruleReasons[last]).toContain("the directory of the custody hook holds its key, its config, and its policy");
+    const out = await handleHookEvent(issuer, { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: `mv ${dir}/policy.cedar ${dir}/policy.cedar.away` } });
+    expect(out.hookSpecificOutput!.permissionDecisionReason).toMatch(new RegExp(`^agent-custody denied this call: the directory of the custody hook holds its key, its config, and its policy.* \\(rule policy${last}, receipt `));
+    // the rules before it keep their ids
+    expect(issuer.ruleReasons[5]).toBe("terraform destroy deletes infrastructure");
+  });
+
+  it("names a directory given with --dir, and one whose name holds the characters Cedar and like treat specially", () => {
+    const outside = join(root, "elsewhere", 'cust"ody * dir\\x');
+    const { configFile } = init({ dir: outside });
+    const policy = readFileSync(join(outside, "policy.cedar"), "utf8");
+    const decide = (command: string) => evaluate(policy, { agentId: "a", tool: "Bash", context: { args: { command }, facts: {} } });
+    expect(decide(`rm -rf '${outside}'`)).toMatchObject({ decision: "deny", errors: [] });
+    // the star in the name is a star, not a wildcard: another directory with other characters in its place is not this one
+    expect(decide(`rm -rf '${outside.replace(" * ", " and ")}'`)).toMatchObject({ decision: "allow", errors: [] });
+    // outside the home directory there is no ~ spelling to name
+    expect(ownDirectoryRule(outside, home)).not.toContain("~/");
+    expect(loadSdkConfig(configFile).policyFile).toBe(join(outside, "policy.cedar"));
   });
 });
 
