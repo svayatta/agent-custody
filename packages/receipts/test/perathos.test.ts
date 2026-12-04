@@ -211,7 +211,9 @@ describe("verifyPerathosLog", () => {
     last.signer = neutral;
     last.receipt_hash = perathosReceiptHash(last);
     last.signature = { algorithm: "ed25519", verify_key: neutral, signature: neutral + "00".repeat(32) };
-    expect(failed(verifyPerathosLog(jsonl(bad)))).toEqual(["checkpoint signatures verify"]);
+    const report = verifyPerathosLog(jsonl(bad));
+    expect(failed(report)).toEqual(["checkpoint signatures verify"]);
+    expect(report.checks.find((c) => c.name === "checkpoint signatures verify")?.detail).toMatch(/small order/);
   });
 });
 

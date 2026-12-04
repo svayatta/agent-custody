@@ -66,8 +66,6 @@ export function perathosReceiptHash(r: Receipt): string {
 }
 
 function ed25519Key(hex: string): KeyObject {
-  const fault = weakEd25519Fault(Buffer.from(hex, "hex"));
-  if (fault) throw new Error(fault);
   return createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(hex, "hex")]), format: "der", type: "spki" });
 }
 
@@ -80,6 +78,8 @@ function signatureOk(r: Receipt): string | null {
   if (s.verify_key !== signer) return "verify_key is not the signer";
   if (typeof s.signature !== "string" || !/^[0-9a-f]{128}$/.test(s.signature)) return "signature is not 64 bytes of hex";
   if (typeof r.receipt_hash !== "string" || !HEX64.test(r.receipt_hash)) return "no receipt_hash";
+  const fault = weakEd25519Fault(Buffer.from(signer, "hex"));
+  if (fault) return fault;
   try {
     return verify(null, Buffer.from(r.receipt_hash, "hex"), ed25519Key(signer), Buffer.from(s.signature, "hex")) ? null : "signature does not verify";
   } catch {

@@ -60,7 +60,7 @@ export interface ProviderAttestation {
   rawBody: string | Commitment;
   /** Stripe: the Stripe-Signature header; GitHub: the X-Hub-Signature-256 header. A MAC over the body: withheld with it under a private rule */
   signature: string | Commitment;
-  /** dot path into the parsed body whose value must appear in the receipt's result, e.g. data.object.id: a string or an integer of at least six characters. Name the field that identifies the object, because a verifier accepts every path; upstream-chosen, withheld with the body under a private rule */
+  /** dot path into the parsed body whose value must appear in the receipt's result, e.g. data.object.id: a string or an integer. Name the field that identifies the object: a verifier accepts every path, and does not know which field that is; upstream-chosen, withheld with the body under a private rule */
   bind: string | Commitment;
   /** GitHub: the X-GitHub-Delivery id, for the record */
   deliveryId?: string;
@@ -105,14 +105,8 @@ export interface ProviderCheckContext {
 /** The value at a dot path: through own properties of objects, and items of lists by index. */
 const pathValue = (body: unknown, path: string): unknown => path.split(".").reduce<unknown>((v, k) => ((Array.isArray(v) ? /^(0|[1-9][0-9]{0,8})$/.test(k) : !!v && typeof v === "object") && Object.hasOwn(v as object, k) ? (v as Record<string, unknown>)[k] : undefined), body);
 
-/** A bound value shorter than this is in too many results to tie a delivery to one of them. */
-const MIN_BOUND_LENGTH = 6;
-
-/** The text of a value that can identify an object: a string or an integer of at least MIN_BOUND_LENGTH characters. A boolean, an object, a list, or a short value identifies nothing. */
-function identifierText(v: unknown): string | null {
-  const text = typeof v === "string" ? v : Number.isSafeInteger(v) ? String(v) : null;
-  return text !== null && text.length >= MIN_BOUND_LENGTH ? text : null;
-}
+/** The text of a value that a delivery can bind on: a string, or the digits of a safe integer. A boolean, an object, or a list has none. */
+const identifierText = (v: unknown): string | null => (typeof v === "string" ? v : Number.isSafeInteger(v) ? String(v) : null);
 
 /** Every string and number in what the agent received (`content`, `isError`, `structuredContent`): values only, never a key, and never `_meta`, which carries the delivery itself. */
 function receivedValues(result: unknown): (string | number)[] {
@@ -170,7 +164,7 @@ export function checkProvider(att: ProviderAttestation, secrets: ProviderSecrets
   const bound = pathValue(body, bind);
   if (bound === undefined || bound === null || bound === "") return { ok: false, error: `delivery has no value at ${bind}` };
   const id = identifierText(bound);
-  if (id === null) return { ok: false, error: `delivery's ${bind} does not identify an object: it is not a string or an integer of at least ${MIN_BOUND_LENGTH} characters` };
+  if (id === null) return { ok: false, error: `delivery's ${bind} is not a string or an integer` };
   if (!receivedValues(ctx.result).some((v) => (typeof v === "string" ? hasWord(v, id) : String(v) === id))) return { ok: false, error: `delivery's ${bind} (${id}) does not appear in the receipt's result` };
   return { ok: true, keyid: `shared secret (${att.provider}, bound on ${bind})` };
 }

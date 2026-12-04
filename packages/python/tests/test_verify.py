@@ -532,12 +532,22 @@ def _delivery(upstream, result, t=1_700_000_000):
     return v._provider_delivery(upstream, result, "whsec_1", float(t))
 
 
-@pytest.mark.parametrize("bind", ["livemode", "data.object.paid", "data.object", "data.object.tags", "data.object.amount", "id"])
-def test_a_bound_value_that_identifies_no_object_is_refused(bind):
+@pytest.mark.parametrize("bind", ["livemode", "data.object.paid", "data.object", "data.object.tags"])
+def test_a_bound_value_that_is_not_a_string_or_an_integer_is_refused(bind):
     result = dict(_text({"refund_id": "re_3MtwBw", "amount": 500, "paid": True, "livemode": False}), isError=False)
     assert _delivery(_stripe(EVENT, "data.object.id"), result)[0] is True
     ok, detail = _delivery(_stripe(EVENT, bind), result)
-    assert ok is False and "does not identify an object" in detail
+    assert ok is False and "is not a string or an integer" in detail
+
+
+def test_a_bound_value_has_no_minimum_length_and_the_check_does_not_know_which_field_identifies_the_object():
+    numbered = _stripe({"pull_request": {"number": 4242}}, "pull_request.number")
+    assert _delivery(numbered, _text("Merged pull request #4242"))[0] is True
+    assert _delivery(numbered, _text("Merged pull request #14242"))[0] is False
+    # the limit: a value that many objects share binds as an id does
+    other = _text({"refund_id": "re_another", "amount": 500})
+    assert _delivery(_stripe(EVENT, "data.object.amount"), other)[0] is True
+    assert _delivery(_stripe(EVENT, "data.object.id"), other)[0] is False
 
 
 @pytest.mark.parametrize("bind", ["__proto__.toString", "data.object.tags.length", "data.object.tags.00", "data.object.tags.1", "data.object.id.length", "", "data..id"])

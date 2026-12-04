@@ -312,7 +312,6 @@ function equal(a: string, b: string): boolean {
 }
 
 // The binding below mirrors pathValue, identifierText, receivedValues, and hasWord in src/upstream.ts.
-const MIN_BOUND_LENGTH = 6;
 const WORD = /[0-9A-Za-z_]/;
 function hasWord(text: string, id: string): boolean {
   for (let i = text.indexOf(id); i >= 0; i = text.indexOf(id, i + 1)) {
@@ -344,9 +343,9 @@ async function checkProvider(att: any, secrets: { stripe?: string; github?: stri
   // through own properties of objects, and items of lists by index
   const bound = String(att.bind).split(".").reduce<unknown>((v, k) => ((Array.isArray(v) ? /^(0|[1-9][0-9]{0,8})$/.test(k) : !!v && typeof v === "object") && Object.hasOwn(v as object, k) ? (v as Record<string, unknown>)[k] : undefined), body);
   if (bound === undefined || bound === null || bound === "") return { ok: false, detail: `delivery has no value at ${att.bind}` };
-  // a value that can identify an object: a string or an integer of some length, never a boolean, an object, or a list
+  // a string, or the digits of a safe integer: never a boolean, an object, or a list
   const id = typeof bound === "string" ? bound : Number.isSafeInteger(bound) ? String(bound) : null;
-  if (id === null || id.length < MIN_BOUND_LENGTH) return { ok: false, detail: `delivery's ${att.bind} does not identify an object: it is not a string or an integer of at least ${MIN_BOUND_LENGTH} characters` };
+  if (id === null) return { ok: false, detail: `delivery's ${att.bind} is not a string or an integer` };
   // what the agent received, values only: never a key, and never _meta, where the delivery's own copy always contains the bound value
   const r: Record<string, unknown> = isObj(result) ? result : {};
   const stack: unknown[] = [r.content, r.isError, r.structuredContent];

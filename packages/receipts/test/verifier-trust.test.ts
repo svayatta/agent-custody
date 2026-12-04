@@ -41,12 +41,12 @@ async function strictCall() {
  * The same call in a log that the signer builds itself: the authorization at leaf 0 under its own tree head, the
  * receipt after `before` other leaves. `log` and `authLog` are the log names that the two tree heads carry.
  */
-function ownLog(bundle: ReceiptBundle, signer: KeyPair, names: { log?: string; authLog?: string }, before: string[] = []) {
-  const head = (hashes: Buffer[], log?: string) => dsseSign(TREEHEAD_TYPE, { treeSize: hashes.length, rootHash: rootOf(hashes), timestamp: new Date().toISOString(), ...(log ? { log } : {}) }, signer);
+function ownLog(bundle: ReceiptBundle, signer: KeyPair, names: { log?: string; authLog?: string; authSize?: unknown }, before: string[] = []) {
+  const head = (hashes: Buffer[], log?: string, size: unknown = hashes.length) => dsseSign(TREEHEAD_TYPE, { treeSize: size, rootHash: rootOf(hashes), timestamp: new Date().toISOString(), ...(log ? { log } : {}) }, signer);
   const st = decode(bundle.envelope);
   const authorization = st.predicate.authorization!.envelope;
   const first = [leafHash(canonicalize(authorization))];
-  st.predicate.authorization = { envelope: authorization, treeHead: head(first, names.authLog), inclusion: inclusionProof(first, 0) };
+  st.predicate.authorization = { envelope: authorization, treeHead: head(first, names.authLog, names.authSize), inclusion: inclusionProof(first, 0) };
   const envelope = dsseSign(RECEIPT_TYPE, st, signer);
   const receiptLeaf = canonicalize(envelope);
   const all = [...(before.length ? before.map(leafHash) : first), leafHash(receiptLeaf)];
@@ -118,6 +118,9 @@ describe("the key that vouches for a tree head", () => {
     // the log holds another leaf where the authorization claims to be
     const absent = ownLog(s.bundle, s.key, {}, ["some other leaf"]);
     expect(failing(verifyBundle(absent.bundle, { ...s.keys, logFile: copy("absent.jsonl", absent.leaves) }))).toEqual(["authorization log file root matches tree head"]);
+    // a tree size is a count: a tree head with a size of another type is a head of no log copy
+    const text = ownLog(s.bundle, s.key, { authSize: "1" });
+    expect(failing(verifyBundle(text.bundle, { ...s.keys, logFile: copy("text.jsonl", text.leaves) }))).toEqual(["authorization log inclusion proof", "authorization log file root matches tree head"]);
   });
 
   it("audit holds two tree heads to the same rule: with a log key given, an issuer key vouches for neither", () => {
@@ -167,12 +170,23 @@ describe("what binds a provider's delivery to a result", () => {
   const text = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
   const event = { id: "evt_1", livemode: false, data: { object: { id: "re_3MtwBw", object: "refund", amount: 500, paid: true, tags: ["re_tagged"] } } };
 
-  it("the bound value is a string or an integer of some length, never a boolean, an object, a list, or a short value", () => {
+  it("the bound value is a string or an integer, never a boolean, an object, or a list", () => {
     const result = { ...text({ refund_id: "re_3MtwBw", amount: 500, paid: true }), isError: false };
     expect(check(stripe(event, "data.object.id"), result)).toMatchObject({ ok: true });
-    for (const bind of ["livemode", "data.object.paid", "data.object", "data.object.tags", "data.object.amount", "id"]) {
-      expect(check(stripe(event, bind), result), bind).toMatchObject({ ok: false, error: /does not identify an object/ });
+    for (const bind of ["livemode", "data.object.paid", "data.object", "data.object.tags"]) {
+      expect(check(stripe(event, bind), result), bind).toMatchObject({ ok: false, error: /is not a string or an integer/ });
     }
+  });
+
+  it("the value has no minimum length, and the check does not know which field identifies the object", () => {
+    // a short number, as a GitHub issue or pull request has
+    const numbered = { provider: "github-delivery" as const, rawBody: JSON.stringify({ pull_request: { number: 4242 } }), signature: "", bind: "pull_request.number" };
+    numbered.signature = githubSignature(numbered.rawBody, "gh_1");
+    expect(check(numbered, text("Merged pull request #4242"))).toMatchObject({ ok: true });
+    expect(check(numbered, text("Merged pull request #14242"))).toMatchObject({ ok: false, error: /does not appear/ });
+    // the limit: a value that many objects share binds as an id does
+    expect(check(stripe(event, "data.object.amount"), text({ refund_id: "re_another", amount: 500 }))).toMatchObject({ ok: true });
+    expect(check(stripe(event, "data.object.id"), text({ refund_id: "re_another", amount: 500 }))).toMatchObject({ ok: false, error: /does not appear/ });
   });
 
   it("the path reads own properties only, and a list by its index", () => {

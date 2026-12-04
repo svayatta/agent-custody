@@ -532,7 +532,8 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
         if (opts.logFile) {
           let root = "";
           try {
-            root = MerkleLog.rootFromFile(opts.logFile, ahead.treeSize);
+            // a tree size is a count: a value of another type has no root in the copy
+            if (Number.isSafeInteger(ahead.treeSize) && ahead.treeSize >= 0) root = MerkleLog.rootFromFile(opts.logFile, ahead.treeSize);
           } catch {
             // the copy has no root at that size
           }

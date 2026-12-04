@@ -1161,7 +1161,6 @@ def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
 
 
 _WORD = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
-MIN_BOUND_LENGTH = 6
 
 
 def _path_value(value: Any, path: Iterable[str]) -> Any:
@@ -1177,15 +1176,13 @@ def _path_value(value: Any, path: Iterable[str]) -> Any:
 
 
 def _identifier_text(value: Any) -> Optional[str]:
-    """The text of a value that can identify an object: a string or an integer of at least MIN_BOUND_LENGTH
-    characters. A boolean, an object, a list, or a short value identifies nothing."""
+    """The text of a value that a delivery can bind on: a string, or the digits of a safe integer. A boolean, an
+    object, or a list has none."""
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, (str, int)) or (isinstance(value, int) and abs(value) >= 2**53):
         return None
-    text = str(value)
-    # a length in UTF-16 units, as the other verifiers count it
-    return text if len(text.encode("utf-16-le", "surrogatepass")) // 2 >= MIN_BOUND_LENGTH else None
+    return str(value)
 
 
 def _received_values(result: Any) -> list:
@@ -1247,7 +1244,7 @@ def _provider_delivery(upstream: dict, result: Any, secret: str, receipt_time: O
         return False, f"{bind} is not a value in the delivery"
     identifier = _identifier_text(bound)
     if identifier is None:
-        return False, f"{bind} does not identify an object: it is not a string or an integer of at least {MIN_BOUND_LENGTH} characters"
+        return False, f"{bind} is not a string or an integer"
     if not any(_has_word(v, identifier) if isinstance(v, str) else canonical_json(v) == identifier for v in _received_values(result)):
         return False, f"{bind} does not appear in the result"
     return True, f"attested (shared secret), bound {bind}"
