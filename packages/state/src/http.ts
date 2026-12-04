@@ -33,7 +33,7 @@ export function memoryHttpHandler(ledger: Ledger, opts: MemoryHttpOptions): (req
   const directTokens = opts.directTokens ?? [];
   if (tokens.length === 0) throw new Error("memory server: a gateway token is required (tokens); without one, any caller that reaches the port could name its own receipt and agent");
   if (opts.requireGateway === false && directTokens.length === 0) throw new Error("memory server: direct writers need their own tokens (directTokens); a direct writer holding a gateway token could attest its own writes");
-  if ([...tokens, ...directTokens].some((t) => !t)) throw new Error("memory server: a token cannot be empty; a request without a token would match it");
+  if ([...tokens, ...directTokens].some((t) => !t)) throw new Error("memory server: a token cannot be empty");
   if (tokens.some((t) => directTokens.includes(t))) throw new Error("memory server: a token cannot be both a gateway token and a direct token");
   const matches = (list: string[], given: Buffer) => list.some((t) => Buffer.from(t).length === given.length && timingSafeEqual(Buffer.from(t), given));
   /** Which kind of caller this is, by the token it presented; null when it presented none that is known. */

@@ -8,6 +8,8 @@ import { describe, expect, it } from "vitest";
 import { createDelegation, createGateway, generateKeyPair, loadPublicKey, RECEIPT_META_KEY, writeKeyPair, loadConfig } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
 import { buildPack, signPack, verifyPack } from "../src/pack.ts";
+import { serveMemoryHttp } from "../src/http.ts";
+import type { Store } from "../src/stores.ts";
 
 const value = (r: any) => JSON.parse(r.content[0].text);
 
@@ -69,6 +71,38 @@ describe("custody pack", () => {
     const checked = spawnSync(process.execPath, [join(import.meta.dirname, "..", "src", "cli.ts"), "pack", "--verify", join(dir, "pack.json"), "--key", packKey.pubFile, "--issuer-key", join(dir, "keys", "gateway.pub"), "--principal-key", join(dir, "keys", "principal.pub")], { encoding: "utf8", timeout: 60_000 });
     expect(checked.status, checked.stdout + checked.stderr).toBe(0);
     expect(checked.stdout).toMatch(/RESULT: VERIFIED/);
+  });
+
+  it("reads the forget certificate from an error result: a forget that left a value in a store's search still names the fact and what each store answered", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pack-lag-"));
+    writeKeyPair(generateKeyPair(), join(dir, "keys"), "gateway");
+    const principalKp = generateKeyPair();
+    writeKeyPair(principalKp, join(dir, "keys"), "principal");
+    const packKp = generateKeyPair();
+    const now = Date.now();
+    writeFileSync(join(dir, "grant.json"), JSON.stringify(createDelegation(principalKp, { version: "0.1", principal: "user_456", agent: "support-agent", scopes: ["memory.write", "memory.forget"], issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() })));
+    writeFileSync(join(dir, "policy.cedar"), `permit(principal, action, resource);\n`);
+    const ledgerFile = join(dir, "ledger.jsonl");
+    // A store whose search always serves the entry, so a removal is stillIndexed.
+    const lagging: Store = { name: "vec", put: async (fact) => fact.factId, delete: async () => {}, verifyDeleted: async () => false };
+    const memory = await serveMemoryHttp(new Ledger(ledgerFile), { port: 0, tokens: ["pack-lag-token"], stores: [lagging], requireGateway: true, verify: { attempts: 1 } });
+    process.env.PACK_LAG_TOKEN = "pack-lag-token";
+    writeFileSync(join(dir, "gateway.json"), JSON.stringify({ identity: { keyFile: "keys/gateway.key" }, upstream: { url: memory.url, tokenEnv: "PACK_LAG_TOKEN" }, grantFile: "grant.json", trustedPrincipalKeys: ["keys/principal.pub"], policyFile: "policy.cedar", receiptsDir: "receipts", logFile: "log.jsonl" }));
+    const gw = await createGateway(loadConfig(join(dir, "gateway.json")));
+    try {
+      const factId = value(await gw.handleCall({ name: "memory.write", arguments: { subject: "person:2", predicate: "email", value: "lee@example.com", space: "team:support" } })).fact.factId;
+      const f = await gw.handleCall({ name: "memory.forget", arguments: { factId, reason: "deletion request 4472" } });
+      expect(f.isError).toBe(true);
+
+      const pack = await buildPack(new Ledger(ledgerFile), join(dir, "receipts"), factId);
+      expect(pack.forget).toMatchObject({ receiptId: String(f._meta?.[RECEIPT_META_KEY]), verification: { vec: "stillIndexed" }, removedFrom: [] });
+      const checked = verifyPack(signPack(pack, packKp), [packKp], { issuerKeys: [loadPublicKey(join(dir, "keys", "gateway.pub"))], principalKeys: [loadPublicKey(join(dir, "keys", "principal.pub"))] });
+      expect(checked.checks.filter((c) => !c.ok)).toEqual([]);
+    } finally {
+      await gw.close();
+      await memory.close();
+      delete process.env.PACK_LAG_TOKEN;
+    }
   });
 });
 

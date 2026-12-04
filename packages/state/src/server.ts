@@ -211,7 +211,8 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
    * Removes a fact from every store it was written to. A store whose search still serves the value still holds it.
    * On a retry the listing of the store gives the entry, because the ledger no longer has a forgotten value. A store
    * can fail the delete of an entry that the first call removed: when its listing does not hold the entry, the delete
-   * is done, and the usual check decides the outcome.
+   * is done, and the usual check decides the outcome. For a forgotten fact that the listing does not give, the check
+   * cannot say verified.
    */
   async function removeFromStores(fact: Fact | undefined, retry = false): Promise<{ removedFrom: string[]; stillHeld: string[]; verification: Record<string, RemovalOutcome> }> {
     const removedFrom: string[] = [];
@@ -221,9 +222,12 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
       const id = fact?.external?.[store.name];
       if (!id) continue;
       const listed = retry ? await store.list?.().catch(() => undefined) : undefined;
-      const entry = listed?.find((e) => e.externalId === id) ?? entryOf(fact!, id);
+      const found = listed?.find((e) => e.externalId === id);
+      const entry = found ?? entryOf(fact!, id);
       let { outcome, error } = await removeEntry(store, entry);
-      if (error && listed && !listed.some((e) => e.externalId === id)) ({ outcome, error } = { outcome: await verifyEntry(store, entry), error: undefined });
+      if (error && listed && !found) ({ outcome, error } = { outcome: await verifyEntry(store, entry), error: undefined });
+      // Without the listing, the text of a forgotten fact has no value, and a search for that text can miss the entry.
+      if (retry && fact!.forgotten && !found && outcome === "verified") outcome = "unverified";
       verification[store.name] = outcome;
       if (outcome === "stillIndexed") error = `${store.name}: the search of the store still serves the value`;
       if (error) stillHeld.push(error);
@@ -307,9 +311,9 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           if (a.evidence) {
             // Value-level quarantine: the agent may say where the value came from, and the gateway's own observation decides.
             if (provenance !== "attested") return fail("evidence needs the gateway: only a fact the gateway fetched itself can verify a value");
-            // Own properties only: an inherited member of an object is not a value that the gateway observed.
+            // Own properties only, and of an array only its items: an inherited member or a length is not a value that the gateway observed.
             if (!Object.hasOwn(observed, a.evidence.fact)) return fail(`no fact named "${a.evidence.fact}" was fetched by the gateway for this call; configure a fact lookup for memory.write`);
-            const expected = a.evidence.path ? a.evidence.path.split(".").reduce<unknown>((v, k) => (v && typeof v === "object" && Object.hasOwn(v, k) ? (v as Record<string, unknown>)[k] : undefined), observed[a.evidence.fact]) : observed[a.evidence.fact];
+            const expected = a.evidence.path ? a.evidence.path.split(".").reduce<unknown>((v, k) => (v && typeof v === "object" && Object.hasOwn(v, k) && (!Array.isArray(v) || /^(0|[1-9]\d*)$/.test(k)) ? (v as Record<string, unknown>)[k] : undefined), observed[a.evidence.fact]) : observed[a.evidence.fact];
             if (canonicalize(expected) !== canonicalize(a.value ?? null)) return fail(`value differs from what the gateway observed in "${a.evidence.fact}${a.evidence.path ? "." + a.evidence.path : ""}"; write refused`);
             writeProvenance = "verified";
           }

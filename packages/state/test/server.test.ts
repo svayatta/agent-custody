@@ -106,12 +106,14 @@ describe("memory server, driven directly", () => {
     }
     expect((await write("Object", { fact: "card", path: "constructor.name" }, { card: { tier: "gold" } })).isError).toBe(true);
     expect((await write({}, { fact: "card", path: "__proto__" }, { card: { tier: "gold" } })).isError).toBe(true);
+    expect((await write(3, { fact: "card", path: "tags.length" }, { card: { tags: ["a", "b", "c"] } })).isError).toBe(true);
     expect((await write(withProtoKey(), { fact: "card" }, { card: {} })).isError).toBe(true);
     expect(await ledger.count()).toBe(0);
     // The same key is equal to itself when the gateway observed it.
     const same = value(await write(withProtoKey(), { fact: "card" }, { card: withProtoKey() }));
     expect(same.fact.provenance).toBe("verified");
     expect(Object.hasOwn(same.fact.value, "__proto__")).toBe(true);
+    expect(value(await write("b", { fact: "card", path: "tags.1" }, { card: { tags: ["a", "b", "c"] } })).fact.provenance).toBe("verified");
     await c.close();
   });
 
@@ -878,7 +880,7 @@ describe("repair: store entries whose ledger append failed", () => {
     await client.close();
   });
 
-  it("forget is an error while a store's search still serves the value, and a second forget completes the removal with no second event", async () => {
+  it("forget is an error while a store's search still serves the value, and a second forget completes the removal with no second event; without the entry's text it is unverified", async () => {
     const { ledger } = flakyLedger();
     const vec = memoryStore("vec");
     // This store fails a delete of an entry that is gone, and its search serves a deleted entry until the index catches up.
@@ -897,8 +899,40 @@ describe("repair: store entries whose ledger append failed", () => {
     index.lags = false;
     const second = await forget();
     expect(second.isError).toBeFalsy();
-    expect(value(second)).toMatchObject({ factId: fact.factId, removedFrom: ["vec"], stillHeld: [], verification: { vec: "verified" } });
+    expect(value(second)).toMatchObject({ factId: fact.factId, removedFrom: ["vec"], stillHeld: [], verification: { vec: "unverified" } });
     expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert", "forget"]);
+    await client.close();
+  });
+
+  it("a second forget does not say verified from a search for a text that has no value", async () => {
+    const { ledger } = flakyLedger();
+    // A store without a listing, whose search finds an entry only by its exact text and still serves a deleted entry.
+    const index = new Map<string, string>();
+    const queries: string[] = [];
+    const down = { on: true };
+    const search: Store = {
+      name: "search",
+      async put(fact) {
+        index.set(fact.factId, `${fact.subject} ${fact.predicate}: ${fact.value}`);
+        return fact.factId;
+      },
+      async delete() {
+        if (down.on) throw new Error("503");
+      },
+      async verifyDeleted(e) {
+        queries.push(e.text);
+        return index.get(e.externalId) !== e.text;
+      },
+    };
+    const client = await connect(ledger, [search]);
+    const fact = value((await client.callTool(write("acct:15"))) as CallToolResult).fact;
+    const forget = () => client.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    expect((await forget()).isError).toBe(true);
+    down.on = false;
+    const second = await forget();
+    expect(queries).toEqual(["acct:15 plan: null"]);
+    expect(second.isError).toBeFalsy();
+    expect(value(second).verification).toEqual({ search: "unverified" });
     await client.close();
   });
 

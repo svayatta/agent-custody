@@ -112,7 +112,7 @@ describe("memory server over HTTP", () => {
     await strict.close();
   });
 
-  it("refuses to start with an empty token, which a request without a token would match", async () => {
+  it("refuses to start with an empty token", async () => {
     await expect(serveMemoryHttp(new Ledger(join(dir, "e1.jsonl")), { port: 0, tokens: [""] })).rejects.toThrow(/token cannot be empty/);
     await expect(serveMemoryHttp(new Ledger(join(dir, "e2.jsonl")), { port: 0, tokens: ["t"], directTokens: [""], requireGateway: false })).rejects.toThrow(/token cannot be empty/);
   });
@@ -125,7 +125,10 @@ describe("memory server over HTTP", () => {
     const post = () => fetch(server.url, { method: "POST", headers: { authorization: "Bearer t", "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), signal: AbortSignal.timeout(5000) });
     const remove = store.delete;
     (store as { delete?: unknown }).delete = undefined;
-    expect((await post()).status).toBe(500);
+    const failed = await post();
+    expect(failed.status).toBe(500);
+    // The body is fixed, so no text of the error reaches the caller.
+    expect(await failed.text()).toBe(JSON.stringify({ error: "internal error" }));
     store.delete = remove;
     expect((await post()).status).toBe(200);
     await server.close();
