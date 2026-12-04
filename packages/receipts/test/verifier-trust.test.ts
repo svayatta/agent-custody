@@ -1,12 +1,13 @@
 // What the reference verifier trusts: which key vouches for a tree head, which keys it loads at all, and what binds
 // a provider's delivery to a result. Each rule here is mirrored in the WebCrypto and the Python verifier.
+import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
-import { canonicalize, dsseSign, dsseVerify, generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyFromPem, type Envelope, type KeyPair } from "../src/crypto.ts";
+import { canonicalize, dsseSign, dsseVerify, generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyFromPem, writeKeyPair, type Envelope, type KeyPair } from "../src/crypto.ts";
 import { createGatewayHost, RECEIPT_META_KEY } from "../src/gateway.ts";
 import { inclusionProof, leafHash, rootOf } from "../src/log.ts";
 import { fileLog, type LogSink } from "../src/log-sink.ts";
@@ -118,16 +119,36 @@ describe("the key that vouches for a tree head", () => {
     const absent = ownLog(s.bundle, s.key, {}, ["some other leaf"]);
     expect(failing(verifyBundle(absent.bundle, { ...s.keys, logFile: copy("absent.jsonl", absent.leaves) }))).toEqual(["authorization log file root matches tree head"]);
   });
+
+  it("audit holds two tree heads to the same rule: with a log key given, an issuer key vouches for neither", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-custody-trust-"));
+    const issuer = generateKeyPair();
+    const lines = ["first leaf", "second leaf"];
+    const logFile = join(dir, "log.jsonl");
+    writeFileSync(logFile, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const head = (size: number) => {
+      const file = join(dir, `head-${size}.json`);
+      writeFileSync(file, JSON.stringify({ treeHead: dsseSign(TREEHEAD_TYPE, { treeSize: size, rootHash: rootOf(lines.slice(0, size).map(leafHash)), timestamp: new Date().toISOString() }, issuer) }));
+      return file;
+    };
+    const audit = (...keys: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, "..", "src", "cli.ts"), "audit", "--older", head(1), "--newer", head(2), "--log", logFile, ...keys], { encoding: "utf8" });
+    const issuerPub = writeKeyPair(issuer, dir, "issuer").pubFile;
+    expect(audit("--issuer-key", issuerPub).status).toBe(0);
+    const withLogKey = audit("--issuer-key", issuerPub, "--log-key", writeKeyPair(generateKeyPair(), dir, "log").pubFile);
+    expect(withLogKey.status).toBe(1);
+    expect(withLogKey.stdout).toMatch(/FAIL {2}older tree head signature/);
+  });
 });
 
 describe("the public keys a verifier loads", () => {
   const pem = (der: Buffer) => `-----BEGIN PUBLIC KEY-----\n${der.toString("base64")}\n-----END PUBLIC KEY-----\n`;
   const ed25519 = (raw: Buffer) => pem(Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]));
-  const identity = Buffer.concat([Buffer.from([1]), Buffer.alloc(31)]);
+  // little-endian y with the sign of x in the top bit: the points of order 1, 2, 4 and 8, the same with the sign bit set,
+  // a y that is not below p, and a y that is not on the curve
+  const WEAK = ["01" + "00".repeat(31), "01" + "00".repeat(30) + "80", "ec" + "ff".repeat(30) + "7f", "00".repeat(32), "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa", "ee" + "ff".repeat(30) + "7f", "02" + "00".repeat(31)];
 
-  it("refuses an Ed25519 key of small order, which verifies a signature that no private key made", () => {
-    expect(() => publicKeyFromPem(ed25519(identity))).toThrow(/small order/);
-    expect(() => publicKeyFromPem(ed25519(Buffer.alloc(32)))).toThrow(/small order/);
+  it("refuses an Ed25519 key of small order, which verifies a signature that no private key made, and a key that is not a canonical point", () => {
+    for (const raw of WEAK) expect(() => publicKeyFromPem(ed25519(Buffer.from(raw, "hex"))), raw).toThrow(/small order|not canonically encoded|not a point on the curve/);
   });
 
   it("refuses every key that is not Ed25519", () => {
@@ -162,7 +183,7 @@ describe("what binds a provider's delivery to a result", () => {
     }
   });
 
-  it("the value appears as a whole value or word in what the agent received, never in a key or as part of a longer id", () => {
+  it("the value appears as a whole value or word in what the agent received, not in the name of a field of the result and not inside a longer word", () => {
     const att = stripe(event, "data.object.id");
     expect(check(att, { content: [], structuredContent: { refund: { id: "re_3MtwBw" } } })).toMatchObject({ ok: true });
     expect(check(att, text("refund re_3MtwBw succeeded"))).toMatchObject({ ok: true });

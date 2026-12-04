@@ -85,9 +85,12 @@ describe("browser verifier against the conformance vectors", () => {
   it("loads no Ed25519 key of small order, which verifies a signature that no private key made, and no key of another type", async () => {
     const pem = (der: Buffer) => `-----BEGIN PUBLIC KEY-----\n${der.toString("base64")}\n-----END PUBLIC KEY-----\n`;
     const ed25519 = (raw: Buffer) => pem(Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]));
-    const identity = Buffer.concat([Buffer.from([1]), Buffer.alloc(31)]);
+    // little-endian y with the sign of x in the top bit: the points of order 1, 2, 4 and 8, the same with the sign bit set,
+    // a y that is not below p, and a y that is not on the curve
+    const WEAK = ["01" + "00".repeat(31), "01" + "00".repeat(30) + "80", "ec" + "ff".repeat(30) + "7f", "00".repeat(32), "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa", "ee" + "ff".repeat(30) + "7f", "02" + "00".repeat(31)];
+    for (const raw of WEAK) await expect(publicKeyFromPem(ed25519(Buffer.from(raw, "hex"))), raw).rejects.toThrow();
+    const identity = Buffer.from(WEAK[0]!, "hex");
     await expect(publicKeyFromPem(ed25519(identity))).rejects.toThrow(/small order/);
-    await expect(publicKeyFromPem(ed25519(Buffer.alloc(32)))).rejects.toThrow(/small order/);
     for (const key of [generateKeyPairSync("ed448").publicKey, generateKeyPairSync("x25519").publicKey]) await expect(publicKeyFromPem(key.export({ type: "spki", format: "pem" }).toString()), key.asymmetricKeyType).rejects.toThrow();
     // the reference verifier refuses the same keys
     expect(() => cliKeyFromPem(ed25519(identity))).toThrow(/small order/);

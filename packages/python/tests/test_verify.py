@@ -484,11 +484,25 @@ def _ed25519_pem(raw):
     return "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----\n"
 
 
-@pytest.mark.parametrize("raw", [b"\x01" + bytes(31), bytes(32), b"\xec" + b"\xff" * 30 + b"\x7f"], ids=["identity", "order-4", "order-2"])
+# little-endian y with the sign of x in the top bit
+WEAK_KEYS = {
+    "identity": "01" + "00" * 31,
+    "identity-sign-bit": "01" + "00" * 30 + "80",
+    "order-2": "ec" + "ff" * 30 + "7f",
+    "order-4": "00" * 32,
+    "order-8": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "order-8-other-y": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "order-8-sign-bit": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "y-not-below-p": "ee" + "ff" * 30 + "7f",
+    "y-not-on-the-curve": "02" + "00" * 31,
+}
+
+
+@pytest.mark.parametrize("raw", WEAK_KEYS.values(), ids=WEAK_KEYS.keys())
 def test_a_small_order_key_is_not_loaded(raw):
-    # such a key verifies a signature that no private key made
+    # such a key verifies a signature that no private key made, or is not a canonical point
     with pytest.raises(ValueError):
-        v.load_public_key(_ed25519_pem(raw))
+        v.load_public_key(_ed25519_pem(bytes.fromhex(raw)))
 
 
 def test_a_key_that_is_not_ed25519_is_not_loaded():

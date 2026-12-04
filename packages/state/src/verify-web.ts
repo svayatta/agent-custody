@@ -302,6 +302,14 @@ async function hmacHex(secret: string, data: string): Promise<string> {
   const key = await subtle().importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await subtle().sign("HMAC", key, enc.encode(data)));
 }
+/** Whether two texts are the same bytes. The time does not show where they differ. */
+function equal(a: string, b: string): boolean {
+  const x = enc.encode(a), y = enc.encode(b);
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ y[i]!;
+  return diff === 0;
+}
 
 // The binding below mirrors pathValue, identifierText, receivedValues, and hasWord in src/upstream.ts.
 const MIN_BOUND_LENGTH = 6;
@@ -323,12 +331,13 @@ async function checkProvider(att: any, secrets: { stripe?: string; github?: stri
     const v1 = pairs.filter(([k, v]) => k === "v1" && v).map(([, v]) => v);
     const t = stamps[0];
     if (stamps.length !== 1 || !t || !/^[0-9]{1,15}$/.test(t) || !v1.length) return { ok: false, detail: "Stripe-Signature header lacks t or v1" };
-    if (!v1.includes(await hmacHex(secret, `${t}.${att.rawBody}`))) return { ok: false, detail: "Stripe signature does not verify with this secret" };
+    const expected = await hmacHex(secret, `${t}.${att.rawBody}`);
+    if (!v1.some((v) => equal(expected, v))) return { ok: false, detail: "Stripe signature does not verify with this secret" };
     const skew = Math.abs(Number(t) * 1000 - Date.parse(timestamp)) / 1000;
     if (!(skew <= 300)) return { ok: false, detail: `Stripe timestamp is ${Math.round(skew)}s from the receipt, beyond tolerance` };
   } else {
     const hexSig = String(att.signature).startsWith("sha256=") ? String(att.signature).slice(7) : "";
-    if (!hexSig || (await hmacHex(secret, att.rawBody)) !== hexSig) return { ok: false, detail: "GitHub signature does not verify with this secret" };
+    if (!hexSig || !equal(await hmacHex(secret, att.rawBody), hexSig)) return { ok: false, detail: "GitHub signature does not verify with this secret" };
   }
   let body: unknown;
   try { body = JSON.parse(att.rawBody); } catch { return { ok: false, detail: "delivery body is not JSON" }; }

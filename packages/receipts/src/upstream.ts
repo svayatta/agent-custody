@@ -60,7 +60,7 @@ export interface ProviderAttestation {
   rawBody: string | Commitment;
   /** Stripe: the Stripe-Signature header; GitHub: the X-Hub-Signature-256 header. A MAC over the body: withheld with it under a private rule */
   signature: string | Commitment;
-  /** dot path into the parsed body whose value must appear in the receipt's result, e.g. data.object.id: a string or an integer that identifies the object; upstream-chosen, withheld with the body under a private rule */
+  /** dot path into the parsed body whose value must appear in the receipt's result, e.g. data.object.id: a string or an integer of at least six characters. Name the field that identifies the object, because a verifier accepts every path; upstream-chosen, withheld with the body under a private rule */
   bind: string | Commitment;
   /** GitHub: the X-GitHub-Delivery id, for the record */
   deliveryId?: string;

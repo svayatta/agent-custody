@@ -907,7 +907,7 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
     if "authorization" in p:
         _authorization_checks(statement, bundle, trust, add, forwarded, log, log_id)
     if reconciliation and not nested:
-        _reconciliation_checks(p, bundle, trust, report, add, prefix)
+        _reconciliation_checks(p, bundle, trust, report, add, prefix, log, log_id, require_strict)
 
     if require_strict:
         add("strict mode in force", kind == "gateway" and p["issuer"].get("strict") is True)
@@ -1381,7 +1381,7 @@ def _operation_checks(p: dict, kind: Any, status: str, reconciliation: bool, add
     add("operation carries committed authorization", refused or "authorization" in p, "" if refused or "authorization" in p else f"a {status} financial call with no authorization committed first")
 
 
-def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, add, prefix: str) -> None:
+def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, add, prefix: str, log: Optional[list], log_id: Optional[str], require_strict: bool) -> None:
     r = p["reconciliation"]
     original = r["original"]
     signers = dsse_signers(original.get("envelope"), trust.issuer)
@@ -1392,9 +1392,10 @@ def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, 
     if eligible:
         sub = Report()
         if original_statement.get("predicateType") == RECEIPT_PREDICATE:
-            _verify(original, trust, sub, log=None, log_id=None, require_strict=False, prefix="", nested=True)
+            # the original is held to what the reader asks of the receipt: the log, its id, and strict mode
+            _verify(original, trust, sub, log=log, log_id=log_id, require_strict=require_strict, prefix="", nested=True)
         else:
-            _verify_authorization_bundle(original, trust, sub)
+            _verify_authorization_bundle(original, trust, sub, log, log_id)
         original_ok = sub.ok
         for c in sub.checks:
             report.add(prefix + "reconciliation original " + c.name, c.ok, c.detail)
@@ -1464,7 +1465,7 @@ def _provider_status(p: dict, lookup: dict, terminal: bool) -> tuple[bool, str]:
     return ok, f"provider state {state if state is not _MISSING else 'missing'} maps to {mapped}; the gateway observed the read, no provider signature is implied"
 
 
-def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report) -> None:
+def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log: Optional[list], log_id: Optional[str]) -> None:
     env = bundle.get("envelope")
     signers = dsse_signers(env, trust.issuer)
     st = dsse_payload(env) if signers else None
@@ -1502,8 +1503,12 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report) -> 
     report.add("request args digest", st["subject"][0]["digest"]["sha256"] == p["request"]["argsDigest"] and (args_withheld or digest(p["request"]["args"]) == p["request"]["argsDigest"]))
     head = _tree_head(bundle["treeHead"], trust, report)
     if head is not None:
+        if log_id is not None:
+            report.add("tree head names the expected log", head.get("log") == log_id)
         inclusion = bundle["inclusion"]
         report.add("log inclusion proof", inclusion["treeSize"] == head["treeSize"] and _inclusion(_utf8(canonical_json(env)), inclusion, head))
+        if log is not None:
+            report.add("log file root matches tree head", _in_log_copy(log, head))
 
 
 # Auditing across receipts
@@ -1552,7 +1557,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
     parser.add_argument("--log", help="a copy of the log, one leaf per line")
     parser.add_argument("--log-id", help="the log id the tree head must name")
-    parser.add_argument("--require-strict", action="store_true", help="require a strict gateway and a precommit on every forwarded call")
+    parser.add_argument("--require-strict", action="store_true", help="require a strict gateway, a tree head that a --log-key signed, and a precommit on every forwarded call")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
 

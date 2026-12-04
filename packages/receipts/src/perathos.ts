@@ -10,7 +10,7 @@
  * attests, so the report says which kind of evidence it is. RFC 3161 anchors are not checked here.
  */
 import { createPublicKey, verify, type KeyObject } from "node:crypto";
-import { canonicalize, sha256Hex } from "./crypto.ts";
+import { canonicalize, sha256Hex, weakEd25519Fault } from "./crypto.ts";
 
 export const PERATHOS_RECEIPT_V1 = "perathos.receipt/v1";
 const KINDS = new Set(["pre", "post", "checkpoint"]);
@@ -66,6 +66,8 @@ export function perathosReceiptHash(r: Receipt): string {
 }
 
 function ed25519Key(hex: string): KeyObject {
+  const fault = weakEd25519Fault(Buffer.from(hex, "hex"));
+  if (fault) throw new Error(fault);
   return createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(hex, "hex")]), format: "der", type: "spki" });
 }
 
