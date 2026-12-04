@@ -488,7 +488,13 @@ export class Ledger {
       }
     } catch (e) {
       // The facts before the failure are forgotten, so the store still reclaims. The caller gets the first error.
-      if (forgotten.length > 0) await this.store.compact().catch(() => {});
+      if (forgotten.length > 0) {
+        try {
+          await this.store.compact();
+        } catch {
+          // the first error is thrown below
+        }
+      }
       throw e;
     }
     if (forgotten.length > 0) await this.store.compact();
