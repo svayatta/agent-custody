@@ -81,10 +81,10 @@ export function publicKeyToPem(publicKey: KeyObject): string {
 
 export function publicKeyFromPem(pem: string): PublicKeyRef {
   const publicKey = createPublicKey(pem);
-  if (publicKey.asymmetricKeyType === "ed25519") {
-    const fault = weakEd25519Fault(Buffer.from(publicKey.export({ format: "jwk" }).x as string, "base64url"));
-    if (fault) throw new Error(fault);
-  }
+  // Every signature in a receipt is Ed25519. A key of another type must not become a trusted key.
+  if (publicKey.asymmetricKeyType !== "ed25519") throw new Error("not an Ed25519 public key");
+  const fault = weakEd25519Fault(Buffer.from(publicKey.export({ format: "jwk" }).x as string, "base64url"));
+  if (fault) throw new Error(fault);
   return { publicKey, keyid: keyidOf(publicKey) };
 }
 
