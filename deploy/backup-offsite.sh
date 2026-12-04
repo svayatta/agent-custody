@@ -15,31 +15,43 @@
 set -eu
 ENV_FILE="${ENV_FILE:-$(dirname "$0")/.env}"
 SRC="${BACKUP_DIR:-/var/backups/agent-custody}"
+# a value as .env holds it: one pair of matching quotes and a carriage return at the end are not part of it
+unquote() { printf '%s' "$1" | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e t -e "s/^'\(.*\)'\$/\1/"; }
 if [ -f "$ENV_FILE" ]; then
   BACKUP_REMOTE="${BACKUP_REMOTE:-$(sed -n 's/^BACKUP_REMOTE=//p' "$ENV_FILE" | tail -1)}"
   BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-$(sed -n 's/^BACKUP_AGE_RECIPIENT=//p' "$ENV_FILE" | tail -1)}"
 fi
+BACKUP_REMOTE=$(unquote "${BACKUP_REMOTE:-}")
+BACKUP_AGE_RECIPIENT=$(unquote "${BACKUP_AGE_RECIPIENT:-}")
 fail() { echo "agent-custody backup-offsite: $*" >&2; exit 1; }
-[ -n "${BACKUP_REMOTE:-}" ] || fail "BACKUP_REMOTE is not set in $ENV_FILE; backups stay on this disk only"
-[ -n "${BACKUP_AGE_RECIPIENT:-}" ] || fail "BACKUP_AGE_RECIPIENT is not set in $ENV_FILE; no backup leaves this machine unencrypted"
+[ -n "$BACKUP_REMOTE" ] || fail "BACKUP_REMOTE is not set in $ENV_FILE; backups stay on this disk only"
+[ -n "$BACKUP_AGE_RECIPIENT" ] || fail "BACKUP_AGE_RECIPIENT is not set in $ENV_FILE; no backup leaves this machine unencrypted"
 recipients=""
+set -f # the value is split into keys, never expanded as a file name pattern
 for r in $BACKUP_AGE_RECIPIENT; do
   # never print the value: a private key put here by mistake must not go into a log
   case "$r" in
-    age1*) recipients="$recipients -r $r" ;;
     AGE-SECRET-KEY-*) fail "BACKUP_AGE_RECIPIENT holds an age private key; put only the public key (age1...) on this machine, and treat that private key as exposed" ;;
+    age1*[!a-z0-9]*) fail "BACKUP_AGE_RECIPIENT holds a value that is not an age public key (age1...)" ;;
+    age1?*) recipients="$recipients -r $r" ;;
     *) fail "BACKUP_AGE_RECIPIENT holds a value that is not an age public key (age1...)" ;;
   esac
 done
+set +f
+[ -n "$recipients" ] || fail "BACKUP_AGE_RECIPIENT holds no age public key; no backup leaves this machine unencrypted"
 command -v rclone >/dev/null 2>&1 || fail "rclone is not installed (apt install rclone)"
 command -v age >/dev/null 2>&1 || fail "age is not installed (apt install age)"
 # tonight's two files must exist, or the local backup is broken, and copying older files would hide that
-today=$(date +%F)
+today="${BACKUP_DAY:-$(date +%F)}"
 [ -s "$SRC/log-$today.tgz" ] && [ -s "$SRC/db-$today.sql.gz" ] || fail "no backup for $today in $SRC; the local backup did not run or failed (backup.sh)"
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-sent=$(rclone lsf "$BACKUP_REMOTE/current" 2>/dev/null || true)
+trap 'exit 130' INT TERM
+# exit status 3 is a directory that does not exist yet, before the first run; any other failure stops the run
+rc=0
+sent=$(rclone lsf "$BACKUP_REMOTE/current") || rc=$?
+[ "$rc" = 0 ] || [ "$rc" = 3 ] || fail "cannot list $BACKUP_REMOTE/current (rclone exit status $rc)"
 for f in "$SRC"/log-*.tgz "$SRC"/db-*.sql.gz; do
   [ -f "$f" ] || continue
   name="$(basename "$f").age"

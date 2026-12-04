@@ -60,6 +60,8 @@ jobs:
         run: deploy/test-upgrade.sh
       - name: the nightly backup writes before the off-site step, which sends only encrypted files
         run: deploy/test-backup.sh
+      - name: onboard-tenant.sh writes the token only to a new 0600 file
+        run: deploy/test-onboard.sh
 
   verify:
     if: github.event_name == 'pull_request'

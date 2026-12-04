@@ -11,8 +11,12 @@
 # their verifiers pass as --log-id; it defaults to the tenant id. The label names the fleet the token is for.
 set -eu
 
+usage() { echo "usage: $0 <tenant-id> --token-out <new file> [--log-id <id>] [--label <fleet name>]" >&2; exit 2; }
 tenant=""; log_id=""; label="first fleet"; out=""
 while [ $# -gt 0 ]; do
+  case "$1" in
+    --token-out|--log-id|--label) [ $# -ge 2 ] && [ -n "$2" ] || usage ;;
+  esac
   case "$1" in
     --token-out) out="$2"; shift 2 ;;
     --log-id) log_id="$2"; shift 2 ;;
@@ -21,10 +25,16 @@ while [ $# -gt 0 ]; do
     *) tenant="$1"; shift ;;
   esac
 done
-[ -n "$tenant" ] && [ -n "$out" ] || { echo "usage: $0 <tenant-id> --token-out <new file> [--log-id <id>] [--label <fleet name>]" >&2; exit 2; }
-# checked before the tenant exists: the token is written to a new file only, never over an existing one or a link
+[ -n "$tenant" ] && [ -n "$out" ] || usage
+# checked before the tenant exists; the link below checks again, because something can appear at the path meanwhile
 [ ! -e "$out" ] && [ ! -L "$out" ] || { echo "$out exists; name a new file" >&2; exit 2; }
 [ -d "$(dirname "$out")" ] || { echo "the directory of $out does not exist" >&2; exit 2; }
+# the token goes to a new 0600 file beside the target, which a hard link then publishes: ln fails for any entry at
+# the path, a file, a link, or a FIFO, so the token never reaches something that another user made there
+umask 077
+tmp=$(mktemp "$(dirname "$out")/.token.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 130' INT TERM
 [ -n "$log_id" ] || log_id="$tenant"
 
 env_file="$(dirname "$0")/.env"
@@ -38,8 +48,12 @@ admin tenant add "$tenant" --log-id "$log_id" >&2
 token=$(admin token add "$tenant" --label "$label" 2>/dev/null)
 [ -n "$token" ] || { echo "token was not created" >&2; exit 1; }
 
-umask 077
-( set -C; printf '%s\n' "$token" > "$out" ) || { echo "could not write the token to $out; revoke it (log-admin token list $tenant, token revoke) and run token add again" >&2; exit 1; }
+printf '%s\n' "$token" > "$tmp"
+# ln into a directory made at the path would put the link inside it: that is a failure too
+if ! ln "$tmp" "$out" 2>/dev/null || { [ -d "$out" ] && rm -f "$out/$(basename "$tmp")"; }; then
+  echo "could not write the token to $out; revoke it (log-admin token list $tenant, token revoke) and run token add again" >&2
+  exit 1
+fi
 unset token
 echo "the token is in $out (mode 0600). Hand it over once, by a channel you trust, then delete it: rm $out" >&2
 keys=$(curl -sf "https://$log_host/.well-known/agent-custody-log.json" || echo '{}')

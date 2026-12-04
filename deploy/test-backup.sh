@@ -13,19 +13,20 @@ today=$(date +%F)
 
 cat > "$work/bin/docker" <<'STUB'
 #!/bin/sh
-# the key tarball and the dump, as the real commands would write them
+# the key tarball, with the container's umask, and the dump; STUB_DUMP_FAIL=1 makes pg_dump fail
 echo "docker $*" >> "${STUB_LOG:?}"
 case "$*" in
-  *"tar czf"*) printf 'key\n' > "$BACKUP_DIR/.log-$(date +%F).tgz" ;;
-  *pg_dump*) printf 'dump\n' ;;
+  *"tar czf"*) printf 'key\n' > "$BACKUP_DIR/.log-$(date +%F).tgz"; chmod 644 "$BACKUP_DIR/.log-$(date +%F).tgz" ;;
+  *pg_dump*) printf 'dump\n'; [ "${STUB_DUMP_FAIL:-0}" = 1 ] && exit 1 ;;
 esac
+exit 0
 STUB
 cat > "$work/bin/rclone" <<'STUB'
 #!/bin/sh
-# a remote that is a directory: lsf lists it, copy copies into it what --include lets through
+# a remote that is a directory: lsf lists it (or exits STUB_LSF_RC), copy copies into it what --include lets through
 echo "rclone $*" >> "${STUB_LOG:?}"
 case "$1" in
-  lsf) ls "$STUB_REMOTE" ;;
+  lsf) [ -n "${STUB_LSF_RC:-}" ] && exit "$STUB_LSF_RC"; ls "$STUB_REMOTE" ;;
   copy) for f in "$2"/*.age; do [ -e "$f" ] && cp "$f" "$STUB_REMOTE/"; done ;;
 esac
 exit 0
@@ -51,6 +52,12 @@ for f in "$work/remote"/*; do [ "$(head -c 21 "$f")" = "age-encryption.org/v1" ]
 grep -q -- '-r age1testrecipientone -r age1testrecipienttwo' "$STUB_LOG" || fail "age did not get both recipients"
 [ "$(grep -n '^docker' "$STUB_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n '^age' "$STUB_LOG" | head -1 | cut -d: -f1)" ] || fail "the off-site step ran before the local backup"
 [ -z "$(find "$BACKUP_DIR" -mindepth 1 -name '.*')" ] || fail "a partial file is left in the backup directory"
+for f in "$BACKUP_DIR"/*; do [ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || fail "$f is not mode 0600"; done
+"$work/deploy/backup.sh" --remote > "$work/out" 2>&1 && fail "backup.sh took an unknown argument"
+
+# a failed dump stops the backup and leaves no partial file, the key tarball included
+if STUB_DUMP_FAIL=1 "$work/deploy/backup.sh" > "$work/out" 2>&1; then fail "a failed dump did not stop the backup"; fi
+[ -z "$(find "$BACKUP_DIR" -mindepth 1 -name '.*')" ] || fail "a failed dump left a partial file: $(ls -A "$BACKUP_DIR")"
 
 # a second run sends nothing that the remote already has
 : > "$STUB_LOG"
@@ -70,10 +77,27 @@ refused "without a recipient" "BACKUP_AGE_RECIPIENT is not set"
 printf 'BACKUP_REMOTE=stub:backups\nBACKUP_AGE_RECIPIENT=AGE-SECRET-KEY-1SECRETVALUE\n' > "$ENV_FILE"
 refused "with a private key as the recipient" "holds an age private key"
 grep -q SECRETVALUE "$work/out" && fail "the off-site step printed the private key"
+printf 'BACKUP_REMOTE=stub:backups\nBACKUP_AGE_RECIPIENT=" "\n' > "$ENV_FILE"
+refused "with a recipient that is only a space" "holds no age public key"
+printf 'BACKUP_REMOTE=stub:backups\nBACKUP_AGE_RECIPIENT=age1abc*\n' > "$ENV_FILE"
+: > "$work/age1abcdef"
+( cd "$work" && refused "with a pattern as the recipient" "not an age public key" )
 printf 'BACKUP_REMOTE=stub:backups\nBACKUP_AGE_RECIPIENT=age1testrecipientone\n' > "$ENV_FILE"
+export STUB_LSF_RC=1
+refused "when the remote cannot be listed" "cannot list stub:backups/current"
+unset STUB_LSF_RC
+( export BACKUP_DAY=2000-01-01; refused "for a day without a backup" "no backup for 2000-01-01" )
 export STUB_AGE_PLAIN=1
 refused "with a file that is not encrypted" "it is not age-encrypted"
 unset STUB_AGE_PLAIN
 rm -f "$BACKUP_DIR/log-$today.tgz"
 refused "without tonight's backup" "no backup for $today"
+
+# .env as an editor may write it: quotes and a carriage return; and a remote with no directory yet (rclone exit 3)
+printf 'BACKUP_REMOTE="stub:backups"\r\nBACKUP_AGE_RECIPIENT="age1testrecipientone"\r\n' > "$ENV_FILE"
+"$work/deploy/backup.sh" > "$work/out" 2>&1 || { cat "$work/out" >&2; fail "a quoted .env with carriage returns failed"; }
+grep -q -- '-r age1testrecipientone -o' "$STUB_LOG" || fail "the quotes or the carriage return reached age"
+rm -f "$work/remote"/*
+STUB_LSF_RC=3 "$work/deploy/backup-offsite.sh" > "$work/out" 2>&1 || { cat "$work/out" >&2; fail "a first run against an empty remote failed"; }
+[ "$(ls "$work/remote" | wc -l | tr -d ' ')" = 2 ] || fail "a first run did not send tonight's two files"
 echo "test-backup: ok"
