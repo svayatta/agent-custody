@@ -124,6 +124,16 @@ describe("the console's approvals", () => {
     expect((await refund(1500)).isError).toBe(true);
   });
 
+  it("shows the approvers that the config requires and the signers that verify, not the file's word for either", async () => {
+    const requestId = requestOf(await refund(1600));
+    const file = join(loadConfig(fx.configFile).approvals!.requests!.dir, `${requestId}.json`);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...written, requiredApprovers: 2, envelope: createApproval(stranger, { ...written.binding, expiresAt: new Date(Date.now() + 600_000).toISOString() }) }));
+    const shown = (await call("/api/approvals")).body.requests.find((r: { requestId: string }) => r.requestId === requestId);
+    expect(shown).toMatchObject({ requiredApprovers: 1, signedBy: [] });
+    expect((await call("/api/approvals/deny", { requestId: requestId.slice(0, 32) })).status).toBe(400);
+  });
+
   it("refuses an expiry longer than the gateway accepts, and records a denial that the gateway reports without its free text", async () => {
     const requestId = requestOf(await refund(1400));
     expect((await call("/api/approvals/prepare", { requestId, expiresInSeconds: 3600 })).status).toBe(400);

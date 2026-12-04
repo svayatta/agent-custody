@@ -3,12 +3,12 @@
 import { spawnSync } from "node:child_process";
 import { sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { APPROVAL_TYPE, approvalStatement, createApproval, type ApprovalBinding } from "../src/approval.ts";
-import { APPROVAL_REQUEST_META_KEY, approvalRequestId, approvalRequestPayload, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest } from "../src/approval-requests.ts";
+import { APPROVAL_REQUEST_META_KEY, approvalRequestId, approvalRequestPayload, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, pickupApproval, readApprovalRequest, signApprovalRequest } from "../src/approval-requests.ts";
 import { loadConfig, type GatewayConfig } from "../src/config.ts";
 import { digestOf, generateKeyPair, loadPublicKey, pae, writeKeyPair, type Envelope } from "../src/crypto.ts";
 import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost } from "../src/gateway.ts";
@@ -228,6 +228,45 @@ describe("human in the loop: approval requests", () => {
     const first = approveApprovalRequest(dir, requestId, approver, { expiresAt: in10m(), trusted });
     expect(approvalRequestPayload(dir, requestId, { expiresAt: in10m(), trusted })).toMatchObject({ payload: first.envelope!.payload, signedBy: [approver.keyid] });
     expect(refunds).toEqual([]);
+  });
+
+  it("names one request for one call, whatever the order of the field mapping's keys, with the whole digest as its id", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-custody-approval-requests-"));
+    const call = { amt: 2500, ccy: "GBP" };
+    const reordered: ApprovalBinding = { ...binding(call), fields: { currency: "ccy", amount: "amt" } };
+    const { requestId } = pickupApproval(dir, join(dir, "used"), reordered, 1, "receipt-one", new Date().toISOString(), () => ({ ok: true }));
+    expect(requestId).toMatch(/^[0-9a-f]{64}$/);
+    expect(requestId).toBe(approvalRequestId({ ...binding(call), fields: { amount: "amt", currency: "ccy" } }));
+    expect(listApprovalRequests(dir).map((r) => r.requestId)).toEqual([requestId]);
+    expect(approveApprovalRequest(dir, requestId, approver, { expiresAt: in10m(), trusted }).status).toBe("approved");
+  });
+
+  it("opens the request again beside a file that an earlier version wrote under a shorter id", async () => {
+    const { send, dir } = await gateway();
+    const { requestId } = (await send())._meta?.[APPROVAL_REQUEST_META_KEY] as { requestId: string };
+    const old = requestId.slice(0, 32);
+    writeFileSync(join(dir, `${old}.json`), JSON.stringify({ ...readApprovalRequest(dir, requestId), requestId: old }));
+    rmSync(join(dir, `${requestId}.json`));
+    expect(listApprovalRequests(dir)).toEqual([]);
+    expect((await send())._meta?.[APPROVAL_REQUEST_META_KEY]).toEqual({ requestId, status: "pending" });
+    expect(listApprovalRequests(dir).map((r) => r.requestId)).toEqual([requestId]);
+  });
+
+  it("refuses a signature over a payload that is not the bytes of the statement, and names only verified signers", async () => {
+    const { send, dir } = await gateway({ minApprovers: 2 });
+    const { requestId } = (await send())._meta?.[APPROVAL_REQUEST_META_KEY] as { requestId: string };
+    const spaced = Buffer.from(JSON.stringify(approvalStatement({ ...binding(), expiresAt: in10m() }), null, 1));
+    const sig = sign(null, pae(APPROVAL_TYPE, spaced), approver.privateKey).toString("base64");
+    expect(() => signApprovalRequest(dir, requestId, { payload: spaced.toString("base64"), keyid: approver.keyid, sig }, trusted, { maxLifetimeSeconds: 900 })).toThrow(/not the statement of this call/);
+    expect(readApprovalRequest(dir, requestId)!.envelope).toBeUndefined();
+    // a key id in the file is the directory's word: only a signature that verifies over this call's statement counts
+    const written = readApprovalRequest(dir, requestId)!;
+    writeFileSync(join(dir, `${requestId}.json`), JSON.stringify({ ...written, envelope: createApproval(stranger, { ...binding(), expiresAt: in10m() }) }));
+    expect(approvalRequestSigners(readApprovalRequest(dir, requestId)!, trusted)).toEqual([]);
+    writeFileSync(join(dir, `${requestId}.json`), JSON.stringify({ ...written, envelope: createApproval(approver, { ...binding(args(1)), expiresAt: in10m() }) }));
+    expect(approvalRequestSigners(readApprovalRequest(dir, requestId)!, trusted)).toEqual([]);
+    writeFileSync(join(dir, `${requestId}.json`), JSON.stringify(written));
+    expect(approvalRequestSigners(approveApprovalRequest(dir, requestId, approver, { expiresAt: in10m(), trusted }), trusted)).toEqual([approver.keyid]);
   });
 
   it("opens the request again, and takes a first signature again, when a partial approval expired before the second approver signed", async () => {

@@ -8,7 +8,7 @@ import { randomUUID, sign } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { APPROVAL_TYPE, approvalConsumed, approvalStatement, verifyApproval, type Approval, type ApprovalBinding } from "./approval.ts";
+import { APPROVAL_TYPE, approvalConsumed, approvalStatement, verifyApproval, verifyApprovalStatement, type Approval, type ApprovalBinding } from "./approval.ts";
 import { canonicalize, digestOf, pae, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 
 /** Where a refusal names the request it opened: `{ requestId, status }` in the result's `_meta`. */
@@ -16,7 +16,7 @@ export const APPROVAL_REQUEST_META_KEY = "agent-custody/approval-request";
 
 const Nonempty = z.string().min(1);
 const Timestamp = z.iso.datetime({ offset: true });
-const RequestId = z.string().regex(/^[0-9a-f]{32}$/);
+const RequestId = z.string().regex(/^[0-9a-f]{64}$/);
 const RequestSchema = z.strictObject({
   version: z.literal("0.1"),
   requestId: RequestId,
@@ -41,10 +41,15 @@ const RequestSchema = z.strictObject({
 });
 export type ApprovalRequest = z.infer<typeof RequestSchema>;
 
-/** One request per exact call: the same principal, agent, tool, field mapping, and arguments always name the same request. */
+/**
+ * One request per exact call: the same principal, agent, tool, field mapping, and arguments always name the same request.
+ * The id is the whole digest, because it is what joins the call an approver reads to the call they sign.
+ */
 export function approvalRequestId(binding: ApprovalBinding): string {
-  const { principal, agent, tool, fields } = binding;
-  return sha256Hex(JSON.stringify({ principal, agent, tool, fields: fields ?? null, argsDigest: digestOf(binding.args) })).slice(0, 32);
+  const { principal, agent, tool } = binding;
+  // one key order, so that a mapping read back from a file names the same request
+  const fields = binding.fields ? { amount: binding.fields.amount, currency: binding.fields.currency, beneficiary: binding.fields.beneficiary } : null;
+  return sha256Hex(JSON.stringify({ principal, agent, tool, fields, argsDigest: digestOf(binding.args) }));
 }
 
 const fileOf = (dir: string, requestId: string) => join(dir, `${RequestId.parse(requestId)}.json`);
@@ -76,8 +81,8 @@ export function listApprovalRequests(dir: string): ApprovalRequest[] {
     return [];
   }
   return names
-    .filter((n) => /^[0-9a-f]{32}\.json$/.test(n))
-    .map((n) => readApprovalRequest(dir, n.slice(0, 32)))
+    .filter((n) => /^[0-9a-f]{64}\.json$/.test(n))
+    .map((n) => readApprovalRequest(dir, n.slice(0, 64)))
     .filter((r): r is ApprovalRequest => r !== undefined)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
@@ -204,6 +209,20 @@ export function approvalRequestExpiresAt(request: ApprovalRequest): string | und
   }
 }
 
+/**
+ * The key ids whose signatures stand on the approval a request carries: each verifies with a trusted key over the
+ * statement of the request's call. The key ids in the file are the directory's word, and so is a partial approval
+ * that expired.
+ */
+export function approvalRequestSigners(request: ApprovalRequest, trusted: PublicKeyRef[], at: string = new Date().toISOString()): string[] {
+  try {
+    const checked = request.envelope && !lapsed(request, at) ? verifyApprovalStatement(request.envelope, trusted) : undefined;
+    return checked?.ok && statementOf(request.binding as ApprovalBinding, checked.approval) === request.envelope!.payload ? checked.approverKeyids : [];
+  } catch {
+    return [];
+  }
+}
+
 function signed(dir: string, request: ApprovalRequest, envelope: Envelope, at: string): ApprovalRequest {
   const done = new Set(envelope.signatures.map((s) => s.keyid)).size >= request.requiredApprovers;
   return write(dir, { ...request, envelope, ...(done ? { status: "approved" as const, decidedAt: at } : {}) });
@@ -221,7 +240,7 @@ export function approvalRequestPayload(dir: string, requestId: string, opts: { e
   const request = pending(dir, requestId, at);
   const first = carried(request, opts.trusted, { at, minApprovers: 1, ...(opts.maxLifetimeSeconds !== undefined ? { maxLifetimeSeconds: opts.maxLifetimeSeconds } : {}) });
   const payload = statementOf(request.binding as ApprovalBinding, first ?? { issuedAt: at, expiresAt: opts.expiresAt });
-  return { payloadType: APPROVAL_TYPE, payload, pae: pae(APPROVAL_TYPE, Buffer.from(payload, "base64")).toString("base64"), signedBy: request.envelope?.signatures.map((s) => s.keyid) ?? [] };
+  return { payloadType: APPROVAL_TYPE, payload, pae: pae(APPROVAL_TYPE, Buffer.from(payload, "base64")).toString("base64"), signedBy: first ? approvalRequestSigners(request, opts.trusted, at) : [] };
 }
 
 /**
