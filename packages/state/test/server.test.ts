@@ -74,6 +74,49 @@ describe("memory server, driven directly", () => {
     await c.close();
   });
 
+  it("with default options, the caller's _meta is dropped: only a server told that its caller is the gateway believes it", async () => {
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await createMemoryServer(new Ledger(join(dir, "default.jsonl"))).connect(a);
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(b);
+    const forged = { "agent-custody/receipt": "11111111-1111-4111-8111-111111111111", "agent-custody/agent": "fleet-admin", "agent-custody/observed": { card: { tier: "gold" } } };
+    const r = (await c.callTool({ name: "memory.write", arguments: { subject: "s", predicate: "tier", value: "gold", space: "org", actor: "me" }, _meta: forged })) as CallToolResult;
+    expect(value(r).fact).toMatchObject({ actor: "me", provenance: "claimed", source: { receiptId: null } });
+    const e = (await c.callTool({ name: "memory.write", arguments: { subject: "s", predicate: "tier", value: "gold", space: "org", evidence: { fact: "card", path: "tier" } }, _meta: forged })) as CallToolResult;
+    expect(e.isError).toBe(true);
+    expect((e.content[0] as any).text).toMatch(/evidence needs the gateway/);
+    const confirm = (await c.callTool({ name: "memory.confirm", arguments: { factId: value(r).fact.factId }, _meta: forged })) as CallToolResult;
+    expect(confirm.isError).toBe(true);
+    await c.close();
+  });
+
+  it("verifies a write only against a fact that the gateway observed for this call: names and paths are own properties, and every key of the value is compared", async () => {
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const ledger = new Ledger(join(dir, "evidence.jsonl"));
+    await createMemoryServer(ledger, { requireGateway: true }).connect(a);
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(b);
+    const write = (v: unknown, evidence: unknown, observed: unknown) =>
+      c.callTool({ name: "memory.write", arguments: { subject: "s", predicate: "p", value: v, space: "org", evidence }, _meta: { "agent-custody/receipt": "33333333-3333-4333-8333-333333333333", "agent-custody/agent": "support-agent", "agent-custody/observed": observed } }) as Promise<CallToolResult>;
+    const withProtoKey = () => JSON.parse('{"__proto__":{"admin":true}}');
+    for (const fact of ["__proto__", "constructor", "toString"]) {
+      const r = await write(withProtoKey(), { fact }, {});
+      expect(r.isError).toBe(true);
+      expect((r.content[0] as any).text).toMatch(/no fact named/);
+    }
+    expect((await write("Object", { fact: "card", path: "constructor.name" }, { card: { tier: "gold" } })).isError).toBe(true);
+    expect((await write({}, { fact: "card", path: "__proto__" }, { card: { tier: "gold" } })).isError).toBe(true);
+    expect((await write(3, { fact: "card", path: "tags.length" }, { card: { tags: ["a", "b", "c"] } })).isError).toBe(true);
+    expect((await write(withProtoKey(), { fact: "card" }, { card: {} })).isError).toBe(true);
+    expect(await ledger.count()).toBe(0);
+    // The same key is equal to itself when the gateway observed it.
+    const same = value(await write(withProtoKey(), { fact: "card" }, { card: withProtoKey() }));
+    expect(same.fact.provenance).toBe("verified");
+    expect(Object.hasOwn(same.fact.value, "__proto__")).toBe(true);
+    expect(value(await write("b", { fact: "card", path: "tags.1" }, { card: { tags: ["a", "b", "c"] } })).fact.provenance).toBe("verified");
+    await c.close();
+  });
+
   it("concurrent forgets each record their own actor and receipt", async () => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     const ledger = new Ledger(join(dir, "concurrent.jsonl"));
@@ -834,6 +877,116 @@ describe("repair: store entries whose ledger append failed", () => {
     const out = JSON.parse((r.content[1] as { text: string }).text);
     expect(out.stillHeld).toEqual(["vec: 503"]);
     expect(out.forgotten.map((f: any) => f.factId)).toEqual([fact.factId]);
+    await client.close();
+  });
+
+  it("forget is an error while a store's search still serves the value, and a second forget completes the removal with no second event; without the entry's text it is unverified", async () => {
+    const { ledger } = flakyLedger();
+    const vec = memoryStore("vec");
+    // This store fails a delete of an entry that is gone, and its search serves a deleted entry until the index catches up.
+    vec.delete = async (e) => {
+      if (!vec.rows.delete(e.externalId)) throw new Error("404");
+    };
+    const index = { lags: true };
+    vec.verifyDeleted = async (e) => !index.lags && !vec.rows.has(e.externalId);
+    const client = await connect(ledger, [vec]);
+    const fact = value((await client.callTool(write("acct:10"))) as CallToolResult).fact;
+    const forget = () => client.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    const first = await forget();
+    expect(first.isError).toBe(true);
+    expect((first.content[0] as { text: string }).text).toMatch(/erased from the ledger, but still held by vec: /);
+    expect(JSON.parse((first.content[1] as { text: string }).text)).toMatchObject({ removedFrom: [], verification: { vec: "stillIndexed" } });
+    index.lags = false;
+    const second = await forget();
+    expect(second.isError).toBeFalsy();
+    expect(value(second)).toMatchObject({ factId: fact.factId, removedFrom: ["vec"], stillHeld: [], verification: { vec: "unverified" } });
+    expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert", "forget"]);
+    await client.close();
+  });
+
+  it("a second forget does not say verified from a search for a text that has no value", async () => {
+    const { ledger } = flakyLedger();
+    // A store without a listing, whose search finds an entry only by its exact text and still serves a deleted entry.
+    const index = new Map<string, string>();
+    const queries: string[] = [];
+    const down = { on: true };
+    const search: Store = {
+      name: "search",
+      async put(fact) {
+        index.set(fact.factId, `${fact.subject} ${fact.predicate}: ${fact.value}`);
+        return fact.factId;
+      },
+      async delete() {
+        if (down.on) throw new Error("503");
+      },
+      async verifyDeleted(e) {
+        queries.push(e.text);
+        return index.get(e.externalId) !== e.text;
+      },
+    };
+    const client = await connect(ledger, [search]);
+    const fact = value((await client.callTool(write("acct:15"))) as CallToolResult).fact;
+    const forget = () => client.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    expect((await forget()).isError).toBe(true);
+    down.on = false;
+    const second = await forget();
+    expect(queries).toEqual(["acct:15 plan: null"]);
+    expect(second.isError).toBeFalsy();
+    expect(value(second).verification).toEqual({ search: "unverified" });
+    await client.close();
+  });
+
+  it("a second forget removes the entry that a failed delete left, by the store's own text; a forgotten fact that no store holds stays refused", async () => {
+    const { ledger } = flakyLedger();
+    const vec = memoryStore("vec");
+    const remove = vec.delete;
+    const client = await connect(ledger, [vec]);
+    const fact = value((await client.callTool(write("acct:11"))) as CallToolResult).fact;
+    const forget = (factId: string) => client.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } }) as Promise<CallToolResult>;
+    vec.delete = async () => Promise.reject(new Error("503"));
+    expect((await forget(fact.factId)).isError).toBe(true);
+    expect(vec.rows.size).toBe(1);
+    const deleted: string[] = [];
+    vec.delete = async (e) => (deleted.push(e.text), remove(e));
+    const second = await forget(fact.factId);
+    expect(second.isError).toBeFalsy();
+    expect(value(second)).toMatchObject({ factId: fact.factId, removedFrom: ["vec"], stillHeld: [], verification: { vec: "verified" } });
+    expect(vec.rows.size).toBe(0);
+    // The ledger no longer has the value, so the text is the one that the store lists.
+    expect(deleted).toEqual(["acct:11 plan"]);
+    expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert", "forget"]);
+
+    const bare = (await ledger.assert({ subject: "acct:12", predicate: "plan", value: "pro", space: "org", actor: "x" })).fact;
+    expect((await forget(bare.factId)).isError).toBeFalsy();
+    const again = await forget(bare.factId);
+    expect(again.isError).toBe(true);
+    expect((again.content[0] as { text: string }).text).toMatch(/already forgotten/);
+    await client.close();
+  });
+
+  it("a second retract removes the entry that a failed delete left, with no second event; a retracted fact that no store holds stays refused", async () => {
+    const { ledger } = flakyLedger();
+    const vec = memoryStore("vec");
+    const remove = vec.delete;
+    const client = await connect(ledger, [vec]);
+    const fact = value((await client.callTool(write("acct:13"))) as CallToolResult).fact;
+    const retract = (factId: string) => client.callTool({ name: "memory.retract", arguments: { factId, reason: "wrong" } }) as Promise<CallToolResult>;
+    vec.delete = async () => Promise.reject(new Error("503"));
+    const first = await retract(fact.factId);
+    expect(first.isError).toBe(true);
+    expect((first.content[0] as { text: string }).text).toMatch(/retracted in the ledger, but still held by vec: 503/);
+    vec.delete = remove;
+    const second = await retract(fact.factId);
+    expect(second.isError).toBeFalsy();
+    expect(value(second)).toMatchObject({ eventId: JSON.parse((first.content[1] as { text: string }).text).eventId, removedFrom: ["vec"], verification: { vec: "verified" } });
+    expect(vec.rows.size).toBe(0);
+    expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert", "retract"]);
+
+    const bare = (await ledger.assert({ subject: "acct:14", predicate: "plan", value: "pro", space: "org", actor: "x" })).fact;
+    expect((await retract(bare.factId)).isError).toBeFalsy();
+    const again = await retract(bare.factId);
+    expect(again.isError).toBe(true);
+    expect((again.content[0] as { text: string }).text).toMatch(/already retracted/);
     await client.close();
   });
 });
