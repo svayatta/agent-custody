@@ -20,7 +20,36 @@ export interface RestOptions {
   env?: Record<string, string | undefined>;
 }
 
-const encode = (v: unknown) => encodeURIComponent(typeof v === "string" ? v : JSON.stringify(v));
+const PARAM = /\{([A-Za-z0-9_]+)\}/g;
+
+/** A request that `buildRequest` refuses. Nothing is sent, so a caller can close the call as not sent. */
+export class RestRequestRefused extends Error {}
+
+const DECODE_PASSES = 4;
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+/**
+ * True when a value may fill a path parameter. The value is read as an upstream may read it: as NFKC text,
+ * percent-decoded until it does not change (a `%` that is no escape is plain text). Before and after each decode,
+ * that text holds no `/`, no `\`, no `;`, and no character of Unicode category C (control, format, surrogate, private
+ * use, unassigned), because a server may drop such a character from an escape. Without its white space the text is
+ * not empty, `.`, or `..`. A value with an escape that is not UTF-8, or a value that still changes after
+ * `DECODE_PASSES` passes, is refused.
+ */
+function fillsOneSegment(value: string): boolean {
+  let text = value.normalize("NFKC");
+  try {
+    for (let pass = 0; ; pass++) {
+      if (/[\p{C};/\\]/u.test(text)) return false;
+      const next = text.replace(/(?:%[0-9a-f]{2})+/gi, (run) => utf8.decode(Buffer.from(run.replaceAll("%", ""), "hex"))).normalize("NFKC");
+      if (next === text) break;
+      if (pass === DECODE_PASSES) return false;
+      text = next;
+    }
+  } catch {
+    return false;
+  }
+  return !["", ".", ".."].includes(text.replace(/\p{Z}/gu, ""));
+}
 
 /** Form-encodes an object, nesting as `a[b]=` and `a[0]=`; null and undefined are left out. */
 export function formEncode(value: Record<string, unknown>): string {
@@ -35,16 +64,39 @@ export function formEncode(value: Record<string, unknown>): string {
   return new URLSearchParams(pairs).toString();
 }
 
-/** Builds the request for one tool call: path parameters substituted, the rest of the arguments as query or body. */
+/**
+ * Builds the request for one tool call: path parameters substituted, the rest of the arguments as query or body.
+ * An argument fills its parameter and nothing else: the request has the origin of the base URL, the segment count of
+ * the template, the template's literal segments, and no empty parameter segment, or the call throws
+ * `RestRequestRefused` and nothing is sent.
+ */
 export function buildRequest(base: string, tool: RestToolConfig, args: Record<string, unknown>): { url: URL; method: string; body: string | null } {
   const rest = { ...args };
-  const path = tool.path.replace(/\{([A-Za-z0-9_]+)\}/g, (_, name: string) => {
-    if (!(name in rest) || rest[name] === undefined) throw new Error(`tool ${tool.name}: path needs argument "${name}", which is missing`);
-    const v = rest[name];
+  const query = tool.path.indexOf("?");
+  const leaves = () => new RestRequestRefused(`tool ${tool.name}: the request leaves the route ${tool.method} ${tool.path}`);
+  const fill = (value: (name: string, inPath: boolean) => string) => {
+    const path = tool.path.replace(PARAM, (_, name: string, at: number) => value(name, query < 0 || at < query)).replace(/^\//, "");
+    try {
+      return new URL(path, base.endsWith("/") ? base : `${base}/`);
+    } catch {
+      throw leaves();
+    }
+  };
+  const url = fill((name, inPath) => {
+    if (!(name in rest) || rest[name] === undefined) throw new RestRequestRefused(`tool ${tool.name}: path needs argument "${name}", which is missing`);
+    const v = typeof rest[name] === "string" ? (rest[name] as string) : JSON.stringify(rest[name]);
     delete rest[name];
-    return encode(v);
+    if (inPath && !fillsOneSegment(v)) throw new RestRequestRefused(`tool ${tool.name}: argument "${name}" cannot fill a path parameter: it is empty, a dot segment, or it holds a path separator, a control character, or an escape that is not UTF-8`);
+    try {
+      return encodeURIComponent(v);
+    } catch {
+      throw new RestRequestRefused(`tool ${tool.name}: argument "${name}" is not well-formed text`);
+    }
   });
-  const url = new URL(path.replace(/^\//, ""), base.endsWith("/") ? base : `${base}/`);
+  // The template's route, filled two times with different plain tokens: a segment that is the same in both is literal,
+  // and any other segment holds a parameter.
+  const [got, want, other] = [url, fill(() => "0"), fill(() => "1")].map((u) => u.pathname.split("/")) as [string[], string[], string[]];
+  if (url.origin !== new URL(base).origin || got.length !== want.length || want.some((segment, i) => (segment === other[i] ? segment !== got[i] : got[i] === ""))) throw leaves();
   const method = tool.method;
   const queryNames = tool.query ?? (method === "GET" || method === "DELETE" ? Object.keys(rest) : []);
   for (const name of queryNames) {

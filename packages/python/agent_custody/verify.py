@@ -937,8 +937,11 @@ def _in_log_copy(log: list, head: dict) -> bool:
 def _log_leaf(line: Any) -> Optional[bytes]:
     if isinstance(line, str):
         return leaf_hash(_utf8(line))
-    if isinstance(line, dict) and _is_str(line.get("hash")) and HEX64.fullmatch(line["hash"]):
-        return bytes.fromhex(line["hash"])
+    if isinstance(line, dict):
+        # a leaf appended by hash, or a leaf that retention replaced by its hash
+        for key in ("pruned", "hash"):
+            if _is_str(line.get(key)) and HEX64.fullmatch(line[key]):
+                return bytes.fromhex(line[key])
     return None
 
 
@@ -1539,7 +1542,7 @@ def _keys(paths: Optional[list[str]]) -> list[PublicKey]:
 
 
 def read_log(path: str) -> list:
-    """A log file: one JSON value per line, the leaf as a string or, in a hash-only log, {"hash"}."""
+    """A log file: one JSON value per line, the leaf as a string, {"hash"} in a hash-only log, or {"pruned"} after retention."""
     with open(path, encoding="utf-8") as f:
         return [parse_json(line) for line in f.read().splitlines() if line]
 

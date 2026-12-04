@@ -19,7 +19,7 @@ import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } 
 import { openLog, type LogSink } from "./log-sink.ts";
 import { openExporter, type ReceiptExporter } from "./otel.ts";
 import { upstreamEvidenceOf } from "./upstream.ts";
-import { restUpstream, type UpstreamClient } from "./rest.ts";
+import { RestRequestRefused, restUpstream, type UpstreamClient } from "./rest.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
@@ -685,8 +685,14 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             if (operation) operation = operations!.update(operation.id, { status: outcome(operation, result), result });
           }
         } catch (e) {
-          execution = { status: "error", error: String(e instanceof Error ? e.message : e), provenance: "observed" };
-          if (operation) operation = operations!.update(operation.id, { status: "unknown" });
+          if (e instanceof RestRequestRefused) {
+            // The REST connector sent nothing: the call is withheld, and an operation closes as failed, below.
+            attemptedOperation = false;
+            execution = { status: "withheld", reason: `the call was not forwarded: ${e.message}`, provenance: "observed" };
+          } else {
+            execution = { status: "error", error: String(e instanceof Error ? e.message : e), provenance: "observed" };
+            if (operation) operation = operations!.update(operation.id, { status: "unknown" });
+          }
         }
       } else {
         execution = { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" };
