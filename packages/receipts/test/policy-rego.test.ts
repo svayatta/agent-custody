@@ -11,8 +11,9 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkConfig } from "../src/check.ts";
 import { loadConfig, loadSdkConfig, type GatewayConfig } from "../src/config.ts";
-import { loadPublicKey } from "../src/crypto.ts";
-import { createGateway, RECEIPT_META_KEY } from "../src/gateway.ts";
+import { generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyToPem } from "../src/crypto.ts";
+import { createDelegation, delegateFrom } from "../src/delegation.ts";
+import { createGateway, createGatewayHost, RECEIPT_META_KEY } from "../src/gateway.ts";
 import { opaDigest, opaUrlProblem } from "../src/opa-server.ts";
 import { policyDigest } from "../src/policy.ts";
 import { compileRego, evaluateRego, regoDecision } from "../src/policy-rego.ts";
@@ -250,7 +251,7 @@ describe("a gateway asking an OPA server", () => {
       expect(sent.url).toBe("/v1/data/agentcustody?provenance=true");
       expect(sent.input).toEqual({
         principal: "support-agent", action: "stripe.refund", resource: "stripe.refund",
-        context: { args: { customer_id: "cust_123", amount: 5000 }, facts: { customer: expect.objectContaining({ verified: true }) }, grant: { principal: "user_456", scopes: ["customer.lookup", "stripe.refund"] } },
+        context: { args: { customer_id: "cust_123", amount: 5000 }, facts: { customer: expect.objectContaining({ verified: true }) }, grant: { principal: "user_456", scopes: ["customer.lookup", "stripe.refund"], chain: ["support-agent"] } },
       });
 
       // a new bundle revision is a new digest, recorded once with what it stands for
@@ -264,6 +265,22 @@ describe("a gateway asking an OPA server", () => {
       ]);
     } finally {
       await gw.close();
+    }
+  });
+
+  it("asks the server about every agent in a delegated grant's chain, and denies when it refuses one of them", async () => {
+    const opa = await fakeOpa((input) => ({ body: { result: { allow: input?.principal !== "intern-agent" } } }));
+    const fx = fixture({ opa: { url: opa.url } });
+    const intern = generateKeyPair();
+    const parent = createDelegation(loadPrivateKey(join(fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "intern-agent", scopes: ["stripe.refund"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), agentKey: publicKeyToPem(intern.publicKey) });
+    const host = await quietly(() => createGatewayHost(loadConfig(fx.configFile)));
+    try {
+      const asked = opa.requests.length;
+      const denied = await receiptOf(fx, await host.open(delegateFrom(parent, intern, { agent: "finance-agent", scopes: ["stripe.refund"] })).handleCall(refund()));
+      expect(denied.policy).toMatchObject({ decision: "deny", errors: ['the policy does not allow agent "intern-agent", which is above "finance-agent" in the delegation chain'] });
+      expect(opa.requests.slice(asked).map((r) => [r.input?.principal, (r.input?.context as { grant: { chain: string[] } }).grant.chain])).toEqual([["intern-agent", ["intern-agent", "finance-agent"]], ["finance-agent", ["intern-agent", "finance-agent"]]]);
+    } finally {
+      await host.close();
     }
   });
 

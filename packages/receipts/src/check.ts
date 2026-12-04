@@ -11,6 +11,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { DoorConfigSchema, EgressConfigSchema, GatewayConfigSchema, loadConfig, loadDoorConfig, loadEgressConfig, ONE_LOG, registryKeyEntry, strictRefusals, type GatewayConfig } from "./config.ts";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { delegationValidAt, verifyDelegation } from "./delegation.ts";
+import { DID_KEY_PREFIX } from "./did-key.ts";
 import { hasPermitRule } from "./policy.ts";
 import { compileRego, isRegoFile } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
@@ -481,7 +482,8 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
       else {
         scopes = v.delegation.scopes;
         const now = new Date().toISOString();
-        if (!delegationValidAt(v.delegation, now)) add("error", "grant", `${cfg.grantFile} for ${v.delegation.agent} is outside its validity window (${v.delegation.issuedAt} to ${v.delegation.expiresAt})`);
+        if (v.chain.length > 1 && v.delegation.agent.startsWith(DID_KEY_PREFIX)) add("error", "grant", `${cfg.grantFile}: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key`);
+        else if (!delegationValidAt(v.delegation, now)) add("error", "grant", `${cfg.grantFile} for ${v.delegation.agent} is outside its validity window (${v.delegation.issuedAt} to ${v.delegation.expiresAt})`);
         else if (Date.parse(v.delegation.expiresAt) - Date.now() < 24 * 3600_000) add("warn", "grant", `${cfg.grantFile} for ${v.delegation.agent} expires at ${v.delegation.expiresAt}`);
         else add("ok", "grant", `the grant for ${v.delegation.agent} verifies; scopes: ${scopes.join(", ")}`);
       }
