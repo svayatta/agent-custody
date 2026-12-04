@@ -1,5 +1,5 @@
 // Public surface of @agent-custody/state.
-export { Ledger } from "./ledger.ts";
+export { Ledger, forgetDigest } from "./ledger.ts";
 export { JsonlStore, PostgresStore, SqliteStore, openStore, selectAbout, selectFor } from "./storage.ts";
 export type { EventQuery, EventStore, PostgresLike, PostgresOptions } from "./storage.ts";
 export type { AsOf, AssertEvent, AssertInput, ConfirmEvent, ConfirmInput, Fact, FactProvenance, DigestKind, ForgetEvent, ForgetInput, HoldEvent, HoldInput, LedgerEvent, RepairEvent, RepairInput, SweepInput, RetractEvent, RetractInput, Source } from "./ledger.ts";

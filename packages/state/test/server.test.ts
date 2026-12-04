@@ -904,6 +904,93 @@ describe("repair: store entries whose ledger append failed", () => {
     await client.close();
   });
 
+  /** A ledger whose store cannot reclaim while `blocked.on` is set, as the SQLite store cannot while another connection blocks its checkpoint. */
+  function blockedLedger() {
+    const blocked = { on: true, compacts: 0 };
+    const events = openStore(join(mkdtempSync(join(tmpdir(), "memory-compact-")), "ledger.jsonl"));
+    const compact = async () => {
+      blocked.compacts++;
+      if (blocked.on) throw new Error("the checkpoint did not complete");
+    };
+    return { ledger: new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) })), blocked };
+  }
+
+  it("a forget whose ledger store cannot reclaim still removes the fact from the stores and does not report the erasure as complete; a second forget completes it", async () => {
+    const { ledger, blocked } = blockedLedger();
+    const vec = memoryStore("vec");
+    const client = await connect(ledger, [vec]);
+    const fact = value((await client.callTool(write("acct:20"))) as CallToolResult).fact;
+    const forget = (factId: string) => client.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } }) as Promise<CallToolResult>;
+    const first = await forget(fact.factId);
+    expect(first.isError).toBe(true);
+    expect((first.content[0] as { text: string }).text).toMatch(/the forget is recorded, but the value is still held by ledger: the checkpoint did not complete/);
+    expect(JSON.parse((first.content[1] as { text: string }).text)).toMatchObject({ factId: fact.factId, erasedFromLedger: false, digestInput: "factId+value", removedFrom: ["vec"], stillHeld: ["ledger: the checkpoint did not complete"], verification: { vec: "verified" } });
+    expect(vec.rows.size).toBe(0);
+    blocked.on = false;
+    const second = await forget(fact.factId);
+    expect(second.isError).toBeFalsy();
+    expect(value(second)).toMatchObject({ factId: fact.factId, erasedFromLedger: true, digestInput: "factId+value", stillHeld: [] });
+    expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert", "forget"]);
+    expect(blocked.compacts).toBe(2);
+
+    // The same holds for a fact that no store holds, while the reclaim is open.
+    const bare = (await ledger.assert({ subject: "acct:21", predicate: "plan", value: "pro", space: "org", actor: "x" })).fact;
+    blocked.on = true;
+    expect(JSON.parse(((await forget(bare.factId)).content[1] as { text: string }).text)).toMatchObject({ erasedFromLedger: false });
+    blocked.on = false;
+    expect(value(await forget(bare.factId))).toMatchObject({ factId: bare.factId, erasedFromLedger: true });
+    expect((await ledger.history(bare.factId)).map((e) => e.kind)).toEqual(["assert", "forget"]);
+    expect(((await forget(bare.factId)).content[0] as { text: string }).text).toMatch(/already forgotten/);
+    await client.close();
+  });
+
+  it("a sweep whose ledger store cannot reclaim keeps its list and its store removals, and the next sweep completes it", async () => {
+    const { ledger, blocked } = blockedLedger();
+    const vec = memoryStore("vec");
+    const client = await connect(ledger, [vec]);
+    const fact = value((await client.callTool(write("acct:22"))) as CallToolResult).fact;
+    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString() } }) as Promise<CallToolResult>;
+    const first = await sweep();
+    expect(first.isError).toBe(true);
+    expect((first.content[0] as { text: string }).text).toMatch(/swept the ledger, but some values are still held: ledger: the checkpoint did not complete/);
+    const out = JSON.parse((first.content[1] as { text: string }).text);
+    expect(out).toMatchObject({ erasedFromLedger: false, stillHeld: ["ledger: the checkpoint did not complete"] });
+    expect(out.forgotten).toMatchObject([{ factId: fact.factId, digestInput: "factId+value", removedFrom: ["vec"], verification: { vec: "verified" } }]);
+    expect(vec.rows.size).toBe(0);
+    blocked.on = false;
+    const second = await sweep();
+    expect(second.isError).toBeFalsy();
+    expect(value(second)).toMatchObject({ erasedFromLedger: true, forgotten: [], stillHeld: [] });
+    expect(blocked.compacts).toBe(2);
+    // With nothing to reclaim, a sweep that forgets nothing does not run the compact.
+    await sweep();
+    expect(blocked.compacts).toBe(2);
+    await client.close();
+  });
+
+  it("a sweep that fails on a later fact still reclaims for the facts that it forgot, and reports them", async () => {
+    const events = openStore(join(mkdtempSync(join(tmpdir(), "memory-sweep-")), "ledger.jsonl"));
+    const state = { failFor: "", compacts: 0 };
+    const ledger = new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? async () => void state.compacts++ : k === "replaceAssert" ? async (e: any) => (e.fact.factId === state.failFor ? Promise.reject(new Error("disk full")) : t.replaceAssert(e)) : Reflect.get(t, k)) }));
+    const client = await connect(ledger, []);
+    const first = value((await client.callTool(write("acct:30"))) as CallToolResult).fact;
+    const second = value((await client.callTool(write("acct:31"))) as CallToolResult).fact;
+    state.failFor = second.factId;
+    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString() } }) as Promise<CallToolResult>;
+    const r = await sweep();
+    expect(r.isError).toBe(true);
+    const out = JSON.parse((r.content[1] as { text: string }).text);
+    expect(out.forgotten.map((f: any) => f.factId)).toEqual([first.factId]);
+    expect(out).toMatchObject({ erasedFromLedger: false, stillHeld: [`ledger: the sweep stopped at fact ${second.factId}: disk full`] });
+    expect(state.compacts).toBe(1);
+    state.failFor = "";
+    const next = await sweep();
+    expect(next.isError).toBeFalsy();
+    expect(value(next)).toMatchObject({ erasedFromLedger: true, stillHeld: [] });
+    expect(value(next).forgotten.map((f: any) => f.factId)).toEqual([second.factId]);
+    await client.close();
+  });
+
   it("a second forget does not say verified from a search for a text that has no value", async () => {
     const { ledger } = flakyLedger();
     // A store without a listing, whose search finds an entry only by its exact text and still serves a deleted entry.
