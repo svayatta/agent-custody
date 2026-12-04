@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.16.15 — 2026-12-04
+
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.
   - A did:key or PEM Ed25519 key whose signatures anyone can forge is refused wherever a key is decoded: at registration, in a passport, in a grant's `agentKey`, in a request signature, and in a Web Bot Auth directory. Such keys are points of small order (the neutral point accepts one constant signature for every message), points off the curve, and non-canonical encodings. Before, a tenant could register such a key with a constant "proof", and anyone could then sign requests that a door admitted as that agent, `verified`. `weakEd25519Fault(raw)` is exported. The browser and Python verifiers refuse the same keys in a grant's did:key agent, and the conformance vectors have a case for one (`gateway-did-key-small-order-resigned`); the vectors are regenerated.
   - A passport or grant envelope whose signatures are not objects with string `keyid` and `sig`, or whose `payloadType` is not a string, is `malformed envelope`. Before, `dsseVerify` threw, and the door answered 500 and wrote no receipt for anyone who sent one.
@@ -18,7 +20,7 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 - **ERC-8004: RPC URLs with credentials are refused, and RPC errors stay on the server.** `createErc8004Resolver` refuses an RPC URL with a user name or password at start, so `agent-custody portal` does not start with one. When the RPC cannot be reached, the tenant is told only "the chain's RPC could not be reached", and the detail goes to the new `log` option (console.error by default) with the URL cut to its origin. Before, the fetch error reached the tenant in the `400`, and under Node such an error names a URL with userinfo whole.
 - **Admission lists refuse entries that could never match.** A `registry` URL with a user name, password, query, or fragment, and an `agent` that starts with `did:key:` and does not decode, are refused: the door does not start on such a file, and a reload to one keeps the lists in force.
 
-- **Download counts on the landing page.** Under the hero's actions, one line gives the last week's downloads from npm (both packages) and PyPI, counting CI and mirrors, and the GitHub stars, with the date the week ends. It is fixed text: each release refreshes it (`CONTRIBUTING.md`), and a site test fails when its date is older than the latest release.
+- **Download counts on the landing page.** Under the hero's actions, one line gives the last week's downloads from npm (both packages) and PyPI, counting CI and mirrors, and the GitHub stars, with the date the week ends. It is fixed text: each release refreshes it (`CONTRIBUTING.md`), and a site test fails when the week it gives ended more than a week before the latest release.
 
 ## 0.16.14 — 2026-11-24
 
