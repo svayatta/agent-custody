@@ -945,9 +945,10 @@ async function main(argv: string[]): Promise<number> {
     case "prune": {
       const { values } = parseArgs({ args: rest, options: { log: { type: "string" }, before: { type: "string" }, receipts: { type: "string" } } });
       if (!values.log || !values.before) throw new Error("prune needs --log and --before");
-      const r = pruneLog(values.log, new Date(values.before).toISOString(), values.receipts);
+      const r = pruneLog(values.log, values.before, values.receipts);
       console.log(`pruned ${r.pruned.length} leaf(s), kept ${r.kept}, removed ${r.bundlesRemoved} bundle file(s)`);
       for (const p of r.pruned) console.log(`  leaf ${p.leafIndex}  ${p.timestamp}  receipt ${p.receiptId ?? "?"}`);
+      for (const p of r.invalidTime) console.log(`  leaf ${p.leafIndex}  kept: its time is not an ISO time with an offset  receipt ${p.receiptId ?? "?"}`);
       return 0;
     }
     case "log": {

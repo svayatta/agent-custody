@@ -21,8 +21,27 @@ export interface RestOptions {
 }
 
 const PARAM = /\{([A-Za-z0-9_]+)\}/g;
-/** A value that is a dot segment in any spelling, or empty: it would name another route, not a place in this one. */
-const NO_SEGMENT = /^(\.|%2e){0,2}$/i;
+
+/** A request that `buildRequest` refuses. Nothing is sent, so a caller can close the call as not sent. */
+export class RestRequestRefused extends Error {}
+
+const DECODE_PASSES = 4;
+/**
+ * True when a value may fill a path parameter. The value is read as an upstream may read it: as NFKC text,
+ * percent-decoded until it does not change (a `%` that is no escape is plain text). That text holds no `/` and no
+ * `\`, and without its white space and its control and format characters it is not empty, `.`, or `..`. A value that
+ * still changes after `DECODE_PASSES` passes is refused.
+ */
+function fillsOneSegment(value: string): boolean {
+  let text = value.normalize("NFKC");
+  for (let pass = 0; ; pass++) {
+    const next = text.replace(/(?:%[0-9a-f]{2})+/gi, (run) => Buffer.from(run.replaceAll("%", ""), "hex").toString("utf8")).normalize("NFKC");
+    if (next === text) break;
+    if (pass === DECODE_PASSES) return false;
+    text = next;
+  }
+  return !/[/\\]/.test(text) && !["", ".", ".."].includes(text.replace(/[\p{C}\p{Z}]/gu, ""));
+}
 
 /** Form-encodes an object, nesting as `a[b]=` and `a[0]=`; null and undefined are left out. */
 export function formEncode(value: Record<string, unknown>): string {
@@ -40,22 +59,32 @@ export function formEncode(value: Record<string, unknown>): string {
 /**
  * Builds the request for one tool call: path parameters substituted, the rest of the arguments as query or body.
  * An argument fills its parameter and nothing else: the request has the origin of the base URL, the segment count of
- * the template, and the template's literal segments, or the call throws and nothing is sent.
+ * the template, the template's literal segments, and no empty parameter segment, or the call throws
+ * `RestRequestRefused` and nothing is sent.
  */
 export function buildRequest(base: string, tool: RestToolConfig, args: Record<string, unknown>): { url: URL; method: string; body: string | null } {
   const rest = { ...args };
-  const fill = (value: (name: string) => string) => new URL(tool.path.replace(PARAM, (_, name: string) => value(name)).replace(/^\//, ""), base.endsWith("/") ? base : `${base}/`);
-  const url = fill((name) => {
-    if (!(name in rest) || rest[name] === undefined) throw new Error(`tool ${tool.name}: path needs argument "${name}", which is missing`);
+  const query = tool.path.indexOf("?");
+  const leaves = () => new RestRequestRefused(`tool ${tool.name}: the request leaves the route ${tool.method} ${tool.path}`);
+  const fill = (value: (name: string, inPath: boolean) => string) => {
+    const path = tool.path.replace(PARAM, (_, name: string, at: number) => value(name, query < 0 || at < query)).replace(/^\//, "");
+    try {
+      return new URL(path, base.endsWith("/") ? base : `${base}/`);
+    } catch {
+      throw leaves();
+    }
+  };
+  const url = fill((name, inPath) => {
+    if (!(name in rest) || rest[name] === undefined) throw new RestRequestRefused(`tool ${tool.name}: path needs argument "${name}", which is missing`);
     const v = typeof rest[name] === "string" ? (rest[name] as string) : JSON.stringify(rest[name]);
     delete rest[name];
-    if (NO_SEGMENT.test(v)) throw new Error(`tool ${tool.name}: argument "${name}" cannot fill a path parameter: it is empty or a dot segment`);
+    if (inPath && !fillsOneSegment(v)) throw new RestRequestRefused(`tool ${tool.name}: argument "${name}" cannot fill a path parameter: it is empty, a dot segment, or it holds a path separator`);
     return encodeURIComponent(v);
   });
-  // The template's route, filled two times with different plain tokens: a segment that is the same in both is literal.
-  const route = fill(() => "0");
-  const [got, want, other] = [url, route, fill(() => "1")].map((u) => u.pathname.split("/")) as [string[], string[], string[]];
-  if (url.origin !== route.origin || got.length !== want.length || want.some((segment, i) => segment === other[i] && segment !== got[i])) throw new Error(`tool ${tool.name}: the request leaves the route ${tool.method} ${tool.path}`);
+  // The template's route, filled two times with different plain tokens: a segment that is the same in both is literal,
+  // and any other segment holds a parameter.
+  const [got, want, other] = [url, fill(() => "0"), fill(() => "1")].map((u) => u.pathname.split("/")) as [string[], string[], string[]];
+  if (url.origin !== new URL(base).origin || got.length !== want.length || want.some((segment, i) => (segment === other[i] ? segment !== got[i] : got[i] === ""))) throw leaves();
   const method = tool.method;
   const queryNames = tool.query ?? (method === "GET" || method === "DELETE" ? Object.keys(rest) : []);
   for (const name of queryNames) {

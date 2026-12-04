@@ -297,6 +297,28 @@ describe("financial operations through the gateway", () => {
     } finally { await host.close(); await fx.close(); }
   });
 
+  it("a call that the REST connector refuses before it sends is withheld, closes as failed, and holds no budget", async () => {
+    const fx = await fixture();
+    fx.config.upstream.rest.tools[0].path = "/{resource}";
+    writeFileSync(fx.configFile, JSON.stringify(fx.config));
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    try {
+      const id = randomUUID();
+      const refused = await host.open(grant(fx)).handleCall(call(id, 60, { resource: ".." }));
+      expect(refused.isError).toBe(true);
+      const p = decode(bundleFor(fx, refused)).predicate;
+      expect(p.execution.status).toBe("withheld");
+      expect(p.operation?.status).toBe("failed");
+      expect(readRecord(fx, id).status).toBe("failed");
+      expect(fx.api.posts).toBe(0);
+      check(fx, bundleFor(fx, refused));
+      // the limit is 100: a second 60 goes out only when the first one holds nothing
+      const sent = await host.open(grant(fx)).handleCall(call(randomUUID(), 60, { resource: "refunds" }));
+      expect(sent.isError).toBeFalsy();
+      expect(fx.api.posts).toBe(1);
+    } finally { await host.close(); await fx.close(); }
+  });
+
   it("exports a reconciliation as a provider read, never as a second allowed call of the payment tool", async () => {
     const fx = await fixture();
     const seen: { p: ReceiptPredicate; b: ReceiptBundle }[] = [];

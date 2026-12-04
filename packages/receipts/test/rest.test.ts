@@ -9,7 +9,7 @@ import { loadConfig } from "../src/config.ts";
 import { loadPublicKey } from "../src/crypto.ts";
 import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
-import { buildRequest, restUpstream } from "../src/rest.ts";
+import { buildRequest, RestRequestRefused, restUpstream } from "../src/rest.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
@@ -57,20 +57,35 @@ describe("buildRequest", () => {
     expect(() => buildRequest("https://api.example.com", tool, { limit: 5 })).toThrow(/needs argument "id"/);
   });
 
-  it("refuses an argument that fills a path parameter with a dot segment, in any spelling, or with nothing", () => {
+  it("refuses a path argument that is empty, a dot segment, or holds a separator, read as NFKC text that is percent-decoded until it is stable", () => {
     const notes = { ...tool, method: "POST" as const, path: "/customers/{id}/notes" };
-    for (const id of ["..", ".", "%2e%2E", "%2E.", "%2e", ""]) expect(() => buildRequest("https://api.example.com/v1/", notes, { id }), JSON.stringify(id)).toThrow(/cannot fill a path parameter/);
-    for (const id of ["..", ".", ""]) expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}" }, { id }), JSON.stringify(id)).toThrow(/cannot fill a path parameter/);
-    // dots inside a longer value are plain text
-    expect(buildRequest("https://api.example.com/v1/", notes, { id: "a..b" }).url.pathname).toBe("/v1/customers/a..b/notes");
-    expect(buildRequest("https://api.example.com/v1/", notes, { id: "..." }).url.pathname).toBe("/v1/customers/.../notes");
+    const refused = ["..", ".", "", "%2e%2E", "%2E.", "%252e%252e", "%25252e%25252e", "\uFF0E\uFF0E", "\u2024\u2024", "\u2025", "%EF%BC%8E%EF%BC%8E", ".. ", "..\t", "..\u0000", "\u200B..", " ", "%20",
+      "a/../../b", "a/b", "a%2Fb", "a%252fb", "\uFF0Fb", "..\\", "..\\..\\b", "a%5Cb", "\uFF3C", `%${"25".repeat(12)}2e`];
+    for (const id of refused) {
+      expect(() => buildRequest("https://api.example.com/v1/", notes, { id }), JSON.stringify(id)).toThrow(/cannot fill a path parameter/);
+      expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}" }, { id }), JSON.stringify(id)).toThrow(RestRequestRefused);
+    }
+    // dots inside a longer value, and a `%` that is no escape, are plain text; the value goes out as it came
+    for (const [id, segment] of [["a..b", "a..b"], ["...", "..."], ["50%", "50%25"], ["a%zzb", "a%25zzb"], ["a b", "a%20b"], ["caf\u00e9", "caf%C3%A9"]]) expect(buildRequest("https://api.example.com/v1/", notes, { id }).url.pathname).toBe(`/v1/customers/${segment}/notes`);
+    expect(() => buildRequest("https://api.example.com/v1/", notes, {})).toThrow(RestRequestRefused);
   });
 
-  it("keeps the literal text and the query of a template beside a filled parameter", () => {
+  it("checks a path argument only in the path: a parameter in the query of a template takes any text", () => {
+    const search = { ...tool, path: "/search?q={q}" };
+    for (const [q, query] of [["", "?q="], [".", "?q=."], ["a/b", "?q=a%2Fb"]]) expect(buildRequest("https://api.example.com/v1/", search, { q }).url.search).toBe(query);
+    expect(buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}?expand=orders" }, { id: "c1", limit: 5 }).url.toString()).toBe("https://api.example.com/v1/customers/c1?expand=orders&limit=5");
+  });
+
+  it("refuses a built URL that is not on the template's route at the origin of the base URL", () => {
     const meta = { ...tool, path: "/files/.{name}/meta" };
     expect(buildRequest("https://api.example.com/v1/", meta, { name: "a" }).url.pathname).toBe("/v1/files/.a/meta");
     expect(() => buildRequest("https://api.example.com/v1/", meta, { name: "." })).toThrow(/cannot fill a path parameter/);
-    expect(buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}?expand=orders" }, { id: "c1", limit: 5 }).url.toString()).toBe("https://api.example.com/v1/customers/c1?expand=orders&limit=5");
+    // literal text and an argument that together are a dot segment: the argument check passes, the route check refuses
+    expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "/files/%2{x}/meta" }, { x: "e" })).toThrow(/leaves the route/);
+    // the same as the last segment: the count is the template's, and the parameter segment is empty
+    expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "/files/%2{x}" }, { x: "e" })).toThrow(/leaves the route/);
+    // a template that names a host of its own is never at the origin of the base URL
+    for (const host of ["0", "api.example.com.example.net", "a b"]) expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "https://{host}/x" }, { host })).toThrow(RestRequestRefused);
   });
 
   it("forwards nothing when it refuses an argument", async () => {
@@ -190,6 +205,7 @@ describe("REST upstream behind the gateway", () => {
     expect(refund.isError).toBe(true);
     const lookup = await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: ".." } });
     expect(lookup.isError).toBe(true);
+    expect(decode(JSON.parse(readFileSync(join(fx.receiptsDir, `${String(lookup._meta?.[RECEIPT_META_KEY])}.json`), "utf8"))).predicate.execution.status).toBe("withheld");
     expect(api.seen.slice(before)).toEqual([]);
   });
 
