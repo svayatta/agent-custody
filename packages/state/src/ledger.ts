@@ -3,6 +3,7 @@
 // Nothing is ever edited in place. Correcting a belief is a new event, so "what did the agent believe at T" is always answerable.
 import { randomUUID } from "node:crypto";
 import { createHash, createHmac } from "node:crypto";
+import { canonicalize } from "@agent-custody/receipts";
 import { openStore, type EventStore } from "./storage.ts";
 
 /** Where a write came from. A receipt id means the write went through a receipts producer and can be verified there. */
@@ -21,11 +22,12 @@ export interface Source {
 export type FactProvenance = "claimed" | "attested" | "verified";
 const RANK: Record<FactProvenance, number> = { claimed: 0, attested: 1, verified: 2 };
 
-const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,3})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
 
 /**
  * An instant in one fixed-width UTC form with milliseconds (24 characters), so that text order is time order; null for
- * a text that is not an ISO 8601 date-time with Z or an offset, and for a time outside the years 0000 to 9999.
+ * a text that is not an ISO 8601 date-time with Z or an offset, for a time outside the years 0000 to 9999, and for a
+ * time with digits past the millisecond: the form cannot keep them, and two times that differ only there would become one.
  */
 function fixedWidth(value: string): string | null {
   const day = typeof value === "string" ? ISO_INSTANT.exec(value)?.[1] : undefined;
@@ -41,7 +43,7 @@ function fixedWidth(value: string): string | null {
 /** The fixed-width form of a time that a caller supplies. The ledger applies it to every such time, and refuses any other text. */
 function instant(value: string): string {
   const text = fixedWidth(value);
-  if (text === null) throw new Error(`not an ISO 8601 date-time with Z or an offset: ${JSON.stringify(value)}`);
+  if (text === null) throw new Error(`not an ISO 8601 date-time with Z or an offset and at most three decimals of the second: ${JSON.stringify(value)}`);
   return text;
 }
 
@@ -303,6 +305,8 @@ export class Ledger {
       const prior = await this.factById(input.supersedes);
       if (!prior) throw new Error(`cannot supersede unknown fact ${input.supersedes}`);
       if (!replaces(input, prior.fact)) throw new Error(`a fact supersedes only a fact of the same space, subject, and predicate; fact ${input.supersedes} is not one`);
+      // A confirmation lifts a claimed fact to attested and no further, so such a supersession could never be in force.
+      if (prior.fact.provenance === "verified" && input.provenance !== "verified") throw new Error(`fact ${input.supersedes} is verified; only a verified fact supersedes it`);
       if (prior.fact.validTo !== null) throw new Error(`fact ${input.supersedes} is already superseded`);
       if (await this.retractedAt(input.supersedes)) throw new Error(`fact ${input.supersedes} is retracted`);
       if (validFrom < prior.fact.validFrom) throw new Error(`replacement cannot start before the fact it supersedes`);
@@ -310,7 +314,7 @@ export class Ledger {
   }
 
   assert(input: AssertInput): Promise<AssertEvent> {
-    return input.factId === undefined ? this.appendAssert(input) : this.exclusive(input.factId, () => this.appendAssert(input));
+    return this.exclusive([input.factId, input.supersedes], () => this.appendAssert(input));
   }
 
   private async appendAssert(input: AssertInput): Promise<AssertEvent> {
@@ -365,16 +369,22 @@ export class Ledger {
   }
 
   async confirm(input: ConfirmInput): Promise<ConfirmEvent> {
-    const prior = await this.factById(input.factId);
-    if (!prior) throw new Error(`cannot confirm unknown fact ${input.factId}`);
-    if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is retracted`);
-    if (prior.fact.provenance !== "claimed" || (await this.confirmedAt(input.factId))) throw new Error(`fact ${input.factId} is already attested`);
-    // The confirmation puts a supersession of an attested fact in force. A fact has one replacement in force at most.
-    const target = prior.supersedes ? await this.factById(prior.supersedes) : undefined;
-    if (target && target.fact.provenance === "attested" && target.fact.validTo !== null && replaces(prior.fact, target.fact)) throw new Error(`fact ${input.factId} supersedes fact ${prior.supersedes}, which already has a replacement; retract one of the two first`);
-    const event: ConfirmEvent = { eventId: randomUUID(), kind: "confirm", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, source: input.source ?? { receiptId: null } };
-    await this.store.append(event);
-    return event;
+    // The fact that an assert supersedes never changes, so the read before the lock gives the id to lock on.
+    const supersedes = (await this.factById(input.factId))?.supersedes ?? undefined;
+    return this.exclusive([input.factId, supersedes], async () => {
+      const prior = await this.factById(input.factId);
+      if (!prior) throw new Error(`cannot confirm unknown fact ${input.factId}`);
+      if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is retracted`);
+      if (prior.fact.provenance !== "claimed" || (await this.confirmedAt(input.factId))) throw new Error(`fact ${input.factId} is already attested`);
+      // A confirmation of a superseded fact would lift it above its replacement, and the supersession would stop.
+      if (prior.fact.validTo !== null) throw new Error(`fact ${input.factId} is superseded; confirm its replacement`);
+      // The confirmation puts a supersession of an attested fact in force. A fact has one replacement in force at most.
+      const target = supersedes ? await this.factById(supersedes) : undefined;
+      if (target && target.fact.provenance === "attested" && target.fact.validTo !== null && replaces(prior.fact, target.fact)) throw new Error(`fact ${input.factId} supersedes fact ${supersedes}, which already has a replacement; retract one of the two first`);
+      const event: ConfirmEvent = { eventId: randomUUID(), kind: "confirm", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, source: input.source ?? { receiptId: null } };
+      await this.store.append(event);
+      return event;
+    });
   }
 
   /** Whether a legal hold currently stands on the fact. */
@@ -407,7 +417,7 @@ export class Ledger {
    * id with an assert. A repair of an entry that has a repair event returns that event, so a retry adds none.
    */
   repair(input: RepairInput): Promise<RepairEvent> {
-    return this.exclusive(input.factId, async () => {
+    return this.exclusive([input.factId], async () => {
       if (await this.factById(input.factId)) throw new Error(`fact ${input.factId} is in the ledger; repair removes only entries the ledger has no fact for`);
       const prior = (await this.store.eventsFor(input.factId)).find((e): e is RepairEvent => e.kind === "repair" && e.store === input.store && e.externalId === input.externalId);
       if (prior) return prior;
@@ -418,11 +428,15 @@ export class Ledger {
   }
 
   /**
-   * Runs one step at a time per fact id in this process, so the check of an assert and of a repair cannot interleave.
+   * Runs one step at a time per fact id in this process, so the check and the append of two writes about one fact
+   * cannot interleave: an assert and a repair of one id, and an assert that supersedes a fact and a confirmation of
+   * that fact or of another replacement of it. The ids are locked in one order, so two steps cannot wait on each other.
    * Two processes that share a store need the check and the append in one transaction (for example a per-fact-id advisory lock), which this version does not do.
    */
-  private async exclusive<T>(factId: string, step: () => Promise<T>): Promise<T> {
-    const run = (this.locks.get(factId) ?? Promise.resolve()).then(step);
+  private async exclusive<T>(factIds: (string | undefined)[], step: () => Promise<T>): Promise<T> {
+    const [factId, ...rest] = [...new Set(factIds.filter((id): id is string => id !== undefined))].sort();
+    if (factId === undefined) return step();
+    const run = (this.locks.get(factId) ?? Promise.resolve()).then(() => this.exclusive(rest, step));
     const tail = run.then(() => {}, () => {});
     this.locks.set(factId, tail);
     try {
@@ -560,9 +574,11 @@ export class Ledger {
       if (e.kind !== "assert") continue;
       if (e.fact.factId === factId) found ??= { ...e, fact: asRead(e.fact, confirmed) };
       else if (e.supersedes === factId && found) {
-        const cited = (await this.store.eventsFor(e.fact.factId)).filter((x) => x.kind !== "assert" && x.factId === e.fact.factId);
-        const next = asRead(e.fact, cited.some((x) => x.kind === "confirm"));
-        if (inForce(next, found.fact) && !cited.some((x) => x.kind === "retract")) found.fact.validTo = next.validFrom;
+        const own = (await this.store.eventsFor(e.fact.factId)).filter((x) => (x.kind === "assert" ? x.fact.factId : x.factId) === e.fact.factId);
+        // The first assert of a fact id wins, so a later assert of that id supersedes nothing.
+        if (own.find((x) => x.kind === "assert")?.eventId !== e.eventId) continue;
+        const next = asRead(e.fact, own.some((x) => x.kind === "confirm"));
+        if (inForce(next, found.fact) && !own.some((x) => x.kind === "retract")) found.fact.validTo = next.validFrom;
       }
     }
     return found;
@@ -574,29 +590,12 @@ export class Ledger {
 }
 
 /**
- * The digest that a forget keeps: the SHA-256, or with a forget key the HMAC-SHA-256, of the canonical JSON of
- * { factId, value }. The fact id is part of the input, so equal values in two facts give different digests. To check
+ * The digest that a forget keeps: the SHA-256, or with a forget key the HMAC-SHA-256, of the canonical JSON
+ * (`canonicalize` of the receipts package) of { factId, value }. The fact id is part of the input, so equal values in two facts give different digests. To check
  * an erasure, compute the digest for the fact id and the value in question, and compare it with the event's digest.
  */
 export function forgetDigest(factId: string, value: unknown, key?: string | Buffer): string {
-  const text = canonical({ factId, value });
+  // The receipts encoder keeps every key of the value, a key named __proto__ too.
+  const text = canonicalize({ factId, value });
   return key ? createHmac("sha256", key).update(text).digest("hex") : createHash("sha256").update(text).digest("hex");
 }
-
-/** Canonical JSON: sorted keys, no whitespace, undefined dropped. The same encoding the receipts package uses. */
-function canonical(value: unknown): string {
-  const sort = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(sort);
-    if (v && typeof v === "object") {
-      const o: Record<string, unknown> = {};
-      for (const k of Object.keys(v as object).sort()) {
-        const x = (v as Record<string, unknown>)[k];
-        if (x !== undefined) o[k] = sort(x);
-      }
-      return o;
-    }
-    return v;
-  };
-  return JSON.stringify(sort(value));
-}
-
