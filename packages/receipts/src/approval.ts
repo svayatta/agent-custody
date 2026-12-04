@@ -187,8 +187,10 @@ export function consumeApproval(usedDir: string, approvalId: string, receiptId: 
   ApprovalId.parse(approvalId);
   Nonempty.parse(receiptId);
   Timestamp.parse(at);
-  mkdirSync(usedDir, { recursive: true, mode: 0o700 });
+  const created = mkdirSync(usedDir, { recursive: true, mode: 0o700 });
   const directory = realpathSync(usedDir);
+  // The highest directory with a new entry: the marker's own, or the one that holds the first directory created here.
+  const top = created === undefined ? directory : realpathSync(dirname(created));
   // UUID spelling is case-insensitive; using its canonical spelling prevents two markers for one logical id.
   const id = approvalId.toLowerCase();
   let fd: number;
@@ -204,9 +206,10 @@ export function consumeApproval(usedDir: string, approvalId: string, receiptId: 
   } finally {
     closeSync(fd);
   }
-  // fsync(file) does not persist the new directory entry. Flush the directory and its ancestry, deepest first, so
-  // newly created parents survive a machine crash too. Flush existing parents as well: another process may just
-  // have created them and not yet synced them. Any failure leaves the id burned and must prevent forwarding.
+  // fsync(file) does not persist the new directory entry. Flush each directory that got a new entry, deepest first,
+  // so that directories created here survive a machine crash too. Nothing above `top` changed, and a directory there
+  // can be one that the process cannot open or sync, such as a read-only root. Any failure leaves the id burned and
+  // must prevent forwarding.
   for (let path = directory; ; path = dirname(path)) {
     const dirFd = openSync(path, "r");
     try {
@@ -214,6 +217,6 @@ export function consumeApproval(usedDir: string, approvalId: string, receiptId: 
     } finally {
       closeSync(dirFd);
     }
-    if (dirname(path) === path) break;
+    if (path === top || dirname(path) === path) break;
   }
 }

@@ -200,9 +200,13 @@ describe("write-through stores", () => {
     mem0Index.state.lag = 1;
     zepIndex.state.lag = 99;
     const w = value((await client.callTool({ name: "memory.write", arguments: { subject: "p:11", predicate: "email", value: "lag@x", space: "team:support" } })) as CallToolResult);
-    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "request" } })) as CallToolResult);
+    const forgot = (await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "request" } })) as CallToolResult;
+    // A store whose search still serves the value still holds it, so the forget is an error.
+    expect(forgot.isError).toBe(true);
+    expect((forgot.content[0] as { text: string }).text).toMatch(/erased from the ledger, but still held by zep: /);
+    const r = JSON.parse((forgot.content[1] as { text: string }).text);
     expect(r.verification).toEqual({ mem0: "verified", zep: "stillIndexed" });
-    expect(r.stillHeld).toEqual([]);
+    expect(r.removedFrom).toEqual(["mem0"]);
     expect(mem0.seen.filter((s) => s.path === "/v3/memories/search/").length).toBeGreaterThanOrEqual(2);
     zepIndex.state.lag = 1;
   });

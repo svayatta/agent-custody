@@ -46,13 +46,17 @@ function loadBundles(dir: string): Map<string, ReceiptBundle> {
 function receiptResult(bundle: ReceiptBundle): unknown {
   try {
     const st = JSON.parse(Buffer.from(bundle.envelope.payload, "base64").toString()) as { predicate?: { execution?: { result?: { content?: { type: string; text?: string }[] } } } };
-    const text = st.predicate?.execution?.result?.content?.find((c) => c.type === "text")?.text;
-    if (!text) return null;
-    try {
-      return JSON.parse(text);
-    } catch {
-      return text;
+    const texts = (st.predicate?.execution?.result?.content ?? []).flatMap((c) => (c.type === "text" && c.text ? [c.text] : []));
+    // An error result has its message first and its JSON second.
+    for (const text of texts) {
+      try {
+        const v: unknown = JSON.parse(text);
+        if (v && typeof v === "object") return v;
+      } catch {
+        // not JSON: the next item
+      }
     }
+    return texts[0] ?? null;
   } catch {
     return null; // a damaged bundle; the receipt check reports it
   }
