@@ -100,7 +100,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const url = URL.parse(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) return json(res, 400, { error: "the request target is not a path" });
     if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, sessions: sessions.size, keyid: host.keyid, pendingReceipts: host.pendingReceipts() });
     if (url.pathname !== path) return json(res, 404, { error: "not found" });

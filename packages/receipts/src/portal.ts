@@ -996,7 +996,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
 
   return async (req, res) => {
     // a request target that is not a path is answered here: the lines before the try below must not throw
-    const url = URL.parse(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) {
       res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
       return void res.end(JSON.stringify({ error: "the request target is not a path" }));

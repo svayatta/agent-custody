@@ -110,7 +110,7 @@ export function signerHandler(kp: KeyPair, opts: SignerServerOptions = {}): (req
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
-    const url = URL.parse(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) return json(400, { error: "the request target is not a path" });
     if (req.method === "GET" && url.pathname === "/health") return json(200, { keyid: kp.keyid });
     if (req.method === "GET" && url.pathname === "/keys") return json(200, await signer.keys());

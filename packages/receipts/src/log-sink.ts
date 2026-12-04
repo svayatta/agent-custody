@@ -286,7 +286,7 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
       res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(JSON.stringify(body));
     };
-    const url = URL.parse(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) return json(400, { error: "the request target is not a path" });
     if (admin && (await admin(req, res, url))) return;
     if (req.method === "GET" && url.pathname === "/health") {
