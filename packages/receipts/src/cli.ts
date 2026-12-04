@@ -484,7 +484,7 @@ async function main(argv: string[]): Promise<number> {
         const host = await createGatewayHost(cfg, { autoFlush: true });
         const grant = cfg.grantFile ? (JSON.parse(readFileSync(cfg.grantFile, "utf8")) as Envelope) : undefined;
         const running = await serveA2a(host, a2a, { port: Number(values.port), host: values.host, ...(grant ? { grant } : {}) });
-        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as ${a2a.prefix}.send; card at ${running.url}/.well-known/agent-card.json`);
+        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as the ${a2a.prefix}.* tools; card at ${running.url}/.well-known/agent-card.json`);
         await untilStopped();
         await running.close();
         await host.close();

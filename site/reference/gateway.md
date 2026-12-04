@@ -124,18 +124,27 @@ For the complete config, outcome table, durable recovery behavior, and provider 
   "headerEnv": { "authorization": "DOCS_AGENT_BEARER" },
   "headers": { "accept": "application/json" },
   "timeoutMs": 120000,
-  "prefix": "docs"
+  "prefix": "docs",
+  "endpointOrigins": ["https://rpc.docs-agent.internal"]
 } }
 ```
 
-`url` is the agent's base URL, whose card the gateway fetches at startup from `/.well-known/agent-card.json` or `/.well-known/agent.json`, or the card's own URL when it ends in `.json`. `headers` and `headerEnv` are as for a REST upstream; `timeoutMs` is how long one delegated task may take, streamed or not, default 120000; `prefix` names the tools, default `a2a`, one per A2A upstream. The card decides the wire format: A2A 1.0 (`supportedInterfaces`, `SendMessage`, `ROLE_USER`) or 0.3 (`url`, `message/send`, `kind`). The upstream offers two tools:
+`url` is the agent's base URL, whose card the gateway fetches at startup from `/.well-known/agent-card.json` or `/.well-known/agent.json`, or the card's own URL when it ends in `.json`. `headers` and `headerEnv` are as for a REST upstream; `timeoutMs` is how long one delegated task may take, streamed or not, default 120000; `prefix` names the tools, default `a2a`, one per A2A upstream. `endpointOrigins` is optional: the gateway sends `headers` and `headerEnv` to the endpoint the card names, so that endpoint must be on the origin of `url` or on one of the origins listed here, and the gateway refuses to start on a card that names another. The card decides the wire format: A2A 1.0 (`supportedInterfaces`, `SendMessage`, `ROLE_USER`) or 0.3 (`url`, `message/send`, `kind`). The upstream offers one tool for each A2A method, and the card:
 
 | tool | arguments | result |
 | --- | --- | --- |
 | `<prefix>.send` | `text` (the task; the gateway builds the message) or `message` (a full A2A message, forwarded as is); optional `taskId`, `contextId`, `configuration`, `metadata` | the agent's task or message, as JSON text. A streamed delegation is relayed after the agent finishes, the events in `_meta["agent-custody/a2a-stream"]` and the final task as the result; a JSON-RPC error from the agent is `isError: true` with the error, recorded as `failed` |
 | `<prefix>.card` | none | the agent card, fetched afresh; name it in `facts` (`{ "name": "card", "tool": "docs.card", "args": {}, "forTools": ["docs.send"] }`) so a policy reads `context.facts.card.name` |
+| `<prefix>.get` | the params of `GetTask` (0.3: `tasks/get`), such as `id` | the task |
+| `<prefix>.list` | the params of `ListTasks`; not offered for a 0.3 agent, which has no such method | the tasks |
+| `<prefix>.cancel` | the params of `CancelTask` (0.3: `tasks/cancel`), such as `id` | the task |
+| `<prefix>.subscribe` | the params of `SubscribeToTask` (0.3: `tasks/resubscribe`) | the task's final state once the stream ends, the events in `_meta["agent-custody/a2a-stream"]` |
+| `<prefix>.push.set`, `<prefix>.push.get`, `<prefix>.push.list`, `<prefix>.push.delete` | the params of `CreateTaskPushNotificationConfig`, `GetTaskPushNotificationConfig`, `ListTaskPushNotificationConfigs`, `DeleteTaskPushNotificationConfig` (0.3: `tasks/pushNotificationConfig/set`, `/get`, `/list`, `/delete`) | the agent's answer |
+| `<prefix>.card.extended` | the params of `GetExtendedAgentCard` (0.3: `agent/getAuthenticatedExtendedCard`) | the extended card |
 
-Programmatically: `a2aUpstream(name, cfg, { fetch?, env? })` returns the upstream client with `resolved(): Promise<ResolvedCard>`; `fetchAgentCard(url, headers, fetch, timeoutMs): Promise<{ card, cardUrl, endpoint, legacy }>` is the lookup it uses; `textOf(message)` joins a message's text parts, which is what a policy reads as `context.args.text`.
+Every tool but the first two forwards its arguments as the method's params, as they are. A call may name the wire method in `method`; it must be one of that tool's own, and a tool never sends another tool's method. Scope, policy, pre-commit, and a receipt apply to each tool as to any other, so a grant lists what its holder may do to the remote agent: `docs.send` alone neither cancels a task nor registers a webhook for its updates. These are all the methods the gateway sends to a remote agent.
+
+Programmatically: `a2aUpstream(name, cfg, { fetch?, env? })` returns the upstream client with `resolved(): Promise<ResolvedCard>`; `fetchAgentCard(url, headers, fetch, timeoutMs, endpointOrigins?): Promise<{ card, cardUrl, endpoint, legacy }>` is the lookup it uses, which rejects a card whose endpoint is on another origin than `url` and the ones listed; `textOf(message)` joins a message's text parts, which is what a policy reads as `context.args.text`.
 
 ### Private evidence
 
@@ -237,11 +246,11 @@ agent-custody gateway --config gateway.json --a2a --port 8790 --host 127.0.0.1
 | route | meaning |
 | --- | --- |
 | `GET /.well-known/agent-card.json`, `GET /.well-known/agent.json` | the remote agent's card with the gateway's own address as its endpoint (`supportedInterfaces[0].url` on a 1.0 card, `url` on a 0.3 card) and its `signatures` removed, since they signed a card that named another address |
-| `POST /` | JSON-RPC. `SendMessage` and `SendStreamingMessage` (0.3: `message/send`, `message/stream`) become a `<prefix>.send` call; every other method (`GetTask`, `CancelTask`, the push notification configs) is forwarded to the remote agent as it is, with the `a2a-version` header the client sent, only under a grant in force; otherwise `403` with the reason |
+| `POST /` | JSON-RPC. Each method becomes a call of its tool in the [table above](#an-a2a-agent-as-an-upstream), under the grant's scopes and the policy, with a receipt: `SendMessage` and `SendStreamingMessage` (0.3: `message/send`, `message/stream`) a `<prefix>.send` call, `GetTask` a `<prefix>.get` call, `CancelTask` a `<prefix>.cancel` call, and so on. A method with no tool is answered `-32601` and is not sent to the remote agent. Without a grant in force, `403` with the reason |
 | `POST /message:send`, `POST /message:stream` | the 1.0 HTTP+JSON binding of the same two methods, the request in the body and the task or message answered without the JSON-RPC wrapper |
 | `GET /health` | `{ "ok": true, "agent": "document_agent", "keyid": "9d44…" }` |
 
-A delegation runs under the grant in `grantFile` or, when the request carries one, the grant in `Authorization: Bearer <base64url envelope>` or `X-Agent-Custody-Grant`, as for `--http`; one session per distinct grant. Without a `grantFile` a grant header is required, and a request without one, or with an envelope that does not verify, gets `403` with the reason. `<prefix>.send` receives `text` (the message's text parts joined), `message`, `method`, and the `taskId`, `contextId`, `configuration`, and `metadata` the request carried, so a policy reads `context.args.text`.
+A delegation runs under the grant in `grantFile` or, when the request carries one, the grant in `Authorization: Bearer <base64url envelope>` or `X-Agent-Custody-Grant`, as for `--http`; one session per distinct grant. Without a `grantFile` a grant header is required, and a request without one, or with an envelope that does not verify, gets `403` with the reason. `<prefix>.send` receives `text` (the message's text parts joined), `message`, `method`, and the `taskId`, `contextId`, `configuration`, and `metadata` the request carried, so a policy reads `context.args.text`. Every other tool receives the request's `params` and its `method`, so a policy on `docs.cancel` reads `context.args.id`.
 
 What the client gets back, in the remote agent's wire format:
 
@@ -251,13 +260,16 @@ What the client gets back, in the remote agent's wire format:
 | denied by scope or policy, or withheld because the log refused the pre-commit | a task in state `TASK_STATE_REJECTED` (0.3: `rejected`) with the request's `taskId` and `contextId` or fresh ones, the status message `agent-custody: <reason> (receipt <id>)`, and the receipt id in `metadata`; nothing reached the remote agent |
 | the remote agent could not be reached | a task in state `TASK_STATE_FAILED` (0.3: `failed`), the same shape |
 | the remote agent answered a JSON-RPC error | that error, with `data.receipt` set to the receipt id; the receipt records the call as `failed` |
+| a method other than a send, denied by scope or policy, or withheld | HTTP 403 and the JSON-RPC error `{ "code": -32000, "message": "agent-custody: <reason> (receipt <id>)", "data": { "receipt": "<id>" } }`; nothing reached the remote agent. HTTP 502 with the same shape when the remote agent could not be reached |
+| a method the gateway has no tool for | `{ "code": -32601, "message": "the gateway does not send the A2A method \"<name>\"" }`, a line in the gateway's log, and no receipt; nothing reached the remote agent |
+| `params` that are not an object | `{ "code": -32602, "message": "params must be an object" }` |
 | the gateway failed in a way none of the above covers | HTTP 500, `{ "jsonrpc": "2.0", "id": null, "error": { "code": -32603, "message": "internal error" } }`; the cause goes to the gateway's log, not to the client |
 
 ```json
 { "jsonrpc": "2.0", "id": "1", "result": { "id": "0f3c…", "contextId": "7a1e…", "status": { "state": "TASK_STATE_REJECTED", "message": { "role": "ROLE_AGENT", "messageId": "…", "parts": [{ "text": "agent-custody: Denied by policy: no permit policy matched (receipt 36c85dc9-…)" }] }, "timestamp": "2026-10-10T09:27:31.401Z" }, "metadata": { "agent-custody/receipt": "36c85dc9-43c1-46a9-9be7-9210210a7aa1" } } }
 ```
 
-From JavaScript, `serveA2a(host, cfg.a2a, { port, host?, grant?, log? }): Promise<{ url, close() }>` is the same server; `A2A_CARD_PATH`, `A2A_RECEIPT_METADATA_KEY` (`"agent-custody/receipt"`), and `A2A_STREAM_META_KEY` (`"agent-custody/a2a-stream"`) are the constants. Example 25 in the repository runs it in front of a stand-in agent.
+An allowed `GetExtendedAgentCard` answers the extended card with the gateway's address as its endpoint and without its signatures, like the public card. From JavaScript, `serveA2a(host, cfg.a2a, { port, host?, grant?, log? }): Promise<{ url, close() }>` is the same server; `A2A_CARD_PATH`, `A2A_RECEIPT_METADATA_KEY` (`"agent-custody/receipt"`), and `A2A_STREAM_META_KEY` (`"agent-custody/a2a-stream"`) are the constants. Example 25 in the repository runs it in front of a stand-in agent.
 
 ## What the agent sees
 

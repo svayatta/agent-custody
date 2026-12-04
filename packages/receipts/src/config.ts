@@ -45,7 +45,7 @@ const RestUpstreamSchema = z.object({
 });
 export type RestUpstreamConfig = z.infer<typeof RestUpstreamSchema>;
 
-/** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, and `<prefix>.card`, a read of the card for use as a fact. */
+/** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, `<prefix>.card`, a read of the card for use as a fact, and one tool for each other A2A method. */
 const A2aUpstreamSchema = z.object({
   /** the agent's base URL (its card is at /.well-known/agent-card.json) or the card's URL itself */
   url: z.string().url(),
@@ -54,8 +54,10 @@ const A2aUpstreamSchema = z.object({
   headerEnv: z.record(z.string(), z.string().min(1)).optional(),
   /** how long one delegated task may take, streamed or not; default two minutes */
   timeoutMs: z.number().int().positive().default(120_000),
-  /** the tool names are `<prefix>.send` and `<prefix>.card`; default "a2a". Give each A2A upstream its own prefix. */
+  /** the tool names are `<prefix>.send`, `<prefix>.card` and so on; default "a2a". Give each A2A upstream its own prefix. */
   prefix: z.string().min(1).regex(/^[A-Za-z0-9_-]+$/).default("a2a"),
+  /** other origins the agent's card may name as its endpoint, e.g. ["https://rpc.example.com"]. By default the endpoint must be on the origin of `url`, because the headers above are sent to it. */
+  endpointOrigins: z.array(z.string().url()).optional(),
 });
 export type A2aUpstreamConfig = z.infer<typeof A2aUpstreamSchema>;
 
