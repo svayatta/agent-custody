@@ -89,6 +89,8 @@ export interface LogServerOptions {
    * is the only way to reach this server, since the header is otherwise the client's to forge.
    */
   trustProxy?: boolean;
+  /** gets the detail of a failure, which the caller is not told; console.error by default */
+  log?: (message: string) => void;
 }
 
 /** The address a limit is keyed by: the socket's, or the proxy's forwarded one when the proxy is trusted. */
@@ -273,6 +275,8 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
   const admin = opts.admin ? adminRoutes({ ...opts.admin, keyid: opts.admin.keyid ?? signer.keyid, trustProxy: opts.trustProxy ?? opts.admin.trustProxy }) : null;
   const limiter = new RateLimiter(opts.rateLimit);
   const maxBody = opts.maxBodyBytes ?? 65_536;
+  // The detail of a failure can name a table, a host, or a database user: the operator gets it, and the caller a fixed text.
+  const failed = (req: IncomingMessage, url: URL, e: unknown) => (opts.log ?? console.error)(`agent-custody log: ${req.method} ${url.pathname} failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
   const bearer = (req: IncomingMessage): string | null => {
     const h = req.headers.authorization ?? "";
     return h.startsWith("Bearer ") && h.length > 7 ? h.slice(7) : null;
@@ -282,17 +286,20 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
       res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(JSON.stringify(body));
     };
-    if (!URL.canParse(req.url ?? "/", "http://localhost")) return json(400, { error: "the request target is not a path" });
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = URL.parse(req.url ?? "/", "http://localhost");
+    if (!url) return json(400, { error: "the request target is not a path" });
     if (admin && (await admin(req, res, url))) return;
     if (req.method === "GET" && url.pathname === "/health") {
       // Liveness for a load balancer or a container: the signer answers and the default log answers. No secrets, no sizes.
       try {
         const doc = await signer.keys();
         const root = await resolver.resolve(null);
-        return json(root ? 200 : 503, { ok: !!root, keyid: doc.keys[0]?.keyid ?? null, checkpoints: !!opts.checkpoints }, { "cache-control": "no-store" });
+        // a disabled default log is not ok here, as before its reads stayed open
+        const ok = !!root && !root.disabled;
+        return json(ok ? 200 : 503, { ok, keyid: doc.keys[0]?.keyid ?? null, checkpoints: !!opts.checkpoints }, { "cache-control": "no-store" });
       } catch (e) {
-        return json(503, { ok: false, error: e instanceof Error ? e.message : String(e) });
+        failed(req, url, e);
+        return json(503, { ok: false, error: "the signer or the log did not answer" });
       }
     }
     if (req.method === "GET" && url.pathname === "/.well-known/agent-custody-log.json") {
@@ -301,7 +308,8 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
         const root = await resolver.resolve(null);
         return json(200, { ...(root?.logId ? { log: root.logId } : {}), ...doc }, { "cache-control": "public, max-age=300" });
       } catch (e) {
-        return json(503, { error: `keys unavailable: ${e instanceof Error ? e.message : String(e)}` });
+        failed(req, url, e);
+        return json(503, { error: "keys unavailable" });
       }
     }
     // /t/<tenant>/<op> reaches that tenant's log; anything else is the default log.
@@ -310,7 +318,8 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
     try {
       which = await resolver.resolve(m ? m[1]! : null);
     } catch (e) {
-      return json(503, { error: `log unavailable: ${e instanceof Error ? e.message : String(e)}` });
+      failed(req, url, e);
+      return json(503, { error: "log unavailable" });
     }
     if (!which) return json(404, { error: "unknown log" });
     const { backend: log, logId } = which;
@@ -406,7 +415,8 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
       }
       return json(404, { error: "not found" });
     } catch (e) {
-      return json(500, { error: e instanceof Error ? e.message : String(e) });
+      failed(req, url, e);
+      return json(500, { error: "internal error" });
     }
   };
 }
@@ -423,7 +433,9 @@ export function serveLog(source: string | LogResolver, keyOrSigner: KeyPair | Si
   const server = createServer((req, res) => {
     // A handler that rejects answers 500. A rejection that nothing handles ends the process.
     void handler(req, res).catch((e) => {
-      console.error(`agent-custody log: ${req.method} request failed outside the routes: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      try {
+        (opts.log ?? console.error)(`agent-custody log: ${req.method} request failed outside the routes: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      } catch {}
       if (res.headersSent) return void res.end();
       res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "internal error" }));
     });

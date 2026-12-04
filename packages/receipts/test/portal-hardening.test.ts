@@ -6,14 +6,18 @@ import { createHmac } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { generateKeyPair } from "../src/crypto.ts";
+import type { GatewayHost } from "../src/gateway.ts";
+import { serveHttp } from "../src/gateway-http.ts";
 import { postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
-import { PostgresTenancy } from "../src/log-store.ts";
+import { PostgresTenancy, type LogBackend } from "../src/log-store.ts";
 import { PortalStore, readSession, servePortal, signSession, verifyStripeSignature, type RunningPortal } from "../src/portal.ts";
+import { serveSigner } from "../src/signer.ts";
 import { standInIdp } from "../scripts/idp-standin.ts";
 
 const SECRET = "portal-secret-for-tests-at-least-32-chars-long";
 const WHSEC = "whsec_test_secret";
 const PASSWORD = "a-long-enough-password";
+const ADMIN = "admin-token-for-tests";
 const idp = standInIdp("https://idp.corp.example", "client-1", "s3cret");
 const stripeCalls: string[] = [];
 const stripeFetch: typeof fetch = async (url) => {
@@ -34,8 +38,8 @@ beforeAll(async () => {
   tenancy = new PostgresTenancy(db);
   store = new PortalStore(db);
   await tenancy.addTenant("default", "log.example.test");
-  log = await serveLog(postgresResolver(tenancy), generateKeyPair(), { port: 0 });
-  portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: () => {} }, { port: 0 });
+  log = await serveLog(postgresResolver(tenancy), generateKeyPair(), { port: 0, admin: { tenancy, token: ADMIN, portal: store, publicUrl: "https://log.example.test/" } });
+  portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, mail: { apiKey: "re_test", from: "hello@example.test", fetch: async () => new Response("{}", { status: 200 }) }, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: () => {} }, { port: 0 });
 }, 60_000);
 
 afterAll(async () => {
@@ -46,12 +50,15 @@ afterAll(async () => {
 
 // each call comes from its own address, so the registration throttle does not decide a test
 const send = async (base: string, method: string, path: string, o: { body?: unknown; cookie?: string; token?: string } = {}) => {
+  const started = Date.now();
   const res = await fetch(`${base}${path}`, { method, redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "x-forwarded-for": `10.9.${address >> 8}.${address++ & 255}`, ...(o.body !== undefined ? { "content-type": "application/json" } : {}), ...(o.cookie ? { cookie: o.cookie } : {}), ...(o.token ? { authorization: `Bearer ${o.token}` } : {}) }, body: o.body !== undefined ? JSON.stringify(o.body) : undefined });
   const text = await res.text();
   let json: any = {};
   try { json = JSON.parse(text); } catch {}
-  return { status: res.status, json, text, res };
+  return { status: res.status, json, text, res, ms: Date.now() - started };
 };
+// the first definition of a function in a page's script, as source
+const fromPage = (page: string, name: string) => new RegExp(`\\n +const ${name} = (.*);\\n`).exec(page)![1]!;
 const get = (path: string, cookie?: string) => send(portal.url, "GET", path, { cookie });
 const post = (path: string, body: unknown, cookie?: string) => send(portal.url, "POST", path, { body, cookie });
 const sessionOf = (r: { res: Response }) => r.res.headers.getSetCookie().find((c) => c.startsWith("custody_session="))?.split(";")[0];
@@ -97,6 +104,58 @@ describe("a request never ends the portal or the log", () => {
   it("the log answers a request target that is not a path with 400, and stays up", async () => {
     expect((await send(log.url, "GET", "/")).status).toBe(400);
     expect((await send(log.url, "GET", "health")).status).toBe(200);
+  });
+
+  it("the signer and the gateway answer a request target that is not a path with 400, and stay up", async () => {
+    const signer = await serveSigner(generateKeyPair(), { port: 0 });
+    const gateway = await serveHttp({ keyid: "k", pendingReceipts: () => 0 } as unknown as GatewayHost, { port: 0, log: () => {} });
+    try {
+      for (const base of [signer.url, new URL("/", gateway.url).toString()]) {
+        expect([base, (await send(base, "GET", "/")).status]).toEqual([base, 400]);
+        expect([base, (await send(base, "GET", "health")).status]).toEqual([base, 200]);
+      }
+    } finally {
+      await signer.close();
+      await gateway.close();
+    }
+  });
+
+  it("the log answers a failure with a fixed text and writes the detail for the operator", async () => {
+    const detail = "connect ECONNREFUSED postgres://admin:s3cr3t@10.0.0.5:5432/custody, relation log_leaves";
+    const fail = async (): Promise<never> => { throw new Error(detail); };
+    const logged: string[] = [];
+    const signer = { keyid: "k", sign: fail, keys: fail };
+    const backend = { size: async () => 0, root: fail } as unknown as LogBackend;
+    const down = await serveLog({ resolve: fail, tenants: async () => [] }, signer, { port: 0, log: (m) => logged.push(m) });
+    const broken = await serveLog({ resolve: async () => ({ backend, logId: undefined, authorize: async () => true }), tenants: async () => [null] }, signer, { port: 0, log: (m) => logged.push(m) });
+    try {
+      const answers = [await send(down.url, "GET", "health"), await send(down.url, "GET", ".well-known/agent-custody-log.json"), await send(down.url, "GET", "root"), await send(broken.url, "GET", "root")];
+      expect(answers.map((r) => [r.status, r.json.error])).toEqual([[503, "the signer or the log did not answer"], [503, "keys unavailable"], [503, "log unavailable"], [500, "internal error"]]);
+      for (const r of answers) expect(r.text).not.toMatch(/s3cr3t|log_leaves|ECONNREFUSED/);
+      expect(logged.filter((m) => m.includes(detail))).toHaveLength(4);
+    } finally {
+      await down.close();
+      await broken.close();
+    }
+  });
+
+  it("the log answers 500 when its handler rejects", async () => {
+    const failing = await serveLog({ resolve: async () => { throw new Error("the database is down"); }, tenants: async () => [] }, generateKeyPair(), { port: 0, log: () => { throw new Error("the log sink is down"); } });
+    try {
+      const r = await send(failing.url, "GET", "root");
+      expect(r.status).toBe(500);
+      expect(r.json).toEqual({ error: "internal error" });
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it("the portal answers a JSON body that is not an object with 400", async () => {
+    for (const body of [null, [], "text", 7]) {
+      const r = await post("api/register", body);
+      expect([body, r.status]).toEqual([body, 400]);
+      expect(r.json.error).toMatch(/JSON object/);
+    }
   });
 });
 
@@ -150,10 +209,28 @@ describe("an account that never verified its address does not keep the address f
     expect((await get("api/me", sessionOf(signedIn)!)).json).toMatchObject({ email: "employee@corp.example", tenant: "corp", role: "readonly" });
   });
 
-  it("an account that verified its address invites as before", async () => {
+  it("an account that verified its address invites as before, and the invite is accepted", async () => {
     await tenancy.addTenant("inviting-co", "inviting-co", "test");
     const owner = await account("owner@inviting-co.example", { verified: true, tenant: "inviting-co" });
     expect((await post("api/members", { email: "new@inviting-co.example", role: "reviewer" }, owner.cookie)).status).toBe(200);
+    const invited = await account("new@inviting-co.example", { verified: true });
+    expect((await get("api/me", invited.cookie)).json.invites).toEqual([{ tenant: "inviting-co", role: "reviewer" }]);
+    expect((await post("api/invites/accept", { tenant: "inviting-co" }, invited.cookie)).status).toBe(200);
+  });
+
+  it("an invite whose sender never verified their address does not count: it is not shown and not accepted", async () => {
+    await tenancy.addTenant("early-co", "early-co", "test");
+    const sender = await account("sender@early-co.example", { tenant: "early-co" });
+    // a row that an earlier version stored
+    await store.invite("early-co", "guest@elsewhere.example", "admin", "sender@early-co.example");
+    const guest = await account("guest@elsewhere.example", { verified: true });
+
+    expect((await get("api/me", guest.cookie)).json.invites).toEqual([]);
+    expect((await post("api/invites/accept", { tenant: "early-co" }, guest.cookie)).status).toBe(404);
+    expect((await store.members("early-co")).map((m) => m.id)).toEqual([sender.id]);
+    // the invite counts from the time its sender verifies the address
+    await store.markEmailVerified(sender.id);
+    expect((await get("api/me", guest.cookie)).json.invites).toEqual([{ tenant: "early-co", role: "admin" }]);
   });
 });
 
@@ -168,13 +245,36 @@ describe("user data in the page", () => {
     expect(await store.userByEmail(email)).toBeNull();
   });
 
+  it("an address of 65,000 characters is refused at once, at registration, at an invite, and at a password reset", async () => {
+    await tenancy.addTenant("mail-co", "mail-co", "test");
+    const owner = await account("long@mail-co.example", { verified: true, tenant: "mail-co" });
+    const email = `a@${".".repeat(65_000)}"`;
+    for (const r of [await post("api/register", { email, password: PASSWORD }), await post("api/password/forgot", { email }), await post("api/members", { email, role: "readonly" }, owner.cookie)]) {
+      expect(r.status).toBe(400);
+      expect(r.ms).toBeLessThan(2_000);
+    }
+  });
+
+  it("the pages escape an apostrophe, and the admin page's mail link holds the address only", async () => {
+    const page = (await get("")).text;
+    const admin = (await send(log.url, "GET", "admin", { token: ADMIN })).text;
+    for (const html of [page, admin]) {
+      const esc = new Function(`return ${fromPage(html, "esc")};`)() as (s: string) => string;
+      expect(esc(`o'brien "<&>`)).toBe("o&#39;brien &quot;&lt;&amp;&gt;");
+    }
+    const reach = new Function(`const esc = ${fromPage(admin, "esc")}; return ${fromPage(admin, "reach")};`)() as (x: unknown) => string;
+    expect(reach({ email: "o'brien@example.com?cc=other@example.com&subject=s" })).toMatch(/^<a href="mailto:o&#39;brien@example\.com%3Fcc%3Dother@example\.com%26subject%3Ds">/);
+    const u = await store.createUser("d'arcy@example.com", PASSWORD);
+    expect((await get(`verify-email?token=${signSession(SECRET, `verify:${u.id}`)}`)).text).toContain("Confirming d&#39;arcy@example.com");
+  });
+
   it("an address with an apostrophe still registers", async () => {
     expect((await post("api/register", { email: "o'brien@example.com", password: PASSWORD })).status).toBe(200);
   });
 
   it("the notice about an address that is not verified writes the address as text", async () => {
     const page = (await get("")).text;
-    const esc = /\n  const esc = (.*);\n/.exec(page)![1]!;
+    const esc = fromPage(page, "esc");
     const notice = /\n  const accountNotice = (\(me\) => \{[\s\S]*?\n  \});\n/.exec(page)![1]!;
     const el = { innerHTML: "", hidden: true };
     const accountNotice = new Function("$", "document", "api", `const esc = ${esc}; return ${notice};`)(() => el, { getElementById: () => null }, async () => ({})) as (me: unknown) => void;
@@ -215,7 +315,18 @@ describe("a disabled tenant", () => {
     await tenancy.addTenant("closing-co", "closing-co", "test");
     const { tokenHash } = await tenancy.addToken("closing-co", "gateway");
     const owner = await account("owner@closing-co.example", { verified: true, tenant: "closing-co" });
+    const policy = await tenancy.addPolicy("closing-co", "v1", "permit(principal, action, resource);", "test");
+    expect((await post("api/members", { email: "before@closing-co.example", role: "readonly" }, owner.cookie)).status).toBe(200);
     await tenancy.disableTenant("closing-co", "operator");
+
+    for (const [path, body] of [["api/policies", { name: "v2", text: "forbid(principal, action, resource);" }], [`api/policies/${policy.id}/remove`, {}], ["api/members", { email: "after@closing-co.example", role: "readonly" }]] as const) {
+      const r = await post(path, body, owner.cookie);
+      expect([path, r.status]).toEqual([path, 403]);
+      expect(r.json.error).toMatch(/disabled/);
+    }
+    expect((await tenancy.listPolicies("closing-co")).map((p) => p.name)).toEqual(["v1"]);
+    expect((await store.invitesOf("closing-co")).map((i) => i.email)).toEqual(["before@closing-co.example"]);
+    expect((await post("api/invites/remove", { email: "before@closing-co.example" }, owner.cookie)).json).toEqual({ removed: true });
 
     const key = await post("api/keys", { label: "after" }, owner.cookie);
     expect(key.status).toBe(403);
@@ -230,5 +341,19 @@ describe("a disabled tenant", () => {
     expect((await post(`api/keys/${tokenHash.slice(0, 12)}/revoke`, {}, owner.cookie)).json).toEqual({ revoked: 1 });
     // the billing portal is where a subscription is cancelled: 409 here only because this tenant has no billing record
     expect((await post("api/billing-portal", {}, owner.cookie)).status).toBe(409);
+  });
+
+  it("as the default tenant, keeps the log's health at 503 as before, while its reads answer", async () => {
+    const own = new PostgresTenancy(db, { prefix: "h_" });
+    await own.addTenant("default", "h.example.test");
+    await own.disableTenant("default", "operator");
+    const server = await serveLog(postgresResolver(own), generateKeyPair(), { port: 0 });
+    try {
+      const health = await send(server.url, "GET", "health");
+      expect([health.status, health.json.ok]).toEqual([503, false]);
+      expect((await send(server.url, "GET", "root")).status).toBe(200);
+    } finally {
+      await server.close();
+    }
   });
 });

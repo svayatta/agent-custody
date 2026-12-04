@@ -529,9 +529,13 @@ export class PortalStore {
     const rows = (await this.client.query(`SELECT email, role, invited_by, created_at FROM ${this.p}invites WHERE tenant_id = $1 ORDER BY created_at`, [tenantId])).rows as Record<string, unknown>[];
     return rows.map((r) => ({ email: String(r.email), role: r.role as Role, invitedBy: String(r.invited_by), createdAt: new Date(r.created_at as string).toISOString() }));
   }
+  // An invite counts only while its sender has a verified address. POST /api/members checks the same when it stores one.
+  private get fromVerified(): string {
+    return `EXISTS (SELECT 1 FROM ${this.p}users s WHERE s.email = ${this.p}invites.invited_by AND s.email_verified_at IS NOT NULL)`;
+  }
   async invitesFor(email: string): Promise<{ tenant: string; role: Role }[]> {
     await this.init();
-    const rows = (await this.client.query(`SELECT tenant_id, role FROM ${this.p}invites WHERE email = $1 AND created_at > now() - interval '7 days' ORDER BY created_at`, [email])).rows as { tenant_id: string; role: Role }[];
+    const rows = (await this.client.query(`SELECT tenant_id, role FROM ${this.p}invites WHERE email = $1 AND created_at > now() - interval '7 days' AND ${this.fromVerified} ORDER BY created_at`, [email])).rows as { tenant_id: string; role: Role }[];
     return rows.map((r) => ({ tenant: r.tenant_id, role: r.role }));
   }
   async removeInvite(tenantId: string, email: string): Promise<boolean> {
@@ -540,7 +544,7 @@ export class PortalStore {
   }
   async takeInvite(tenantId: string, email: string): Promise<Role | null> {
     await this.init();
-    const rows = (await this.client.query(`DELETE FROM ${this.p}invites WHERE tenant_id = $1 AND email = $2 AND created_at > now() - interval '7 days' RETURNING role`, [tenantId, email])).rows as { role: Role }[];
+    const rows = (await this.client.query(`DELETE FROM ${this.p}invites WHERE tenant_id = $1 AND email = $2 AND created_at > now() - interval '7 days' AND ${this.fromVerified} RETURNING role`, [tenantId, email])).rows as { role: Role }[];
     return rows[0]?.role ?? null;
   }
   async mfa(userId: string): Promise<{ secret: string | null; enabled: boolean; recoveryCodes: number }> {
@@ -756,6 +760,8 @@ export interface RunningPortal {
 const TENANT_ID = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
 // no whitespace and no character that opens a tag or closes a quoted attribute; an apostrophe is a valid character of an address
 const EMAIL = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+// An address is at most 254 characters. The length is checked first, so the time that the pattern takes has a bound.
+const isEmail = (v: string) => v.length <= 254 && EMAIL.test(v);
 const ENFORCED = "Your organisation signs in through its identity provider. Use Sign in with single sign-on";
 const RESERVED = new Set(["default", "admin", "api", "www", "log", "checkpoints", "app", "portal", "stripe", "health", "t"]);
 
@@ -989,12 +995,12 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
   const keyList = async (tenantId: string) => (await o.tenancy.listTokens(tenantId)).map((k) => ({ label: k.label, hash: k.tokenHash.slice(0, 12), createdAt: k.createdAt, revokedAt: k.revokedAt, lastUsedAt: k.lastUsedAt }));
 
   return async (req, res) => {
-    // a request target that is not a path, such as "//", is answered here: the lines before the try below must not throw
-    if (!URL.canParse(req.url ?? "/", "http://localhost")) {
+    // a request target that is not a path is answered here: the lines before the try below must not throw
+    const url = URL.parse(req.url ?? "/", "http://localhost");
+    if (!url) {
       res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
       return void res.end(JSON.stringify({ error: "the request target is not a path" }));
     }
-    const url = new URL(req.url ?? "/", "http://localhost");
     const addr = clientAddress(req, o.trustProxy);
     const json = (status: number, body: unknown, headers: Record<string, string | string[]> = {}) => {
       res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
@@ -1004,7 +1010,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", ...headers });
       res.end(resultPage(title, `<p>${body}</p>`));
     };
-    const esc = (v: string) => v.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+    const esc = escapeHtml;
     const setCookie = (value: string | null) => `${cookieName}=${value ?? ""}; Path=/; HttpOnly; SameSite=Strict${o.trustProxy ? "; Secure" : ""}; Max-Age=${value ? 14 * 86_400 : 0}`;
     // the state between the first step and the code; never a session
     const mfaCookie = (id: string | null) => `custody_mfa=${id ? signSession(o.secret, `mfa:${id}`, 300_000) : ""}; Path=/api/login; HttpOnly; SameSite=Strict${o.trustProxy ? "; Secure" : ""}; Max-Age=${id ? 300 : 0}`;
@@ -1036,11 +1042,14 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       if (!(req.headers["content-type"] ?? "").startsWith("application/json")) throw new ClientError(400, "expected a JSON body");
       const t = await rawBody();
       if (!t) return {};
+      let b: unknown;
       try {
-        return JSON.parse(t) as Record<string, unknown>;
+        b = JSON.parse(t);
       } catch {
         throw new ClientError(400, "the body is not valid JSON");
       }
+      if (!b || typeof b !== "object" || Array.isArray(b)) throw new ClientError(400, "the body is not a JSON object");
+      return b as Record<string, unknown>;
     };
 
     try {
@@ -1168,7 +1177,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
         const b = await jsonBody();
         const email = String(b.email ?? "").trim().toLowerCase();
         const password = String(b.password ?? "");
-        if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
+        if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (password.length < 10) return json(400, { error: "the password needs at least ten characters" });
         const oneStep = "tenant" in b || "company" in b || "name" in b;
         let parsed: { tenant: string; profile: Profile } | null = null;
@@ -1394,7 +1403,7 @@ fetch("/api/verify-email", { method: "POST", headers: { "content-type": "applica
       if (req.method === "POST" && url.pathname === "/api/password/forgot") {
         const email = String((await jsonBody()).email ?? "").trim().toLowerCase();
         if (!o.mail) return json(503, { error: "mail is not configured on this portal" });
-        if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
+        if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (!resetsByClient.take(`reset:${addr}`)) return json(429, { error: "too many reset requests from this address; try again later" });
         // the lookup runs after the answer, so the time to answer does not tell whether the address has an account
         if (resetsByEmail.take(email)) void (async () => {
@@ -1529,6 +1538,9 @@ document.getElementById("f").onsubmit = async (e) => {
       const needs: [RegExp, Role][] = [[/^\/api\/(checkout|billing-portal)$/, "owner"], [/^\/api\/policies(\/|$)/, "reviewer"]];
       const least: Role = req.method === "GET" ? "readonly" : needs.find(([re]) => re.test(url.pathname))?.[1] ?? "admin";
       if (ROLES.indexOf(myRole) < ROLES.indexOf(least)) return json(403, { error: `this needs the ${least} role or higher; you are ${myRole}` });
+      // A disabled tenant gets nothing new: no key, invite, policy change, or checkout. It keeps its reads, and the
+      // writes that take access away or that end its billing. The agent routes refuse it below.
+      if (tenant.disabledAt && req.method === "POST" && /^\/api\/(keys|checkout|members|policies(\/[^/]+\/remove)?)$/.test(url.pathname)) return json(403, { error: "this tenant is disabled; it cannot change its keys, invites, policies, or plan. It still reads and exports its log" });
 
       if (req.method === "GET" && url.pathname === "/api/me") {
         const q = await o.tenancy.quota(tenantId);
@@ -1568,7 +1580,7 @@ document.getElementById("f").onsubmit = async (e) => {
         const b = await jsonBody();
         const email = String(b.email ?? "").trim().toLowerCase();
         const role = String(b.role ?? "");
-        if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
+        if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (!(ROLES as readonly string[]).includes(role)) return json(400, { error: `role must be one of ${ROLES.join(", ")}` });
         // A tenant gets a second member only from an account that proved its address. An account that did not prove it
         // stays the only member of its tenant, so findOrCreateSsoUser can give the address to the person the IdP names.
@@ -1615,7 +1627,6 @@ document.getElementById("f").onsubmit = async (e) => {
       }
       if (req.method === "POST" && url.pathname === "/api/keys") {
         const b = await jsonBody();
-        if (tenant.disabledAt) return json(403, { error: "this tenant is disabled; it gets no new API key. Its keys still read and export its log" });
         const label = String(b.label ?? "").trim().slice(0, 64) || "key";
         const minted = await o.tenancy.addToken(tenantId, label, `portal:${user.email}`);
         return json(200, { token: minted.token, tokenHash: minted.tokenHash.slice(0, 12), label });
@@ -1691,7 +1702,6 @@ document.getElementById("f").onsubmit = async (e) => {
       if (req.method === "POST" && url.pathname === "/api/checkout") {
         if (!o.stripe) return json(503, { error: "billing is not configured on this portal yet; email us and we move the plan by hand" });
         await jsonBody();
-        if (tenant.disabledAt) return json(403, { error: "this tenant is disabled; it cannot start a subscription" });
         if (tenant.plan !== "free") return json(409, { error: `this tenant is already on the ${tenant.plan} plan` });
         const portalUrl = (o.portalUrl ?? "http://localhost/").replace(/\/?$/, "/");
         const session = await stripeRequest(o.stripe, "checkout/sessions", { mode: "subscription", "line_items[0][price]": o.stripe.priceTeam, "line_items[0][quantity]": "1", client_reference_id: tenantId, customer_email: user.email, success_url: `${portalUrl}?upgraded=1`, cancel_url: `${portalUrl}?cancelled=1`, "metadata[tenant]": tenantId });
@@ -2135,7 +2145,7 @@ ${DESIGN_CSS}
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
-  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const api = async (method, path, body) => {
     const r = await fetch(path, { method, headers: body !== undefined ? { "content-type": "application/json" } : {}, body: body !== undefined ? JSON.stringify(body) : undefined, credentials: "same-origin" });
     const j = await r.json().catch(() => ({}));

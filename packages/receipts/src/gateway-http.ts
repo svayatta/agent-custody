@@ -100,7 +100,8 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = URL.parse(req.url ?? "/", "http://localhost");
+    if (!url) return json(res, 400, { error: "the request target is not a path" });
     if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, sessions: sessions.size, keyid: host.keyid, pendingReceipts: host.pendingReceipts() });
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {
@@ -128,7 +129,14 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     }
   };
 
-  const server: HttpServer = createServer((req, res) => void handler(req, res));
+  // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+  const server: HttpServer = createServer((req, res) => void handler(req, res).catch((e) => {
+    try {
+      log(`agent-custody gateway: ${req.method} request failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    } catch {}
+    if (res.headersSent) return void res.end();
+    json(res, 500, { error: "internal error" });
+  }));
   const reaper = setInterval(() => {
     const cutoff = Date.now() - idleMs;
     for (const [id, s] of sessions) {
