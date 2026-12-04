@@ -912,7 +912,8 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
     if require_strict:
         add("strict mode in force", kind == "gateway" and p["issuer"].get("strict") is True)
         # strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
-        by_log_key = bool(dsse_signers(bundle["treeHead"], trust.log))
+        # a tree head whose payload does not parse is no tree head, whoever signed it
+        by_log_key = bool(dsse_signers(bundle["treeHead"], trust.log)) and dsse_payload(bundle["treeHead"]) is not None
         add("strict: tree head signed by a log key", by_log_key, "" if by_log_key else "none of the given log keys signed the tree head" if trust.log else "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote")
         add("strict: call precommitted before forwarding", not forwarded or reconciliation or "authorization" in p, status)
 

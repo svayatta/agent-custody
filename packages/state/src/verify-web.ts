@@ -414,8 +414,10 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
   const missingArgs = paths.some((w) => w[0] === "request" && w[1] === "args");
   add("request args digest", st.subject[0]?.digest.sha256 === p.request.argsDigest && (missingArgs || (await digestOf(p.request.args)) === p.request.argsDigest));
   const th = await dsseVerify(bundle.treeHead, headKeys(opts));
-  add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE);
-  if (th.ok) {
+  // a tree size is a count: a tree head with a size of another type does not verify, and no tree computation reads it
+  const sized = th.ok && isSize(th.payload?.treeSize);
+  add("tree head signature", sized && bundle.treeHead.payloadType === TREEHEAD_TYPE);
+  if (th.ok && sized) {
     const head = th.payload;
     if (opts.logId !== undefined) add("tree head names the expected log", head.log === opts.logId);
     add("log inclusion proof", head.treeSize === bundle.inclusion.treeSize && await verifyInclusion(await leafHash(canonicalize(bundle.envelope)), bundle.inclusion, head.rootHash));
@@ -862,8 +864,9 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   const th = await dsseVerify(bundle.treeHead, headKeys(opts));
   const byLog = th.ok && logKeys.some((k) => k.keyid === th.keyid);
   treeHeadSigner = th.ok ? (byLog ? "log key" : "issuer key") : null;
-  add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE, th.ok ? `${byLog ? "log key" : "issuer key"} ${short(th.keyid)}` : th.error);
-  if (th.ok) {
+  const sized = th.ok && isSize(th.payload?.treeSize);
+  add("tree head signature", sized && bundle.treeHead.payloadType === TREEHEAD_TYPE, !th.ok ? th.error : sized ? `${byLog ? "log key" : "issuer key"} ${short(th.keyid)}` : "the tree size is not a count");
+  if (th.ok && sized) {
     const head = th.payload;
     if (opts.logId !== undefined) add("tree head names the expected log", head.log === opts.logId, head.log ? `log ${head.log}` : "tree head names no log");
     add("tree head matches inclusion proof size", head.treeSize === bundle.inclusion.treeSize);

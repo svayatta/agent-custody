@@ -55,6 +55,8 @@ const short = (s: string) => s.slice(0, 12);
  * issuer's own local log.
  */
 const headKeys = (opts: VerifyOptions) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
+/** A tree size is a count. A tree head with a size of another type does not verify, and no tree computation reads it. */
+const isSize = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -108,8 +110,9 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
   const missingArgs = back.missing.some((w) => under(w, ["request", "args"]));
   add("request args digest", st.subject[0]?.digest.sha256 === p.request.argsDigest && (missingArgs || digestOf(back.predicate.request.args, digestSaltFor(back, p.capture, ["request", "args"])) === p.request.argsDigest));
   const th = dsseVerify(bundle.treeHead, headKeys(opts));
-  add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE);
-  if (th.ok) {
+  const sized = th.ok && isSize((th.payload as TreeHead | null)?.treeSize);
+  add("tree head signature", sized && bundle.treeHead.payloadType === TREEHEAD_TYPE);
+  if (th.ok && sized) {
     const head = th.payload as TreeHead;
     if (opts.logId !== undefined) add("tree head names the expected log", head.log === opts.logId);
     add("log inclusion proof", head.treeSize === bundle.inclusion.treeSize && verifyInclusion(leafHash(canonicalize(bundle.envelope)), bundle.inclusion, head.rootHash));
@@ -533,7 +536,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
           let root = "";
           try {
             // a tree size is a count: a value of another type has no root in the copy
-            if (Number.isSafeInteger(ahead.treeSize) && ahead.treeSize >= 0) root = MerkleLog.rootFromFile(opts.logFile, ahead.treeSize);
+            if (isSize(ahead.treeSize)) root = MerkleLog.rootFromFile(opts.logFile, ahead.treeSize);
           } catch {
             // the copy has no root at that size
           }
@@ -544,8 +547,9 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   }
   const th = dsseVerify(bundle.treeHead, headKeys(opts));
   const byLog = th.ok && logKeys.some((k) => k.keyid === th.keyid);
-  add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE, th.ok ? `${byLog ? "log key" : "issuer key"} ${short(th.keyid)}` : th.error);
-  if (th.ok) {
+  const sized = th.ok && isSize((th.payload as TreeHead | null)?.treeSize);
+  add("tree head signature", sized && bundle.treeHead.payloadType === TREEHEAD_TYPE, !th.ok ? th.error : sized ? `${byLog ? "log key" : "issuer key"} ${short(th.keyid)}` : "the tree size is not a count");
+  if (th.ok && sized) {
     const head = th.payload as TreeHead;
     if (opts.logId !== undefined) add("tree head names the expected log", head.log === opts.logId, head.log ? `log ${head.log}` : "tree head names no log");
     add("tree head matches inclusion proof size", head.treeSize === bundle.inclusion.treeSize);

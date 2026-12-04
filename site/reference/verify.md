@@ -71,7 +71,7 @@ An approval record makes its checks mandatory for a forwarded call, even when `a
 | reconciliation original …; reconciliation original evidence verifies | the embedded original receipt or crash-surviving authorization verifies with its own signature, grant, commitments and inclusion proof; nested reconciliations are refused |
 | reconciliation links the original operation; reconciliation lookup matches authorization; reconciliation lookup args match request | the original identity and budget are preserved, and the provider lookup and arguments match the mapping committed before forwarding |
 | reconciliation logged after original; reconciliation records a terminal provider outcome; reconciliation provider status | log order holds and the provider record's terminal state and idempotency key match the financial outcome; a withheld result passes as committed until restored |
-| tree head signature, tree head names the expected log | the head was signed by a log key, or by an issuer key when no log key is given, and by the log the verifier expected |
+| tree head signature, tree head names the expected log | the head was signed by a log key, or by an issuer key when no log key is given, its tree size is a safe integer of 0 or more, and it names the log the verifier expected |
 | log inclusion proof | the leaf is in the tree the head describes |
 | log file root matches | with `--log`, the copy's root at that size equals the head's |
 
