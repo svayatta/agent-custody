@@ -11,7 +11,7 @@ import { loadAcsGuardianConfig, loadConfig, loadDoorConfig, loadEgressConfig, lo
 import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, writeKeyPair } from "./crypto.ts";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
-import { approvalRequestExpiresAt, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest } from "./approval-requests.ts";
+import { approvalRequestExpiresAt, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest } from "./approval-requests.ts";
 import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
@@ -414,18 +414,21 @@ async function main(argv: string[]): Promise<number> {
       const cfg = loadConfig(values.config);
       const dir = cfg.approvals?.requests?.dir;
       if (!dir) throw new Error(`approvals needs approvals.requests.dir in ${values.config}`);
+      // the config's rule and the verified signatures, not the file's word for either
+      const required = (r: { requiredApprovers: 1 | 2; binding: { tool: string } }) => (cfg.approvals!.tools.find((t) => t.tool === r.binding.tool) ?? cfg.approvals!.tools.find((t) => t.tool === "*"))?.minApprovers ?? r.requiredApprovers;
+      const signers = (r: Parameters<typeof approvalRequestSigners>[0]) => approvalRequestSigners(r, cfg.approvals!.trustedKeys.map(loadPublicKey));
       if (listing) {
         const all = listApprovalRequests(dir).filter((r) => values.all || r.status === "pending");
         if (values.json) console.log(JSON.stringify(all, null, 2));
         else if (!all.length) console.log("no approval requests waiting");
-        else for (const r of all) console.log(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${r.requiredApprovers === 2 ? `  (two approvers, ${new Set(r.envelope?.signatures.map((x) => x.keyid) ?? []).size} signed)` : ""}`);
+        else for (const r of all) console.log(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${required(r) === 2 ? `  (two approvers, ${signers(r).length} signed)` : ""}`);
         return 0;
       }
       if (!id) throw new Error(`approvals ${sub ?? ""} needs a request id`);
       if (sub === "show") {
         const r = readApprovalRequest(dir, id);
         if (!r) throw new Error(`no approval request ${id} in ${dir}`);
-        console.log(JSON.stringify(values.json ? r : { requestId: r.requestId, status: r.status, createdAt: r.createdAt, principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, ...(r.binding.fields ? { fields: r.binding.fields } : {}), requiredApprovers: r.requiredApprovers, signedBy: r.envelope?.signatures.map((x) => x.keyid) ?? [], ...(r.reason ? { reason: r.reason } : {}) }, null, 2));
+        console.log(JSON.stringify(values.json ? r : { requestId: r.requestId, status: r.status, createdAt: r.createdAt, principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, ...(r.binding.fields ? { fields: r.binding.fields } : {}), requiredApprovers: required(r), signedBy: signers(r), ...(r.reason ? { reason: r.reason } : {}) }, null, 2));
         return 0;
       }
       if (sub === "approve") {
