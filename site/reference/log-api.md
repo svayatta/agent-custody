@@ -18,7 +18,7 @@ Or `--file log.jsonl --key log.key [--token-env NAME] [--tenants tenants.json]` 
 
 | route | response |
 | --- | --- |
-| `GET /health` | `{ "ok": true, "keyid": "6ddd…", "checkpoints": true }`; `503` when the signer or the default log does not answer |
+| `GET /health` | `{ "ok": true, "keyid": "6ddd…", "checkpoints": true }`; `503` when the signer or the default log does not answer, or when the default tenant is disabled |
 | `GET /.well-known/agent-custody-log.json` | the key document, below |
 | `GET /head`, `GET /t/<tenant>/head` | `{ "treeHead": <signed envelope> }`, the current head, signed on request |
 | `GET /root?size=N` | `{ "treeSize": N, "rootHash": "<hex>" }`; `400` if `size` is not in `0..current` |
@@ -51,16 +51,18 @@ Current key first, retired keys after it, so heads they signed keep verifying. A
 | status | meaning |
 | --- | --- |
 | `401 { "error": "unauthorized" }` | no token, or not this tenant's |
+| `404 { "error": "this log is disabled; …" }` | the operator disabled the tenant; its other routes still answer |
 | `413` | body over the cap |
 | `429 { "error": "too many appends; retry shortly" }` with `Retry-After: 1` | rate limit: 50 a second, burst 100, per token |
 | `429 { "error": "monthly quota reached: …" }` with `Retry-After: <seconds to month end>` | the tenant's [plan allowance](./hosted#plans) is used |
-| `503 { "error": "log unavailable: …" }` | the store or the signer did not answer |
+| `503 { "error": "log unavailable" }` | the store did not answer |
+| `500 { "error": "internal error" }` | the store or the signer failed; the detail is in the operator's log, never in the answer |
 
 The client retries 429 and 5xx three times with backoff and then fails the call; nothing is issued for a leaf the log did not take.
 
 ### A tenant's own routes
 
-Token required. What the [export](./verify#log-export) fetches.
+Token required. What the [export](./verify#log-export) fetches. A disabled tenant keeps these routes and the public ones, so it can still export and its receipts still verify; only its appends are refused.
 
 | route | response |
 | --- | --- |
