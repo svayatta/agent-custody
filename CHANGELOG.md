@@ -4,8 +4,7 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
-- **Security: the door's path and signatures, the tasks of the A2A front door, and internal addresses** (Part of svayatta/pm#152).
-  - `gateway --a2a` serves a task only to the agent (principal and agent id) whose delegation through it made the task. This applies to `GetTask`, `CancelTask`, `SubscribeToTask`, and their 0.3 names, and to a message that names a `taskId`. The front door keeps the record in memory for the latest 10,000 tasks. **Another agent's task, and a task from before a restart, now get error `-32001`.**
+- **Security: the door's path and signatures, and internal addresses** (Part of svayatta/pm#152).
   - The gateway follows no redirect to an agent card or from an agent's endpoint. **A card URL that redirects now stops the gateway at start.**
   - The door reads the path from the request target as the client wrote it. A backslash, a dot segment (plain or percent-encoded), or a control character is never resolved: the arrival falls under the unmatched route and is not relayed.
   - A Web Bot Auth nonce is 1 to 256 characters of base64 or base64url text; a signature with any other nonce is `invalid`, so one signer always stays inside its share of the nonce store. A did:key signature keeps its nonce only under a grant that is not expired and not revoked, or a trusted passport that is not expired. The Worker's `DoorNonce` object keeps its nonce when its alarm runs before the hold time is over.
