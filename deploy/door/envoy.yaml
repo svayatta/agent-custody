@@ -36,6 +36,7 @@ static_resources:
                 - { exact: authorization }
                 - { exact: x-agent-custody-grant }
                 - { exact: x-agent-custody-agent }
+                - { exact: x-agent-custody-passport }
                 - { exact: x-agent-custody-challenge }
                 - { exact: signature-input }
                 - { exact: signature }

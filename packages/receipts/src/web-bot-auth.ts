@@ -8,6 +8,7 @@
 // proves that the signer holds that key, and nothing else. Anyone can make such a key, so the door (`classifyArrival`)
 // accepts it only with a grant for that did:key.
 import { createHash, createPublicKey, verify as cryptoVerify, type KeyObject } from "node:crypto";
+import { weakEd25519Fault } from "./crypto.ts";
 import { DID_KEY_PREFIX, publicKeyFromDidKey } from "./did-key.ts";
 
 export const DIRECTORY_PATH = "/.well-known/http-message-signatures-directory";
@@ -313,7 +314,7 @@ export interface WebBotAuthOptions {
  * arrived and the door has no `webBotAuth` config. `absent`: no `Signature-Input`.
  */
 export type SignatureCheck =
-  | { outcome: "verified"; agent: string; keyid: string; label: string; /** the components the signature covered whole (no parameters), as named in Signature-Input */ covered?: string[] }
+  | { outcome: "verified"; agent: string; keyid: string; label: string; /** the signature carried a nonce, so a replay of it was refused */ nonce?: boolean; /** the components the signature covered whole (no parameters), as named in Signature-Input */ covered?: string[] }
   | { outcome: "invalid" | "unavailable"; error: string; agent?: string; keyid?: string }
   | { outcome: "unchecked" | "absent" };
 
@@ -343,23 +344,41 @@ export interface NonceStore {
   size?(): number;
 }
 
-/** The default nonce store: one process's (or one isolate's) memory, at most `maxNonces` keys, an expired key dropped when room is needed. */
+/**
+ * The default nonce store: one process's (or one isolate's) memory, at most `maxNonces` keys, an expired key dropped
+ * when room is needed. One agent and key may hold at most a hundredth of them, so one signer cannot fill the store
+ * and lock every other agent out.
+ */
 export function createMemoryNonceStore(maxNonces: number, now: () => number = () => Date.now()): NonceStore {
   const nonces = new Map<string, number>();
+  const perSigner = Math.max(1, Math.floor(maxNonces / 100));
+  const counts = new Map<string, number>();
+  const signerOf = (key: string) => key.slice(0, key.lastIndexOf(" "));
   const held = (key: string) => {
     const until = nonces.get(key);
     return until !== undefined && until > now();
   };
-  const room = (): boolean => {
-    if (nonces.size < maxNonces) return true;
+  const fits = (key: string) => nonces.size < maxNonces && (counts.get(signerOf(key)) ?? 0) < perSigner;
+  const room = (key: string): boolean => {
+    if (fits(key)) return true;
     const t = now();
-    for (const [k, until] of nonces) if (until <= t) nonces.delete(k);
-    return nonces.size < maxNonces;
+    for (const [k, until] of nonces) {
+      if (until > t) continue;
+      nonces.delete(k);
+      const n = (counts.get(signerOf(k)) ?? 1) - 1;
+      if (n > 0) counts.set(signerOf(k), n);
+      else counts.delete(signerOf(k));
+    }
+    return fits(key);
   };
   return {
-    check: (key) => (held(key) ? "replayed" : room() ? "free" : "full"),
+    check: (key) => (held(key) ? "replayed" : room(key) ? "free" : "full"),
     claim(key, until) {
       if (held(key)) return "replayed";
+      if (!nonces.has(key)) {
+        if (!room(key)) return "full";
+        counts.set(signerOf(key), (counts.get(signerOf(key)) ?? 0) + 1);
+      }
       nonces.set(key, until);
       return "claimed";
     },
@@ -391,7 +410,7 @@ function parseDirectory(body: Buffer): Map<string, DirectoryKey> {
   if (!doc || !Array.isArray(doc.keys)) throw new Error("the directory is not a JWKS: no keys array");
   const keys = new Map<string, DirectoryKey>();
   for (const k of doc.keys as Record<string, unknown>[]) {
-    if (!k || k.kty !== "OKP" || k.crv !== "Ed25519" || typeof k.x !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(k.x)) continue;
+    if (!k || k.kty !== "OKP" || k.crv !== "Ed25519" || typeof k.x !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(k.x) || weakEd25519Fault(Buffer.from(k.x, "base64url"))) continue;
     const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: k.x }, format: "jwk" });
     keys.set(jwkThumbprint(k.x), { key, ...(typeof k.nbf === "number" ? { nbf: k.nbf } : {}), ...(typeof k.exp === "number" ? { exp: k.exp } : {}) });
   }
@@ -466,6 +485,14 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
   };
 
   async function verify(req: SignedRequest, keyAgents: string | readonly string[] = []): Promise<SignatureCheck> {
+    try {
+      return await check(req, keyAgents);
+    } catch (e) {
+      return { outcome: "invalid", error: `the signature could not be checked: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}` };
+    }
+  }
+
+  async function check(req: SignedRequest, keyAgents: string | readonly string[]): Promise<SignatureCheck> {
     const inputText = req.header("signature-input");
     const sigText = req.header("signature");
     if (!inputText && !sigText) return { outcome: "absent" };
@@ -538,7 +565,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
     const expires = expiresP.v;
     if (created > t + skew) return invalid(`${label} was created ${Math.round(created - t)} s in the future`, { agent, keyid });
     if (expires <= created) return invalid(`${label} expires before it was created`, { agent, keyid });
-    if (t > expires + skew) return invalid(`${label} expired at ${new Date(expires * 1000).toISOString()}`, { agent, keyid });
+    if (t > expires + skew) return invalid(`${label} expired at ${expires} (seconds since the epoch)`, { agent, keyid });
     if (t > created + opts.maxAgeSeconds + skew) return invalid(`${label} was created ${Math.round(t - created)} s ago, more than the ${opts.maxAgeSeconds} s this door accepts`, { agent, keyid });
     if (!authorities.has(req.authority)) return invalid(`@authority ${req.authority || "(none)"} is not an authority this door serves`, { agent, keyid });
 
@@ -552,7 +579,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
     // Anyone can make a did:key, so a stranger's signatures must not fill the nonce store. A did:key signature that no
     // trusted grant or passport names is never accepted by the door, and its nonce is not kept.
     const nonceKey = nonceP && (!didKey || (typeof keyAgents === "string" ? keyAgents === keyid : keyAgents.includes(keyid))) ? `${agent} ${keyid} ${nonceP.v}` : undefined;
-    const full: SignatureCheck = { outcome: "unavailable", error: nonceStore ? "the door's nonce store is full and cannot record another" : `the door holds ${opts.maxNonces} nonces and cannot record another`, agent, keyid };
+    const full: SignatureCheck = { outcome: "unavailable", error: nonceStore ? "the door's nonce store is full and cannot record another" : `the door holds as many nonces as it keeps (${opts.maxNonces} in all, a hundredth of them for one signer) and cannot record another`, agent, keyid };
     if (nonceKey && nonces.check) {
       let state: NonceState;
       try {
@@ -586,7 +613,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
       if (claim === "replayed") return invalid(`${label} repeats a nonce already used`, { agent, keyid });
       if (claim === "full") return full;
     }
-    return { outcome: "verified", agent, keyid, label, covered: covered.filter((c) => c.params.length === 0 && c.item.t === "string").map((c) => c.item.v as string) };
+    return { outcome: "verified", agent, keyid, label, nonce: !!nonceP, covered: covered.filter((c) => c.params.length === 0 && c.item.t === "string").map((c) => c.item.v as string) };
   }
 
   return { verify, nonces: () => nonces.size?.() };

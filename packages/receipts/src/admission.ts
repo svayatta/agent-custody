@@ -7,6 +7,7 @@
 // the policy reads as "forbid unless listed".
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
+import { publicKeyFromDidKey } from "./did-key.ts";
 import { ERC8004_REGISTRY } from "./erc8004-link.ts";
 import { AGENT_ID, AGENT_VERSION, compareVersions } from "./passport.ts";
 
@@ -38,6 +39,25 @@ export const canonicalRegistry = (v: string): string => {
   }
 };
 
+/**
+ * A registry's URL in a list entry. A registry names itself in its passports by its plain URL, so one with a user name,
+ * a password, a query, or a fragment could never match a passport, and a block entry written so would block nobody.
+ */
+const RegistryUrlSchema = z.string().url().max(200)
+  .refine((v) => !/[?#]/.test(v) && !/^[^:]+:\/\/[^/]*@/.test(v), { message: "a registry URL has no user name, password, query, or fragment; give it as its passports name it" })
+  .transform(canonicalRegistry);
+
+/** A did:key the door can never see unless it decodes: a grant naming it is refused, and a signature key always decodes. */
+const decodes = (v: string) => {
+  if (!v.startsWith("did:key:")) return true;
+  try {
+    publicKeyFromDidKey(v);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const EntrySchema = z.union([
   /**
    * a registry entry: the registry's URL, as its passports name it, and the agent's id there; it survives key rotation.
@@ -45,7 +65,7 @@ const EntrySchema = z.union([
    * whose passport carries another version, or none, is not on the list by this entry
    */
   z.object({
-    registry: z.string().url().max(200).transform(canonicalRegistry),
+    registry: RegistryUrlSchema,
     agentId: z.string().regex(AGENT_ID),
     version: z.string().regex(AGENT_VERSION, { message: "version is MAJOR.MINOR.PATCH, numbers only" }).optional(),
     versions: z.object({ from: z.string().regex(AGENT_VERSION).optional(), below: z.string().regex(AGENT_VERSION).optional() }).strict()
@@ -59,10 +79,10 @@ const EntrySchema = z.union([
    */
   z.object({
     erc8004: z.object({ agentRegistry: z.string().regex(ERC8004_REGISTRY).transform((r) => r.toLowerCase()), agentId: z.string().regex(/^(0|[1-9][0-9]{0,77})$/) }).strict(),
-    registry: z.string().url().max(200).transform(canonicalRegistry).optional(),
+    registry: RegistryUrlSchema.optional(),
   }).strict(),
   /** the subject of a verified arrival: a did:key, a Web Bot Auth signature agent's origin, or a grant's agent */
-  z.object({ agent: z.string().min(1).max(200).transform(canonicalAgent) }).strict(),
+  z.object({ agent: z.string().min(1).max(200).refine(decodes, { message: "a did:key agent must decode to an Ed25519 key" }).transform(canonicalAgent) }).strict(),
 ]);
 export type AdmissionEntry = z.infer<typeof EntrySchema>;
 

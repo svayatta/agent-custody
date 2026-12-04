@@ -126,6 +126,33 @@ describe("an ERC-8004 link", () => {
     chain.setDown(false);
   });
 
+  it("refuses at start an RPC URL with a user name or password, and does not repeat it", () => {
+    // fetch refuses such a URL with an error that names it whole, and the check's error reaches the tenant: the
+    // provider's secret would go to every tenant that links a token
+    for (const url of ["https://:PROJECT_SECRET@rpc.example.test/v3/p", "https://user:PROJECT_SECRET@rpc.example.test/", "https://PROJECT_SECRET@rpc.example.test/"]) {
+      let message = "";
+      try {
+        createErc8004Resolver({ rpc: { [CHAIN]: url } });
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message, url).toContain("carries a user name or password");
+      expect(message, url).not.toContain("PROJECT_SECRET");
+    }
+  });
+
+  it("tells the tenant only that the RPC could not be reached, and logs the detail with the URL cut to its origin", async () => {
+    // a provider's key is often the URL's path; the detail of a failed fetch may name the URL
+    const keyed = "https://rpc.example.test/v3/PATH_SECRET";
+    const logged: string[] = [];
+    const failing = createErc8004Resolver({ rpc: { [CHAIN]: keyed }, log: (m) => logged.push(m), fetch: async (u) => { throw new TypeError(`fetch failed for ${String(u)}`, { cause: new Error("connect ECONNREFUSED 192.0.2.1:443") }); } });
+    expect(await failing.check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toEqual({ ok: false, error: "the chain's RPC could not be reached" });
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("https://rpc.example.test");
+    expect(logged[0]).toContain("ECONNREFUSED");
+    expect(logged[0]).not.toContain("PATH_SECRET");
+  });
+
   it("never lets an IPFS path climb out of the gateway's /ipfs/ path", async () => {
     for (const [id, uri] of [
       ["32", "ipfs://bafy/../../.well-known/x"],
@@ -250,7 +277,7 @@ describe("the registry with ERC-8004 links", () => {
 
     // the door reads the link from the passport, and asks the chain nothing
     const req = { method: "POST", url: "/refunds", headers: { host: "shop.example", [PASSPORT_HEADER]: passportHeader(r.json.passport) }, socket: { remoteAddress: "203.0.113.9" } } as unknown as DoorRequest;
-    const a = classifyArrival(req, [], "refund", false, new Date().toISOString(), { outcome: "verified", agent: did, keyid: did, label: "sig1", covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] }, undefined, [registryKey], true).arrival;
+    const a = classifyArrival(req, [], "refund", false, new Date().toISOString(), { outcome: "verified", agent: did, keyid: did, label: "sig1", nonce: true, covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] }, undefined, [registryKey], true).arrival;
     expect(a).toMatchObject({ class: "verified", passport: { outcome: "verified", erc8004: { agentRegistry: AGENT_REGISTRY, agentId: "7", owner: OWNER } } });
 
     // someone verified as themselves, by their own grant, attaching this agent's public passport: the link stays out
@@ -259,7 +286,7 @@ describe("the registry with ERC-8004 links", () => {
     const thiefDid = didKeyOf(thief.publicKey);
     const grant = createDelegation(principal, { version: "0.1", principal: "shop-owner", agent: thiefDid, scopes: ["refund"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: inDays(1) });
     const carried = { method: "POST", url: "/refunds", headers: { host: "shop.example", authorization: `Bearer ${grantHeader(grant)}`, [PASSPORT_HEADER]: passportHeader(r.json.passport) }, socket: { remoteAddress: "203.0.113.9" } } as unknown as DoorRequest;
-    const t = classifyArrival(carried, [principal], "refund", false, new Date().toISOString(), { outcome: "verified", agent: thiefDid, keyid: thiefDid, label: "sig1", covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] }, undefined, [registryKey], true).arrival;
+    const t = classifyArrival(carried, [principal], "refund", false, new Date().toISOString(), { outcome: "verified", agent: thiefDid, keyid: thiefDid, label: "sig1", nonce: true, covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] }, undefined, [registryKey], true).arrival;
     expect(t).toMatchObject({ class: "verified", subject: thiefDid, passport: { outcome: "wrong-sender" } });
     expect(t.passport!.erc8004).toBeUndefined();
   });

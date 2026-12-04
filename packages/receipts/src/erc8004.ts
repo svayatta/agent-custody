@@ -25,6 +25,8 @@ export interface Erc8004ResolverOptions {
   fetch?: typeof fetch;
   /** fetches an https registration file; by default over node:https, refusing internal addresses and redirects. For tests */
   fetchFile?: (url: string, o: { timeoutMs: number; maxBytes: number; signal: AbortSignal }) => Promise<Buffer>;
+  /** where the detail of an RPC that could not be reached goes, never to the tenant; console.error by default */
+  log?: (message: string) => void;
 }
 
 export interface Erc8004Resolver {
@@ -104,9 +106,13 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     });
     return Promise.race([fetchFile(url, { timeoutMs, maxBytes: maxFileBytes, signal }), late]);
   };
+  const log = o.log ?? ((m: string) => console.error(m));
   for (const [chain, url] of Object.entries(o.rpc)) {
     if (!/^[1-9][0-9]{0,11}$/.test(chain)) throw new Error(`ERC-8004: "${chain}" is not a chain id`);
-    if (!/^https?:\/\//.test(url)) throw new Error(`ERC-8004: the RPC URL for chain ${chain} is not http(s)`);
+    if (!/^https?:\/\//.test(url) || !URL.canParse(url)) throw new Error(`ERC-8004: the RPC URL for chain ${chain} is not an http(s) URL`);
+    // fetch refuses a URL with userinfo and names the whole URL, secret included, in its error
+    const u = new URL(url);
+    if (u.username || u.password) throw new Error(`ERC-8004: the RPC URL for chain ${chain} carries a user name or password; use a URL without them`);
   }
   if (o.ipfsGateway && !o.ipfsGateway.startsWith("https://")) throw new Error("ERC-8004: the IPFS gateway must be https");
   const gateway = o.ipfsGateway?.replace(/\/+$/, "");
@@ -116,7 +122,11 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     try {
       res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
     } catch (e) {
-      throw new ChainError(`the chain's RPC could not be reached: ${e instanceof Error ? e.message : String(e)}`);
+      // the detail may name the URL, whose path often holds the provider's key: the log gets it with the URL cut to its origin
+      const origin = new URL(url).origin;
+      const detail = [e, e instanceof Error ? e.cause : undefined].filter(Boolean).map((x) => (x instanceof Error ? x.message : String(x))).join(": ");
+      log(`agent-custody ERC-8004: the RPC at ${origin} could not be reached: ${detail.split(url).join(origin)}`);
+      throw new ChainError("the chain's RPC could not be reached");
     }
     if (!res.ok) throw new ChainError(`the chain's RPC answered ${res.status}`);
     const body = (await res.json().catch(() => null)) as { result?: unknown; error?: { message?: unknown } } | null;

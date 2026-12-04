@@ -360,6 +360,70 @@ describe("the agent registry on the portal", () => {
     expect(h.at(-1)!.version).toBe("1.0.1"); // 1.0.0, the oldest, is gone
   });
 
+  it("takes a disabled tenant's agents out of the registry: no passport, out of search, a closed entry, and no writes", async () => {
+    // an operator disables a tenant to offboard it; its agents must stop being vouched for, or a door keeps admitting
+    // them on fresh passports, and the tenant's admins must not register new ones
+    const call = await owner("sierra");
+    const kept = await call("POST", "/api/agents", { name: "Sierra bot", contact: "s@sierra.example", capabilities: ["sierra-refunds"], ...keyed("sierra"), expiresAt: inDays(30) });
+    const other = await call("POST", "/api/agents", { name: "Sierra two", contact: "s@sierra.example", ...keyed("sierra"), expiresAt: inDays(30) });
+    const id = kept.json.agent.id as string;
+    expect((await open(`/registry/agents/${id}/passport`)).status).toBe(200);
+    expect((await open("/registry/agents?capability=sierra-refunds")).json.agents).toHaveLength(1);
+
+    await tenancy.disableTenant("sierra", "operator");
+    expect(await open(`/registry/agents/${id}/passport`)).toEqual({ status: 410, json: { error: "the agent's owner is disabled; the registry issues it no passport", status: "disabled" } });
+    expect((await open(`/registry/agents/${id}`)).json).toEqual({ id, owner: "sierra", status: "disabled", revokedAt: null, expiresAt: kept.json.agent.expiresAt });
+    expect((await open("/registry/agents?capability=sierra-refunds")).json.agents).toEqual([]);
+    expect((await open("/registry/agents?owner=sierra")).json.agents).toEqual([]);
+
+    const refused = { status: 403, json: { error: "this tenant is disabled; its agents cannot be registered, changed, or revoked" } };
+    expect(await call("POST", "/api/agents", { name: "Sierra three", contact: "s@sierra.example", ...keyed("sierra"), expiresAt: inDays(30) })).toEqual(refused);
+    expect(await call("POST", `/api/agents/${other.json.agent.id}`, { name: "Renamed" })).toEqual(refused);
+    expect(await call("POST", `/api/agents/${other.json.agent.id}/revoke`, {})).toEqual(refused);
+    // the tenant still reads what it had
+    const listed = await call("GET", "/api/agents");
+    expect(listed.json.agents.map((a: { name: string; status: string }) => [a.name, a.status])).toEqual([["Sierra bot", "active"], ["Sierra two", "active"]]);
+  });
+
+  it("publishes of a revoked or expired agent only who it was, whose, and when it stopped", async () => {
+    // an agent that is out of service keeps no public contact, key history, endpoints, or chain identity
+    const call = await owner("tango");
+    const body = { name: "Tango bot", contact: "private@tango.example", capabilities: ["orders"], version: "1.0.0", endpoints: ["api.tango.example"], expiresAt: inDays(30) };
+    const revoked = (await call("POST", "/api/agents", { ...body, ...keyed("tango") })).json.agent;
+    expect((await call("POST", `/api/agents/${revoked.id}/revoke`, {})).status).toBe(200);
+    const r = (await open(`/registry/agents/${revoked.id}`)).json;
+    expect(r).toEqual({ id: revoked.id, owner: "tango", status: "revoked", revokedAt: expect.any(String), expiresAt: revoked.expiresAt });
+
+    const expired = (await call("POST", "/api/agents", { ...body, ...keyed("tango") })).json.agent;
+    await db.query("UPDATE portal_agents SET expires_at = now() - interval '1 day' WHERE id = $1", [expired.id]);
+    const e = (await open(`/registry/agents/${expired.id}`)).json;
+    expect(e).toEqual({ id: expired.id, owner: "tango", status: "expired", revokedAt: null, expiresAt: expect.any(String) });
+    expect(Date.parse(e.expiresAt)).toBeLessThan(Date.now());
+    // the owner still sees its own agents in full
+    expect((await call("GET", "/api/agents")).json.agents.find((a: { id: string }) => a.id === revoked.id)).toMatchObject({ status: "revoked", contact: "private@tango.example" });
+  });
+
+  it("writes an agent change and its audit row together, so neither lands without the other", async () => {
+    // the audit trail is the tenant's record of who changed its agents: a change that commits while its row fails
+    // would be a registration nobody can account for
+    const call = await owner("uniform");
+    const first = await call("POST", "/api/agents", { name: "Uniform bot", contact: "u@uniform.example", ...keyed("uniform"), expiresAt: inDays(30) });
+    const id = first.json.agent.id as string;
+    await db.query(`CREATE FUNCTION refuse_uniform_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.tenant_id = 'uniform' THEN RAISE EXCEPTION 'audit refused'; END IF; RETURN NEW; END $$`);
+    await db.query("CREATE TRIGGER refuse_uniform_audit BEFORE INSERT ON log_audit FOR EACH ROW EXECUTE FUNCTION refuse_uniform_audit()");
+    try {
+      expect((await call("POST", "/api/agents", { name: "Unaudited", contact: "u@uniform.example", ...keyed("uniform"), expiresAt: inDays(30) })).status).toBe(500);
+      expect((await call("POST", `/api/agents/${id}`, { name: "Renamed unaudited" })).status).toBe(500);
+      expect((await call("POST", `/api/agents/${id}/revoke`, {})).status).toBe(500);
+    } finally {
+      await db.query("DROP TRIGGER refuse_uniform_audit ON log_audit");
+      await db.query("DROP FUNCTION refuse_uniform_audit()");
+    }
+    const agents = (await call("GET", "/api/agents")).json.agents;
+    expect(agents.map((a: { id: string; name: string; status: string }) => [a.id, a.name, a.status])).toEqual([[id, "Uniform bot", "active"]]);
+    expect((await tenancy.audit({ tenant: "uniform" })).filter((e) => e.action.startsWith("agent.")).map((e) => e.action)).toEqual(["agent.register"]);
+  });
+
   describe("and a door that holds only the registry's key", () => {
     let origin: Origin;
     let fx: DoorFixture;
@@ -400,7 +464,7 @@ describe("the agent registry on the portal", () => {
       req.end(body);
     });
     /** what the door's signature check reports for a signature by `key` that covered everything a passport needs */
-    const bound = (key: KeyPair) => ({ outcome: "verified" as const, agent: didKeyOf(key.publicKey), keyid: didKeyOf(key.publicKey), label: "sig1", covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] });
+    const bound = (key: KeyPair) => ({ outcome: "verified" as const, agent: didKeyOf(key.publicKey), keyid: didKeyOf(key.publicKey), label: "sig1", nonce: true, covered: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER, "content-digest"] });
 
     beforeAll(async () => {
       origin = await startOrigin();

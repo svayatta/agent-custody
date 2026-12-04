@@ -4,7 +4,7 @@
 import { withhold } from "../src/capture.ts";
 import { APPROVAL_META_KEY, APPROVAL_TYPE, createApproval } from "../src/approval.ts";
 import { createDelegation, delegateFrom, DELEGATION_TYPE, grantDigest } from "../src/delegation.ts";
-import { didKeyOf } from "../src/did-key.ts";
+import { base58btcEncode, didKeyOf } from "../src/did-key.ts";
 import { writeRevokedGrants } from "../src/revocation.ts";
 import nodeFs, { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -415,6 +415,9 @@ const dgatewayKey = loadPrivateKey(join(dfx.dir, "keys", "gateway.key"));
   const didGrant = (agent: string, agentKey?: string) => createDelegation(principalKey, { version: "0.1", principal: "user_456", agent, scopes: ["stripe.refund"], issuedAt: new Date(t0 - 3600_000).toISOString(), expiresAt: new Date(t0 + 7200_000).toISOString(), ...(agentKey ? { agentKey } : {}) });
   const didResigned = (g: Envelope) => resigned(chained, dgatewayKey, (st) => { st.predicate.agent.id = (JSON.parse(Buffer.from(g.payload, "base64").toString()) as { agent: string }).agent; st.predicate.delegation = { envelope: g, provenance: "attested" }; });
   addCase({ name: "gateway-did-key-garbled-resigned", description: "The receipt's grant replaced by one the principal signed for the agent `did:key:z6Mk0bad`, which does not decode to an Ed25519 key, the receipt's agent set to that identifier, then the receipt re-signed with the gateway key. `delegation signature (principal key)` fails, although the principal's signature on the grant is good; the re-signed receipt also loses its inclusion.", bundle: didResigned(didGrant("did:key:z6Mk0bad")), ...D, log: dlog });
+  // the neutral point: R = that point and S = 0 is a valid signature of every message under it, so anyone holds this "key"
+  const neutralDid = `did:key:z${base58btcEncode(Uint8Array.from([0xed, 0x01, 1, ...new Array(31).fill(0)]))}`;
+  addCase({ name: "gateway-did-key-small-order-resigned", description: `The receipt's grant replaced by one the principal signed for the agent \`${neutralDid}\`, the did:key of the Ed25519 neutral point, whose signatures anyone can forge, the receipt's agent set to that identifier, then the receipt re-signed with the gateway key. \`delegation signature (principal key)\` fails, although the principal's signature on the grant is good; the re-signed receipt also loses its inclusion.`, bundle: didResigned(didGrant(neutralDid)), ...D, log: dlog });
   addCase({ name: "gateway-did-key-split-agent-key-resigned", description: "The receipt's grant replaced by one the principal signed that names its agent by the did:key of one Ed25519 key and carries another key in `agentKey`, the receipt's agent set to that did:key, then the receipt re-signed with the gateway key. The grant says two things about who the agent is: `delegation signature (principal key)` fails; the re-signed receipt also loses its inclusion.", bundle: didResigned(didGrant(didKeyOf(planner.publicKey), publicKeyToPem(generateKeyPair().publicKey))), ...D, log: dlog });
 }
 

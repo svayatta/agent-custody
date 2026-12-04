@@ -23,7 +23,7 @@ A passport is a DSSE envelope of type `application/vnd.agent-custody.passport+js
 }
 ```
 
-- `agent` is the agent's own Ed25519 key, written as a [did:key](https://w3c-ccg.github.io/did-key-spec/). The agent holds the private key; the registry never sees it.
+- `agent` is the agent's own Ed25519 key, written as a [did:key](https://w3c-ccg.github.io/did-key-spec/). The agent holds the private key; the registry never sees it. A key whose signatures anyone could forge (a point of small order, a point off the curve, or a non-canonical encoding) is refused wherever a did:key is decoded: at registration, in a passport, and in a request's signature.
 - `owner` is the portal tenant that registered the agent. `contact` is how a site reaches the agent's operator.
 - `capabilities` are the organisation's own words for what the agent does: lowercase letters, digits, and `. _ : -`, at most 32. The registry does not check them. A site's policy decides what they are worth.
 - `agentVersion`, when the owner registered one: the agent's version, `MAJOR.MINOR.PATCH`, numbers only. `version` is the passport format's own.
@@ -58,7 +58,9 @@ curl -b session.txt -H 'content-type: application/json' https://app.example/api/
 
 The proof is the key's Ed25519 signature over the registry's URL, the tenant, and the did:key (`registrationProof` in code), so it registers that key with that tenant at that registry only. Without it, a tenant could register a did:key it saw in a grant or a signature and choose that agent's capabilities. A key rotation needs the new key's proof.
 
-The answer has the registry entry and a first passport. Every key belongs to one live agent, which the database enforces, and a tenant has at most 100 agents that are not revoked. An expired agent counts until it is revoked. `POST /api/agents/<id>` changes the name, contact, capabilities, key, or expiry, and `POST /api/agents/<id>/revoke` revokes the agent for good. Each is in the tenant's audit trail. The [hosted reference](../../../site/reference/hosted.md) lists every route.
+The answer has the registry entry and a first passport. Every key belongs to one live agent, which the database enforces, and a tenant has at most 100 agents that are not revoked. An expired agent counts until it is revoked. `POST /api/agents/<id>` changes the name, contact, capabilities, key, or expiry, and `POST /api/agents/<id>/revoke` revokes the agent for good. Each is in the tenant's audit trail, written in the same transaction as the change, so neither lands without the other.
+
+When the operator disables the tenant (`log-admin tenant disable`), its agents leave the registry: no passports (`410`, `status: "disabled"`), no place in the search, and each entry shows only its id, owner, `status: "disabled"`, `revokedAt`, and `expiresAt`. The tenant's admins can no longer register, change, or revoke an agent (`403`); they can still list them. The registry reads the tenant through the tenancy's ten-second cache, so a disable reaches every portal instance within ten seconds, and a tenant that no longer exists counts as disabled. A passport issued before the disable works until it expires, as after a revocation. The [hosted reference](../../../site/reference/hosted.md) lists every route.
 
 In code, `didKeyOf(publicKey)` gives a key's did:key.
 
@@ -83,6 +85,8 @@ The portal reads a chain only with an RPC URL for it, from the environment:
 export BASE_RPC="https://…"   # a provider's URL often carries its key
 agent-custody portal … --registry-key-env REGISTRY_KEY --erc8004-rpc-env 8453=BASE_RPC [--ipfs-gateway https://ipfs.io]
 ```
+
+The portal refuses to start on an RPC URL with a user name or password (`https://:secret@…`), because a failed request names such a URL whole. Put the provider's key in the path, as most providers' URLs do. When the RPC cannot be reached, the owner is told only "the chain's RPC could not be reached"; the detail goes to the portal's log, with the URL cut to its origin.
 
 The owner adds `"erc8004": { "agentRegistry": "eip155:8453:0x…", "agentId": "7" }` to `POST /api/agents` or `POST /api/agents/<id>`. `agentId` is the token id in decimal. Before it stores the link, the registry reads, at one block:
 
@@ -114,9 +118,9 @@ What the link does not do: it reads the ERC-8004 Identity Registry only, not its
 | path | what |
 | --- | --- |
 | `GET /.well-known/agent-custody-registry.json` | the registry's key document: its URL, the passport type and header, how long a passport lives, the chain ids whose ERC-8004 registries it reads (`erc8004Chains`), and its keys (`keyid`, `alg`, `publicKeyPem`, `validFrom`) |
-| `GET /registry/agents/<id>` | the agent's entry: name, owner, contact, capabilities, its key as a did:key and as an Ed25519 JWK (`kid` is the did:key, `exp` the registration's expiry), `status` (`active`, `revoked`, or `expired`), and `erc8004`, the linked identity as last checked (with `error` when the last check failed) or null |
-| `GET /registry/agents?capability=&owner=&limit=&after=` | the active agents that hold a capability (or belong to an owner), by id, a page of up to 100 at a time; see [admission lists](admission-lists.md#find-agents-in-the-registry) |
-| `GET /registry/agents/<id>/passport` | a fresh passport for an active agent; `410` for a revoked or expired one |
+| `GET /registry/agents/<id>` | for an active agent, its entry: name, owner, contact, capabilities, its key as a did:key and as an Ed25519 JWK (`kid` is the did:key, `exp` the registration's expiry), `status: "active"`, its version, history, and declared endpoints, and `erc8004`, the linked identity as last checked (with `error` when the last check failed) or null. For any other agent, only `id`, `owner`, `status` (`revoked`, `expired`, or `disabled` when the operator disabled its owner), `revokedAt`, and `expiresAt`: no contact, keys, history, endpoints, or ERC-8004 link |
+| `GET /registry/agents?capability=&owner=&limit=&after=` | the active agents that hold a capability (or belong to an owner), never one of a disabled owner, by id, a page of up to 100 at a time; see [admission lists](admission-lists.md#find-agents-in-the-registry) |
+| `GET /registry/agents/<id>/passport` | a fresh passport for an active agent; `410` with its `status` for a revoked, expired, or disabled one |
 
 These reads need no session. Each address gets a burst of 120 of them (search, entries, and passports together) and then one every 2 seconds; past that the registry answers `429` with `Retry-After`.
 
@@ -169,13 +173,13 @@ when {
 | what arrived | `passport.outcome` | `class` |
 | --- | --- | --- |
 | a passport from a trusted registry, in its window, under a signature by its did:key that covers all of the above | `verified` | `verified` |
-| the same, with a signature that leaves out a component above, or a `Content-Digest` that is not of the body | `unbound` | `claimed` |
+| the same, with a signature that leaves out a component above, carries no nonce, or has a `Content-Digest` that is not of the body | `unbound` | `claimed` |
 | the same passport under another key's signature, or with no signature | `wrong-sender` | `claimed` |
 | a passport from another registry, edited, expired, or a header that is not a passport | `invalid` | `claimed` |
 | a passport at a door with no `trustedRegistryKeys` | `unchecked` | `claimed` |
 | a grant and a passport | recorded | decided by the grant alone |
 
-A replayed request is refused as any Web Bot Auth signature is: the nonce is kept for the passport's did:key, whatever grant the request also carries, so the second use is `invalid`, and the arrival is `claimed`. The nonce is kept too for a passport that is not yet valid at the door, because the registry's clock is ahead, so the request cannot be sent again once its window opens. The signature covers `@query`, so the request cannot be sent again with another query either.
+A passport counts only under a signature with a nonce, even at a door whose `webBotAuth` sets `requireNonce: false`: a passport is public, so without one the request could be sent again until the signature expired. A replayed request is refused as any Web Bot Auth signature is: the nonce is kept for the passport's did:key, whatever grant the request also carries, so the second use is `invalid`, and the arrival is `claimed`. The nonce is kept too for a passport that is not yet valid at the door, because the registry's clock is ahead, so the request cannot be sent again once its window opens. The signature covers `@query`, so the request cannot be sent again with another query either.
 
 ## What the receipt shows
 

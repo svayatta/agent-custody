@@ -123,6 +123,21 @@ describe("admission lists", () => {
       [JSON.stringify({ lists: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`l${i}`, []])) }), "at most 64 lists"],
     ] as const) expect(() => compileAdmissionLists(text), text).toThrow(error);
   });
+
+  it("refuses an entry that could never match, so a block list cannot hold an entry that blocks nobody", () => {
+    // a registry names itself in its passports by its plain URL, and the door sees a did:key only when it decodes
+    const id = "agt_00000000000000a1";
+    const one = (entry: object) => () => compileAdmissionLists(JSON.stringify({ lists: { blocked: [entry] } }));
+    for (const registry of [`${REGISTRY}#prod`, `${REGISTRY}?env=prod`, `${REGISTRY}?`, "https://ops@app.example.test/", "https://ops:pw@app.example.test/", "https://:@app.example.test/"]) {
+      expect(one({ registry, agentId: id }), registry).toThrow("a registry URL has no user name, password, query, or fragment");
+      expect(one({ erc8004: { agentRegistry: ERC, agentId: "7" }, registry }), registry).toThrow("a registry URL has no user name, password, query, or fragment");
+    }
+    expect(one({ agent: "did:key:z6MkNOTREAL" })).toThrow("a did:key agent must decode to an Ed25519 key");
+    expect(one({ agent: `did:key:${"z6Mk".padEnd(48, "1")}` })).toThrow("a did:key agent must decode");
+    // the plain forms still compile
+    expect(one({ registry: "https://APP.example.test:443", agentId: id })).not.toThrow();
+    expect(one({ agent: didKeyOf(generateKeyPair().publicKey) })).not.toThrow();
+  });
 });
 
 describe("a door with admission lists, in front of registered agents", () => {
@@ -247,10 +262,27 @@ when { context.facts.arrival has admission && context.facts.arrival.admission.li
     errors.mockRestore();
   });
 
+  it("keeps the lists in force when a changed file adds an entry that could never match", async () => {
+    writeLists({ lists: { blocked: [{ agent: banned.did }] } });
+    const before = await send(signedBy(banned.key, banned.passport));
+    expect(before.arrival.admission!.lists).toEqual(["blocked"]);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      writeLists({ lists: { blocked: [{ agent: "did:key:z6MkNOTREAL" }] } });
+      const kept = await send(signedBy(banned.key, banned.passport));
+      expect(kept.arrival.admission).toEqual(before.arrival.admission);
+      expect(errors.mock.calls.some(([m]) => String(m).includes("ADMISSION LISTS NOT RELOADED"))).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it("refuses to start on a lists file that is not valid, and check says why", async () => {
     const bad = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-admission-bad-")), origin.url, { admissionLists: "admission.json" });
     writeFileSync(join(bad.dir, "admission.json"), JSON.stringify({ lists: { "Not A Name": [] } }));
     await expect(createDoorHost(loadDoorConfig(bad.configFile))).rejects.toThrow("the admission lists are not valid");
+    writeFileSync(join(bad.dir, "admission.json"), JSON.stringify({ lists: { blocked: [{ registry: "https://app.example.test/#prod", agentId: "agt_00000000000000a1" }] } }));
+    await expect(createDoorHost(loadDoorConfig(bad.configFile))).rejects.toThrow("a registry URL has no user name, password, query, or fragment");
     expect(checkDoorConfig(bad.configFile).find((f) => f.check === "admissionLists")).toMatchObject({ level: "error" });
     writeFileSync(join(bad.dir, "admission.json"), JSON.stringify({ lists: { partners: [] } }));
     expect(checkDoorConfig(bad.configFile).find((f) => f.check === "admissionLists")).toMatchObject({ level: "ok", message: expect.stringContaining("1 admission list(s)") });

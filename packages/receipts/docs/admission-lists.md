@@ -40,7 +40,7 @@ The lists are a JSON file beside the door config:
 { "admissionLists": "admission.json" }
 ```
 
-A list name is lowercase letters, digits, and `. _ -`, at most 64 characters. There are at most 64 lists, of at most 10,000 entries each. An entry names an agent in one of three ways, by what the door checks:
+A list name is lowercase letters, digits, and `. _ -`, at most 64 characters. There are at most 64 lists, of at most 10,000 entries each. An entry that could never match is refused, so that a block list cannot hold an entry that blocks nobody: a `registry` URL with a user name, a password, a query, or a fragment (a registry names itself in its passports by its plain URL), and an `agent` that starts with `did:key:` and does not decode to an Ed25519 key (the door never verifies such an agent). An entry names an agent in one of three ways, by what the door checks:
 
 | entry | matches a `verified` arrival | survives a key rotation |
 | --- | --- | --- |

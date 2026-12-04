@@ -80,6 +80,8 @@ export function freshErc8004(e: AgentEntry, recheckSeconds: number, now = Date.n
 }
 
 export type AgentStatus = "active" | "revoked" | "expired";
+/** An agent's status as the registry publishes it: `disabled` when the operator disabled the tenant that owns it. */
+export type PublishedStatus = AgentStatus | "disabled";
 export const agentStatus = (e: AgentEntry, now = Date.now()): AgentStatus => (e.revokedAt ? "revoked" : Date.parse(e.expiresAt) <= now ? "expired" : "active");
 
 /** What the registry publishes about an agent: the entry, its status, and its key as a JWK. */
@@ -104,6 +106,14 @@ export function publicEntry(e: AgentEntry, now = Date.now()) {
     history: e.history ?? [],
     erc8004: e.erc8004 ?? null,
   };
+}
+
+/**
+ * What the registry publishes about an agent that is not active: who it was, whose, and why it stopped. Nothing to
+ * reach it by or to check it against: no contact, keys, history, endpoints, or ERC-8004 link.
+ */
+export function closedEntry(e: AgentEntry, status: Exclude<PublishedStatus, "active">) {
+  return { id: e.id, owner: e.owner, status, revokedAt: e.revokedAt, expiresAt: e.expiresAt };
 }
 
 /** A request to register or change an agent, checked; throws a message fit for the caller. */
@@ -140,6 +150,9 @@ function checkProof(registryUrl: string, owner: string, didKey: string, proof: s
   if (!proof) throw new RegistryInputError("proof: a key is registered with its proof, the agent key's signature over the registration message (registrationProof, or agent-custody registry proof)");
   if (!edVerify(null, registrationMessage(registryUrl, owner, didKey), publicKeyFromDidKey(didKey).publicKey, Buffer.from(proof, "base64url"))) throw new RegistryInputError(`proof: the signature does not verify with ${didKey} over the registration message for this registry and owner`);
 }
+
+/** Runs inside the transaction of an agent write, with its query function: the caller's audit row commits or rolls back with the write. */
+export type InWrite<T> = (q: PostgresLike["query"], written: T) => Promise<void>;
 
 /** Postgres refused a row that breaks the one-live-agent-per-key index. */
 const keyTaken = (e: unknown) => !!e && typeof e === "object" && (e as { code?: unknown }).code === "23505";
@@ -201,7 +214,7 @@ export class RegistryStore {
     const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString());
     return { id: String(r.id), owner: String(r.owner), name: String(r.name), contact: String(r.contact), capabilities: (r.capabilities as string[]) ?? [], agent: String(r.agent), createdAt: iso(r.created_at), expiresAt: iso(r.expires_at), revokedAt: r.revoked_at ? iso(r.revoked_at) : null, version: r.agent_version ? String(r.agent_version) : null, versionSince: iso(r.version_since ?? r.created_at), endpoints: (r.endpoints as string[] | null) ?? [], history: r.history ? (JSON.parse(String(r.history)) as AgentVersionRecord[]) : [], erc8004: r.erc8004 ? (JSON.parse(String(r.erc8004)) as AgentEntry["erc8004"]) : null };
   }
-  async register(owner: string, raw: unknown, now = Date.now(), erc8004?: Erc8004Checker): Promise<AgentEntry> {
+  async register(owner: string, raw: unknown, now = Date.now(), erc8004?: Erc8004Checker, inWrite?: InWrite<AgentEntry>): Promise<AgentEntry> {
     await this.init();
     const v = checkInput(raw, false, now) as AgentInput;
     checkProof(this.registryUrl, owner, v.agent, v.proof);
@@ -215,7 +228,9 @@ export class RegistryStore {
         const { rows: count } = await q(`SELECT count(*)::int AS n FROM ${this.t} WHERE owner = $1 AND revoked_at IS NULL`, [owner]);
         if (Number((count[0] as { n: number }).n) >= MAX_AGENTS_PER_OWNER) throw new RegistryInputError(`an owner registers at most ${MAX_AGENTS_PER_OWNER} agents; revoke one first`);
         const { rows } = await q(`INSERT INTO ${this.t} (id, owner, name, contact, capabilities, agent, created_at, expires_at, erc8004, agent_version, version_since, endpoints, history) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $7, $11, '[]') RETURNING *`, [id, owner, v.name, v.contact, capabilities, v.agent, new Date(now).toISOString(), v.expiresAt, link ? JSON.stringify(link) : null, v.version ?? null, v.endpoints ?? []]);
-        return RegistryStore.row(rows[0] as Record<string, unknown>);
+        const entry = RegistryStore.row(rows[0] as Record<string, unknown>);
+        await inWrite?.(q, entry);
+        return entry;
       });
     } catch (e) {
       if (keyTaken(e)) throw new RegistryInputError(TAKEN);
@@ -234,7 +249,7 @@ export class RegistryStore {
     return rows.map((r) => RegistryStore.row(r as Record<string, unknown>));
   }
   /** Changes an active agent of this owner: any of name, contact, capabilities, key, expiry, version, endpoints, ERC-8004 link. Null when the owner has no such active agent. */
-  async update(owner: string, id: string, raw: unknown, now = Date.now(), erc8004?: Erc8004Checker): Promise<AgentEntry | null> {
+  async update(owner: string, id: string, raw: unknown, now = Date.now(), erc8004?: Erc8004Checker, inWrite?: InWrite<AgentEntry>): Promise<AgentEntry | null> {
     await this.init();
     const v = checkInput(raw, true, now);
     if (Object.keys(v).filter((k) => k !== "proof").length === 0) throw new RegistryInputError("nothing to change: give name, contact, capabilities, agent, expiresAt, version, endpoints, or erc8004");
@@ -253,8 +268,14 @@ export class RegistryStore {
     const link = target === undefined ? current.erc8004 : target === null ? null : await checkedLink(erc8004, target, next.agent);
     try {
       // the version and key read above must still be the row's, so two changes at once cannot both write one stretch of history
-      const { rows } = await this.client.query(`UPDATE ${this.t} SET name = $3, contact = $4, capabilities = $5, agent = $6, expires_at = $7, erc8004 = $8, agent_version = $9, version_since = $10, endpoints = $11, history = $12 WHERE id = $1 AND owner = $2 AND revoked_at IS NULL AND agent = $13 AND agent_version IS NOT DISTINCT FROM $14 AND version_since IS NOT DISTINCT FROM $15 RETURNING *`, [id, owner, next.name, next.contact, next.capabilities, next.agent, next.expiresAt, link ? JSON.stringify(link) : null, next.version ?? null, since, next.endpoints ?? [], JSON.stringify(history), current.agent, current.version ?? null, current.versionSince ?? null]);
-      if (rows[0]) return RegistryStore.row(rows[0] as Record<string, unknown>);
+      const written = await transaction(this.client, async (q) => {
+        const { rows } = await q(`UPDATE ${this.t} SET name = $3, contact = $4, capabilities = $5, agent = $6, expires_at = $7, erc8004 = $8, agent_version = $9, version_since = $10, endpoints = $11, history = $12 WHERE id = $1 AND owner = $2 AND revoked_at IS NULL AND agent = $13 AND agent_version IS NOT DISTINCT FROM $14 AND version_since IS NOT DISTINCT FROM $15 RETURNING *`, [id, owner, next.name, next.contact, next.capabilities, next.agent, next.expiresAt, link ? JSON.stringify(link) : null, next.version ?? null, since, next.endpoints ?? [], JSON.stringify(history), current.agent, current.version ?? null, current.versionSince ?? null]);
+        if (!rows[0]) return null;
+        const entry = RegistryStore.row(rows[0] as Record<string, unknown>);
+        await inWrite?.(q, entry);
+        return entry;
+      });
+      if (written) return written;
       // the row was there when read: if it still is, another change moved its version or key in between, and this one, which read the old ones, is not written
       const after = await this.get(id);
       if (after && after.owner === owner && agentStatus(after, now) !== "revoked") throw new RegistryInputError("the agent's version or key changed while this change was made; read the entry again and retry");
@@ -266,9 +287,10 @@ export class RegistryStore {
   }
   /**
    * Active agents, by id, that hold `capability` (and belong to `owner`) when given: at most `limit` of them, after the
-   * id `after`. What the registry's public search serves; revoked and expired agents are not listed.
+   * id `after`. What the registry's public search serves; revoked and expired agents are not listed, nor, when `owners`
+   * is given, an agent whose owner is not in it.
    */
-  async search(o: { capability?: string; owner?: string; after?: string; limit?: number }, now = Date.now()): Promise<{ agents: AgentEntry[]; next: string | null }> {
+  async search(o: { capability?: string; owner?: string; owners?: string[]; after?: string; limit?: number }, now = Date.now()): Promise<{ agents: AgentEntry[]; next: string | null }> {
     await this.init();
     if (o.capability !== undefined && !CAPABILITY.test(o.capability)) throw new RegistryInputError("capability: lowercase letters, digits, and . _ : -, at most 64 characters");
     if (o.owner !== undefined && !/^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/.test(o.owner)) throw new RegistryInputError("owner: a tenant id");
@@ -279,6 +301,7 @@ export class RegistryStore {
     const param = (v: unknown) => { values.push(v); return `$${values.length}`; };
     if (o.capability !== undefined) where.push(`capabilities @> ${param([o.capability])}::text[]`);
     if (o.owner !== undefined) where.push(`owner = ${param(o.owner)}`);
+    if (o.owners !== undefined) where.push(`owner = ANY(${param(o.owners)}::text[])`);
     if (o.after !== undefined) where.push(`id > ${param(o.after)}`);
     const { rows } = await this.client.query(`SELECT * FROM ${this.t} WHERE ${where.join(" AND ")} ORDER BY id LIMIT ${param(limit + 1)}`, values);
     const agents = rows.slice(0, limit).map((r) => RegistryStore.row(r as Record<string, unknown>));
@@ -301,11 +324,15 @@ export class RegistryStore {
     return rows[0] ? RegistryStore.row(rows[0] as Record<string, unknown>) : await this.get(id);
   }
   /** Revokes an agent of this owner for good: the registry issues it no more passports. False when there is none to revoke. */
-  async revoke(owner: string, id: string, now = Date.now()): Promise<boolean> {
+  async revoke(owner: string, id: string, now = Date.now(), inWrite?: InWrite<string>): Promise<boolean> {
     await this.init();
     if (!AGENT_ID.test(id)) return false;
-    const { rows } = await this.client.query(`UPDATE ${this.t} SET revoked_at = $3 WHERE id = $1 AND owner = $2 AND revoked_at IS NULL RETURNING id`, [id, owner, new Date(now).toISOString()]);
-    return rows.length > 0;
+    return transaction(this.client, async (q) => {
+      const { rows } = await q(`UPDATE ${this.t} SET revoked_at = $3 WHERE id = $1 AND owner = $2 AND revoked_at IS NULL RETURNING id`, [id, owner, new Date(now).toISOString()]);
+      if (!rows.length) return false;
+      await inWrite?.(q, id);
+      return true;
+    });
   }
 }
 
