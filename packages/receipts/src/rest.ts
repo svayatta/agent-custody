@@ -20,7 +20,9 @@ export interface RestOptions {
   env?: Record<string, string | undefined>;
 }
 
-const encode = (v: unknown) => encodeURIComponent(typeof v === "string" ? v : JSON.stringify(v));
+const PARAM = /\{([A-Za-z0-9_]+)\}/g;
+/** A value that is a dot segment in any spelling, or empty: it would name another route, not a place in this one. */
+const NO_SEGMENT = /^(\.|%2e){0,2}$/i;
 
 /** Form-encodes an object, nesting as `a[b]=` and `a[0]=`; null and undefined are left out. */
 export function formEncode(value: Record<string, unknown>): string {
@@ -35,16 +37,25 @@ export function formEncode(value: Record<string, unknown>): string {
   return new URLSearchParams(pairs).toString();
 }
 
-/** Builds the request for one tool call: path parameters substituted, the rest of the arguments as query or body. */
+/**
+ * Builds the request for one tool call: path parameters substituted, the rest of the arguments as query or body.
+ * An argument fills its parameter and nothing else: the request has the origin of the base URL, the segment count of
+ * the template, and the template's literal segments, or the call throws and nothing is sent.
+ */
 export function buildRequest(base: string, tool: RestToolConfig, args: Record<string, unknown>): { url: URL; method: string; body: string | null } {
   const rest = { ...args };
-  const path = tool.path.replace(/\{([A-Za-z0-9_]+)\}/g, (_, name: string) => {
+  const fill = (value: (name: string) => string) => new URL(tool.path.replace(PARAM, (_, name: string) => value(name)).replace(/^\//, ""), base.endsWith("/") ? base : `${base}/`);
+  const url = fill((name) => {
     if (!(name in rest) || rest[name] === undefined) throw new Error(`tool ${tool.name}: path needs argument "${name}", which is missing`);
-    const v = rest[name];
+    const v = typeof rest[name] === "string" ? (rest[name] as string) : JSON.stringify(rest[name]);
     delete rest[name];
-    return encode(v);
+    if (NO_SEGMENT.test(v)) throw new Error(`tool ${tool.name}: argument "${name}" cannot fill a path parameter: it is empty or a dot segment`);
+    return encodeURIComponent(v);
   });
-  const url = new URL(path.replace(/^\//, ""), base.endsWith("/") ? base : `${base}/`);
+  // The template's route, filled two times with different plain tokens: a segment that is the same in both is literal.
+  const route = fill(() => "0");
+  const [got, want, other] = [url, route, fill(() => "1")].map((u) => u.pathname.split("/")) as [string[], string[], string[]];
+  if (url.origin !== route.origin || got.length !== want.length || want.some((segment, i) => segment === other[i] && segment !== got[i])) throw new Error(`tool ${tool.name}: the request leaves the route ${tool.method} ${tool.path}`);
   const method = tool.method;
   const queryNames = tool.query ?? (method === "GET" || method === "DELETE" ? Object.keys(rest) : []);
   for (const name of queryNames) {

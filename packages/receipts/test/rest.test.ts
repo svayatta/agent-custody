@@ -57,6 +57,29 @@ describe("buildRequest", () => {
     expect(() => buildRequest("https://api.example.com", tool, { limit: 5 })).toThrow(/needs argument "id"/);
   });
 
+  it("refuses an argument that fills a path parameter with a dot segment, in any spelling, or with nothing", () => {
+    const notes = { ...tool, method: "POST" as const, path: "/customers/{id}/notes" };
+    for (const id of ["..", ".", "%2e%2E", "%2E.", "%2e", ""]) expect(() => buildRequest("https://api.example.com/v1/", notes, { id }), JSON.stringify(id)).toThrow(/cannot fill a path parameter/);
+    for (const id of ["..", ".", ""]) expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}" }, { id }), JSON.stringify(id)).toThrow(/cannot fill a path parameter/);
+    // dots inside a longer value are plain text
+    expect(buildRequest("https://api.example.com/v1/", notes, { id: "a..b" }).url.pathname).toBe("/v1/customers/a..b/notes");
+    expect(buildRequest("https://api.example.com/v1/", notes, { id: "..." }).url.pathname).toBe("/v1/customers/.../notes");
+  });
+
+  it("keeps the literal text and the query of a template beside a filled parameter", () => {
+    const meta = { ...tool, path: "/files/.{name}/meta" };
+    expect(buildRequest("https://api.example.com/v1/", meta, { name: "a" }).url.pathname).toBe("/v1/files/.a/meta");
+    expect(() => buildRequest("https://api.example.com/v1/", meta, { name: "." })).toThrow(/cannot fill a path parameter/);
+    expect(buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}?expand=orders" }, { id: "c1", limit: 5 }).url.toString()).toBe("https://api.example.com/v1/customers/c1?expand=orders&limit=5");
+  });
+
+  it("forwards nothing when it refuses an argument", async () => {
+    let requests = 0;
+    const client = restUpstream("api", { baseUrl: "https://api.example.com/v1/", headerEnv: { authorization: "KEY" }, timeoutMs: 1000, tools: [tool] }, { env: { KEY: "Bearer k" }, fetch: (async () => { requests++; return new Response("{}"); }) as typeof fetch });
+    await expect(client.callTool({ name: "t", arguments: { id: ".." } })).rejects.toThrow(/cannot fill a path parameter/);
+    expect(requests).toBe(0);
+  });
+
   // Stripe's v1 API reads only form bodies: a JSON refund body arrives with no parameters and is refused
   it("sends a form body with nested fields as a[b] and a[0], leaving out null, for an API like Stripe's", async () => {
     const form = { ...tool, method: "POST" as const, path: "/v1/refunds", body: "form" as const };
@@ -159,6 +182,15 @@ describe("REST upstream behind the gateway", () => {
     expect(res.isError).toBe(true);
     expect((res.content[0] as { text: string }).text).toMatch(/Denied by policy/);
     expect(api.seen.slice(before).map((c) => `${c.method} ${c.path}`)).toEqual(["GET /v1/customers/cust_bad"]);
+  });
+
+  it("an argument that cannot fill a path parameter reaches the API neither as a lookup nor as a call", async () => {
+    const before = api.seen.length;
+    const refund = await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: "..", amount: 2500 } });
+    expect(refund.isError).toBe(true);
+    const lookup = await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: ".." } });
+    expect(lookup.isError).toBe(true);
+    expect(api.seen.slice(before)).toEqual([]);
   });
 
   it("an API error is a failed execution with the API's answer in the receipt", async () => {

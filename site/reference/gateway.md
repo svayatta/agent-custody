@@ -94,7 +94,7 @@ The same call sent again with no approval in `_meta` takes `envelope` from an `a
 } }
 ```
 
-`{name}` segments in `path` are filled from the call's arguments; the remaining arguments go to the query string on GET and DELETE and to a JSON body otherwise, or `query` names the ones for the query and `body: "none"` sends no body; `body: "form"` sends `application/x-www-form-urlencoded` instead, nesting objects and arrays as `a[b]` and `a[0]` and leaving out nulls, which is what Stripe's v1 API reads. The response body is the tool result, JSON kept as JSON; a non-2xx status is a failed execution with the API's answer in the receipt.
+`{name}` segments in `path` are filled from the call's arguments; the remaining arguments go to the query string on GET and DELETE and to a JSON body otherwise, or `query` names the ones for the query and `body: "none"` sends no body; `body: "form"` sends `application/x-www-form-urlencoded` instead, nesting objects and arrays as `a[b]` and `a[0]` and leaving out nulls, which is what Stripe's v1 API reads. An argument fills its `{name}` and nothing else. The gateway refuses an argument for a path parameter that is empty, or that is `.` or `..` in any spelling (`%2e` included), and it refuses a request whose path does not have the origin, the segment count, and the literal segments of the template. A refused call or lookup throws, and the gateway sends nothing. The response body is the tool result, JSON kept as JSON; a non-2xx status is a failed execution with the API's answer in the receipt.
 
 ### Financial operations
 

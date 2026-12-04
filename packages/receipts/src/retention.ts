@@ -5,6 +5,7 @@
 // receipt's bundle can still prove inclusion; nobody holding only the log can recover what the receipt said.
 import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
 import type { Envelope } from "./crypto.ts";
 import { leafHash, logLocked } from "./log.ts";
 
@@ -24,66 +25,87 @@ export interface PruneResult {
   bundlesRemoved: number;
 }
 
-function receiptOf(leaf: string): { receiptId: string | null; timestamp: string | null } {
+function receiptOf(leaf: string): { receiptId: string | null; timestamp: unknown } {
   try {
     const env = JSON.parse(leaf) as Envelope;
-    const st = JSON.parse(Buffer.from(env.payload, "base64").toString()) as { predicate?: { receiptId?: string; timestamp?: string } };
-    return { receiptId: st.predicate?.receiptId ?? null, timestamp: st.predicate?.timestamp ?? null };
+    const st = JSON.parse(Buffer.from(env.payload, "base64").toString()) as { predicate?: { receiptId?: unknown; timestamp?: unknown } };
+    const id = st.predicate?.receiptId;
+    return { receiptId: typeof id === "string" ? id : null, timestamp: st.predicate?.timestamp ?? null };
   } catch {
     return { receiptId: null, timestamp: null };
   }
 }
 
+const IsoTime = z.iso.datetime({ offset: true });
+/** The instant of an ISO time with an offset. Other text has no single instant: `Date.parse` reads a time without an offset as local time. */
+function instantOf(time: unknown, what: string): number {
+  const at = IsoTime.safeParse(time).success ? Date.parse(time as string) : NaN;
+  if (Number.isNaN(at)) throw new Error(`prune: ${what} is not an ISO time with an offset; nothing is pruned`);
+  return at;
+}
+
 /**
- * Prunes every leaf whose receipt timestamp is before the cutoff. Leaves already pruned, and leaves that are not
- * receipts, are left as they are. Rewrites the log file in place and deletes the pruned receipts' bundle files, and
- * the salts the issuer kept for them. It holds the log lock, so a receipt that a hook appends during the prune is not lost.
+ * Prunes every leaf whose receipt time is before the cutoff, compared as instants. The leaves of one receipt id (the
+ * authorization of a call and its receipt) stay together: all are kept while one of them is at or after the cutoff.
+ * Leaves already pruned, and leaves that are not receipts, are left as they are. A cutoff or a stored time that is
+ * not an ISO time with an offset stops the prune before it changes anything. Rewrites the log file in place, and
+ * only then deletes the pruned receipts' bundle files, the salts the issuer kept for them, and their authorization
+ * files, so a file goes only when the log no longer holds its leaf. It holds the log lock, so a receipt that a hook
+ * appends during the prune is not lost.
  */
 export function pruneLog(logFile: string, before: string, receiptsDir?: string): PruneResult {
   return logLocked(logFile, () => pruneLocked(logFile, before, receiptsDir));
 }
 
 function pruneLocked(logFile: string, before: string, receiptsDir?: string): PruneResult {
-  let text = readFileSync(logFile, "utf8");
-  const whole = text.lastIndexOf("\n") + 1;
-  if (whole < text.length) {
-    // the remains of a writer that died in its write: kept apart, as an append keeps them
-    appendFileSync(`${logFile}.torn`, text.slice(whole), { mode: 0o600 });
-    text = text.slice(0, whole);
-  }
-  const lines = text.split("\n").filter((l) => l.trim());
-  const out: string[] = [];
+  const cutoff = instantOf(before, "the cutoff");
+  const all = readFileSync(logFile, "utf8");
+  const whole = all.lastIndexOf("\n") + 1;
+  const torn = all.slice(whole);
   const result: PruneResult = { pruned: [], kept: 0, bundlesRemoved: 0 };
-  lines.forEach((line, i) => {
+  /** receipt ids with a leaf at or after the cutoff: every leaf of such an id is kept */
+  const recent = new Set<string>();
+  const leaves = all.slice(0, whole).split("\n").filter((l) => l.trim()).map((line, i) => {
     const parsed = JSON.parse(line) as string | { pruned: string };
-    if (typeof parsed !== "string") {
-      out.push(line);
-      return;
-    }
+    if (typeof parsed !== "string") return { line };
     const { receiptId, timestamp } = receiptOf(parsed);
-    if (timestamp !== null && timestamp < before) {
-      out.push(JSON.stringify({ pruned: leafHash(parsed).toString("hex") }));
-      result.pruned.push({ leafIndex: i, receiptId, timestamp });
-      // the id comes from a log line: it never becomes part of a path unless it is one the issuer could have minted
-      if (receiptsDir && receiptId && RECEIPT_ID.test(receiptId)) {
-        const bundle = join(receiptsDir, `${receiptId}.json`);
-        if (existsSync(bundle)) {
-          unlinkSync(bundle);
-          result.bundlesRemoved++;
-        }
-        const salts = saltsFileFor(receiptsDir, receiptId);
-        if (existsSync(salts)) unlinkSync(salts);
-        // the authorization committed before the call carries the same call: it goes too
-        const authorization = join(receiptsDir, `${receiptId}.authorization.json`);
-        if (existsSync(authorization)) unlinkSync(authorization);
-      }
-    } else {
-      out.push(line);
-      result.kept++;
-    }
+    if (timestamp === null) return { line, whole: true };
+    const at = instantOf(timestamp, `the time of leaf ${i}`);
+    if (at >= cutoff && receiptId) recent.add(receiptId);
+    return { line, whole: true, leaf: parsed, receiptId, timestamp: timestamp as string, at };
   });
+  const ids = new Set<string>();
+  const out = leaves.map((l, i) => {
+    if (l.leaf === undefined || l.at >= cutoff || (l.receiptId && recent.has(l.receiptId))) {
+      if (l.whole) result.kept++;
+      return l.line;
+    }
+    result.pruned.push({ leafIndex: i, receiptId: l.receiptId, timestamp: l.timestamp });
+    // the id comes from a log line: it never becomes part of a path unless it is one the issuer could have minted
+    if (l.receiptId && RECEIPT_ID.test(l.receiptId)) ids.add(l.receiptId);
+    return JSON.stringify({ pruned: leafHash(l.leaf).toString("hex") });
+  });
+  // the remains of a writer that died in its write: kept apart, as an append keeps them
+  if (torn) appendFileSync(`${logFile}.torn`, torn, { mode: 0o600 });
   const tmp = `${logFile}.tmp`;
   writeFileSync(tmp, out.join("\n") + "\n");
   renameSync(tmp, logFile);
+  if (!receiptsDir) return result;
+  // The log is rewritten: the files of the pruned receipts go now. A file that cannot be removed does not stop the
+  // others, and the error names it, because a second prune cannot find it from a leaf that is only a hash.
+  const left: string[] = [];
+  for (const id of ids) {
+    // the bundle, the salts, and the authorization committed before the call, which carries the same call
+    [join(receiptsDir, `${id}.json`), saltsFileFor(receiptsDir, id), join(receiptsDir, `${id}.authorization.json`)].forEach((file, n) => {
+      try {
+        if (!existsSync(file)) return;
+        unlinkSync(file);
+        if (n === 0) result.bundlesRemoved++;
+      } catch {
+        left.push(file);
+      }
+    });
+  }
+  if (left.length) throw new Error(`prune: the log is pruned, but these files could not be removed; remove them: ${left.join(", ")}`);
   return result;
 }

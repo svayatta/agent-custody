@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a REST path parameter cannot change the route, and `prune` keeps the log and the files consistent** (Part of svayatta/pm#152).
+  - `buildRequest` in `src/rest.ts` refuses an argument for a `{name}` path parameter that is empty, or that is `.` or `..` in any spelling (`%2e` included). After it builds the URL, it also refuses a request that does not have the origin of the base URL, the segment count of the template, and the template's literal segments. The call throws and the gateway sends nothing. The rule applies to each call, each fact lookup, and each reconciliation lookup to a REST upstream, because all of them go through `buildRequest`.
+  - `pruneLog` in `src/retention.ts` compares the cutoff and each receipt's time as instants. It refuses a cutoff or a stored receipt time that is not an ISO time with an offset, and then it changes nothing.
+  - `pruneLog` keeps the leaves of one receipt id together (the authorization of a call and its receipt): it keeps all of them while one is at or after the cutoff, with their bundle, salts, and authorization files.
+  - `pruneLog` rewrites the log before it deletes a file, so it deletes no file of a leaf that the log still holds. When it cannot delete a file, it deletes the others and then throws an error that names each file that remains.
+
 - **Security: a delegated grant gets no more than each agent above it** (Part of svayatta/pm#152). The principal's signature attests only the first agent of a delegation chain. Each agent below gets its id from the agent above it. The gateway and the door now apply that to every decision that reads an agent id.
   - The policy (Cedar, Rego, or an OPA server) decides one time for each agent in the chain, root first, and the call is allowed only when every decision is an allow. A `forbid` that names an agent applies to every agent below it, and a `permit` that names a sub-agent needs a permit for each agent above it. Before, only the last agent's id reached the policy. When an agent above the last one is not allowed, the receipt's `policy.errors` names it. New `chainDecision` in `src/policy.ts`. **A policy that permits a sub-agent by its id must now also permit each agent above it.**
   - `context.grant.chain` (Rego: `input.context.grant.chain`) holds the agent id of each grant in the chain, root first, with one id for a direct grant. The principal attests only the first id.
