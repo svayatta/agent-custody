@@ -97,7 +97,7 @@ const report = simulatePolicy(proposedCedar, predicates);
 console.log(formatSimulation(report));
 ```
 
-`simulatePolicy(policyText: string, receipts: Iterable<ReceiptPredicate>, options?: SimulationOptions): SimulationReport` is a pure replay of the recorded policy inputs: `args`, each fact's `value`, and, for gateway receipts, `grant: { principal, scopes }` from the embedded delegation. It neither verifies signatures nor executes tools; use `verifyBundle` first, or the [CLI](./cli). It compares `policy.decision` even in observe mode, rather than the execution status.
+`simulatePolicy(policyText: string, receipts: Iterable<ReceiptPredicate>, options?: SimulationOptions): SimulationReport` is a pure replay of the recorded policy inputs: `args`, each fact's `value`, and, for gateway receipts, `grant: { principal, scopes, chain }` from the embedded delegation. For a delegated grant it decides one time for each agent in the chain, as the gateway does. It neither verifies signatures nor executes tools; use `verifyBundle` first, or the [CLI](./cli). It compares `policy.decision` even in observe mode, rather than the execution status.
 
 | report field | meaning |
 | --- | --- |
