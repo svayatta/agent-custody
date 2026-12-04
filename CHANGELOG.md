@@ -4,6 +4,14 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: what the verifiers trust.** Found in a review of the three verifiers (`verify`, the WebCrypto verifier, and `agent-custody-verify`); each rule is the same in all three. Part of svayatta/pm#152.
+  - With a log key given (`--log-key`, `--log-url`, `logKeys`), every tree head must verify under a log key: the receipt's, the tree head of an embedded authorization, and those of a reconciliation's original. An issuer key vouches for a tree head only when no log key is given, which is the case of the issuer's own local log, and that case verifies as before. Before, an issuer key was also accepted beside the log keys.
+  - `--require-strict` adds the check `strict: tree head signed by a log key`, and fails it when no log key is given: an issuer key does not show that the log is one the operator does not run. **A caller of `--require-strict` must now give the log's key.**
+  - With `--log-id`, the new check `authorization tree head names the expected log` requires the authorization's tree head to name that log. With a log copy (`--log`), the new check `authorization log file root matches tree head` requires it to be a head of that copy.
+  - Every path that loads a public key refuses a key that is not Ed25519, and an Ed25519 key of small order, off the curve, or not canonically encoded. Before, the WebCrypto and Python verifiers checked this only for a did:key, and `publicKeyFromPem` in the package loaded keys of other types.
+  - A provider delivery (`stripe-webhook`, `github-delivery`) binds to a result only through a value that identifies an object: the value at `bind`, read through own properties and list indexes, is a string or an integer of at least six characters, and is a whole value or a whole word in the values of the result's `content`, `isError`, or `structuredContent`. A boolean, an object, a list, a short value, an inherited property, a field name, and a part of a longer id no longer satisfy the check. A `Stripe-Signature` header has exactly one `t` and passes when any of its `v1` signatures verifies, in all three verifiers. No delivery or result makes the check throw.
+  - Conformance vectors: `local-log-with-log-key`, `gateway-strict-without-log-key`, `resigned-strict-issuer-tree-heads`, `resigned-authorization-tree-head-other-log`, `resigned-authorization-not-in-log-copy`, `resigned-provider-bind-short-value`, `resigned-provider-bind-boolean`, `resigned-provider-bind-not-own-property`, and `resigned-provider-bound-value-inside-longer-id`. The strict vectors now give the log's key.
+
 ## 0.16.15 — 2026-12-04
 
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.

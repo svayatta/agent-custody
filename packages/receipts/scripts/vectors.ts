@@ -15,9 +15,10 @@ import { createGateway, RECEIPT_META_KEY, createGatewayHost } from "../src/gatew
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { consistencyProof, inclusionProof, leafHash, rootOf } from "../src/log.ts";
 import { fileLog, serveLog, type LogSink } from "../src/log-sink.ts";
-import { RECEIPT_TYPE, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
+import { RECEIPT_TYPE, TREEHEAD_TYPE, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { verifyBundle, type VerifyOptions } from "../src/verify.ts";
+import { stripeSignature } from "../src/upstream.ts";
 import { buildFixture, buildSdkFixture } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
@@ -126,11 +127,12 @@ const strictHost = await createGatewayHost(strictCfg, { log: strictSink });
 const strictCall = await strictHost.open(JSON.parse(readFileSync(strictCfg.grantFile!, "utf8")) as Envelope).handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 50000 } });
 await strictHost.close();
 const strictBundle = bundleFile(strictFx.receiptsDir, String(strictCall._meta?.[RECEIPT_META_KEY]));
-const S = { issuerKeys: ["strict-gateway"], principalKeys: ["strict-principal"], logKeys: [] as string[], requireStrict: true };
-addCase({ name: "gateway-strict", description: "A refund through a strict gateway, verified with strict required. The issuer says `strict: true`, and the authorization was committed to the log before the call was forwarded.", bundle: strictBundle, ...S, log: logLines(strictFx.logFile) });
-addCase({ name: "gateway-executed-strict-required", description: "The ordinary executed refund, verified with strict required. Its issuer does not say strict, and the call went out with no authorization committed first: both strict checks fail.", bundle: executed, ...G, requireStrict: true, log: glog });
+// the log this fixture pins is signed with the gateway's own key, so that key is the log key the verifier is given
+const S = { issuerKeys: ["strict-gateway"], principalKeys: ["strict-principal"], logKeys: ["strict-gateway"], requireStrict: true };
+addCase({ name: "gateway-strict", description: "A refund through a strict gateway, verified with strict required and the log's key given. The issuer says `strict: true`, a log key signed the tree heads, and the authorization was committed to the log before the call was forwarded.", bundle: strictBundle, ...S, log: logLines(strictFx.logFile) });
+addCase({ name: "gateway-executed-strict-required", description: "The ordinary executed refund, verified with strict required. Its issuer does not say strict, no log key is given for its tree head, and the call went out with no authorization committed first: the three strict checks fail.", bundle: executed, ...G, requireStrict: true, log: glog });
 addCase({ name: "resigned-strict-authorization-removed", description: "The strict receipt with its authorization removed, re-signed. The issuer still says strict, but the executed call carries no precommit, so `strict: call precommitted before forwarding` fails.", bundle: resigned(strictBundle, strictKey, (st) => { delete st.predicate.authorization; }), ...S, log: logLines(strictFx.logFile) });
-addCase({ name: "resigned-strict-claimed-without-precommit", description: "The ordinary executed refund re-signed with `issuer.strict: true` added. Claiming strict does not make a call precommitted: `strict: call precommitted before forwarding` fails.", bundle: resigned(executed, gatewayKey, (st) => { st.predicate.issuer.strict = true; }), ...G, requireStrict: true, log: glog });
+addCase({ name: "resigned-strict-claimed-without-precommit", description: "The ordinary executed refund re-signed with `issuer.strict: true` added. Claiming strict does not make a call precommitted: `strict: call precommitted before forwarding` fails, and `strict: tree head signed by a log key` fails with no log key given.", bundle: resigned(executed, gatewayKey, (st) => { st.predicate.issuer.strict = true; }), ...G, requireStrict: true, log: glog });
 
 // ---- human approvals: exact payload, distinct signers, single use, and expiry ----
 const afx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-approvals-")));
@@ -481,6 +483,16 @@ const plog = logLines(pfx.logFile);
 const P = { issuerKeys: ["gateway-2"], principalKeys: ["principal-2"], logKeys: [] as string[] };
 addCase({ name: "gateway-executed-stripe-webhook", description: "The upstream attached the Stripe webhook for the refund, signed with the shared secret whsec_vectors. With that secret given, the delivery verifies and binds to the refund id in the result: attested by shared secret.", bundle: withWebhook, ...P, providerSecrets: { stripe: "whsec_vectors" }, log: plog });
 addCase({ name: "resigned-provider-bound-value-missing", description: "The webhook receipt with the result's content replaced (the refund id gone), the result digest recomputed, the metadata copy of the delivery kept, re-signed. The delivery's bound value must appear in what the agent received, never in the delivery's own copy in the metadata: the provider check fails.", bundle: resigned(withWebhook, loadPrivateKey(join(pfx.dir, "keys", "gateway.key")), (st) => { const ex = st.predicate.execution as { result: { content: { text: string }[] }; resultDigest: string }; ex.result.content = [{ text: "{\"refund_id\":\"re_SOMETHING_ELSE\",\"amount\":999999}" }] as never; ex.resultDigest = digestOf(ex.result); }), ...P, providerSecrets: { stripe: "whsec_vectors" }, log: plog });
+{
+  const pkey = loadPrivateKey(join(pfx.dir, "keys", "gateway.key"));
+  type Webhook = { result: { content: { text: string }[] }; resultDigest: string; upstream: { rawBody: string; signature: string; bind: string } };
+  const rebound = (edit: (ex: Webhook) => void) => resigned(withWebhook, pkey, (st) => { const ex = st.predicate.execution as unknown as Webhook; edit(ex); ex.resultDigest = digestOf(ex.result); });
+  const W = { ...P, providerSecrets: { stripe: "whsec_vectors" }, log: plog };
+  addCase({ name: "resigned-provider-bind-short-value", description: "The webhook receipt with `bind` changed to `data.object.amount`, re-signed. The amount is in the delivery and in the result, but a value of fewer than six characters identifies no object, so the provider check fails.", bundle: rebound((ex) => { ex.upstream.bind = "data.object.amount"; }), ...W });
+  addCase({ name: "resigned-provider-bind-boolean", description: "A delivery that carries `livemode: false`, signed with the shared secret, with `bind` set to `livemode` and the same flag in the result's text, re-signed. A boolean identifies no object, so the provider check fails.", bundle: rebound((ex) => { const t = /t=([0-9]+)/.exec(ex.upstream.signature)![1]!; ex.upstream.rawBody = JSON.stringify({ ...JSON.parse(ex.upstream.rawBody), livemode: false }); ex.upstream.signature = stripeSignature(ex.upstream.rawBody, "whsec_vectors", Number(t)); ex.upstream.bind = "livemode"; ex.result.content[0]!.text = JSON.stringify({ ...JSON.parse(ex.result.content[0]!.text), livemode: false }); }), ...W });
+  addCase({ name: "resigned-provider-bind-not-own-property", description: "The webhook receipt with `bind` changed to `__proto__.toString`, re-signed. A path reads own properties only, so the delivery has no value there and the provider check fails; the verifier does not stop with an error.", bundle: rebound((ex) => { ex.upstream.bind = "__proto__.toString"; }), ...W });
+  addCase({ name: "resigned-provider-bound-value-inside-longer-id", description: "The webhook receipt with the refund id in the result made longer, the result digest recomputed, re-signed. The delivery's id is now only the start of another id, and the bound value must appear as a whole word: the provider check fails.", bundle: rebound((ex) => { const r = JSON.parse(ex.result.content[0]!.text) as { refund_id: string }; ex.result.content[0]!.text = JSON.stringify({ ...r, refund_id: `${r.refund_id}0a` }); }), ...W });
+}
 addCase({ name: "gateway-executed-stripe-webhook-wrong-secret", description: "The same receipt with the wrong secret. The provider check fails; everything else passes.", bundle: withWebhook, ...P, providerSecrets: { stripe: "whsec_other" }, log: plog });
 addCase({ name: "gateway-executed-stripe-webhook-no-secret", description: "The same receipt with no secret given. The delivery is carried, not checked; every other check passes.", bundle: withWebhook, ...P, log: plog });
 
@@ -513,6 +525,31 @@ addCase({ name: "remote-log-with-log-key", description: "Logged to a log run by 
 addCase({ name: "remote-log-expected-id", description: "The same receipt with the expected log id given. The tree head names vectors-log, so the check passes; the log file is hash-only and its root still matches.", bundle: remoteBundle, issuerKeys: ["app"], principalKeys: [], logKeys: ["log"], logId: "vectors-log", log: rlog });
 addCase({ name: "remote-log-wrong-id", description: "The same receipt with a different expected log id. Only the log-id check fails.", bundle: remoteBundle, issuerKeys: ["app"], principalKeys: [], logKeys: ["log"], logId: "another-log", log: rlog });
 addCase({ name: "remote-log-without-log-key", description: "The same receipt with only the issuer key trusted. The tree head signature fails; nothing about inclusion can be decided.", bundle: remoteBundle, issuerKeys: ["app"], principalKeys: [], logKeys: [], log: rlog });
+
+// ---- which key vouches for a tree head ----
+{
+  /** The strict call in a log that the gateway's key signs by itself: the authorization at leaf 0 under its own tree head, the receipt after `before`, or after the authorization. */
+  const ownLog = (names: { log?: string; authLog?: string }, before: string[] = []) => {
+    const head = (hashes: Buffer[], log?: string) => dsseSign(TREEHEAD_TYPE, { treeSize: hashes.length, rootHash: rootOf(hashes), timestamp: new Date().toISOString(), ...(log ? { log } : {}) }, strictKey);
+    const st = decode(strictBundle);
+    const authorization = st.predicate.authorization!.envelope;
+    const first = [leafHash(canonicalize(authorization))];
+    st.predicate.authorization = { envelope: authorization, treeHead: head(first, names.authLog), inclusion: inclusionProof(first, 0) };
+    const envelope = dsseSign(RECEIPT_TYPE, st, strictKey);
+    const lines = [...(before.length ? before : [canonicalize(authorization)]), canonicalize(envelope)];
+    const all = lines.map(leafHash);
+    return { bundle: { envelope, treeHead: head(all, names.log), inclusion: inclusionProof(all, all.length - 1) } as ReceiptBundle, log: lines };
+  };
+  const SG = { issuerKeys: ["strict-gateway"], principalKeys: ["strict-principal"] };
+  addCase({ name: "local-log-with-log-key", description: "The SDK receipt from a local log, whose tree head the issuer's key signed, verified with a log key given. With a log key given, only a log key vouches for a tree head: `tree head signature` fails.", bundle: sdkBundle, issuerKeys: ["app"], principalKeys: [], logKeys: ["log"], log: slog });
+  addCase({ name: "gateway-strict-without-log-key", description: "The strict receipt verified with strict required and no log key. Strict mode logs to a log the operator does not run, and an issuer key does not show that: `strict: tree head signed by a log key` fails.", bundle: strictBundle, ...SG, logKeys: [], requireStrict: true, log: logLines(strictFx.logFile) });
+  const own = ownLog({ log: "vectors-log", authLog: "vectors-log" });
+  addCase({ name: "resigned-strict-issuer-tree-heads", description: "The strict receipt in a log that the issuer's key signed by itself, its tree heads naming vectors-log, re-signed, and verified with the remote log's key, that log id, and strict required. The log's key signed neither tree head: `strict: tree head signed by a log key`, `authorization tree head signature`, and `tree head signature` fail.", bundle: own.bundle, ...SG, logKeys: ["log"], logId: "vectors-log", requireStrict: true, log: own.log });
+  const otherLog = ownLog({ log: "vectors-strict", authLog: "another-log" });
+  addCase({ name: "resigned-authorization-tree-head-other-log", description: "A strict receipt whose tree head names vectors-strict and whose authorization's tree head names another log, both signed by the log key, verified with the log id vectors-strict. The authorization must be in the expected log too: `authorization tree head names the expected log` fails.", bundle: otherLog.bundle, ...SG, logKeys: ["strict-gateway"], logId: "vectors-strict", requireStrict: true, log: otherLog.log });
+  const absent = ownLog({}, ["a leaf that is not the authorization"]);
+  addCase({ name: "resigned-authorization-not-in-log-copy", description: "A strict receipt whose authorization has a tree head and proof of its own, while the log copy holds another leaf at that place. The authorization's tree head is not a head of the log copy: `authorization log file root matches tree head` fails.", bundle: absent.bundle, ...SG, logKeys: ["strict-gateway"], requireStrict: true, log: absent.log });
+}
 
 // ---- financial operations: an unknown payment and provider-bound reconciliation ----
 const ffx = await financialFixture(mkdtempSync(join(tmpdir(), "vectors-financial-")));

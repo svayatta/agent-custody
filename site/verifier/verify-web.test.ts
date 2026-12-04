@@ -1,5 +1,5 @@
 // The browser verifier must agree with the reference on every published vector. This is the conformance suite in use.
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -81,6 +81,19 @@ describe("browser verifier against the conformance vectors", () => {
     for (const v of canonical.values) { expect(canonicalize(v.value)).toBe(v.canonical); expect(await digestOf(v.value)).toBe(v.digest); }
     expect((await publicKeyFromPem(canonical.keyid.publicKeyPem)).keyid).toBe(canonical.keyid.keyid);
     expect((await dsseVerify(canonical.dsse.envelope, [await publicKeyFromPem(canonical.dsse.publicKeyPem)])).ok).toBe(canonical.dsse.expected);
+  });
+  it("loads no Ed25519 key of small order, which verifies a signature that no private key made, and no key of another type", async () => {
+    const pem = (der: Buffer) => `-----BEGIN PUBLIC KEY-----\n${der.toString("base64")}\n-----END PUBLIC KEY-----\n`;
+    const ed25519 = (raw: Buffer) => pem(Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]));
+    const identity = Buffer.concat([Buffer.from([1]), Buffer.alloc(31)]);
+    await expect(publicKeyFromPem(ed25519(identity))).rejects.toThrow(/small order/);
+    await expect(publicKeyFromPem(ed25519(Buffer.alloc(32)))).rejects.toThrow(/small order/);
+    for (const key of [generateKeyPairSync("ed448").publicKey, generateKeyPairSync("x25519").publicKey]) await expect(publicKeyFromPem(key.export({ type: "spki", format: "pem" }).toString()), key.asymmetricKeyType).rejects.toThrow();
+    // the reference verifier refuses the same keys
+    expect(() => cliKeyFromPem(ed25519(identity))).toThrow(/small order/);
+    expect(() => cliKeyFromPem(generateKeyPairSync("ed448").publicKey.export({ type: "spki", format: "pem" }).toString())).toThrow(/not an Ed25519 public key/);
+    const ordinary = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
+    expect((await publicKeyFromPem(ordinary)).keyid).toBe(cliKeyFromPem(ordinary).keyid);
   });
   it("reports a reconciliation receipt as a provider read", async () => {
     const c = receipts.cases.find((x: any) => x.expected.ok && x.bundle.envelope);

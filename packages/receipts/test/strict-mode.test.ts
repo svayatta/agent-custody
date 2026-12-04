@@ -41,7 +41,8 @@ async function strictGateway(prefix: string, edit?: (config: Record<string, any>
   const host = await createGatewayHost(cfg, { log });
   const gw = host.open(JSON.parse(readFileSync(cfg.grantFile!, "utf8")) as Envelope);
   const bundle = (id: string) => JSON.parse(readFileSync(join(f.receiptsDir, `${id}.json`), "utf8")) as ReceiptBundle;
-  const keys = { issuerKeys: [loadPublicKey(f.gatewayPub)], principalKeys: [loadPublicKey(f.principalPub)], logFile: f.logFile };
+  // the log's pinned key is the gateway's own here (STRICT_LOG), so that key is the log key the verifier is given
+  const keys = { issuerKeys: [loadPublicKey(f.gatewayPub)], principalKeys: [loadPublicKey(f.principalPub)], logKeys: [loadPublicKey(f.gatewayPub)], logFile: f.logFile };
   return { f, cfg, log, state, host, gw, bundle, keys };
 }
 
@@ -175,7 +176,7 @@ describe("strict mode", () => {
     const keys = { issuerKeys: [loadPublicKey(f.gatewayPub)], principalKeys: [loadPublicKey(f.principalPub)], logFile: f.logFile };
     expect(verifyBundle(ordinary, keys).ok).toBe(true);
     const required = verifyBundle(ordinary, { ...keys, requireStrict: true });
-    expect(required.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["strict mode in force", "strict: call precommitted before forwarding"]);
+    expect(required.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["strict mode in force", "strict: tree head signed by a log key", "strict: call precommitted before forwarding"]);
 
     const s = await strictGateway("stripped");
     try {

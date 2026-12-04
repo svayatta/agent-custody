@@ -20,7 +20,7 @@ export interface VerifyOptions {
   principalKeys: PublicKeyRef[];
   /** Human approval keys, trusted independently of receipt issuers and delegation principals. Required for an approved action. */
   approvalKeys?: PublicKeyRef[];
-  /** keys of logs run by someone other than the issuer; tree heads are checked against these and the issuer keys */
+  /** keys of logs run by someone other than the issuer; with any given, every tree head is checked against these only, never against the issuer keys */
   logKeys?: PublicKeyRef[];
   /** keys of upstreams that sign their results; with one given, an execution carrying an upstream signature is checked and becomes attested */
   upstreamKeys?: PublicKeyRef[];
@@ -30,7 +30,7 @@ export interface VerifyOptions {
   logFile?: string;
   /** If given, every tree head in the bundle must name this log, so a head from another tenant's log cannot be presented as this one's. */
   logId?: string;
-  /** Require a strict gateway receipt: one whose issuer says it ran in strict mode, and whose call, if forwarded, carries the authorization committed before it. */
+  /** Require a strict gateway receipt: one whose issuer says it ran in strict mode, whose tree head a key in `logKeys` signed, and whose call, if forwarded, carries the authorization committed before it. */
   requireStrict?: boolean;
   /**
    * The withheld values, as `agent-custody reveal` writes them or the party that holds them hands them over: a partial
@@ -49,6 +49,12 @@ export interface VerifyResult {
 }
 
 const short = (s: string) => s.slice(0, 12);
+/**
+ * The keys that vouch for a tree head. A tree head is the log's statement, so a reader who gives log keys accepts a
+ * tree head under those keys only. The issuer keys vouch for a tree head only for a reader who gives no log key: the
+ * issuer's own local log.
+ */
+const headKeys = (opts: VerifyOptions) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -101,7 +107,7 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
   add("captured commitments are well formed", back.problems.length === 0, back.problems[0]?.error);
   const missingArgs = back.missing.some((w) => under(w, ["request", "args"]));
   add("request args digest", st.subject[0]?.digest.sha256 === p.request.argsDigest && (missingArgs || digestOf(back.predicate.request.args, digestSaltFor(back, p.capture, ["request", "args"])) === p.request.argsDigest));
-  const th = dsseVerify(bundle.treeHead, [...(opts.logKeys ?? []), ...opts.issuerKeys]);
+  const th = dsseVerify(bundle.treeHead, headKeys(opts));
   add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE);
   if (th.ok) {
     const head = th.payload as TreeHead;
@@ -194,6 +200,9 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   add("issuer keyid matches signer", p.issuer.keyid === sig.keyid);
   if (opts.requireStrict) {
     add("strict mode in force", p.issuer.kind === "gateway" && p.issuer.strict === true, p.issuer.strict === true ? undefined : "the issuer does not say it ran in strict mode");
+    // strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
+    const byLogKey = dsseVerify(bundle.treeHead, opts.logKeys ?? []).ok;
+    add("strict: tree head signed by a log key", byLogKey, byLogKey ? undefined : opts.logKeys?.length ? "none of the given log keys signed the tree head" : "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote");
     // under strict mode every call is precommitted; a provider read the operator ran is a lookup, not a call
     const forwarded = p.execution.status === "executed" || p.execution.status === "failed" || p.execution.status === "error";
     add("strict: call precommitted before forwarding", !forwarded || !!p.reconciliation || !!p.authorization, forwarded && !p.reconciliation && !p.authorization ? `the call was ${p.execution.status} with no authorization committed first` : undefined);
@@ -457,8 +466,8 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
     const lookupArgs = region(["request", "args"]);
     add("reconciliation lookup args match request", !lookupArgs.problem && (lookupArgs.missing.length > 0 || canonicalize(full.request.args) === canonicalize(r.lookup.args)), lookupArgs.missing.length > 0 ? "request arguments committed under the capture rule" : undefined);
     const before = r.original.inclusion.leafIndex < bundle.inclusion.leafIndex && r.original.inclusion.treeSize <= bundle.inclusion.treeSize;
-    const oth = dsseVerify(r.original.treeHead, [...(opts.logKeys ?? []), ...opts.issuerKeys]);
-    const cth = dsseVerify(bundle.treeHead, [...(opts.logKeys ?? []), ...opts.issuerKeys]);
+    const oth = dsseVerify(r.original.treeHead, headKeys(opts));
+    const cth = dsseVerify(bundle.treeHead, headKeys(opts));
     add("reconciliation logged after original", before && oth.ok && cth.ok && isObject(oth.payload) && isObject(cth.payload) && oth.payload.log === cth.payload.log);
     const terminal = op?.status === "confirmed" || op?.status === "failed";
     add("reconciliation records a terminal provider outcome", terminal && p.execution.status === "executed" && p.execution.provenance === "observed");
@@ -511,18 +520,28 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
         const aop = ap.operation;
         add("authorization names this operation", !!o && !!aop && !operationProblem(aop) && aop.status === "submitted" && (aop.id === undefined || o.id === undefined || aop.id === o.id) && aop.idempotencyKey === o.idempotencyKey && aop.lookupDigest === o.lookupDigest && aop.originalReceiptId === o.originalReceiptId && canonicalize(aop.budget) === canonicalize(o.budget));
       }
-      const ath = dsseVerify(a.treeHead, [...logKeys, ...opts.issuerKeys]);
+      const ath = dsseVerify(a.treeHead, headKeys(opts));
       add("authorization tree head signature", ath.ok && a.treeHead.payloadType === TREEHEAD_TYPE, ath.ok ? `keyid ${short(ath.keyid)}` : ath.error);
       if (ath.ok) {
         const ahead = ath.payload as TreeHead;
+        if (opts.logId !== undefined) add("authorization tree head names the expected log", ahead.log === opts.logId, ahead.log ? `log ${ahead.log}` : "tree head names no log");
         const included = ahead.treeSize === a.inclusion.treeSize && verifyInclusion(leafHash(canonicalize(a.envelope)), a.inclusion, ahead.rootHash);
         add("authorization log inclusion proof", included, `leaf ${a.inclusion.leafIndex} of ${a.inclusion.treeSize}`);
         const before = a.inclusion.leafIndex < bundle.inclusion.leafIndex && a.inclusion.treeSize <= bundle.inclusion.treeSize;
         add("authorization logged before execution", before, `authorization leaf ${a.inclusion.leafIndex}, receipt leaf ${bundle.inclusion.leafIndex}`);
+        if (opts.logFile) {
+          let root = "";
+          try {
+            root = MerkleLog.rootFromFile(opts.logFile, ahead.treeSize);
+          } catch {
+            // the copy has no root at that size
+          }
+          add("authorization log file root matches tree head", !!root && root === ahead.rootHash, root ? `recomputed at tree size ${ahead.treeSize}` : "the log copy has no root at the authorization's tree size");
+        }
       }
     }
   }
-  const th = dsseVerify(bundle.treeHead, [...logKeys, ...opts.issuerKeys]);
+  const th = dsseVerify(bundle.treeHead, headKeys(opts));
   const byLog = th.ok && logKeys.some((k) => k.keyid === th.keyid);
   add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE, th.ok ? `${byLog ? "log key" : "issuer key"} ${short(th.keyid)}` : th.error);
   if (th.ok) {

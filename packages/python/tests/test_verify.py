@@ -2,6 +2,7 @@
 # every verdict and names exactly the checks that fail, so each case compares the failing set, not just ok.
 import base64
 import hashlib
+import hmac
 import json
 from pathlib import Path
 
@@ -475,3 +476,99 @@ def test_egress_addresses_match_the_typescript_list():
         assert not v._internal_address(a), a
     assert v._address("010.0.0.1") is None
     assert v._address("::1") == v._address("0:0:0:0:0:0:0:1")
+
+
+# The keys a verifier loads, and what binds a provider's delivery to a result: the same rules as the other verifiers.
+def _ed25519_pem(raw):
+    der = bytes.fromhex("302a300506032b6570032100") + raw
+    return "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----\n"
+
+
+@pytest.mark.parametrize("raw", [b"\x01" + bytes(31), bytes(32), b"\xec" + b"\xff" * 30 + b"\x7f"], ids=["identity", "order-4", "order-2"])
+def test_a_small_order_key_is_not_loaded(raw):
+    # such a key verifies a signature that no private key made
+    with pytest.raises(ValueError):
+        v.load_public_key(_ed25519_pem(raw))
+
+
+def test_a_key_that_is_not_ed25519_is_not_loaded():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed448, ed25519
+
+    spki = lambda key: key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    with pytest.raises(ValueError):
+        v.load_public_key(spki(ed448.Ed448PrivateKey.generate()))
+    assert len(v.load_public_key(spki(ed25519.Ed25519PrivateKey.generate())).keyid) == 64
+
+
+def _stripe(body, bind, secret="whsec_1", t=1_700_000_000):
+    raw = json.dumps(body)
+    mac = hmac.new(secret.encode(), f"{t}.{raw}".encode(), hashlib.sha256).hexdigest()
+    return {"provider": "stripe-webhook", "rawBody": raw, "signature": f"t={t},v1={mac}", "bind": bind}
+
+
+def _text(value):
+    return {"content": [{"type": "text", "text": json.dumps(value)}]}
+
+
+EVENT = {"id": "evt_1", "livemode": False, "data": {"object": {"id": "re_3MtwBw", "amount": 500, "paid": True, "tags": ["re_tagged"]}}}
+
+
+def _delivery(upstream, result, t=1_700_000_000):
+    return v._provider_delivery(upstream, result, "whsec_1", float(t))
+
+
+@pytest.mark.parametrize("bind", ["livemode", "data.object.paid", "data.object", "data.object.tags", "data.object.amount", "id"])
+def test_a_bound_value_that_identifies_no_object_is_refused(bind):
+    result = dict(_text({"refund_id": "re_3MtwBw", "amount": 500, "paid": True, "livemode": False}), isError=False)
+    assert _delivery(_stripe(EVENT, "data.object.id"), result)[0] is True
+    ok, detail = _delivery(_stripe(EVENT, bind), result)
+    assert ok is False and "does not identify an object" in detail
+
+
+@pytest.mark.parametrize("bind", ["__proto__.toString", "data.object.tags.length", "data.object.tags.00", "data.object.tags.1", "data.object.id.length", "", "data..id"])
+def test_a_bind_path_reads_keys_and_list_indexes_only(bind):
+    assert _delivery(_stripe(EVENT, "data.object.tags.0"), _text({"refund_id": "re_tagged"}))[0] is True
+    ok, detail = _delivery(_stripe(EVENT, bind), _text({"refund_id": "re_tagged"}))
+    assert ok is False and "is not a value in the delivery" in detail
+
+
+def test_the_bound_value_appears_as_a_whole_value_or_word_in_what_the_agent_received():
+    att = _stripe(EVENT, "data.object.id")
+    assert _delivery(att, {"content": [], "structuredContent": {"refund": {"id": "re_3MtwBw"}}})[0] is True
+    assert _delivery(att, _text("refund re_3MtwBw succeeded"))[0] is True
+    assert _delivery(att, {"content": [], "structuredContent": {"re_3MtwBw": True}})[0] is False
+    assert _delivery(att, _text({"refund_id": "re_3MtwBwLkdIwHu7ix"}))[0] is False
+    assert _delivery(att, {"content": [], "_meta": {"delivery": "re_3MtwBw"}})[0] is False
+    numbered = _stripe({"data": {"object": {"id": 1234567890}}}, "data.object.id")
+    assert _delivery(numbered, {"content": [], "structuredContent": {"id": 1234567890}})[0] is True
+    assert _delivery(numbered, _text({"id": 1234567890}))[0] is True
+    assert _delivery(numbered, _text({"id": 91234567890}))[0] is False
+
+
+@pytest.mark.parametrize("result", [None, "re_3MtwBw", 7, [], {"content": None}, {"content": [], "structuredContent": {"n": float("nan")}}])
+def test_no_result_makes_the_provider_check_raise(result):
+    assert _delivery(_stripe(EVENT, "data.object.id"), result)[0] is False
+
+
+def test_no_signature_header_makes_the_provider_check_raise():
+    att = _stripe(EVENT, "data.object.id")
+    result = _text({"refund_id": "re_3MtwBw"})
+    good = att["signature"].split("v1=")[1]
+    for v1 in ["é" * 64, good[:63] + "é", "", "v1"]:
+        assert _delivery(dict(att, signature=f"t=1700000000,v1={v1}"), result)[0] is False
+    for t in ["²", "9" * 400, "1700000000,t=1700000001", ""]:
+        assert _delivery(dict(att, signature=f"t={t},v1={good}"), result)[0] is False
+    body = json.dumps({"pull_request": {"merge_commit_sha": "abc123"}})
+    github = {"provider": "github-delivery", "rawBody": body, "bind": "pull_request.merge_commit_sha"}
+    assert _delivery(dict(github, signature="sha256=" + "é" * 64), _text({"sha": "abc123"}))[0] is False
+    mac = hmac.new(b"whsec_1", body.encode(), hashlib.sha256).hexdigest()
+    assert _delivery(dict(github, signature="sha256=" + mac), _text({"sha": "abc123"}))[0] is True
+
+
+def test_any_v1_signature_in_a_stripe_header_may_verify():
+    att = _stripe(EVENT, "data.object.id")
+    good = att["signature"].split("v1=")[1]
+    result = _text({"refund_id": "re_3MtwBw"})
+    assert _delivery(dict(att, signature=f"t=1700000000,v1={'0' * 64},v1={good},v0=x"), result)[0] is True
+    assert _delivery(dict(att, signature=f"t=1700000000,v1={'0' * 64}"), result)[0] is False

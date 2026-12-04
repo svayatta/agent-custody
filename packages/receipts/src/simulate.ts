@@ -95,7 +95,8 @@ export function verifyOrphanAuthorization(bundle: AuthorizationBundle, issuerKey
   if (!signed.ok) throw new Error(`authorization signature (issuer key) (${signed.error})`);
   const statement = signed.payload as AuthorizationStatement;
   if (bundle.envelope.payloadType !== RECEIPT_TYPE || statement.predicateType !== AUTHORIZATION_PREDICATE_TYPE) throw new Error("authorization payload type");
-  const head = dsseVerify(bundle.treeHead, [...logKeys, ...issuerKeys]);
+  // as in verifyBundle: with a log key given, an issuer key vouches for no tree head
+  const head = dsseVerify(bundle.treeHead, logKeys.length ? logKeys : issuerKeys);
   if (!head.ok || bundle.treeHead.payloadType !== TREEHEAD_TYPE) throw new Error(`authorization tree head signature${head.ok ? "" : ` (${head.error})`}`);
   const tree = head.payload as TreeHead;
   if (tree.treeSize !== bundle.inclusion.treeSize || !verifyInclusion(leafHash(canonicalize(bundle.envelope)), bundle.inclusion, tree.rootHash)) throw new Error("authorization log inclusion proof");

@@ -126,6 +126,8 @@ export const digestOf = async (v: unknown) => hex(await sha256(enc.encode(canoni
 export async function publicKeyFromPem(pem: string): Promise<PublicKey> {
   const der = b64.decode(pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""));
   const key = await subtle().importKey("spki", der, { name: "Ed25519" }, true, ["verify"]);
+  // mirrors publicKeyFromPem in the package: such a key verifies a signature that no private key made
+  if (weakEd25519([...new Uint8Array(await subtle().exportKey("raw", key))])) throw new Error("the Ed25519 public key is a point of small order, is not on the curve, or is not canonically encoded");
   return { key, keyid: hex(await sha256(der)), pem };
 }
 
@@ -293,31 +295,60 @@ const short = (s: string) => s.slice(0, 12);
 
 export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
 
+/** Mirrors headKeys in src/verify.ts: a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree head only when no log key is given. */
+const headKeys = (opts: Options) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
+
 async function hmacHex(secret: string, data: string): Promise<string> {
   const key = await subtle().importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await subtle().sign("HMAC", key, enc.encode(data)));
+}
+
+// The binding below mirrors pathValue, identifierText, receivedValues, and hasWord in src/upstream.ts.
+const MIN_BOUND_LENGTH = 6;
+const WORD = /[0-9A-Za-z_]/;
+function hasWord(text: string, id: string): boolean {
+  for (let i = text.indexOf(id); i >= 0; i = text.indexOf(id, i + 1)) {
+    if (!WORD.test(text[i - 1] ?? "") && !WORD.test(text[i + id.length] ?? "")) return true;
+  }
+  return false;
 }
 
 async function checkProvider(att: any, secrets: { stripe?: string; github?: string }, timestamp: string, result: unknown): Promise<{ ok: boolean; detail: string }> {
   const secret = att.provider === "stripe-webhook" ? secrets.stripe : secrets.github;
   if (!secret) return { ok: false, detail: `no ${att.provider === "stripe-webhook" ? "Stripe" : "GitHub"} secret given` };
   if (att.provider === "stripe-webhook") {
-    const parts = Object.fromEntries(String(att.signature).split(",").map((kv: string) => kv.split("=")));
-    if (!parts.t || !parts.v1) return { ok: false, detail: "Stripe-Signature header lacks t or v1" };
-    if ((await hmacHex(secret, `${parts.t}.${att.rawBody}`)) !== parts.v1) return { ok: false, detail: "Stripe signature does not verify with this secret" };
-    const skew = Math.abs(Number(parts.t) * 1000 - Date.parse(timestamp)) / 1000;
+    // one timestamp, and one v1 signature for each secret in use while a secret rolls
+    const pairs = String(att.signature).split(",").filter((kv) => kv.includes("=")).map((kv) => kv.split(/=(.*)/s, 2) as [string, string]);
+    const stamps = pairs.filter(([k]) => k === "t").map(([, v]) => v);
+    const v1 = pairs.filter(([k, v]) => k === "v1" && v).map(([, v]) => v);
+    const t = stamps[0];
+    if (stamps.length !== 1 || !t || !/^[0-9]{1,15}$/.test(t) || !v1.length) return { ok: false, detail: "Stripe-Signature header lacks t or v1" };
+    if (!v1.includes(await hmacHex(secret, `${t}.${att.rawBody}`))) return { ok: false, detail: "Stripe signature does not verify with this secret" };
+    const skew = Math.abs(Number(t) * 1000 - Date.parse(timestamp)) / 1000;
     if (!(skew <= 300)) return { ok: false, detail: `Stripe timestamp is ${Math.round(skew)}s from the receipt, beyond tolerance` };
   } else {
     const hexSig = String(att.signature).startsWith("sha256=") ? String(att.signature).slice(7) : "";
     if (!hexSig || (await hmacHex(secret, att.rawBody)) !== hexSig) return { ok: false, detail: "GitHub signature does not verify with this secret" };
   }
-  let body: any;
+  let body: unknown;
   try { body = JSON.parse(att.rawBody); } catch { return { ok: false, detail: "delivery body is not JSON" }; }
-  const bound = String(att.bind).split(".").reduce((v: any, k: string) => (v && typeof v === "object" ? v[k] : undefined), body);
+  // through own properties of objects, and items of lists by index
+  const bound = String(att.bind).split(".").reduce<unknown>((v, k) => ((Array.isArray(v) ? /^(0|[1-9][0-9]{0,8})$/.test(k) : !!v && typeof v === "object") && Object.hasOwn(v as object, k) ? (v as Record<string, unknown>)[k] : undefined), body);
   if (bound === undefined || bound === null || bound === "") return { ok: false, detail: `delivery has no value at ${att.bind}` };
-  // what the agent received, never _meta: the delivery copy there always contains the bound value
-  const received = result as { content?: unknown; isError?: unknown; structuredContent?: unknown };
-  if (!JSON.stringify({ content: received.content, isError: received.isError, structuredContent: received.structuredContent }).includes(JSON.stringify(bound).replace(/^"|"$/g, ""))) return { ok: false, detail: `delivery's ${att.bind} (${String(bound)}) does not appear in the receipt's result` };
+  // a value that can identify an object: a string or an integer of some length, never a boolean, an object, or a list
+  const id = typeof bound === "string" ? bound : Number.isSafeInteger(bound) ? String(bound) : null;
+  if (id === null || id.length < MIN_BOUND_LENGTH) return { ok: false, detail: `delivery's ${att.bind} does not identify an object: it is not a string or an integer of at least ${MIN_BOUND_LENGTH} characters` };
+  // what the agent received, values only: never a key, and never _meta, where the delivery's own copy always contains the bound value
+  const r: Record<string, unknown> = isObj(result) ? result : {};
+  const stack: unknown[] = [r.content, r.isError, r.structuredContent];
+  let found = false;
+  while (stack.length && !found) {
+    const v = stack.pop();
+    if (typeof v === "string") found = hasWord(v, id);
+    else if (typeof v === "number") found = String(v) === id;
+    else if (v && typeof v === "object") for (const x of Object.values(v)) stack.push(x);
+  }
+  if (!found) return { ok: false, detail: `delivery's ${att.bind} (${id}) does not appear in the receipt's result` };
   return { ok: true, detail: `shared secret (${att.provider}, bound on ${att.bind})` };
 }
 
@@ -374,7 +405,7 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
   add("captured commitments are well formed", paths.every((w) => isCommitment(getAt(p, w))));
   const missingArgs = paths.some((w) => w[0] === "request" && w[1] === "args");
   add("request args digest", st.subject[0]?.digest.sha256 === p.request.argsDigest && (missingArgs || (await digestOf(p.request.args)) === p.request.argsDigest));
-  const th = await dsseVerify(bundle.treeHead, [...(opts.logKeys ?? []), ...opts.issuerKeys]);
+  const th = await dsseVerify(bundle.treeHead, headKeys(opts));
   add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE);
   if (th.ok) {
     const head = th.payload;
@@ -490,6 +521,9 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   add("issuer keyid matches signer", p.issuer.keyid === sig.keyid);
   if (opts.requireStrict) {
     add("strict mode in force", p.issuer.kind === "gateway" && p.issuer.strict === true, p.issuer.strict === true ? undefined : "the issuer does not say it ran in strict mode");
+    // strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
+    const byLogKey = (await dsseVerify(bundle.treeHead, opts.logKeys ?? [])).ok;
+    add("strict: tree head signed by a log key", byLogKey, byLogKey ? undefined : opts.logKeys?.length ? "none of the given log keys signed the tree head" : "give the public key of the gateway's remote log; an issuer key does not show that the log is remote");
     // under strict mode every call is precommitted; a provider read the operator ran is a lookup, not a call
     const forwarded = p.execution.status === "executed" || p.execution.status === "failed" || p.execution.status === "error";
     add("strict: call precommitted before forwarding", !forwarded || !!p.reconciliation || !!p.authorization, forwarded && !p.reconciliation && !p.authorization ? `the call was ${p.execution.status} with no authorization committed first` : undefined);
@@ -749,8 +783,8 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
     const lookupArgs = region(["request", "args"]);
     add("reconciliation lookup args match request", !lookupArgs.problem && (lookupArgs.paths.length > 0 || canonicalize(p.request.args) === canonicalize(r.lookup.args)), lookupArgs.paths.length > 0 ? "request arguments committed under the capture rule" : undefined);
     const before = r.original.inclusion.leafIndex < bundle.inclusion.leafIndex && r.original.inclusion.treeSize <= bundle.inclusion.treeSize;
-    const oth = await dsseVerify(r.original.treeHead, [...(opts.logKeys ?? []), ...opts.issuerKeys]);
-    const cth = await dsseVerify(bundle.treeHead, [...(opts.logKeys ?? []), ...opts.issuerKeys]);
+    const oth = await dsseVerify(r.original.treeHead, headKeys(opts));
+    const cth = await dsseVerify(bundle.treeHead, headKeys(opts));
     add("reconciliation logged after original", before && oth.ok && cth.ok && isObj(oth.payload) && isObj(cth.payload) && oth.payload.log === cth.payload.log);
     const terminal = op?.status === "confirmed" || op?.status === "failed";
     add("reconciliation records a terminal provider outcome", terminal && p.execution.status === "executed" && p.execution.provenance === "observed");
@@ -799,18 +833,25 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
         const aop = ap.operation;
         add("authorization names this operation", !!o && !!aop && !operationProblem(aop) && aop.status === "submitted" && (aop.id === undefined || o.id === undefined || aop.id === o.id) && aop.idempotencyKey === o.idempotencyKey && aop.lookupDigest === o.lookupDigest && aop.originalReceiptId === o.originalReceiptId && canonicalize(aop.budget) === canonicalize(o.budget));
       }
-      const ath = await dsseVerify(a.treeHead, [...logKeys, ...opts.issuerKeys]);
+      const ath = await dsseVerify(a.treeHead, headKeys(opts));
       add("authorization tree head signature", ath.ok && a.treeHead.payloadType === TREEHEAD_TYPE, ath.ok ? `keyid ${short(ath.keyid)}` : ath.error);
       if (ath.ok) {
         const ahead = ath.payload;
+        if (opts.logId !== undefined) add("authorization tree head names the expected log", ahead.log === opts.logId, ahead.log ? `log ${ahead.log}` : "tree head names no log");
         const included = ahead.treeSize === a.inclusion.treeSize && (await verifyInclusion(await leafHash(canonicalize(a.envelope)), a.inclusion, ahead.rootHash));
         add("authorization log inclusion proof", included, `leaf ${a.inclusion.leafIndex} of ${a.inclusion.treeSize}`);
         const before = a.inclusion.leafIndex < bundle.inclusion.leafIndex && a.inclusion.treeSize <= bundle.inclusion.treeSize;
         add("authorization logged before execution", before, `authorization leaf ${a.inclusion.leafIndex}, receipt leaf ${bundle.inclusion.leafIndex}`);
+        if (opts.logLeaves) {
+          const hashes: Bytes[] = [];
+          for (const l of opts.logLeaves) hashes.push(typeof l === "string" ? await leafHash(l) : unhex((l.pruned ?? l.hash)!));
+          const root = isSize(ahead.treeSize) && ahead.treeSize <= hashes.length ? await rootOf(hashes, ahead.treeSize) : "";
+          add("authorization log file root matches tree head", !!root && root === ahead.rootHash, root ? `recomputed at tree size ${ahead.treeSize}` : "the log copy has no root at the authorization's tree size");
+        }
       }
     }
   }
-  const th = await dsseVerify(bundle.treeHead, [...logKeys, ...opts.issuerKeys]);
+  const th = await dsseVerify(bundle.treeHead, headKeys(opts));
   const byLog = th.ok && logKeys.some((k) => k.keyid === th.keyid);
   treeHeadSigner = th.ok ? (byLog ? "log key" : "issuer key") : null;
   add("tree head signature", th.ok && bundle.treeHead.payloadType === TREEHEAD_TYPE, th.ok ? `${byLog ? "log key" : "issuer key"} ${short(th.keyid)}` : th.error);
