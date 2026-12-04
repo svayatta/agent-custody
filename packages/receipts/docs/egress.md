@@ -31,6 +31,7 @@ Each receipt is an **observed bypass**: evidence that the agent connected to a d
   "agents": [{ "id": "research-agent", "secretEnv": "EGRESS_SECRET_RESEARCH_AGENT" }],
   "policyFile": "egress-policy.cedar",
   "mode": "enforce",
+  "internalAddresses": [],
   "connectTimeoutMs": 10000,
   "idleTimeoutMs": 300000,
   "maxInFlight": 256,
@@ -41,7 +42,8 @@ Each receipt is an **observed bypass**: evidence that the agent connected to a d
 
 - `policyFile`: a Cedar file, or a Rego file when the name ends in `.rego` (see [the same policy in Rego](#the-same-policy-in-rego)). The witness re-reads it when it changes. A file that does not parse or compile is not loaded, and the policy in force stays.
 - `agents`: each agent the witness knows, and the environment variable that holds its proxy secret. The secret is never in the file. An agent id has no colon or whitespace, because Basic credentials split at the first colon. The witness refuses to start if a variable is unset.
-- `mode`: `enforce` (the default) refuses what the policy denies. `observe` relays every connection from a known agent and records the decision with `enforced: false`, so you can see what your agents call before you block anything. A connection without a valid credential is refused in both modes.
+- `mode`: `enforce` (the default) refuses what the policy denies. `observe` relays every connection from a known agent, whatever the policy says, and records the decision with `enforced: false`, so you can see what your agents call before you block anything. A connection without a valid credential is refused in both modes, and so is a connection to an internal address that `internalAddresses` does not name.
+- `internalAddresses`: the internal addresses the witness may dial when an agent writes one as an IP literal, each an IP address or a CIDR range (`"10.20.0.5"`, `"10.20.0.0/16"`, `"fd00:1::/32"`). The default is none. See [internal addresses](#internal-addresses). The witness reads the list at start, and does not start with an entry that is neither.
 - `connectTimeoutMs`: how long the witness waits for the destination to accept the connection. `idleTimeoutMs`: a relayed connection with no bytes in either direction for this long is closed.
 - `maxInFlight`: connections handled at once. Past this, the next one gets 503 and is not decided, relayed, or receipted. The door has the same rule.
 - `log`, `otel`, `splunk`: as for the gateway.
@@ -68,7 +70,7 @@ Nothing the agent writes in a header names it. The connection's source address i
 - **Principal:** `Agent::"<id>"` when the credential verified, otherwise `Agent::"unknown"`.
 - **Action:** the destination as `host:port`, for example `Action::"api.stripe.com:443"`. An IPv6 address is in brackets. Host names are lowercase, without a final dot. A CONNECT host goes through the same URL parser as a plain request's. So an IPv4 address written another way is decided on as the address it names: `2130706433` and `0x7f.1` become `127.0.0.1`, and `010.0.0.1` becomes `8.0.0.1`, the address `getaddrinfo` would dial. A rule on an address cannot be dodged by spelling it differently.
 - **Resource:** the same as the action.
-- **Context:** `context.args` holds `{ method, host, port }` as the agent asked for them. `context.facts.destination` holds the witness's own observation: `host`, `port`, `scheme` (`connect` or `http`), `credential` (`verified`, `invalid`, or `absent`), `remote` (the socket's address), and, after a failed credential, `declared`.
+- **Context:** `context.args` holds `{ method, host, port }` as the agent asked for them. `context.facts.destination` holds the witness's own observation: `host`, `port`, `internal` (true when the host is an IP address in an internal range, false for every host name), `scheme` (`connect` or `http`), `credential` (`verified`, `invalid`, or `absent`), `remote` (the socket's address), and, after a failed credential, `declared`.
 
 ```cedar
 // The research agent may read the package registry over TLS.
@@ -111,7 +113,16 @@ An OPA server (`opa: { url }`) is not supported here yet. The gateway can ask on
 
 Do not permit a provider whose calls belong in the gateway. The point of the gateway is that it holds the provider's key and decides each call on its arguments. The witness sees only a host name.
 
-**Internal addresses.** The policy decides on a host name, and the witness then resolves it. A name the agent chose, or a DNS answer someone else chose, could point a permit for a public host at the metadata service or the private network. So the witness drops every internal address from the answer before it connects: loopback, private and shared ranges, link-local (the cloud metadata address `169.254.169.254`), `192.0.0.0/24` (Oracle's metadata at `192.0.0.192`), multicast, reserved space, and their IPv6 forms. That includes IPv4-mapped and NAT64 (`64:ff9b::/96`) addresses, which are judged by the IPv4 address they carry, since a DNS64 answer can wrap an internal one. A name with nothing left fails with an `error` receipt, and no connection is made. The check is in the resolver the socket connects with, so there is no second lookup to rebind. An IP literal is not looked up: it is the Cedar action itself, so it is dialled only when a rule names that address. On Kubernetes, `deploy/gateway/lockdown/k8s/egress-networkpolicy.yaml` refuses the same ranges a second time, at the network.
+### Internal addresses
+
+The witness has a route to places the locked-down agent does not: its own loopback, the private network around it, and the cloud metadata service. It does not dial them for an agent unless you say so, in observe mode as in enforce mode. The internal addresses are loopback, the private and shared ranges, link-local (the cloud metadata address `169.254.169.254`), `192.0.0.0/24` (Oracle's metadata at `192.0.0.192`), multicast, reserved space, and their IPv6 forms. That includes IPv4-mapped and NAT64 (`64:ff9b::/96`) addresses, which are judged by the IPv4 address they carry, since a DNS64 answer can wrap an internal one.
+
+- **A host name** is never dialled at an internal address. The policy decides on the name, and the witness then resolves it. A name the agent chose, or a DNS answer someone else chose, could point a permit for a public host at the metadata service or the private network. So the witness drops every internal address from the answer before it connects, and a name with nothing left fails. The check is in the resolver the socket connects with, so there is no second lookup to rebind. `internalAddresses` does not change this.
+- **An IP literal** is not looked up, so the witness checks the address itself before it connects. An internal one is dialled only when `internalAddresses` in the config names it, by itself or by a range around it, and the policy allows the connection. Observe mode does not open it, and neither does a rule: `permit(principal, action, resource);` reaches no internal address that the config does not name.
+
+Either refusal is an `error` receipt that says why, and the agent gets `502`. No connection is made. The receipt's destination fact has `internal: true` for an internal literal, and a policy can read the same field: `!context.facts.destination.internal` is true for every host name and every public address.
+
+Name only what an agent needs, as single addresses where you can. An entry opens the address on every port, to every agent the policy then permits, so write the rule for it by address and port. A range that contains `169.254.169.254` opens the metadata service. The platform's own deny list is the second layer, and the only one for an address you name here: on Kubernetes, `deploy/gateway/lockdown/k8s/egress-networkpolicy.yaml` refuses the same ranges at the network; on a cloud VM, block the metadata address in the host firewall.
 
 `agent-custody policy simulate` replays egress receipts like any other.
 
@@ -121,7 +132,7 @@ Do not permit a provider whose calls belong in the gateway. The point of the gat
 agent-custody egress draft-policy --receipts receipts --issuer-key keys/egress.pub [--log-key <pub>]... [--log log.jsonl] > egress-policy.draft.cedar
 ```
 
-It reads every regular file `*.json` in the directory, never through a symlink, and verifies each one. A symlink, a special file such as a fifo, and a receipt that does not verify are skipped; a receipt that does not verify is named on stderr. It keeps the egress receipts whose agent is `observed` (a verified proxy credential) and whose connection was relayed (`executed`). It prints one `permit` per agent and scheme over the `host:port` destinations that agent used, sorted, with no duplicates. A plain request and a tunnel to the same `host:port` are the same Cedar action, so each permit also names the scheme it saw (`context.facts.destination.scheme`): an observed plain GET never becomes a permitted CONNECT tunnel. Each permit and each destination carries a comment with its count and its first and last time. A destination that is an IP literal in an internal range is marked `INTERNAL ADDRESS`, because the witness dials a literal that a rule names. The output starts with a warning: the draft permits whatever the agents did in the window, bad destinations included, and a person must review it before it is enforced. It exits 1 when there is nothing to permit.
+It reads every regular file `*.json` in the directory, never through a symlink, and verifies each one. A symlink, a special file such as a fifo, and a receipt that does not verify are skipped; a receipt that does not verify is named on stderr. It keeps the egress receipts whose agent is `observed` (a verified proxy credential) and whose connection was relayed (`executed`). It prints one `permit` per agent and scheme over the `host:port` destinations that agent used, sorted, with no duplicates. A plain request and a tunnel to the same `host:port` are the same Cedar action, so each permit also names the scheme it saw (`context.facts.destination.scheme`): an observed plain GET never becomes a permitted CONNECT tunnel. Each permit and each destination carries a comment with its count and its first and last time. A destination that is an IP literal in an internal range is marked `INTERNAL ADDRESS`: the witness dials it only while `internalAddresses` names it, so keep the line only if the agent needs that service. The output starts with a warning: the draft permits whatever the agents did in the window, bad destinations included, and a person must review it before it is enforced. It exits 1 when there is nothing to permit.
 
 An observe-mode witness writes the receipt of a 407 with the policy's unenforced decision beside a `denied` status, and that receipt does not verify (`policy decision consistent with execution`). `draft-policy` skips it like any receipt that does not verify. `policy simulate` stops on it.
 
@@ -135,7 +146,7 @@ Tutorial: [42-egress-draft.ts](../examples/42-egress-draft.ts).
 | allowed, plain HTTP | the destination's answer, without hop-by-hop headers | `executed` when the answer ends |
 | policy refuses | `403`, JSON with the reason | `denied` |
 | no valid credential | `407`, with `Proxy-Authenticate: Basic realm="agent-custody egress"` | `denied` |
-| destination unreachable, or a host name that resolves only to internal addresses | `502` (plain HTTP: `504` if the request may have arrived) | `error` |
+| destination unreachable, a host name that resolves only to internal addresses, or an internal address that `internalAddresses` does not name | `502` (plain HTTP: `504` if the request may have arrived) | `error` |
 | the log will not commit the connection first | `503` | `withheld` |
 | the witness stops before the connection opens | `503` | `error` |
 | past `maxInFlight` | `503`, `Retry-After: 1` | none |
@@ -152,7 +163,7 @@ The same in-toto statement and v0.2 predicate as every other receipt, signed by 
 - `agent`: as above.
 - `tool`: `{ name: "host:port", provenance: "observed" }`.
 - `request.args`: `{ method, host, port }`, claimed, as the agent asked.
-- `facts.destination`: the observation the policy decided on, observed.
+- `facts.destination`: the observation the policy decided on, observed. `internal` says whether the host is an IP address in an internal range.
 - `execution`:
   - for a relayed connection, `executed` with `result`: `peer`, `openedAt`, `closedAt`, `bytesUp`, `bytesDown`, `end`, and for plain HTTP `status`. `peer` is the address the witness connected to. `end` is `closed`, `reset`, `idle-timeout`, or `witness-stopped`.
   - otherwise `denied` with the reason, or `error`.

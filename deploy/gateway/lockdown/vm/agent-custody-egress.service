@@ -31,13 +31,14 @@ ProtectHome=true
 PrivateTmp=true
 BindReadOnlyPaths=/etc/agent-custody/egress:/egress
 BindPaths=/var/lib/agent-custody-egress:/data
-# The witness refuses internal addresses for a host name before it connects, but it dials an IP literal that the policy
-# names, and for that literal these lines are the only layer. They are the witness's own list (src/addresses.ts) less
-# loopback: this host's own network, the private and shared ranges, link-local (169.254.169.254, the metadata service on
-# most clouds), Oracle's metadata at 192.0.0.192, Alibaba's at 100.100.100.200, the benchmarking range, multicast, and
-# reserved space, for IPv4 and IPv6. Loopback stays open, because the agents reach the witness there: do not permit a
-# 127.0.0.0/8 literal in the policy. NAT64 (64:ff9b::/96) stays open too, since on an IPv6-only host with DNS64 all
-# public traffic goes there, so a NAT64 literal that wraps an internal IPv4 address is not covered: do not permit one.
+# The witness refuses internal addresses before it connects: for a host name always, and for an IP literal unless
+# internalAddresses in egress.json names it. For a literal named there these lines are the only layer. They are the
+# witness's own list (src/addresses.ts) less loopback: this host's own network, the private and shared ranges, link-local
+# (169.254.169.254, the metadata service on most clouds), Oracle's metadata at 192.0.0.192, Alibaba's at
+# 100.100.100.200, the benchmarking range, multicast, and reserved space, for IPv4 and IPv6. Loopback stays open,
+# because the agents reach the witness there: do not name 127.0.0.0/8 in internalAddresses. NAT64 (64:ff9b::/96) stays
+# open too, since on an IPv6-only host with DNS64 all public traffic goes there, so a NAT64 literal that wraps an
+# internal IPv4 address is not covered here: do not name one.
 #
 # The witness resolves names through /etc/resolv.conf. Where that names the systemd-resolved stub, 127.0.0.53 (Ubuntu,
 # Amazon Linux 2023), the witness talks only to loopback, and resolved queries the VPC resolver from its own unit, which

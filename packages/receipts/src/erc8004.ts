@@ -8,8 +8,7 @@
 import { request as httpsRequest } from "node:https";
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
-import { internalAddress, isAddressLiteral } from "./addresses.ts";
-import { publicOnlyLookup } from "./egress.ts";
+import { dialGuard } from "./egress.ts";
 
 export { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, Erc8004LinkSchema, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
 import { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
@@ -54,13 +53,12 @@ export function decodeAbiString(hex: string, maxBytes: number): string {
   return Buffer.from(data, "hex").toString("utf8");
 }
 
-/** An https GET that never dials an internal address for a host name, follows no redirect, and stops at the size cap. */
+/** An https GET that never dials an internal address, follows no redirect, and stops at the size cap. */
 function httpsFile(url: string, o: { timeoutMs: number; maxBytes: number; signal: AbortSignal }): Promise<Buffer> {
-  // an address literal is never looked up, so the lookup's filter does not see it
-  const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-  if (isAddressLiteral(host) && internalAddress(host)) return Promise.reject(new Error(`${host} is an internal address; the registry does not fetch from it`));
+  const guard = dialGuard(new URL(url).hostname.replace(/^\[|\]$/g, ""));
+  if (guard.refused) return Promise.reject(new Error(`${guard.refused}; the registry does not fetch from it`));
   return new Promise((resolve, reject) => {
-    const req = httpsRequest(url, { method: "GET", headers: { accept: "application/json" }, lookup: publicOnlyLookup(), timeout: o.timeoutMs, signal: o.signal }, (res) => {
+    const req = httpsRequest(url, { method: "GET", headers: { accept: "application/json" }, lookup: guard.lookup, timeout: o.timeoutMs, signal: o.signal }, (res) => {
       if ((res.statusCode ?? 0) >= 300) {
         res.resume();
         return reject(new Error(`${url} answered ${res.statusCode}${res.headers.location ? `, a redirect, which the registry does not follow` : ""}`));
