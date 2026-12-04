@@ -128,11 +128,13 @@ For the complete config, outcome table, durable recovery behavior, and provider 
 } }
 ```
 
-`url` is the agent's base URL, whose card the gateway fetches at startup from `/.well-known/agent-card.json` or `/.well-known/agent.json`, or the card's own URL when it ends in `.json`. `headers` and `headerEnv` are as for a REST upstream; `timeoutMs` is how long one delegated task may take, streamed or not, default 120000; `prefix` names the tools, default `a2a`, one per A2A upstream. The card decides the wire format: A2A 1.0 (`supportedInterfaces`, `SendMessage`, `ROLE_USER`) or 0.3 (`url`, `message/send`, `kind`). The upstream offers two tools:
+`url` is the agent's base URL, whose card the gateway fetches at startup from `/.well-known/agent-card.json` or `/.well-known/agent.json`, or the card's own URL when it ends in `.json`. `headers` and `headerEnv` are as for a REST upstream; `timeoutMs` is how long one delegated task may take, streamed or not, default 120000; `prefix` names the tools, default `a2a`, one per A2A upstream. The card decides the wire format: A2A 1.0 (`supportedInterfaces`, `SendMessage`, `ROLE_USER`) or 0.3 (`url`, `message/send`, `kind`). The gateway follows no redirect to the card or from the endpoint. The endpoint that the card names must be on the origin of `url` (same scheme, host, and port), or the gateway does not start: the `headerEnv` credentials go only to the origin you configured. The upstream offers four tools:
 
 | tool | arguments | result |
 | --- | --- | --- |
-| `<prefix>.send` | `text` (the task; the gateway builds the message) or `message` (a full A2A message, forwarded as is); optional `taskId`, `contextId`, `configuration`, `metadata` | the agent's task or message, as JSON text. A streamed delegation is relayed after the agent finishes, the events in `_meta["agent-custody/a2a-stream"]` and the final task as the result; a JSON-RPC error from the agent is `isError: true` with the error, recorded as `failed` |
+| `<prefix>.send` | `text` (the task; the gateway builds the message) or `message` (a full A2A message, forwarded as is); optional `taskId`, `contextId`, `configuration`, `metadata`. A `method` other than `SendMessage`, `SendStreamingMessage`, `message/send`, or `message/stream` is refused | the agent's task or message, as JSON text. A streamed delegation is relayed after the agent finishes, the events in `_meta["agent-custody/a2a-stream"]` and the final task as the result; a JSON-RPC error from the agent is `isError: true` with the error, recorded as `failed` |
+| `<prefix>.task` | `id` (the task's id); optional `historyLength` | the task, as JSON text (`GetTask`, 0.3: `tasks/get`) |
+| `<prefix>.cancel` | `id` | the cancelled task, as JSON text (`CancelTask`, 0.3: `tasks/cancel`) |
 | `<prefix>.card` | none | the agent card, fetched afresh; name it in `facts` (`{ "name": "card", "tool": "docs.card", "args": {}, "forTools": ["docs.send"] }`) so a policy reads `context.facts.card.name` |
 
 Programmatically: `a2aUpstream(name, cfg, { fetch?, env? })` returns the upstream client with `resolved(): Promise<ResolvedCard>`; `fetchAgentCard(url, headers, fetch, timeoutMs): Promise<{ card, cardUrl, endpoint, legacy }>` is the lookup it uses; `textOf(message)` joins a message's text parts, which is what a policy reads as `context.args.text`.
@@ -237,7 +239,7 @@ agent-custody gateway --config gateway.json --a2a --port 8790 --host 127.0.0.1
 | route | meaning |
 | --- | --- |
 | `GET /.well-known/agent-card.json`, `GET /.well-known/agent.json` | the remote agent's card with the gateway's own address as its endpoint (`supportedInterfaces[0].url` on a 1.0 card, `url` on a 0.3 card) and its `signatures` removed, since they signed a card that named another address |
-| `POST /` | JSON-RPC. `SendMessage` and `SendStreamingMessage` (0.3: `message/send`, `message/stream`) become a `<prefix>.send` call; every other method (`GetTask`, `CancelTask`, the push notification configs) is forwarded to the remote agent as it is, with the `a2a-version` header the client sent, only under a grant in force; otherwise `403` with the reason |
+| `POST /` | JSON-RPC. `SendMessage` and `SendStreamingMessage` (0.3: `message/send`, `message/stream`) become a `<prefix>.send` call. `GetTask` and `CancelTask` (0.3: `tasks/get`, `tasks/cancel`) become a `<prefix>.task` and a `<prefix>.cancel` call, only under a grant in force (otherwise `403` with the reason) and only for a task that this agent's delegation through this server made (otherwise error `-32001`). Every other method gets error `-32601`; a body that is not one JSON-RPC request object, a batch included, gets `400` with error `-32600`. Nothing is forwarded as it is |
 | `POST /message:send`, `POST /message:stream` | the 1.0 HTTP+JSON binding of the same two methods, the request in the body and the task or message answered without the JSON-RPC wrapper |
 | `GET /health` | `{ "ok": true, "agent": "document_agent", "keyid": "9d44…" }` |
 
@@ -250,6 +252,8 @@ What the client gets back, in the remote agent's wire format:
 | allowed | the remote agent's task or message, with `metadata["agent-custody/receipt"]` set to the receipt id; a stream is relayed after the remote agent finishes, each event carrying the key |
 | denied by scope or policy, or withheld because the log refused the pre-commit | a task in state `TASK_STATE_REJECTED` (0.3: `rejected`) with the request's `taskId` and `contextId` or fresh ones, the status message `agent-custody: <reason> (receipt <id>)`, and the receipt id in `metadata`; nothing reached the remote agent |
 | the remote agent could not be reached | a task in state `TASK_STATE_FAILED` (0.3: `failed`), the same shape |
+| a read or a cancel denied by scope or policy | the JSON-RPC error `-32000`, `agent-custody: <reason> (receipt <id>)`, with `data.receipt` set to the receipt id; nothing reached the remote agent |
+| a task that this agent's delegation did not make: another agent's, one from before a restart, or one older than the latest 10,000; in `GetTask`, `CancelTask`, or the `taskId` of a message | the JSON-RPC error `-32001` (HTTP `404` on the HTTP+JSON binding), with no receipt; nothing reached the remote agent |
 | the remote agent answered a JSON-RPC error | that error, with `data.receipt` set to the receipt id; the receipt records the call as `failed` |
 | the gateway failed in a way none of the above covers | HTTP 500, `{ "jsonrpc": "2.0", "id": null, "error": { "code": -32603, "message": "internal error" } }`; the cause goes to the gateway's log, not to the client |
 

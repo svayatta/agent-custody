@@ -26,6 +26,8 @@ when {
   context.facts.card.name == "document_agent" &&
   !(context.args.text like "*privileged*")
 };
+permit(principal, action == Action::"docs.task", resource);
+permit(principal, action == Action::"docs.cancel", resource);
 `;
 
 type Seen = { method: string; path: string; body: unknown; headers: Record<string, string | string[] | undefined> };
@@ -57,11 +59,14 @@ function fakeAgent(version: "1.0" | "0.3"): Promise<{ server: Server; url: strin
       };
       if (req.method === "GET" && req.url === A2A_CARD_PATH) return json(200, card());
       if (req.method !== "POST") return json(404, { error: "no" });
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return json(200, { reached: true });
       const { method, params, id } = parsed as { method: string; params: { message: { parts: { text?: string }[]; taskId?: string; contextId?: string } }; id: string };
       if (method === "GetTask" || method === "tasks/get") return json(200, { jsonrpc: "2.0", id, result: task((params as unknown as { id: string }).id, "ctx-1", "completed", "earlier") });
+      if (method === "CancelTask" || method === "tasks/cancel") return json(200, { jsonrpc: "2.0", id, result: task((params as unknown as { id: string }).id, "ctx-1", "canceled", "") });
+      if (!params?.message) return json(200, { jsonrpc: "2.0", id, error: { code: -32601, message: `no method ${method}` } });
       const asked = text(params.message.parts);
       const out = `document agent says: ${asked}`;
-      const taskId = params.message.taskId ?? "task-1";
+      const taskId = params.message.taskId ?? /task-\w+/.exec(asked)?.[0] ?? "task-1";
       const contextId = params.message.contextId ?? "ctx-1";
       if (asked.includes("crash")) return json(200, { jsonrpc: "2.0", id, error: { code: -32603, message: "the document store is down" } });
       if (method === "SendMessage" || method === "message/send") return json(200, { jsonrpc: "2.0", id, result: task(taskId, contextId, "completed", out) });
@@ -91,7 +96,7 @@ function fixtureFor(agentUrl: string): Fixture & { principalKey: string } {
   const fx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-a2a-")));
   const principalKey = join(fx.dir, "keys", "principal.key");
   const now = Date.now();
-  const grant = createDelegation(loadPrivateKey(principalKey), { version: "0.1", principal: "engagement_lead_12", agent: "engagement-agent", scopes: ["docs.send", "docs.card"], issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() });
+  const grant = createDelegation(loadPrivateKey(principalKey), { version: "0.1", principal: "engagement_lead_12", agent: "engagement-agent", scopes: ["docs.send", "docs.card", "docs.task", "docs.cancel"], issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() });
   writeFileSync(join(fx.dir, "grant.json"), JSON.stringify(grant));
   writeFileSync(join(fx.dir, "policy.cedar"), POLICY);
   const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
@@ -140,6 +145,40 @@ describe("pieces", () => {
   });
 });
 
+describe("the endpoint that a card names", () => {
+  const cardAt = (endpoint: string, seen: RequestInit[] = []) =>
+    (async (_url: string | URL | Request, init?: RequestInit) => {
+      seen.push(init ?? {});
+      return new Response(JSON.stringify({ name: "document_agent", supportedInterfaces: [{ url: endpoint, protocolBinding: "JSONRPC" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+  it("is used only on the origin of the card, and the card is fetched with no redirect", async () => {
+    const seen: RequestInit[] = [];
+    const same = await fetchAgentCard("https://docs-agent.example", {}, cardAt("https://docs-agent.example/a2a", seen), 5000);
+    expect(same.endpoint).toBe("https://docs-agent.example/a2a");
+    expect(seen[0]!.redirect).toBe("manual");
+    for (const other of ["https://other.example/a2a", "http://docs-agent.example/a2a", "https://docs-agent.example:8443/a2a", "http://127.0.0.1/a2a", "http://169.254.169.254/latest", "not a url"]) {
+      await expect(fetchAgentCard("https://docs-agent.example", {}, cardAt(other), 5000), other).rejects.toThrow(/endpoint/);
+    }
+    const moved = (async () => new Response(null, { status: 302, headers: { location: "https://other.example/card.json" } })) as typeof fetch;
+    await expect(fetchAgentCard("https://docs-agent.example", {}, moved, 5000)).rejects.toThrow(/redirect/);
+  });
+
+  it("is called with no redirect, and a redirect is an error result", async () => {
+    const inits: RequestInit[] = [];
+    const f = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== "POST") return cardAt("https://docs-agent.example/a2a")(url, init);
+      inits.push(init);
+      return new Response(null, { status: 307, headers: { location: "https://other.example/a2a" } });
+    }) as typeof fetch;
+    const up = a2aUpstream("docs", { url: "https://docs-agent.example", timeoutMs: 5000, prefix: "docs" }, { fetch: f, env: {} });
+    const r = (await up.callTool({ name: "docs.send", arguments: { text: "summarise" } })) as { isError?: boolean };
+    expect(r.isError).toBe(true);
+    expect(inits).toHaveLength(1);
+    expect(inits[0]!.redirect).toBe("manual");
+  });
+});
+
 describe("a remote agent as an upstream, behind the MCP gateway", () => {
   let agent: Awaited<ReturnType<typeof fakeAgent>>;
   let fx: ReturnType<typeof fixtureFor>;
@@ -154,8 +193,8 @@ describe("a remote agent as an upstream, behind the MCP gateway", () => {
     agent.server.close();
   });
 
-  it("offers send and card, reads the card as a fact, delegates an allowed task, refuses one the policy denies, and both receipts verify", async () => {
-    expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["docs.card", "docs.send"]);
+  it("offers send, card, task, and cancel, reads the card as a fact, delegates an allowed task, refuses one the policy denies, and both receipts verify", async () => {
+    expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["docs.cancel", "docs.card", "docs.send", "docs.task"]);
     const ok = await gw.handleCall({ name: "docs.send", arguments: { text: "summarise the evidence for matter M-1042" } });
     expect(ok.isError).toBeFalsy();
     const answered = JSON.parse((ok.content[0] as { text: string }).text) as { status: { state: string }; artifacts: { parts: { text: string }[] }[] };
@@ -178,6 +217,27 @@ describe("a remote agent as an upstream, behind the MCP gateway", () => {
     expect((a!.predicate.facts.card!.value as { name: string; skills: { id: string }[] }).name).toBe("document_agent");
     expect(a!.predicate.request.args.text).toBe("summarise the evidence for matter M-1042");
     expect(b!.predicate.execution.status).toBe("denied");
+  });
+
+  it("sends only the send methods through the send tool, and reads or cancels a task through its own tool with a receipt", async () => {
+    const before = agent.seen.filter((s) => s.method === "POST").length;
+    for (const method of ["CancelTask", "GetTask", "tasks/pushNotificationConfig/set", ""]) {
+      const r = await gw.handleCall({ name: "docs.send", arguments: { text: "summarise the evidence", method } });
+      expect(r.isError, method).toBe(true);
+    }
+    expect(agent.seen.filter((s) => s.method === "POST")).toHaveLength(before);
+
+    const got = await gw.handleCall({ name: "docs.task", arguments: { id: "task-4" } });
+    expect(got.isError).toBeFalsy();
+    expect((JSON.parse((got.content[0] as { text: string }).text) as { id: string }).id).toBe("task-4");
+    const cancelled = await gw.handleCall({ name: "docs.cancel", arguments: { id: "task-4" } });
+    expect((JSON.parse((cancelled.content[0] as { text: string }).text) as { status: { state: string } }).status.state).toBe("TASK_STATE_CANCELED");
+    const sent = agent.seen.filter((s) => s.method === "POST").slice(before).map((s) => s.body as { method: string; params: unknown });
+    expect(sent).toEqual([expect.objectContaining({ method: "GetTask", params: { id: "task-4" } }), expect.objectContaining({ method: "CancelTask", params: { id: "task-4" } })]);
+    expect((await gw.handleCall({ name: "docs.task", arguments: {} })).isError).toBe(true);
+    const [a, b] = await verifyAll(fx, [String(got._meta![RECEIPT_META_KEY]), String(cancelled._meta![RECEIPT_META_KEY])]);
+    expect(a!.predicate.tool.name).toBe("docs.task");
+    expect(b!.predicate.tool.name).toBe("docs.cancel");
   });
 
   it("records a delegate that errored as failed, not as a refusal", async () => {
@@ -261,11 +321,66 @@ describe("the gateway as an A2A agent in front of a 1.0 agent", () => {
     expect(refused[0]!.result.task.status.state).toBe("TASK_STATE_REJECTED");
   });
 
-  it("forwards the other methods untouched, answers the HTTP+JSON binding in its own shape, and takes a grant from the request", async () => {
-    const got = await rpc("GetTask", { id: "task-9" });
-    const body = JSON.parse(got.text) as { result: { id: string; artifacts: { parts: { text: string }[] }[] } };
-    expect(body.result.id).toBe("task-9");
-    expect(body.result.artifacts[0]!.parts[0]!.text).toContain("earlier");
+  it("refuses a body that is not one JSON-RPC request object, and a method that it does not know, and forwards nothing", async () => {
+    const before = agent.seen.filter((s) => s.method === "POST").length;
+    const one = { jsonrpc: "2.0", id: "r1", method: "SendMessage", params: message("summarise the evidence") };
+    for (const body of [[one], [], "SendMessage", 7, null, true]) {
+      const res = await fetch(proxy.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error: { code: number } }).error.code).toBe(-32600);
+    }
+    for (const method of ["ListTasks", "SubscribeToTask", "CreateTaskPushNotificationConfig", "tasks/pushNotificationConfig/set", "GetExtendedAgentCard", "toString", ""]) {
+      const res = await rpc(method, { id: "task-1" });
+      expect((JSON.parse(res.text) as { error: { code: number } }).error.code, method).toBe(-32601);
+    }
+    const noMethod = await fetch(proxy.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: ["SendMessage"], params: message("x") }) });
+    expect(((await noMethod.json()) as { error: { code: number } }).error.code).toBe(-32600);
+    expect(agent.seen.filter((s) => s.method === "POST")).toHaveLength(before);
+  });
+
+  it("reads and cancels a task only for the agent whose delegation made it, under scope and policy, with a receipt", async () => {
+    const now = Date.now();
+    const grantFor = (agentName: string, scopes: string[]) => ({ authorization: `Bearer ${grantHeader(createDelegation(loadPrivateKey(fx.principalKey), { version: "0.1", principal: "engagement_lead_12", agent: agentName, scopes, issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() }))}` });
+    const posts = () => agent.seen.filter((s) => s.method === "POST").length;
+    type Answer = { result?: { id: string; status: { state: string }; metadata: Record<string, string>; artifacts: { parts: { text: string }[] }[] }; error?: { code: number; message: string; data?: { receipt: string } } };
+
+    expect((JSON.parse((await rpc("SendMessage", message("start task-21"))).text) as Answer).result!.id).toBe("task-21");
+    const got = JSON.parse((await rpc("GetTask", { id: "task-21" })).text) as Answer;
+    expect(got.result!.id).toBe("task-21");
+    expect(got.result!.artifacts[0]!.parts[0]!.text).toContain("earlier");
+    const cancelled = JSON.parse((await rpc("CancelTask", { id: "task-21" })).text) as Answer;
+    expect(cancelled.result!.status.state).toBe("TASK_STATE_CANCELED");
+    const [a, b] = await verifyAll(fx, [got.result!.metadata[A2A_RECEIPT_METADATA_KEY]!, cancelled.result!.metadata[A2A_RECEIPT_METADATA_KEY]!]);
+    expect(a!.predicate.tool.name).toBe("docs.task");
+    expect(a!.predicate.request.args.id).toBe("task-21");
+    expect(b!.predicate.tool.name).toBe("docs.cancel");
+
+    // a task that no delegation through this proxy made, and a task that another agent made
+    const before = posts();
+    const other = grantFor("other-agent", ["docs.send", "docs.task", "docs.cancel"]);
+    for (const [method, id, headers] of [["GetTask", "task-9", {}], ["CancelTask", "task-9", {}], ["GetTask", "task-21", other], ["CancelTask", "task-21", other], ["GetTask", undefined, {}]] as const) {
+      const r = JSON.parse((await rpc(method, { id }, headers)).text) as Answer;
+      expect(r.result, `${method} ${id}`).toBeUndefined();
+      expect(r.error!.code).toBeLessThan(0);
+    }
+    const hijack = JSON.parse((await rpc("SendMessage", { message: { messageId: "m2", role: "ROLE_USER", taskId: "task-21", parts: [{ text: "continue" }] } }, other)).text) as Answer;
+    expect(hijack.result).toBeUndefined();
+    expect(posts()).toBe(before);
+    // the agent that made the task continues it
+    expect((JSON.parse((await rpc("SendMessage", { message: { messageId: "m3", role: "ROLE_USER", taskId: "task-21", parts: [{ text: "continue" }] } })).text) as Answer).result!.id).toBe("task-21");
+
+    // a task method is a tool call: a grant without its scope gets a refusal with a receipt, and nothing goes out
+    const sender = grantFor("sender-agent", ["docs.send"]);
+    expect((JSON.parse((await rpc("SendMessage", message("start task-22"), sender)).text) as Answer).result!.id).toBe("task-22");
+    const sent = posts();
+    const unscoped = JSON.parse((await rpc("GetTask", { id: "task-22" }, sender)).text) as Answer;
+    expect(unscoped.error!.message).toMatch(/not in the delegation scopes/);
+    const [c] = await verifyAll(fx, [unscoped.error!.data!.receipt]);
+    expect(c!.predicate.execution.status).toBe("denied");
+    expect(posts()).toBe(sent);
+  });
+
+  it("answers the HTTP+JSON binding in its own shape, and takes a grant from the request", async () => {
 
     const rest = await fetch(`${proxy.url}/message:send`, { method: "POST", headers: { "content-type": "application/a2a+json" }, body: JSON.stringify(message("summarise the evidence, over REST")) });
     const task = (await rest.json()) as { jsonrpc?: string; status: { state: string }; metadata: Record<string, string> };
@@ -282,7 +397,7 @@ describe("the gateway as an A2A agent in front of a 1.0 agent", () => {
     expect(refused.result.status.message.parts[0]!.text).toMatch(/not in the delegation scopes/);
     const stranger = await rpc("SendMessage", message("x"), { authorization: "Bearer bm90LWEtZ3JhbnQ" });
     expect(stranger.status).toBe(403);
-    // reads and cancels carry no receipt but still need a grant in force: an expired one cannot cancel a task (issue #97)
+    // an expired grant cannot cancel a task (issue #97)
     const expired = createDelegation(loadPrivateKey(fx.principalKey), { version: "0.1", principal: "engagement_lead_12", agent: "reader-agent", scopes: ["docs.send"], issuedAt: new Date(now - 7200_000).toISOString(), expiresAt: new Date(now - 3600_000).toISOString() });
     const late = await rpc("CancelTask", { id: "task-9" }, { authorization: `Bearer ${grantHeader(expired)}` });
     expect(late.status).toBe(403);

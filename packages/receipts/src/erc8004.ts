@@ -9,6 +9,7 @@ import { request as httpsRequest } from "node:https";
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
 import { internalAddress, isAddressLiteral } from "./addresses.ts";
+import { readCapped } from "./web-bot-auth.ts";
 import { publicOnlyLookup } from "./egress.ts";
 
 export { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, Erc8004LinkSchema, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
@@ -93,6 +94,8 @@ const RegistrationSchema = z.object({
 export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolver {
   const timeoutMs = o.timeoutMs ?? 5_000;
   const maxFileBytes = o.maxFileBytes ?? 64 * 1024;
+  // the largest answer the registry reads is a token URI, an inline file in base64, as ABI hex in a JSON envelope
+  const maxRpcBytes = maxFileBytes * 3 + 2048;
   const f = o.fetch ?? fetch;
   const fetchFile = o.fetchFile ?? httpsFile;
   // `timeout` on node:https is the socket's idle time, so a host that sends a byte now and then would never trip it;
@@ -120,7 +123,7 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
   const rpc = async (url: string, method: string, params: unknown[]): Promise<string> => {
     let res: Response;
     try {
-      res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
+      res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
     } catch (e) {
       // the detail may name the URL, whose path often holds the provider's key: the log gets it with the URL cut to its origin
       const origin = new URL(url).origin;
@@ -128,8 +131,17 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
       log(`agent-custody ERC-8004: the RPC at ${origin} could not be reached: ${detail.split(url).join(origin)}`);
       throw new ChainError("the chain's RPC could not be reached");
     }
+    // the RPC URL often carries the provider's key, so the request goes to that URL and to no Location
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) throw new ChainError(`the chain's RPC answered a redirect (${res.status}), which the registry does not follow`);
     if (!res.ok) throw new ChainError(`the chain's RPC answered ${res.status}`);
-    const body = (await res.json().catch(() => null)) as { result?: unknown; error?: { message?: unknown } } | null;
+    const bytes = await readCapped(res, maxRpcBytes).catch(() => Buffer.alloc(0));
+    if (!bytes) throw new ChainError(`the chain's answer to ${method} is larger than ${maxRpcBytes} bytes`);
+    let body: { result?: unknown; error?: { message?: unknown } } | null = null;
+    try {
+      body = JSON.parse(bytes.toString("utf8")) as typeof body;
+    } catch {
+      // not JSON: refused below as an answer that is not a hex string
+    }
     if (body?.error) throw new ChainError(`the chain refused ${method}: ${String(body.error.message ?? "no message").slice(0, 200)}`);
     if (typeof body?.result !== "string") throw new ChainError(`the chain's answer to ${method} is not a hex string`);
     return body.result;

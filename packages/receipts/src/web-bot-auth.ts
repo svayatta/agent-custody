@@ -314,7 +314,7 @@ export interface WebBotAuthOptions {
  * arrived and the door has no `webBotAuth` config. `absent`: no `Signature-Input`.
  */
 export type SignatureCheck =
-  | { outcome: "verified"; agent: string; keyid: string; label: string; /** the signature carried a nonce, so a replay of it was refused */ nonce?: boolean; /** the components the signature covered whole (no parameters), as named in Signature-Input */ covered?: string[] }
+  | { outcome: "verified"; agent: string; keyid: string; label: string; /** the signature carried a nonce, so a replay of it was refused */ nonce?: boolean; /** the components the signature covered whole (no parameters), as named in Signature-Input */ covered?: string[]; /** the signature covered `content-digest`, whole or one member of it */ digestCovered?: boolean }
   | { outcome: "invalid" | "unavailable"; error: string; agent?: string; keyid?: string }
   | { outcome: "unchecked" | "absent" };
 
@@ -327,6 +327,12 @@ export interface WebBotAuthVerifier {
   /** nonces held now, or undefined when the nonce store does not count them */
   nonces(): number | undefined;
 }
+
+/**
+ * What a nonce may be: base64 or base64url text (the draft's nonce is base64), or a UUID. A nonce has no space, so
+ * the last space of a store key always ends the signer, and no nonce can move its key to another signer's share.
+ */
+const NONCE = /^[A-Za-z0-9+/=_.~-]{1,256}$/;
 
 /** `free`: not held, and there is room to record it. `replayed`: held, unexpired. `full`: no room to record another. */
 export type NonceState = "free" | "replayed" | "full";
@@ -523,6 +529,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
     if (createdP?.t !== "integer" || expiresP?.t !== "integer") return invalid(`${label} needs both created and expires`, { keyid });
     if (algP && !(algP.t === "string" && algP.v === "ed25519")) return invalid(`${label} uses alg ${serializeBare(algP)}; this door checks ed25519 only`, { keyid });
     if (nonceP && nonceP.t !== "string") return invalid(`${label} has a nonce that is not a string`, { keyid });
+    if (nonceP && !NONCE.test(nonceP.v)) return invalid(`${label} has a nonce that is not 1 to 256 characters of base64 or base64url`, { keyid });
 
     // the covered components: @authority, and the Signature-Agent member that names the directory (none for a did:key)
     const covered = input.list;
@@ -613,7 +620,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
       if (claim === "replayed") return invalid(`${label} repeats a nonce already used`, { agent, keyid });
       if (claim === "full") return full;
     }
-    return { outcome: "verified", agent, keyid, label, nonce: !!nonceP, covered: covered.filter((c) => c.params.length === 0 && c.item.t === "string").map((c) => c.item.v as string) };
+    return { outcome: "verified", agent, keyid, label, nonce: !!nonceP, covered: covered.filter((c) => c.params.length === 0 && c.item.t === "string").map((c) => c.item.v as string), ...(covered.some((c) => c.item.t === "string" && c.item.v === "content-digest") ? { digestCovered: true } : {}) };
   }
 
   return { verify, nonces: () => nonces.size?.() };

@@ -7,7 +7,7 @@
 // another host or dodge a route by its encoding; every cookie the origin sets arrives; the proxy chain is the proxy's;
 // a response too large to relay is still recorded as the origin's act. Every receipt the door writes verifies with
 // public keys, the right principal and agent provenance, and the arrival fact the policy decided on.
-import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
@@ -1057,6 +1057,32 @@ describe("the door", () => {
     }
   });
 
+  it("a route is matched on the target as the client sent it: a backslash, a dot segment, or a control character is never resolved and never relayed", async () => {
+    for (const path of ["/a\\b", "/a/../b", "/a/./b", "/a/.%2e/b", "/a%00b", "/a\tb", "/a%0ab", "/a%7fb"]) expect(normalizePath(path), JSON.stringify(path)).toHaveProperty("problem");
+    const { request } = await import("node:http");
+    const port = Number(new URL(door.url).port);
+    // node:http sends the target as written; fetch resolves it before it sends
+    const raw = (target: string) =>
+      new Promise<{ status: number; tool: string; path: string }>((resolve, reject) => {
+        request({ host: "127.0.0.1", port, path: target, method: "GET" }, (res) => {
+          res.resume();
+          res.on("end", () => {
+            const st = decode(receipt(String(res.headers[RECEIPT_HEADER])));
+            resolve({ status: res.statusCode!, tool: st.predicate.tool.name, path: (st.predicate.facts[ARRIVAL_FACT]!.value as Arrival).path });
+          });
+        }).on("error", reject).end();
+      });
+    expect(await raw("/catalogue/shoes")).toEqual({ status: 200, tool: "catalogue", path: "/catalogue/shoes" });
+    expect(await raw(`${door.url}/catalogue/shoes?x=1`)).toEqual({ status: 200, tool: "catalogue", path: "/catalogue/shoes" });
+    const before = origin.seen.length;
+    for (const target of ["/admin\\..\\catalogue/shoes", "/admin/../catalogue/shoes", "/admin/%2e%2e/catalogue/shoes", "/admin/.%2E/catalogue/shoes", "/catalogue\\shoes", "/catalogue/./shoes", "/catalogue/%2e/shoes", `${door.url}/admin\\..\\catalogue/shoes`]) {
+      const r = await raw(target);
+      expect(r, target).toMatchObject({ status: 403, tool: "other" });
+      expect(r.path, target).not.toBe("/catalogue/shoes");
+    }
+    expect(origin.seen.length).toBe(before);
+  });
+
   it("a route is matched on the decoded path and the origin is sent that form; a path that decodes to a slash or a dot segment is refused with 400 and a withheld receipt", async () => {
     expect(normalizePath("/%61dmin/x")).toEqual({ path: "/admin/x", relay: "/admin/x" });
     expect(normalizePath("/a%20b/%25")).toEqual({ path: "/a b/%", relay: "/a%20b/%25" });
@@ -1361,6 +1387,42 @@ describe("web bot auth", () => {
     expect(await full.verify(signed("/", AUTHORITY, signHeaders(k.privateKey, k.keyid)))).toMatchObject({ outcome: "unavailable", error: "the door's nonce store is full and cannot record another" });
   });
 
+  it("holds one signer to its share of the nonce store whatever its nonces hold, and refuses a nonce that is not 1 to 256 base64 characters", async () => {
+    const k = freshKey();
+    const { f } = directories({ [AGENT]: jwks(directory(k.x)) });
+    // 200 nonces in all, so two for one signer
+    const v = createWebBotAuthVerifier(options({ maxNonces: 200 }), f);
+    for (const nonce of ["bucket1 n", "bucket2 n", " ", "a b c", "semi;colon", "quote'", "x".repeat(257)]) {
+      expect(await v.verify(signed("/", AUTHORITY, signHeaders(k.privateKey, k.keyid, { nonce }))), nonce.slice(0, 12)).toMatchObject({ outcome: "invalid", error: expect.stringContaining("nonce") });
+    }
+    expect(v.nonces()).toBe(0);
+    for (const nonce of ["e8N7S2MFd/qrd6T2R3tdfAuuANngKI7LFtKYI+vowzk=", "0f3c2a1e-7a1e-4c1b-9be7-9210210a7aa1"]) expect((await v.verify(signed("/", AUTHORITY, signHeaders(k.privateKey, k.keyid, { nonce })))).outcome).toBe("verified");
+    expect(await v.verify(signed("/", AUTHORITY, signHeaders(k.privateKey, k.keyid, { nonce: "x".repeat(256) })))).toMatchObject({ outcome: "unavailable" });
+    expect(v.nonces()).toBe(2);
+  });
+
+  it("the Worker's Durable Object keeps a nonce through an alarm that runs before its hold time is over", async () => {
+    const stored = new Map<string, unknown>();
+    let alarmAt: number | undefined;
+    const state: DurableObjectStateLike = {
+      storage: { get: async (key) => stored.get(key), put: async (key, v) => void stored.set(key, v), setAlarm: async (at) => void (alarmAt = at), deleteAll: async () => stored.clear() },
+      blockConcurrencyWhile: (run) => run(),
+    };
+    const object = new DoorNonce(state);
+    const claim = async (until: number) => ((await (await object.fetch(new Request("https://door-nonce/claim", { method: "POST", body: JSON.stringify({ until }) }))).json()) as { claim: string }).claim;
+    const until = Date.now() + 60_000;
+    expect(await claim(until)).toBe("claimed");
+    alarmAt = undefined;
+    await object.alarm();
+    expect(await claim(until)).toBe("replayed");
+    // the object asks for the alarm again, at the time the nonce is free
+    expect(alarmAt).toBeGreaterThanOrEqual(until);
+    stored.set("until", Date.now() - 1);
+    await object.alarm();
+    expect(stored.size).toBe(0);
+    expect(await claim(until)).toBe("claimed");
+  });
+
   it("keeps a replay out through the Worker's Durable Object when the object's clock runs ahead of the isolate's", async () => {
     // The isolate decides with its clock; the object forgets with its own. An object 5 s ahead must not forget a nonce
     // in the last seconds the isolate still accepts its signature, or the replay is a passport at every isolate.
@@ -1566,6 +1628,28 @@ describe("web bot auth", () => {
       // without a signature the same grant is verified, bearer-grade, as before
       const bearer = await send("/api/orders", { authorization: `Bearer ${grantFor2("shopping-agent")}` });
       expect(bearer.arrival).toMatchObject({ class: "verified", grant: "verified", signature: "absent" });
+    });
+
+    it("a signature that covers Content-Digest counts only when that field matches the body the door read", async () => {
+      const whole = '"@authority" "signature-agent";key="agent1" "content-digest"';
+      const post = (body: string, digested: string, o: { grant?: string; components?: string } = {}) => new Promise<Arrival>((resolve, reject) => {
+        const headers = signHeaders(key.privateKey, key.keyid, { components: o.components ?? whole, extra: { "content-digest": `sha-256=:${createHash("sha256").update(digested).digest("base64")}:` } });
+        const req = request({ host: "127.0.0.1", port: port(), path: "/api/orders", method: "POST", headers: { host: AUTHORITY, "content-type": "application/json", ...headers, ...(o.grant ? { authorization: `Bearer ${o.grant}` } : {}) } }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(decode(JSON.parse(readFileSync(join(wfx.receiptsDir, `${res.headers[RECEIPT_HEADER]}.json`), "utf8")) as ReceiptBundle).predicate.facts[ARRIVAL_FACT]!.value as Arrival));
+        });
+        req.on("error", reject);
+        req.end(body);
+      });
+      expect(await post('{"order":1}', '{"order":1}')).toMatchObject({ class: "verified", subject: AGENT, signature: "verified" });
+      for (const components of [whole, '"@authority" "signature-agent";key="agent1" "content-digest";key="sha-256"']) {
+        const other = await post('{"order":2}', '{"order":1}', { components });
+        expect(other, components).toMatchObject({ class: "claimed", signature: "invalid", signatureAgent: AGENT });
+        expect(other.signatureError).toMatch(/Content-Digest/);
+      }
+      // under a grant, the grant is bearer-grade and the signature binds nothing
+      expect(await post('{"order":2}', '{"order":1}', { grant: grantFor2(AGENT) })).toMatchObject({ class: "verified", grant: "verified", signature: "invalid" });
+      expect(await post('{"order":2}', '{"order":2}', { grant: grantFor2(AGENT) })).toMatchObject({ class: "verified", grant: "verified", signature: "verified" });
     });
 
     it("the same signed request twice: the second is a replay", async () => {

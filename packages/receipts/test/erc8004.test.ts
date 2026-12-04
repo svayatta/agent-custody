@@ -153,6 +153,23 @@ describe("an ERC-8004 link", () => {
     expect(logged[0]).not.toContain("PATH_SECRET");
   });
 
+  it("follows no redirect of the RPC and reads its answer only up to a size cap", async () => {
+    const inits: RequestInit[] = [];
+    const watched = createErc8004Resolver({ rpc: { [CHAIN]: RPC }, fetch: (url, init) => { inits.push(init ?? {}); return chain.fetchRpc(url, init); } });
+    chain.tokens.set("31", `data:application/json;base64,${Buffer.from(registration({ did, agentId: "31" })).toString("base64")}`);
+    expect((await watched.check({ agentRegistry: AGENT_REGISTRY, agentId: "31" }, did)).ok).toBe(true);
+    expect(inits).toHaveLength(3);
+    expect(inits.every((i) => i.redirect === "manual")).toBe(true);
+    const moved = createErc8004Resolver({ rpc: { [CHAIN]: RPC }, fetch: async () => new Response(null, { status: 307, headers: { location: "http://169.254.169.254/" } }) });
+    expect(await moved.check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toEqual({ ok: false, error: "the chain's RPC answered a redirect (307), which the registry does not follow" });
+    // an answer far larger than any token URI the registry reads is not read to its end
+    let pulled = 0;
+    const endless = () => new Response(new ReadableStream<Uint8Array>({ pull(c) { pulled += 1; if (pulled > 10_000) return c.close(); c.enqueue(new Uint8Array(64 * 1024).fill(0x20)); } }), { status: 200, headers: { "content-type": "application/json" } });
+    const flooded = createErc8004Resolver({ rpc: { [CHAIN]: RPC }, fetch: async () => endless() });
+    expect(await flooded.check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toMatchObject({ ok: false, error: expect.stringContaining("larger than") });
+    expect(pulled).toBeLessThan(100);
+  });
+
   it("never lets an IPFS path climb out of the gateway's /ipfs/ path", async () => {
     for (const [id, uri] of [
       ["32", "ipfs://bafy/../../.well-known/x"],

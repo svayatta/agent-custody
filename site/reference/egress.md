@@ -125,7 +125,7 @@ Answers with a receipt carry `x-agent-custody-receipt`. If the log did not take 
 
 The verifier checks are `egress receipt carries a policy decision`, `egress destination observed`, `egress relayed only for a checked agent`, `egress open committed before relaying`, and `egress peer matches the destination`.
 
-A host name is never dialled at an internal address: the resolver drops loopback, private, shared, link-local, metadata, multicast, and reserved addresses, and IPv4-mapped or NAT64 addresses that carry one, before the connection is made. An IP literal is dialled only when the policy names it. `publicOnlyLookup(resolve?)`, `internalAddress(ip)`, `sameAddress(a, b)`, and `isAddressLiteral(host)` are exported.
+A host name is never dialled at an internal address: the resolver drops loopback, private, shared, link-local, metadata, multicast, and reserved addresses, and IPv4-mapped, NAT64, or 6to4 addresses that carry one, before the connection is made. The IPv4-compatible and SIIT forms, site-local, discard, documentation, and IETF protocol (`2001::/23`) addresses are internal too. An IP literal is dialled only when the policy names it. `publicOnlyLookup(resolve?)`, `internalAddress(ip)`, `sameAddress(a, b)`, and `isAddressLiteral(host)` are exported.
 
 ## Not yet
 

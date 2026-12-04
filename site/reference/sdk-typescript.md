@@ -138,7 +138,7 @@ Exported from `@agent-custody/receipts` beside the gateway. They belong to the g
 
 | export | signature | what it does |
 | --- | --- | --- |
-| `a2aUpstream` | `(name, cfg: A2aUpstreamConfig, { fetch?, env? }?)` → upstream client with `resolved(): Promise<ResolvedCard>` | a remote agent as an upstream: `<prefix>.send` delegates a task, `<prefix>.card` reads its card |
+| `a2aUpstream` | `(name, cfg: A2aUpstreamConfig, { fetch?, env? }?)` → upstream client with `resolved(): Promise<ResolvedCard>` | a remote agent as an upstream: `<prefix>.send` delegates a task, `<prefix>.card` reads its card, `<prefix>.task` and `<prefix>.cancel` read and cancel a task |
 | `fetchAgentCard` | `(url, headers, fetch, timeoutMs): Promise<ResolvedCard>` | fetches the card from a base URL or a card URL; `ResolvedCard` is `{ card: AgentCard, cardUrl, endpoint, legacy }`, `legacy` true for a 0.3 card |
 | `serveA2a` | `(host: GatewayHost, cfg: A2aUpstreamConfig, { port, host?, grant?, log? }: A2aServerOptions): Promise<RunningA2aServer>` | the gateway as an A2A agent; `RunningA2aServer` is `{ url, close() }` |
 | `textOf` | `(message) => string` | a message's text parts joined, what a policy reads as `context.args.text` |

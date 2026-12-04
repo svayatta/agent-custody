@@ -300,7 +300,7 @@ export const PASSPORT_COVERED = ["@method", "@path", "@query", PASSPORT_HEADER] 
  * The passport check for an arrival. `signer` is the did:key whose signature on this request the door verified, with
  * the components it covered; `contentDigest` is true when a `Content-Digest` field matched the body the door read.
  */
-function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[] | undefined, at: string, signer: { agent: string; covered?: string[]; nonce?: boolean } | undefined, contentDigest: boolean | undefined, registryUrls: Record<string, string> = {}): ArrivalPassport | undefined {
+function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[] | undefined, at: string, signer: { agent: string; covered?: string[]; nonce?: boolean; digestFault?: boolean } | undefined, contentDigest: boolean | undefined, registryUrls: Record<string, string> = {}): ArrivalPassport | undefined {
   const raw = req.headers[PASSPORT_HEADER];
   if (raw === undefined) return undefined;
   const env = parsePassportHeader(req.headers);
@@ -319,7 +319,7 @@ function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[
   if (missing.length) return { outcome: "unbound", error: `the signature does not cover ${missing.join(", ")}, which bind the passport to this request`, ...named };
   // a passport is public, so a signature without a nonce could be sent again with it until it expires
   if (!signer.nonce) return { outcome: "unbound", error: "the signature carries no nonce, so the door cannot refuse it a second time", ...named };
-  if (writes && !contentDigest) return { outcome: "unbound", error: "the Content-Digest the signature covers does not match the body the door read, or the door did not read the body" };
+  if ((writes && !contentDigest) || signer.digestFault) return { outcome: "unbound", error: "the Content-Digest the signature covers does not match the body the door read, or the door did not read the body" };
   return { outcome: "verified", ...named, registryKeyid: v.keyid, agentId: p.agentId, name: p.name, owner: p.owner, capabilities: p.capabilities, ...(p.agentVersion ? { agentVersion: p.agentVersion } : {}), ...(p.endpoints ? { endpoints: p.endpoints } : {}), ...(p.erc8004 ? { erc8004: p.erc8004 } : {}), expiresAt: p.expiresAt, digest: v.digest, envelope: env };
 }
 
@@ -373,8 +373,8 @@ export const DOOR_DEFAULT_CAPTURE = { args: { mode: "digest" as const, clear: ["
  * The path as the origin will read it: each segment percent-decoded once, so that `/%61dmin` falls under `/admin/*`, and
  * empty segments merged, so that `//admin/users` and `/admin//users` fall under it too (nginx, Apache, and many
  * frameworks merge them, and the origin would serve the admin page to an arrival the door matched as something else).
- * A trailing slash is kept. Refused when a segment does not decode, or decodes to a slash, a backslash, or a dot
- * segment: the origin would then read a path the door did not match. `relay` is the merged, decoded path encoded once
+ * A trailing slash is kept. Refused when a segment does not decode, or decodes to a slash, a backslash, a dot
+ * segment, or a control character: the origin would then read a path the door did not match. `relay` is the merged, decoded path encoded once
  * more, the form the origin is sent, so the door and the origin read one path.
  */
 export function normalizePath(pathname: string): { path: string; relay: string } | { problem: string } {
@@ -390,10 +390,30 @@ export function normalizePath(pathname: string): { path: string; relay: string }
     if (segment.includes("/") || segment.includes("\\")) return { problem: `the path segment "${raw}" decodes to a slash` };
     if (segment === "." || segment === "..") return { problem: `the path segment "${raw}" decodes to a dot segment` };
     if (segment === "") return { problem: `the path segment "${raw}" decodes to nothing` };
+    if (/[\u0000-\u001f\u007f]/.test(segment)) return { problem: "a path segment has a control character" };
     segments.push(segment);
   }
   const tail = segments.length > 0 && pathname.endsWith("/") ? "/" : "";
   return { path: `/${segments.join("/")}${tail}`, relay: `/${segments.map(encodeSegment).join("/")}${tail}` };
+}
+
+/**
+ * The path of the request target as the client wrote it, or null when the target is not a path or an absolute URL. The
+ * door reads the path here, not from a URL parser: a parser turns a backslash into a slash and resolves a dot segment,
+ * so the route would be matched on a path that the client did not send and that an origin can read in another way.
+ */
+function targetPath(raw: string): string | null {
+  const rest = raw.startsWith("/") ? raw : /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\\]*(.*)$/s.exec(raw)?.[1];
+  if (rest === undefined) return null;
+  const path = rest.split(/[?#]/, 1)[0]!;
+  return path === "" ? "/" : path.startsWith("/") ? path : null;
+}
+
+/** The target's path, normalised, and the path that the receipt records: the normalised path, else the path as sent. */
+function pathOf(req: DoorRequest): { norm: ReturnType<typeof normalizePath>; path: string } {
+  const sent = targetPath(req.url ?? "/");
+  const norm = sent === null ? { problem: "the request target is not a path" } : normalizePath(sent);
+  return { norm, path: "path" in norm ? norm.path : (sent ?? req.url ?? "/") };
 }
 
 /** A path segment encoded once: what `encodeURIComponent` does, except that the characters a path segment may carry in clear stay in clear. */
@@ -499,15 +519,21 @@ export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route
   const method = (req.method ?? "GET").toUpperCase();
   const declaredRaw = req.headers[AGENT_HEADER];
   const declared = typeof declaredRaw === "string" && declaredRaw.trim() ? declaredRaw.trim().slice(0, 200) : undefined;
-  const sig: SignatureCheck = signature ?? (req.headers["signature-input"] !== undefined ? { outcome: "unchecked" } : { outcome: "absent" });
+  const given: SignatureCheck = signature ?? (req.headers["signature-input"] !== undefined ? { outcome: "unchecked" } : { outcome: "absent" });
+  // A signature that covers Content-Digest vouches for the body. It counts as verified only when that field matches
+  // the body the door read, whatever the arrival presents with it: a directory key, a grant, or a passport.
+  const digestFault = given.outcome === "verified" && given.digestCovered === true && contentDigest !== true;
+  const sig: SignatureCheck = digestFault ? { outcome: "invalid", error: `${given.label} covers content-digest, and the Content-Digest field does not match the body the door read, or the door did not read the body`, agent: given.agent, keyid: given.keyid } : given;
   const signer = sig.outcome === "verified" ? { agent: sig.agent, keyid: sig.keyid } : undefined;
   // A did:key signature proves only that the signer holds a key, and anyone can make a key. It is recorded as verified
   // only on the last line, with a verified grant for that did:key. Everywhere else it is invalid, so that no policy
   // takes it for a checked identity.
   const didSigner = signer?.agent.startsWith(DID_KEY_PREFIX) ? signer : undefined;
-  const passport = checkPassport(req, method, registry, at, didSigner ? { agent: didSigner.agent, ...(sig.outcome === "verified" ? { nonce: sig.nonce === true, ...(sig.covered ? { covered: sig.covered } : {}) } : {}) } : undefined, contentDigest, registryUrls);
+  // the passport check gets the signature as it verified, so that it names the digest as the reason and not the sender
+  const passportSigner = given.outcome === "verified" && given.agent.startsWith(DID_KEY_PREFIX) ? { agent: given.agent, nonce: given.nonce === true, ...(given.covered ? { covered: given.covered } : {}), ...(digestFault ? { digestFault } : {}) } : undefined;
+  const passport = checkPassport(req, method, registry, at, passportSigner, contentDigest, registryUrls);
   const admitted = passport?.outcome === "verified";
-  const norm = normalizePath(url.pathname);
+  const { path } = pathOf(req);
   const baseOf = (s: SignatureCheck) => ({
     signature: s.outcome,
     ...("agent" in s && s.agent ? { signatureAgent: s.agent } : {}),
@@ -517,7 +543,7 @@ export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route
     ...(passport ? { passport } : {}),
     remote: remoteOf(req, trustProxy),
     method,
-    path: "path" in norm ? norm.path : url.pathname,
+    path,
     route,
   });
   const envelope = parseGrantHeader(req);
@@ -777,8 +803,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const url = requestUrl(req);
     const method = (req.method ?? "GET").toUpperCase();
     // A path that does not decode cleanly is never relayed; it falls under the unmatched route for the receipt.
-    const norm = normalizePath(url.pathname);
-    const path = "path" in norm ? norm.path : url.pathname;
+    const { norm, path } = pathOf(req);
     const route = "path" in norm ? matchRoute(cfg.routes, cfg.unmatchedRoute, method, path) : cfg.unmatchedRoute;
     const presented = webBotAuth && req.headers["signature-input"] !== undefined ? parseGrantHeader(req) : null;
     const trustedGrant = presented ? verifyDelegation(presented, trusted) : undefined;
@@ -789,7 +814,9 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     // could be sent again, and admitted, once the passport's window opens
     const signedPassport = passportEnv ? passportSignedBy(passportEnv, registry) : undefined;
     const passportAgent = signedPassport?.ok && Date.parse(timestamp) <= Date.parse(signedPassport.passport.expiresAt) ? signedPassport.passport.agent : undefined;
-    const keyAgents = [...(trustedGrant?.ok ? [trustedGrant.delegation.agent] : []), ...(passportAgent ? [passportAgent] : [])];
+    // a grant that is expired or revoked admits no signature again, so it keeps no nonce; one not yet valid keeps it, as a passport does
+    const grantAgent = trustedGrant?.ok && Date.parse(timestamp) <= Date.parse(trustedGrant.delegation.expiresAt) && !revoked(grantChainDigests(presented!)) ? trustedGrant.delegation.agent : undefined;
+    const keyAgents = [...(grantAgent ? [grantAgent] : []), ...(passportAgent ? [passportAgent] : [])];
     const signature = webBotAuth ? await webBotAuth.verify(signedRequestOf(req), keyAgents) : undefined;
     // the body is read before the arrival is classified: a passport on a write binds to it through Content-Digest
     const read = readArrivalBody ? await readArrivalBody(cfg.maxBodyBytes) : null;
