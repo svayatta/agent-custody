@@ -1,10 +1,11 @@
-// The operator's admin surface for a hosted log: tenants and their tokens, over HTTP behind an admin token, and a
-// single page at /admin that drives it. It is for whoever runs the log, never for tenants. Everything under /admin,
-// the page included, needs the admin token: the browser's own prompt supplies it as HTTP Basic (any user name,
-// the token as the password) and an API client sends it as a bearer. Failed attempts from one address are
-// throttled. A minted token is shown once, beside the welcome sheet the tenant gets. Nothing here touches
-// receipts; the log holds hashes and the panel holds names.
-import { timingSafeEqual } from "node:crypto";
+// The operator's admin surface for a hosted log: tenants and their tokens, over HTTP, and a single page at /admin
+// that drives it. It is for whoever runs the log, never for tenants. It exists on one host name, its own, and on any
+// other host /admin is not found. Every request but the page itself needs an operator's own token as a bearer: an
+// operator is a named account made on the server's command line, and that name is who the audit trail says did it.
+// A browser never holds the token as a credential it sends by itself: the page asks for it and keeps it in memory,
+// so a request another site starts carries none. A write must also be JSON and come from this origin. Refused
+// attempts are throttled by address and written to the trail. A minted token is shown once, beside the welcome
+// sheet the tenant gets. Nothing here touches receipts; the log holds hashes and the panel holds names.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { RateLimiter, type PostgresTenancy, PLANS, type Plan } from "./log-store.ts";
 import { APP_HEADER_CSS, DESIGN_CSS, THEME_SCRIPT, appHeader } from "./design.ts";
@@ -13,8 +14,8 @@ import type { PortalStore } from "./portal.ts";
 
 export interface AdminOptions {
   tenancy: PostgresTenancy;
-  /** the admin token; every /admin route needs it as a bearer */
-  token: string;
+  /** the one host the admin surface is served on, as a request's Host header names it: admin.example.com, or 127.0.0.1:8787 */
+  host: string;
   /** the log's public base URL, for the welcome sheet, e.g. https://log.example.com/ */
   publicUrl?: string;
   /** the checkpoints host, e.g. https://checkpoints.example.com/ */
@@ -26,12 +27,6 @@ export interface AdminOptions {
   /** the portal's tables on the same database, read only, so the registrations list can say who signed up */
   portal?: PortalStore;
 }
-
-const same = (a: string, b: string) => {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-};
 
 /** The welcome sheet as text, the same one deploy/onboard-tenant.sh prints. */
 export function welcomeSheet(o: { tenant: string; logId: string; publicUrl: string; checkpointsUrl?: string; keyid?: string }): string {
@@ -105,36 +100,52 @@ export function csvCell(v: unknown): string {
 export interface RegistrationRow { tenant: string; logId: string; plan: Plan; email: string | null; name: string | null; company: string | null; role: string | null; phone: string | null; telegram: string | null; registeredAt: string | null; billing: string | null; appends: number; quota: number | null; totalLeaves: number; liveTokens: number; disabled: boolean }
 
 export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean> {
-  // Five wrong tokens from one address, then one more a minute: enough to stop guessing, not enough to lock out a typo.
+  // Five refusals from one address, then one more a minute: enough to stop guessing, not enough to lock out a typo.
   const failures = new RateLimiter({ perSecond: 1 / 60, burst: 5 });
-  const presented = (req: IncomingMessage): { token: string; user: string | null } | null => {
-    const h = req.headers.authorization ?? "";
-    if (h.startsWith("Bearer ") && h.length > 7) return { token: h.slice(7), user: null };
-    if (h.startsWith("Basic ") && h.length > 6) {
-      const pair = Buffer.from(h.slice(6), "base64").toString();
-      const at = pair.indexOf(":");
-      return at >= 0 ? { token: pair.slice(at + 1), user: pair.slice(0, at) } : { token: pair, user: null };
-    }
-    return null;
-  };
+  const host = opts.host.toLowerCase();
+  const first = (h: string | string[] | undefined) => (Array.isArray(h) ? h[0] : h);
   return async (req, res, url) => {
     if (url.pathname !== "/admin" && !url.pathname.startsWith("/admin/")) return false;
     const json = (status: number, body: unknown, headers: Record<string, string> = {}) => {
       res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
       res.end(JSON.stringify(body));
     };
-    const addr = clientAddress(req, opts.trustProxy);
-    const given = presented(req);
-    if (given === null || !same(given.token, opts.token)) {
-      if (!failures.take(`admin:${addr}`)) return json(429, { error: "too many attempts; wait a minute" }, { "retry-after": "60" }), true;
-      // The challenge makes the browser ask; the same 401 tells an API client what is missing.
-      return json(401, { error: "admin token required" }, { "www-authenticate": 'Basic realm="agent-custody log admin", charset="UTF-8"' }), true;
-    }
+    // On any other host there is no admin surface: the log's public origin shares nothing with this one.
+    if ((req.headers.host ?? "").toLowerCase() !== host) return json(404, { error: "not found" }), true;
+    // The page holds no data and asks for the operator's token itself, so it is served before anyone has signed in.
     if (req.method === "GET" && url.pathname === "/admin") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'" });
       res.end(ADMIN_PAGE);
       return true;
     }
+    const addr = clientAddress(req, opts.trustProxy);
+    // A refusal is in the trail while its address is within the budget above: an attempt is recorded, a flood is not.
+    const refuse = async (status: number, error: string): Promise<true> => {
+      const counted = failures.take(`admin:${addr}`);
+      if (counted) await opts.tenancy.record(`admin:unauthenticated@${addr}`, "admin.denied", null, { method: req.method ?? "", path: url.pathname.slice(0, 200), reason: error });
+      if (!counted && status === 401) json(429, { error: "too many attempts; wait a minute" }, { "retry-after": "60" });
+      else json(status, { error });
+      return true;
+    };
+    // A write is JSON, and comes from this origin's own page or from a client that is no browser. A form on another
+    // site can send neither a JSON content type nor this origin, whatever credential the browser might attach.
+    if (req.method !== "GET") {
+      if (!/^application\/json\s*(;|$)/i.test(first(req.headers["content-type"]) ?? "")) return refuse(415, "an admin write needs content-type: application/json");
+      const site = first(req.headers["sec-fetch-site"]);
+      const origin = first(req.headers.origin);
+      let from: string | undefined;
+      try {
+        from = origin === undefined ? undefined : new URL(origin).host.toLowerCase();
+      } catch {
+        from = "";
+      }
+      if ((site !== undefined && site !== "same-origin") || (from !== undefined && from !== host)) return refuse(403, "an admin write must come from the admin page's own origin");
+    }
+    // No challenge goes with the 401: a browser that is asked for Basic credentials keeps them and sends them on
+    // every later request to the origin, another site's included.
+    const h = req.headers.authorization ?? "";
+    const operator = await opts.tenancy.operatorOf(h.startsWith("Bearer ") ? h.slice(7) : null);
+    if (operator === null) return refuse(401, "an operator's token is required");
     const body = async (): Promise<Record<string, unknown>> => {
       let text = "";
       for await (const chunk of req) {
@@ -143,10 +154,8 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
       }
       return text ? (JSON.parse(text) as Record<string, unknown>) : {};
     };
-    // Who did it, for the audit trail: the user name the browser prompt asked for (any name, but it is recorded), or
-    // "bearer" for an API client, and the address either came from. There is one admin token; the name is what
-    // tells two operators apart.
-    const actor = `admin:${given.user?.replace(/[^\w.@-]/g, "").slice(0, 64) || "bearer"}@${addr}`;
+    // Who did it, for the audit trail: the account the token belongs to, and the address the request came from.
+    const actor = `admin:${operator}@${addr}`;
     try {
       const t = opts.tenancy;
       const parts = url.pathname.split("/").filter(Boolean); // ["admin", ...]
@@ -171,7 +180,7 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
         if (!Number.isInteger(limit) || limit < 1 || limit > 1000) return json(400, { error: "limit must be an integer in 1..1000" }), true;
         json(200, { entries: await t.audit({ ...(tenant ? { tenant } : {}), limit }) });
       } else if (req.method === "GET" && parts.length === 2 && parts[1] === "info") {
-        json(200, { publicUrl: opts.publicUrl ?? null, checkpointsUrl: opts.checkpointsUrl ?? null, keyid: opts.keyid ?? null });
+        json(200, { operator, publicUrl: opts.publicUrl ?? null, checkpointsUrl: opts.checkpointsUrl ?? null, keyid: opts.keyid ?? null });
       } else if (req.method === "GET" && parts.length === 2 && parts[1] === "tenants") {
         const tenants = await t.listTenants();
         json(200, await Promise.all(tenants.map(async (x) => ({ ...x, tokens: (await t.listTokens(x.id)).filter((k) => !k.revokedAt).length }))));
@@ -184,9 +193,11 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
         const b = await body();
         if (typeof b.plan !== "string" || !(PLANS as readonly string[]).includes(b.plan)) return json(400, { error: `plan must be one of ${PLANS.join(", ")}` }), true;
         json(200, await t.setPlan(parts[2]!, b.plan as Plan, actor));
-      } else if (req.method === "POST" && parts.length === 4 && parts[1] === "tenants" && parts[3] === "disable") {
-        await t.disableTenant(parts[2]!, actor);
-        json(200, { disabled: parts[2] });
+      } else if (req.method === "POST" && parts.length === 4 && parts[1] === "tenants" && (parts[3] === "disable" || parts[3] === "enable")) {
+        if (!(await t.tenant(parts[2]!))) return json(404, { error: "unknown tenant" }), true;
+        if (parts[3] === "disable") await t.disableTenant(parts[2]!, actor);
+        else await t.enableTenant(parts[2]!, actor);
+        json(200, { [parts[3] === "disable" ? "disabled" : "enabled"]: parts[2] });
       } else if (req.method === "GET" && parts.length === 4 && parts[1] === "tenants" && parts[3] === "tokens") {
         json(200, await t.listTokens(parts[2]!));
       } else if (req.method === "POST" && parts.length === 4 && parts[1] === "tenants" && parts[3] === "tokens") {
@@ -209,7 +220,7 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
   };
 }
 
-/** The page. One file, no framework, no third-party requests; the browser holds the admin credential it prompted for. */
+/** The page. One file, no framework, no third-party requests; it holds the operator's token in memory until the tab closes or reloads. */
 const TABS = ["registrations", "tenants", "tokens", "usage", "activity"] as const;
 const ADMIN_PAGE = `<!doctype html>
 <html lang="en">
@@ -250,11 +261,15 @@ ${appHeader("Log admin")}
   <h1>Log admin</h1>
   <p class="sub" id="where">Tenants and tokens on this log.</p>
   <p class="err" role="status" data-status="page"></p>
-  <nav class="tabs" aria-label="Sections">${TABS.map((t) => `<a href="#tab-${t}">${t[0]!.toUpperCase()}${t.slice(1)}</a>`).join("")}</nav>
-  <section id="app">
+  <form id="signin" class="row" autocomplete="off">
+    <label>your operator token<input id="optoken" type="password" autocomplete="off" required></label>
+    <button type="submit">Sign in</button><span class="status" role="status" data-status="signin"></span>
+  </form>
+  <nav class="tabs" aria-label="Sections" hidden>${TABS.map((t) => `<a href="#tab-${t}">${t[0]!.toUpperCase()}${t.slice(1)}</a>`).join("")}</nav>
+  <section id="app" hidden>
     <div data-tab="registrations">
     <h2>Registrations</h2>
-    <div class="row"><label>month<input id="rmonth" type="month"></label><button class="quiet" id="loadRegs">Show</button><a id="rcsv" class="quiet" href="#" style="align-self:center">Download CSV</a><span class="status" role="status" data-status="regs"></span></div>
+    <div class="row"><label>month<input id="rmonth" type="month"></label><button class="quiet" id="loadRegs">Show</button><button class="quiet" id="rcsv" type="button">Download CSV</button><span class="status" role="status" data-status="regs"></span></div>
     <div class="stats"><div class="stat"><b id="sTenants">–</b><span>tenants</span></div><div class="stat"><b id="sRegistered">–</b><span>registered through the portal</span></div><div class="stat"><b id="sAppends">–</b><span>appends this month</span></div><div class="stat"><b id="sLeaves">–</b><span>leaves in total</span></div></div>
     <div class="scroll" tabindex="0" role="region" aria-label="Registrations"><table><thead><tr><th>who</th><th>reach</th><th>tenant</th><th>plan</th><th>registered</th><th>billing</th><th>appends this month</th><th>leaves in total</th><th>live tokens</th></tr></thead><tbody id="regs"></tbody></table></div>
     </div>
@@ -287,12 +302,12 @@ ${appHeader("Log admin")}
     </div>
     <div data-tab="usage" hidden>
     <h2>Usage</h2>
-    <div class="row"><label>month<input id="month" type="month"></label><button class="quiet" id="loadUsage">Show</button><a id="csv" class="quiet" href="#" style="align-self:center">Download CSV</a><span class="status" role="status" data-status="usage"></span></div>
+    <div class="row"><label>month<input id="month" type="month"></label><button class="quiet" id="loadUsage">Show</button><button class="quiet" id="csv" type="button">Download CSV</button><span class="status" role="status" data-status="usage"></span></div>
     <div class="scroll" tabindex="0" role="region" aria-label="Usage"><table><thead><tr><th>tenant</th><th>log id</th><th>plan</th><th>appends this month</th><th>quota</th><th>leaves in total</th><th>live tokens</th></tr></thead><tbody id="usage"></tbody></table></div>
     </div>
     <div data-tab="activity" hidden>
     <h2>Activity</h2>
-    <p class="muted">Every tenant and token change on this log, newest first, with who made it: the name entered at the sign-in prompt, or the command line on the server. Tenants see their own rows in their export.</p>
+    <p class="muted">Every tenant and token change on this log, newest first, with who made it: the operator's account, or the command line on the server. A refused attempt is here too. Tenants see their own rows in their export.</p>
     <div class="scroll" tabindex="0" role="region" aria-label="Activity"><table><thead><tr><th>when</th><th>who</th><th>action</th><th>tenant</th><th>detail</th></tr></thead><tbody id="audit"></tbody></table></div>
     </div>
   </section>
@@ -305,13 +320,25 @@ ${appHeader("Log admin")}
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
-  // The browser sends the credential it prompted for on every request under /admin; nothing is stored by this page.
+  // The operator's token lives in this variable and nowhere else: not in a cookie, not in storage, and not as a
+  // credential the browser attaches by itself. Every request names it; a reload forgets it.
+  let token = "";
+  const send = (method, path, body) => fetch(path, { method, headers: { authorization: "Bearer " + token, ...(method === "GET" ? {} : { "content-type": "application/json" }) }, body: method === "GET" ? undefined : JSON.stringify(body || {}), credentials: "omit" });
+  const signedIn = (yes) => { $("signin").hidden = yes; $("app").hidden = !yes; document.querySelector(".tabs").hidden = !yes; };
   const api = async (method, path, body) => {
-    const r = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" });
+    const r = await send(method, path, body);
     const j = await r.json().catch(() => ({}));
-    if (r.status === 401) throw new Error("the admin token was not accepted; reload the page and enter it again");
+    if (r.status === 401) { token = ""; signedIn(false); throw new Error("that token was not accepted"); }
     if (!r.ok) throw new Error(j.error || r.statusText);
     return j;
+  };
+  // A download needs the token too, so it is fetched and handed to the browser as a file.
+  const download = async (path, name) => {
+    const r = await send("GET", path);
+    if (!r.ok) throw new Error(r.status === 401 ? "sign in again" : r.statusText);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob()); a.download = name; a.click();
+    URL.revokeObjectURL(a.href);
   };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   // The result of an action shows beside the control that caused it.
@@ -330,7 +357,7 @@ ${appHeader("Log admin")}
   const loadTenants = async () => {
     const list = await api("GET", "/admin/tenants");
     const planPick = (t) => "<select data-plan=\\"" + esc(t.id) + "\\" data-current=\\"" + esc(t.plan) + "\\" aria-label=\\"Plan of " + esc(t.id) + "\\">" + ["free", "team", "enterprise"].map((p) => "<option" + (p === t.plan ? " selected" : "") + ">" + p + "</option>").join("") + "</select>" + statusSpan("plan:" + t.id);
-    $("tenants").innerHTML = list.map((t) => "<tr><td><code>" + esc(t.id) + "</code></td><td><code>" + esc(t.logId) + "</code></td><td>" + planPick(t) + "</td><td>" + t.tokens + "</td><td>" + esc(t.createdAt.slice(0, 10)) + "</td><td>" + (t.disabledAt ? "<span class=muted>disabled</span>" : "<button class=quiet data-disable=\\"" + esc(t.id) + "\\">Disable</button>") + statusSpan("disable:" + t.id) + "</td></tr>").join("") || "<tr><td colspan=6 class=muted>none yet</td></tr>";
+    $("tenants").innerHTML = list.map((t) => "<tr><td><code>" + esc(t.id) + "</code></td><td><code>" + esc(t.logId) + "</code></td><td>" + planPick(t) + "</td><td>" + t.tokens + "</td><td>" + esc(t.createdAt.slice(0, 10)) + "</td><td>" + (t.disabledAt ? "<span class=muted>disabled</span> <button class=quiet data-enable=\\"" + esc(t.id) + "\\">Enable</button>" : "<button class=quiet data-disable=\\"" + esc(t.id) + "\\">Disable</button>") + statusSpan("disable:" + t.id) + "</td></tr>").join("") || "<tr><td colspan=6 class=muted>none yet</td></tr>";
   };
   const loadTokens = async (id) => {
     const list = await api("GET", "/admin/tenants/" + encodeURIComponent(id) + "/tokens");
@@ -339,13 +366,16 @@ ${appHeader("Log admin")}
   const enter = async () => {
     try {
       const info = await api("GET", "/admin/info");
-      $("where").textContent = (info.publicUrl || location.origin) + " · keyid " + (info.keyid ? info.keyid.slice(0, 12) : "?") + (info.checkpointsUrl ? " · checkpoints at " + info.checkpointsUrl : "");
+      signedIn(true);
+      $("where").textContent = "Signed in as " + info.operator + " · " + (info.publicUrl || location.origin) + " · keyid " + (info.keyid ? info.keyid.slice(0, 12) : "?") + (info.checkpointsUrl ? " · checkpoints at " + info.checkpointsUrl : "");
       await loadRegs();
       await loadTenants();
       await loadUsage();
       await loadAudit();
-    } catch (e) { say("page", e.message, "err"); }
+      say("signin", "", "muted");
+    } catch (e) { say(token ? "page" : "signin", e.message, "err"); }
   };
+  $("signin").onsubmit = (e) => { e.preventDefault(); token = $("optoken").value.trim(); $("optoken").value = ""; enter(); };
   $("addTenant").onclick = async () => { try { const t = await api("POST", "/admin/tenants", { id: $("tid").value.trim(), logId: $("lid").value.trim() }); $("ttid").value = t.id; await loadTenants(); await loadAudit(); say("addTenant", "tenant " + t.id + " created; reached at /t/" + t.id + "/", "ok"); } catch (e) { say("addTenant", e.message, "err"); } };
   $("mint").onclick = async () => {
     try {
@@ -362,13 +392,11 @@ ${appHeader("Log admin")}
   const loadUsage = async () => {
     const month = $("month").value || new Date().toISOString().slice(0, 7);
     const u = await api("GET", "/admin/usage?month=" + encodeURIComponent(month));
-    $("csv").href = "/admin/usage.csv?month=" + encodeURIComponent(month);
     $("usage").innerHTML = u.tenants.map((t) => "<tr><td><code>" + esc(t.id) + "</code>" + (t.disabled ? " <span class=muted>disabled</span>" : "") + "</td><td><code>" + esc(t.logId) + "</code></td><td>" + esc(t.plan) + "</td><td>" + t.appends + "</td><td>" + (t.quota === null ? "none" : t.quota) + "</td><td>" + t.totalLeaves + "</td><td>" + t.liveTokens + "</td></tr>").join("") || "<tr><td colspan=7 class=muted>no tenants</td></tr>";
   };
   const loadRegs = async () => {
     const month = $("rmonth").value || new Date().toISOString().slice(0, 7);
     const r = await api("GET", "/admin/registrations?month=" + encodeURIComponent(month));
-    $("rcsv").href = "/admin/registrations.csv?month=" + encodeURIComponent(month);
     $("sTenants").textContent = r.totals.tenants; $("sRegistered").textContent = r.totals.registered; $("sAppends").textContent = r.totals.appends; $("sLeaves").textContent = r.totals.totalLeaves;
     const who = (x) => x.email ? esc(x.name || "") + (x.company ? " <span class=muted>· " + esc(x.company) + (x.role ? ", " + esc(x.role) : "") + "</span>" : "") : "<span class=muted>onboarded by script</span>";
     const reach = (x) => [x.email ? "<a href=\\"mailto:" + esc(x.email) + "\\">" + esc(x.email) + "</a>" : "", x.phone ? esc(x.phone) : "", x.telegram ? "telegram @" + esc(x.telegram) : ""].filter(Boolean).join("<br>");
@@ -378,6 +406,8 @@ ${appHeader("Log admin")}
     const a = await api("GET", "/admin/audit?limit=100");
     $("audit").innerHTML = a.entries.map((e) => "<tr><td>" + esc(e.at.replace("T", " ").slice(0, 19)) + "</td><td><code>" + esc(e.actor) + "</code></td><td>" + esc(e.action) + "</td><td><code>" + esc(e.tenantId || "") + "</code></td><td class=\\"detail muted\\">" + esc(Object.entries(e.detail).map(([k, v]) => k + "=" + v).join(" ")) + "</td></tr>").join("") || "<tr><td colspan=5 class=muted>nothing yet</td></tr>";
   };
+  $("csv").onclick = () => { const month = $("month").value || new Date().toISOString().slice(0, 7); download("/admin/usage.csv?month=" + encodeURIComponent(month), "agent-custody-usage-" + month + ".csv").catch((e) => say("usage", e.message, "err")); };
+  $("rcsv").onclick = () => { const month = $("rmonth").value || new Date().toISOString().slice(0, 7); download("/admin/registrations.csv?month=" + encodeURIComponent(month), "agent-custody-registrations-" + month + ".csv").catch((e) => say("regs", e.message, "err")); };
   $("loadUsage").onclick = () => loadUsage().then(() => say("usage", "", "muted"), (e) => say("usage", e.message, "err"));
   $("loadRegs").onclick = () => loadRegs().then(() => say("regs", "", "muted"), (e) => say("regs", e.message, "err"));
   $("month").value = $("rmonth").value = new Date().toISOString().slice(0, 7);
@@ -402,9 +432,9 @@ ${appHeader("Log admin")}
   document.addEventListener("click", async (e) => {
     const b = e.target.closest("button"); if (!b) return;
     if (b.dataset.disable && confirm("Disable tenant " + b.dataset.disable + "? Its paths answer 404 within ten seconds.")) { const id = b.dataset.disable; try { await api("POST", "/admin/tenants/" + encodeURIComponent(id) + "/disable"); await loadTenants(); await loadAudit(); say("disable:" + id, "disabled", "ok"); } catch (err) { say("disable:" + id, err.message, "err"); } }
+    if (b.dataset.enable && confirm("Enable tenant " + b.dataset.enable + " again? Its tokens append again within ten seconds.")) { const id = b.dataset.enable; try { await api("POST", "/admin/tenants/" + encodeURIComponent(id) + "/enable"); await loadTenants(); await loadAudit(); say("disable:" + id, "enabled", "ok"); } catch (err) { say("disable:" + id, err.message, "err"); } }
     if (b.dataset.revoke) { const [id, prefix] = b.dataset.revoke.split("|"); if (confirm("Revoke token " + prefix + " of " + id + "?")) { try { await api("POST", "/admin/tenants/" + encodeURIComponent(id) + "/tokens/" + prefix + "/revoke"); await loadTokens(id); await loadTenants(); await loadAudit(); say("revoke:" + prefix, "revoked", "ok"); } catch (err) { say("revoke:" + prefix, err.message, "err"); } } }
   });
-  enter();
 })();
 </script>
 <script>${THEME_SCRIPT}</script>

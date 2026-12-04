@@ -8,7 +8,8 @@ What the pieces hold, so the blast radius of each procedure is clear:
 | --- | --- | --- | --- |
 | `signer` (volume `/data/keys/log.key`) | the private key that signs every tree head and checkpoint | new heads are signed by a new key; old heads keep verifying if the old public key stays published | an attacker can sign a false head; rotate, publish the old key as retired, tell tenants the date |
 | `postgres` | leaf hashes per tenant, tenants, token **hashes**, checkpoints | restore from backup; leaves appended since the backup are gone and their receipts no longer verify inclusion | hashes only; nothing to replay, no receipt content |
-| `.env` | `ADMIN_TOKEN`, `SIGNER_TOKEN`, `POSTGRES_PASSWORD`, `AGENT_CUSTODY_LOG_TOKEN` | regenerate | rotate the leaked one, below |
+| `.env` | `SIGNER_TOKEN`, `POSTGRES_PASSWORD`, `AGENT_CUSTODY_LOG_TOKEN` | regenerate | rotate the leaked one, below |
+| an operator's token (their side; its hash in `postgres`) | the admin page and its API, under that operator's name, from an address in `ADMIN_ALLOW` | `operator revoke <name>`, then `operator add <name>` | revoke it, read the audit trail for that name, below |
 | `/checkpoints` volume | signed checkpoints the second host serves | regenerated from Postgres on the next publish | public data |
 | a tenant's token (their side) | the right to append to their log | mint another | revoke, mint another; appends made with it in between are in their log and visible in usage |
 
@@ -54,7 +55,7 @@ Drills: 2026-09-09, backups of 2026-09-08, PASS (first drill).
 
 ## Tenants and tokens
 
-**Onboard.** `./onboard-tenant.sh <id> --log-id <id> --label "<team>"` creates the tenant and its first token, keeps the token in `/root/agent-custody-tenants/<id>.token`, and prints the welcome sheet to hand over. Or the admin page, at `https://<ADMIN_HOST>/` or `/admin` on the log host; its Registrations section is where to see who has signed up, on what plan, whether they pay, and how much they have logged this month and in total.
+**Onboard.** `./onboard-tenant.sh <id> --log-id <id> --label "<team>"` creates the tenant and its first token, keeps the token in `/root/agent-custody-tenants/<id>.token`, and prints the welcome sheet to hand over. Or the admin page, at `https://<ADMIN_HOST>/` from an address in `ADMIN_ALLOW`, signed in with your operator token; its Registrations section is where to see who has signed up, on what plan, whether they pay, and how much they have logged this month and in total.
 
 **Change a tenant's plan.** `docker compose exec log agent-custody log-admin --db-env DATABASE_URL tenant plan <id> team`, or the plan column on the admin page. The new allowance applies from the next append; the change is in the audit trail. Free allows ten thousand appends a month, team a million, enterprise has no allowance.
 
@@ -69,7 +70,9 @@ Every one of these commands is recorded in the audit trail with your user and ho
 
 **Export, theirs to run.** A tenant takes their own log with `agent-custody log-export --log-url https://log.example.com/ --tenant <id> --token-env AGENT_CUSTODY_LOG_TOKEN --out <dir>`: every leaf hash as a log file the verifier reads, the signed head, the keys, the checkpoints, their usage, self-checked. Put it in the welcome sheet and in the offboarding email; a tenant who runs it monthly never depends on this machine for their evidence.
 
-**Offboard.** `tenant disable <id>` refuses new appends and keeps the log readable, so receipts the tenant already holds keep verifying inclusion and their auditors can still fetch consistency proofs; this is the default and the honest one. The leaves themselves are hashes and stay: removing them would change every later root in that tenant's tree and break their own evidence. If a contract requires the tenant's log gone entirely, `DELETE FROM log_leaves WHERE tenant_id = '<id>'` and the rows in `log_heads`, `log_tokens`, and `log_tenants` for it, after telling them in writing that their receipts will no longer prove inclusion; take a dump first.
+**Operators.** `docker compose exec log agent-custody log-admin --db-env DATABASE_URL operator add <name>` gives a person who runs the log an account: the token prints once, to hand over by a channel you trust, and the database keeps its hash. `operator list` shows who has one and since when; `operator revoke <name>` ends it at that operator's next request, and is what to run on the day someone leaves. One account per person, never shared: the audit trail is only as good as that. The page is reachable only from the addresses in `ADMIN_ALLOW` in `.env` (space-separated CIDR ranges; `docker compose --profile public up -d caddy` after a change), and with the default nobody outside the VM reaches it.
+
+**Offboard.** `tenant disable <id>` refuses new appends and keeps the log readable (`tenant enable <id>` takes it back), so receipts the tenant already holds keep verifying inclusion and their auditors can still fetch consistency proofs; this is the default and the honest one. The leaves themselves are hashes and stay: removing them would change every later root in that tenant's tree and break their own evidence. If a contract requires the tenant's log gone entirely, `DELETE FROM log_leaves WHERE tenant_id = '<id>'` and the rows in `log_heads`, `log_tokens`, and `log_tenants` for it, after telling them in writing that their receipts will no longer prove inclusion; take a dump first.
 
 ## The portal and billing
 
@@ -113,7 +116,7 @@ Then tell tenants the new key id and the date; verifiers that pin by `--log-url`
 
 The witness has its own key, and its rotation is different: see "The witness, on someone else's machine" in [README.md](README.md).
 
-**A leaked admin token.** Set a new `ADMIN_TOKEN` in `.env`, `docker compose --profile public up -d log`. Then read the Activity list on the admin page, or `log-admin audit`: every tenant and token change carries who made it and from which address, so anything you did not do stands out; revoke it and disable the tenant. Appends made through a token the attacker minted are hashes in that tenant's log, worthless to them and harmless to others.
+**A leaked operator token.** `log-admin --db-env DATABASE_URL operator revoke <name>`, which takes effect on the next request, then `operator add <name>` for a new one. Then read the Activity list on the admin page, or `log-admin audit`: every tenant and token change carries the operator's account and the address it came from, so what that account did and its owner did not stands out; revoke those tokens and disable or re-enable the tenants. A token alone is of use only from an address in `ADMIN_ALLOW`, and requests it was refused for are in the trail as `admin.denied`. Appends made through a token the attacker minted are hashes in that tenant's log, worthless to them and harmless to others.
 
 **A leaked signer token.** Same with `SIGNER_TOKEN`, restarting both `signer` and `log`. The signer is reachable only inside the compose network, so a leaked token alone signs nothing from outside; treat it as a sign the host may be compromised and rotate the key as well.
 

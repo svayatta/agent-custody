@@ -2166,6 +2166,7 @@ ${DESIGN_CSS}
   const SENTENCES = {
     "tenant.add": (d) => "created the tenant" + (d.logId ? " with the log id '" + d.logId + "'" : ""),
     "tenant.disable": () => "disabled the tenant",
+    "tenant.enable": () => "enabled the tenant again",
     "tenant.plan": (d) => "moved the tenant to the " + (PLAN_NAMES[d.plan] || d.plan) + " plan",
     "token.add": (d) => "created the key '" + d.label + "'",
     "token.revoke": (d) => d.revoked === 0 ? "tried to revoke " + keyName(d.hashPrefix) + ", but no active key matched" : "revoked " + keyName(d.hashPrefix),
@@ -2177,6 +2178,9 @@ ${DESIGN_CSS}
     "agent.register": (d) => "registered the agent " + d.agent + " in the agent registry",
     "agent.update": (d) => "changed the agent " + d.agent + (Array.isArray(d.changed) && d.changed.length ? " (" + d.changed.join(", ") + ")" : ""),
     "agent.revoke": (d) => "revoked the agent " + d.agent + "; the registry issues it no more passports",
+    "operator.add": (d) => "created the operator account '" + d.name + "'",
+    "operator.revoke": (d) => "revoked the operator account '" + d.name + "'",
+    "admin.denied": (d) => "was refused on the admin page (" + d.reason + ")",
   };
   const sentence = (e) => { const d = e.detail || {}; return actor(e.actor) + " " + (Object.hasOwn(SENTENCES, e.action) ? SENTENCES[e.action](d) : "did '" + e.action + "'" + (Object.keys(d).length ? " (" + Object.entries(d).map(([k, v]) => k + ": " + v).join(", ") + ")" : "")) + "."; };
   const feed = (entries) => entries.map((e) => "<li><span title=\\"" + esc(e.action + " " + JSON.stringify(e.detail || {})) + "\\">" + esc(sentence(e)) + "</span>" + when(e.at) + "</li>").join("");

@@ -134,7 +134,9 @@ Web pages and the hosted log:
 - For SAML, read only the signed assertion. Its bearer `SubjectConfirmationData` must answer the request id that the sign-in cookie holds. Never verify an XML signature by hand: use the library.
 - An MFA code is single use. The `custody_mfa` cookie is never a session. An SSO sign-in skips the portal's MFA only because the IdP owns it.
 - A new portal write route needs the `admin` role unless the role table in `site/reference/hosted.md` lists it. An admin never touches an owner or grants `owner`. The last owner stays.
-- Every path under `/admin`, the page included, needs the admin token. The admin routes throttle failed attempts per address.
+- The admin surface is served for one host name, `--admin-host`, and answers 404 for `/admin` under any other. Every route but the page itself needs an operator's own token as a bearer. Operators are named accounts made with `log-admin operator add`, never through a route, and the audit actor is that account, never a name from the request.
+- No admin credential is one a browser attaches by itself: the routes send no `WWW-Authenticate` challenge and set no cookie, and the page keeps the token in a variable. Every admin request that is not a GET must also be `application/json` and, when it carries `Origin` or `Sec-Fetch-Site`, come from the admin origin. Together they stop a cross-site page from acting as the operator.
+- The admin routes throttle refusals per address and write each one within the budget to the audit trail, without what was presented.
 - `Verifier.vue` fetches only receipt ids that match `^[0-9a-f-]{36}$`, and only files under `/custody/` on its own origin.
 - The log rate-limits each token and caps the request body (64 KiB by default). A tenant route answers only to that tenant's token.
 - The log stores tenant tokens as sha256 hashes, never as plain text. An audit row never holds a token.

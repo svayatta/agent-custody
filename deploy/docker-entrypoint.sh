@@ -17,12 +17,14 @@ log_id_args=""
 [ "${TRUST_PROXY:-0}" = "1" ] && log_id_args="$log_id_args --trust-proxy"
 # AGENT_CUSTODY_HASH_ONLY=1 refuses full leaves at append: a log run for other people never receives a receipt.
 [ "${AGENT_CUSTODY_HASH_ONLY:-0}" = "1" ] && log_id_args="$log_id_args --hash-only"
-# ADMIN_TOKEN turns on the operator's page at /admin; the public URLs fill the welcome sheet in.
-if [ -n "${ADMIN_TOKEN:-}" ]; then
-  log_id_args="$log_id_args --admin-token-env ADMIN_TOKEN"
+# ADMIN_HOST turns on the operator's page, served for that host name only; the public URLs fill the welcome sheet in.
+# An operator signs in with a token of their own: agent-custody log-admin --db-env DATABASE_URL operator add <name>
+if [ -n "${ADMIN_HOST:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
+  log_id_args="$log_id_args --admin-host $ADMIN_HOST"
   [ -n "${LOG_HOST:-}" ] && log_id_args="$log_id_args --public-url https://$LOG_HOST/"
   [ -n "${CHECKPOINTS_HOST:-}" ] && log_id_args="$log_id_args --checkpoints-url https://$CHECKPOINTS_HOST/"
 fi
+[ -n "${ADMIN_TOKEN:-}" ] && echo "agent-custody log: ADMIN_TOKEN is no longer read. The admin page is on ADMIN_HOST, and each operator has a token of their own: log-admin operator add <name>" >&2
 # Checkpoints go to this directory (served by the checkpoints host) every AGENT_CUSTODY_CHECKPOINT_EVERY seconds.
 [ -n "${AGENT_CUSTODY_CHECKPOINT_DIR:-}" ] && log_id_args="$log_id_args --checkpoint-dir $AGENT_CUSTODY_CHECKPOINT_DIR --checkpoint-every ${AGENT_CUSTODY_CHECKPOINT_EVERY:-300} --checkpoint-heartbeat ${AGENT_CUSTODY_CHECKPOINT_HEARTBEAT:-21600}"
 # ROLE=witness runs the witness: countersigns the log's checkpoints into /witnessed, served by the witness host.

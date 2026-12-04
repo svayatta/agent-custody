@@ -238,9 +238,10 @@ const USAGE = `agent-custody <command>
                                                  database, to its heads table); serve the key document at /.well-known/agent-custody-log.json
   log     ... [--trust-proxy]                    behind a reverse proxy you run: key per-address limits by the address the proxy appended
   log     ... [--hash-only]                      accept only leaf hashes on append; a log run for other people must never receive a receipt
-  log     ... --db-env NAME --admin-token-env NAME [--public-url <https://log.example.com/>] [--checkpoints-url <https://checkpoints.example.com/>]
-                                                 the operator's admin page at /admin and its API, behind the admin token: tenants, tokens shown once,
-                                                 the welcome sheet; the public URLs fill the sheet in
+  log     ... --db-env NAME --admin-host <admin.example.com> [--public-url <https://log.example.com/>] [--checkpoints-url <https://checkpoints.example.com/>]
+                                                 the operator's admin page at /admin and its API, served for that host name only and to operators
+                                                 with a token of their own (log-admin operator add): tenants, tokens shown once, the welcome sheet;
+                                                 the public URLs fill the sheet in
   log-check --log-url <url> [--checkpoints-url <url>] [--witness-url <url>] [--tenant <name>]... [--max-lag <seconds>]
             [--anchor-url <url> --anchor-address <0x...> --anchor-rpc-env NAME... --anchor-log-id <tenant>=<log id>...
              [--anchor-chain ethereum] [--max-anchor-lag <seconds>]] [--json]
@@ -262,7 +263,10 @@ const USAGE = `agent-custody <command>
                                                  otherwise. Needs the optional package viem. Serve <dir> read-only.
   signer  --key <log.key> --port 8790 [--host 127.0.0.1] [--token-env NAME] [--retired-key <pub>]...
                                                  the one process that holds the log's key: POST /sign, GET /keys
-  log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant plan <id> <free|team|enterprise>
+  log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant enable <id> | tenant plan <id> <free|team|enterprise>
+  log-admin --db-env NAME operator add <name> | operator list | operator revoke <name>
+                                                 the people who may use the admin page: each has a name, which the audit trail records, and a
+                                                 token of their own, printed once
   log-admin --db-env NAME token add <tenant> --label <text> | token list <tenant> | token revoke <tenant> <hash-prefix>
   log-admin --db-env NAME audit [--tenant <id>]   who did what to tenants and tokens, newest first
   log-admin --db-env NAME heads check [<tenant>]... [--checkpoint-dir <dir>]...
@@ -885,9 +889,19 @@ async function main(argv: string[]): Promise<number> {
       } else if (what === "tenant" && verb === "plan" && args[0] && args[1]) {
         const t = await tenancy.setPlan(args[0], args[1] as Plan, actor);
         console.log(`tenant ${t.id} on plan ${t.plan}`);
-      } else if (what === "tenant" && verb === "disable" && args[0]) {
-        await tenancy.disableTenant(args[0], actor);
-        console.log(`tenant ${args[0]} disabled`);
+      } else if (what === "tenant" && (verb === "disable" || verb === "enable") && args[0]) {
+        if (verb === "disable") await tenancy.disableTenant(args[0], actor);
+        else await tenancy.enableTenant(args[0], actor);
+        console.log(`tenant ${args[0]} ${verb}d`);
+      } else if (what === "operator" && verb === "add" && args[0]) {
+        const { token, tokenHash } = await tenancy.addOperator(args[0], actor);
+        console.error(`token for the operator ${args[0]}; shown once, stored as hash ${tokenHash.slice(0, 12)}…:`);
+        console.log(token);
+      } else if (what === "operator" && verb === "list") {
+        for (const o of await tenancy.listOperators()) console.log(`${o.name.padEnd(32)} ${o.tokenHash.slice(0, 12)}  created ${o.createdAt}${o.revokedAt ? `  REVOKED ${o.revokedAt}` : ""}`);
+      } else if (what === "operator" && verb === "revoke" && args[0]) {
+        if (!(await tenancy.revokeOperator(args[0], actor))) throw new Error(`no operator ${args[0]} with a live token`);
+        console.log(`operator ${args[0]} revoked`);
       } else if (what === "token" && verb === "add" && args[0]) {
         if (!values.label) throw new Error("token add needs --label");
         const { token, tokenHash } = await tenancy.addToken(args[0], values.label, actor);
@@ -964,8 +978,9 @@ async function main(argv: string[]): Promise<number> {
     case "log": {
       const { values } = parseArgs({
         args: rest,
-        options: { file: { type: "string" }, key: { type: "string" }, port: { type: "string", default: "8787" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "log-id": { type: "string" }, tenants: { type: "string" }, "db-env": { type: "string" }, "signer-url": { type: "string" }, "signer-token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, "checkpoint-dir": { type: "string" }, "checkpoint-every": { type: "string", default: "300" }, "checkpoint-heartbeat": { type: "string", default: "21600" }, "admin-token-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "hash-only": { type: "boolean", default: false } },
+        options: { file: { type: "string" }, key: { type: "string" }, port: { type: "string", default: "8787" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "log-id": { type: "string" }, tenants: { type: "string" }, "db-env": { type: "string" }, "signer-url": { type: "string" }, "signer-token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, "checkpoint-dir": { type: "string" }, "checkpoint-every": { type: "string", default: "300" }, "checkpoint-heartbeat": { type: "string", default: "21600" }, "admin-host": { type: "string" }, "admin-token-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "hash-only": { type: "boolean", default: false } },
       });
+      if (values["admin-token-env"]) throw new Error("--admin-token-env is gone: the admin page is served for --admin-host <name>, and each operator signs in with a token of their own (log-admin operator add <name>)");
       if (!values.key === !values["signer-url"]) throw new Error("log needs exactly one of --key or --signer-url");
       const token = values["token-env"] ? process.env[values["token-env"]] : undefined;
       if (values["token-env"] && !token) throw new Error(`log: environment variable ${values["token-env"]} is not set`);
@@ -994,14 +1009,10 @@ async function main(argv: string[]): Promise<number> {
         resolver = postgresResolver(tenancy, { defaultTenant: "default", ...(token ? { staticTokens: [token] } : {}) });
         const table = postgresCheckpoints(client);
         checkpoints = checkpoints ? bothCheckpoints(table, checkpoints) : table;
-        if (values["admin-token-env"]) {
-          const adminToken = process.env[values["admin-token-env"]];
-          if (!adminToken) throw new Error(`log: environment variable ${values["admin-token-env"]} is not set`);
-          admin = { tenancy, token: adminToken, portal: new PortalStore(client), ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}) };
-        }
+        if (values["admin-host"]) admin = { tenancy, host: values["admin-host"], portal: new PortalStore(client), ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}) };
         where = `store=postgres default-log=${(await tenancy.tenant("default"))?.logId} ${token ? "environment token accepted for the default log; " : ""}tokens from the database`;
       } else {
-        if (values["admin-token-env"]) throw new Error("the admin page needs --db-env; tenants live in the database");
+        if (values["admin-host"]) throw new Error("the admin page needs --db-env; tenants live in the database");
         if (!values.file) throw new Error("log needs --file, or --db-env");
         // --tenants names a JSON file { "<tenant>": { "file": "...", "tokenEnv": "NAME", "logId": "..." } }; each is reached at /t/<tenant>/.
         const tenants = values.tenants ? loadTenants(values.tenants) : undefined;

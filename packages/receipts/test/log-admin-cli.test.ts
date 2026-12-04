@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { dirCheckpoints, postgresCheckpoints, type CheckpointStore } from "../src/checkpoints.ts";
-import { generateKeyPair } from "../src/crypto.ts";
+import { generateKeyPair, writeKeyPair } from "../src/crypto.ts";
 import { leafHash, rootOf } from "../src/log.ts";
 import { PostgresTenancy } from "../src/log-store.ts";
 import { PortalStore } from "../src/portal.ts";
@@ -110,5 +110,71 @@ describe("log-admin heads check", () => {
     const unknown = run("heads", "check", "nobody");
     expect(unknown.status).not.toBe(0);
     expect(unknown.stderr).toMatch(/unknown tenant nobody/);
+  }, 120_000);
+});
+
+// Who may use the admin page is decided on the server's command line, where the operator already has the database:
+// an account has a name the audit trail records and a token printed once, and it can be taken away.
+describe("log-admin operator and tenant enable", () => {
+  it("operator add prints a token once and stores its hash, list shows the account, revoke ends it, and each is in the trail with the operator of the command", async () => {
+    const add = run("operator", "add", "dana@ops.example");
+    expect(add.status).toBe(0);
+    const token = add.stdout.trim();
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    expect(add.stderr).toMatch(/shown once, stored as hash [0-9a-f]{12}/);
+    const again = run("operator", "add", "dana@ops.example");
+    expect(again.status).not.toBe(0);
+    expect(again.stderr).toMatch(/has a live token; revoke it first/);
+    const list = run("operator", "list");
+    expect(list.stdout).toMatch(/^dana@ops\.example\s+[0-9a-f]{12}  created \d{4}-/m);
+    expect(list.stdout).not.toContain(token);
+
+    let db = new PGlite(dir);
+    expect(await new PostgresTenancy(db).operatorOf(token)).toBe("dana@ops.example");
+    await db.close();
+    expect([run("operator", "revoke", "dana@ops.example").status, run("operator", "revoke", "dana@ops.example").status !== 0]).toEqual([0, true]);
+    expect(run("operator", "list").stdout).toMatch(/dana@ops\.example.*REVOKED/);
+    db = new PGlite(dir);
+    const tenancy = new PostgresTenancy(db);
+    expect(await tenancy.operatorOf(token)).toBeNull();
+    const trail = (await tenancy.audit({ limit: 50 })).filter((e) => e.action.startsWith("operator."));
+    await db.close();
+    expect(trail.map((e) => [e.action, e.actor, e.detail.name])).toEqual([["operator.revoke", actor, "dana@ops.example"], ["operator.add", actor, "dana@ops.example"]]);
+    expect(JSON.stringify(trail)).not.toContain(token);
+  }, 120_000);
+
+  it("tenant enable undoes tenant disable, and either one fails for a tenant that does not exist", async () => {
+    const state = async () => {
+      const db = new PGlite(dir);
+      try {
+        return (await new PostgresTenancy(db).listTenants()).find((t) => t.id === "acme")!.disabledAt;
+      } finally {
+        await db.close();
+      }
+    };
+    expect(run("tenant", "disable", "acme").stdout).toBe("tenant acme disabled\n");
+    expect(await state()).not.toBeNull();
+    expect(run("tenant", "enable", "acme").stdout).toBe("tenant acme enabled\n");
+    expect(await state()).toBeNull();
+    for (const verb of ["disable", "enable"]) {
+      const r = run("tenant", verb, "nobody");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/unknown tenant nobody/);
+    }
+    expect((await audit()).filter((e) => e.action === "tenant.disable" || e.action === "tenant.enable").map((e) => [e.action, e.actor])).toEqual([["tenant.enable", actor], ["tenant.disable", actor]]);
+  }, 120_000);
+});
+
+// A shared admin token signed nobody in by name. A deployment that still passes one must hear that it does nothing
+// now, at start and in words, and not come up with an admin page that silently differs from the one it asked for.
+describe("the log command and the admin page", () => {
+  it("refuses the retired --admin-token-env with what replaced it, and --admin-host without a database", () => {
+    const log = (...args: string[]) => spawnSync(process.execPath, ["--require", standin, cli, "log", ...args], { encoding: "utf8", timeout: 60_000, env: { ...process.env, DB_URL: "standin", PG_STANDIN_DIR: dir, ADMIN_TOKEN: "a-shared-token" } });
+    const retired = log("--db-env", "DB_URL", "--admin-token-env", "ADMIN_TOKEN");
+    expect(retired.status).not.toBe(0);
+    expect(retired.stderr).toMatch(/--admin-token-env is gone: the admin page is served for --admin-host <name>, and each operator signs in with a token of their own \(log-admin operator add <name>\)/);
+    const noDatabase = log("--file", join(dir, "log.jsonl"), "--key", writeKeyPair(generateKeyPair(), join(dir, "keys"), "log").keyFile, "--admin-host", "admin.example.test");
+    expect(noDatabase.status).not.toBe(0);
+    expect(noDatabase.stderr).toMatch(/the admin page needs --db-env/);
   }, 120_000);
 });

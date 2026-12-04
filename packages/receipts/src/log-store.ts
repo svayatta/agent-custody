@@ -343,7 +343,7 @@ export interface TokenRecord {
 
 const sha256hex = (s: string) => createHash("sha256").update(s).digest("hex");
 
-export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "agent.register", "agent.update", "agent.revoke"] as const;
+export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.enable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "agent.register", "agent.update", "agent.revoke", "operator.add", "operator.revoke", "admin.denied"] as const;
 
 /** One administrative action: who did what to which tenant, when. Written by every mutation and never deleted. */
 export interface AuditEntry {
@@ -353,6 +353,15 @@ export interface AuditEntry {
   action: (typeof AUDIT_ACTIONS)[number];
   tenantId: string | null;
   detail: Record<string, unknown>;
+}
+
+/** An operator: a named person who runs the log, with a token of their own for the admin surface. */
+export interface OperatorRecord {
+  name: string;
+  /** hex sha256 of the token; the token itself is shown once, at creation */
+  tokenHash: string;
+  createdAt: string;
+  revokedAt: string | null;
 }
 
 /** A policy version a tenant published: a name for the digest that receipts carry. Never read by the gateway. */
@@ -386,6 +395,7 @@ export class PostgresTenancy {
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}tokens (token_hash TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES ${p}tenants(id), label TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), revoked_at TIMESTAMPTZ)`);
         await this.client.query(`ALTER TABLE ${p}tokens ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ`);
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}audit (id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ NOT NULL DEFAULT now(), actor TEXT NOT NULL, action TEXT NOT NULL, tenant_id TEXT, detail JSONB NOT NULL DEFAULT '{}')`);
+        await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}operators (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), revoked_at TIMESTAMPTZ)`);
         // named policy versions a tenant chose to publish, so a receipt's policy digest can be read as a name; enforcement never reads this table
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}policies (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES ${p}tenants(id), name TEXT NOT NULL, digest TEXT NOT NULL, text TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), created_by TEXT NOT NULL, UNIQUE (tenant_id, digest))`);
       })();
@@ -501,11 +511,61 @@ export class PostgresTenancy {
     if (c) c.used += 1;
   }
 
+  /** Refuses the tenant's appends from now on; its log stays readable. Throws for a tenant that does not exist. */
   async disableTenant(id: string, by?: string): Promise<void> {
+    await this.setDisabled(id, true, by);
+  }
+
+  /** Lets a disabled tenant append again. Throws for a tenant that does not exist. */
+  async enableTenant(id: string, by?: string): Promise<void> {
+    await this.setDisabled(id, false, by);
+  }
+
+  // The trail gets an entry when the state changed, and none for a tenant that was already there.
+  private async setDisabled(id: string, disabled: boolean, by?: string): Promise<void> {
     await this.init();
-    await this.client.query(`UPDATE ${this.prefix}tenants SET disabled_at = now() WHERE id = $1 AND disabled_at IS NULL`, [id]);
+    const changed = (await this.client.query(`UPDATE ${this.prefix}tenants SET disabled_at = ${disabled ? "now()" : "NULL"} WHERE id = $1 AND disabled_at IS ${disabled ? "" : "NOT "}NULL RETURNING id`, [id])).rows.length > 0;
     this.tenantCache.delete(id);
-    await this.record(by, "tenant.disable", id, {});
+    if (changed) return this.record(by, disabled ? "tenant.disable" : "tenant.enable", id, {});
+    if (!(await this.tenant(id))) throw new Error(`unknown tenant ${id}`);
+  }
+
+  /**
+   * Creates an operator account, or gives a revoked one a new token. The token is returned once and stored only as its
+   * hash. An operator with a live token is refused: one person, one token, and a second one is a revocation first.
+   */
+  async addOperator(name: string, by?: string): Promise<{ token: string; tokenHash: string }> {
+    if (!/^[A-Za-z0-9_.@-]{1,64}$/.test(name)) throw new Error(`an operator name is 1 to 64 letters, digits, ".", "_", "@", or "-"; got "${name}"`);
+    await this.init();
+    const token = randomBytes(32).toString("hex");
+    const tokenHash = sha256hex(token);
+    const t = `${this.prefix}operators`;
+    const rows = (await this.client.query(`INSERT INTO ${t} (name, token_hash) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = now(), revoked_at = NULL WHERE ${t}.revoked_at IS NOT NULL RETURNING name`, [name, tokenHash])).rows;
+    if (rows.length === 0) throw new Error(`operator ${name} has a live token; revoke it first`);
+    await this.record(by, "operator.add", null, { name, tokenHash: tokenHash.slice(0, 12) });
+    return { token, tokenHash };
+  }
+
+  async listOperators(): Promise<OperatorRecord[]> {
+    await this.init();
+    const rows = (await this.client.query(`SELECT name, token_hash, created_at, revoked_at FROM ${this.prefix}operators ORDER BY created_at, name`)).rows as Record<string, unknown>[];
+    return rows.map((r) => ({ name: String(r.name), tokenHash: String(r.token_hash), createdAt: new Date(r.created_at as string).toISOString(), revokedAt: r.revoked_at ? new Date(r.revoked_at as string).toISOString() : null }));
+  }
+
+  /** Revokes an operator's token; false when the operator had no live one. */
+  async revokeOperator(name: string, by?: string): Promise<boolean> {
+    await this.init();
+    const revoked = (await this.client.query(`UPDATE ${this.prefix}operators SET revoked_at = now() WHERE name = $1 AND revoked_at IS NULL RETURNING name`, [name])).rows.length > 0;
+    if (revoked) await this.record(by, "operator.revoke", null, { name });
+    return revoked;
+  }
+
+  /** The operator whose live token this is, or null. Asked of the table every time, so a revocation holds at once. */
+  async operatorOf(token: string | null): Promise<string | null> {
+    if (!token || !/^[0-9a-f]{64}$/.test(token)) return null;
+    await this.init();
+    const rows = (await this.client.query(`SELECT name FROM ${this.prefix}operators WHERE token_hash = $1 AND revoked_at IS NULL`, [sha256hex(token)])).rows as { name: string }[];
+    return rows[0]?.name ?? null;
   }
 
   async listTenants(): Promise<Tenant[]> {
