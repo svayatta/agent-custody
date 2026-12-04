@@ -9,7 +9,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { APPROVAL_META_KEY, APPROVAL_TYPE, createApproval, type ApprovalBinding } from "../src/approval.ts";
 import { checkCommitment, isCommitment, pathKey, type Commitment } from "../src/capture.ts";
 import { GatewayConfigSchema, loadConfig, type GatewayConfig } from "../src/config.ts";
-import { dsseCountersign, dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope } from "../src/crypto.ts";
+import { dsseCountersign, dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyToPem, writeKeyPair, type Envelope } from "../src/crypto.ts";
+import { createDelegation, delegateFrom } from "../src/delegation.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost, type GatewayOptions } from "../src/gateway.ts";
 import { fileLog, type LogSink } from "../src/log-sink.ts";
@@ -117,6 +118,20 @@ describe("gateway signed approvals", () => {
     expect(refunds()).toHaveLength(0);
     expect(seen).toHaveLength(0);
     expect(predicate(result)).toMatchObject({ approval: { status: "denied" }, execution: { status: "denied" }, policy: { decision: "deny" } });
+  });
+
+  it("denies a tool under an approval rule to a delegated grant, whose agent id the principal did not sign, and opens no request", async () => {
+    const { fx, host, predicate } = await fixture((c, f) => c.approvals!.requests = { dir: join(f.dir, "approval-requests") });
+    const lead = generateKeyPair();
+    const parent = createDelegation(loadPrivateKey(join(fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "lead-agent", scopes: ["stripe.refund"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), agentKey: publicKeyToPem(lead.publicKey) });
+    const gw = host.open(delegateFrom(parent, lead, { agent: "support-agent", scopes: ["stripe.refund"] }));
+    const reason = "the grant is delegated, and a tool under an approval rule needs a grant that the principal signed";
+    for (const result of [await call(gw, approve()), await call(gw)]) {
+      expect(result.isError).toBe(true);
+      expect(predicate(result)).toMatchObject({ approval: { status: "denied", reason }, execution: { status: "denied" }, policy: { decision: "deny", errors: [`approval rejected: ${reason}`] } });
+    }
+    expect(seen).toHaveLength(0);
+    expect(fs.existsSync(join(fx.dir, "approval-requests"))).toBe(false);
   });
 
   it.each(["principal", "agent", "tool"])("denies an approval for another %s", async (field) => {

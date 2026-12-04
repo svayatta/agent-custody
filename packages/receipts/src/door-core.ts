@@ -18,7 +18,7 @@ import { ReceiptPending, type FlushResult } from "./receipt-pending.ts";
 import { contentDigestMatches, createWebBotAuthVerifier, normalizeAuthority, type NonceStore, type SignatureCheck, type SignedRequest } from "./web-bot-auth.ts";
 import { createHistoryTracker, createSeenCounter, fingerprintKey, FORM_REPORT_HEADER, historySource, observationOf, signalsOf, type ArrivalBehaviour, type ArrivalFingerprint, type TlsObservation } from "./door-signals.ts";
 import { createPartnerEngine, PARTNER_FACT, PARTNER_TOOL, type ArrivalPartner, type PartnerVerdict } from "./door-partner.ts";
-import { evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
 import type { AuthorizationBundle, FactRecord, ReceiptPredicate } from "./receipt.ts";
 
 export const DOOR_VERSION = "0.1.0";
@@ -326,7 +326,7 @@ function checkPassport(req: DoorRequest, method: string, registry: PublicKeyRef[
 export interface Classified {
   arrival: Arrival;
   /** set when the arrival is verified by a grant: the grant, as presented */
-  delegation?: { envelope: Envelope; grant: Delegation; principalKeyid: string };
+  delegation?: { envelope: Envelope; grant: Delegation; principalKeyid: string; /** the agent of every grant in the chain, root first; the principal attests only the first */ chain: string[] };
   /** set when a verified signature names the arrival's agent: alone, or bound to the grant that names the same agent */
   signer?: { agent: string; keyid: string };
 }
@@ -538,7 +538,9 @@ export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route
   if (!grant.scopes.includes(route)) return { arrival: { class: "claimed", subject: grant.agent, grant: "out-of-scope", grantError: `route "${route}" is not in the grant's scopes`, ...base } };
   // The signature proves who sent the request. A grant for one agent in a request another agent signed was handed on or taken.
   if (signer && signer.agent !== grant.agent) return { arrival: { class: "claimed", subject: grant.agent, grant: "wrong-sender", grantError: `the grant names agent "${grant.agent}", and the request is signed by ${signer.agent}`, ...base } };
-  return { arrival: { class: "verified", subject: grant.agent, grant: "verified", ...baseOf(sig) }, delegation: { envelope, grant, principalKeyid: checked.keyid }, ...(signer ? { signer } : {}) };
+  // A delegated grant gets its agent id from the agent above it. A did:key names a key, so only that key's signature shows it.
+  if (checked.chain.length > 1 && grant.agent.startsWith(DID_KEY_PREFIX) && !signer) return { arrival: { class: "claimed", subject: grant.agent, grant: "invalid", grantError: "the grant is delegated and names its agent by a did:key, and the request is not signed by that key", ...base } };
+  return { arrival: { class: "verified", subject: grant.agent, grant: "verified", ...baseOf(sig) }, delegation: { envelope, grant, principalKeyid: checked.keyid, chain: checked.chain.map((d) => d.agent) }, ...(signer ? { signer } : {}) };
 }
 
 /** methods that must not change anything at the origin; every other method is relayed only after its receipt is committed to the log */
@@ -796,10 +798,16 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const contentDigest = read !== null && body !== null && typeof digestField === "string" && contentDigestMatches(digestField, body);
     const { arrival, delegation, signer } = classifyArrival(req, trusted, route, !!cfg.trustProxy, timestamp, signature, revoked, registry, contentDigest, io.registryUrls);
     const admission = currentAdmission();
-    if (admission) arrival.admission = { lists: admission.match(arrival), digest: admission.digest };
+    // The principal attests only the first agent of a chain, so that agent's lists and rate count apply to the agents below it.
+    const attested = delegation?.chain[0] ?? arrival.subject;
+    if (admission) {
+      // A signature proves the key of the last agent, so the entries that name that agent apply as well.
+      const own = signer && attested !== arrival.subject ? admission.match(arrival) : [];
+      arrival.admission = { lists: [...new Set([...admission.match({ ...arrival, subject: attested }), ...own])].sort(), digest: admission.digest };
+    }
     const checkedAgent = arrival.class === "verified";
     const by = checkedAgent ? "agent" : "remote";
-    const source = `${by}:${checkedAgent ? arrival.subject : arrival.remote}`;
+    const source = `${by}:${checkedAgent ? attested : arrival.remote}`;
     arrival.rate = { by, ...rates.hit(source) };
     if (history) {
       // in authz mode the proxy selects the headers of a check, so the header set is not the client's
@@ -866,13 +874,12 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     // The Cedar principal is an agent the door checked: the one a verified grant names, or the signature agent of a
     // verified signature. A declared name, or the agent a rejected grant names, stays in the arrival fact as a claim, so
     // a permit on `principal == Agent::"x"` cannot be satisfied by sending a header.
+    // A delegated grant is decided for every agent in its chain, as the gateway does.
     let policy: PolicyDecision;
     try {
-      policy = evaluate(policyText, {
-        agentId: checkedAgent ? arrival.subject : "unknown",
-        tool: route,
-        context: { args: cedarArgs(args), facts: { ...Object.fromEntries(Object.entries(observed).map(([name, o]) => [name, o.value])), [ARRIVAL_FACT]: arrival, ...(verdict ? { [PARTNER_FACT]: verdict.value } : {}) }, ...(delegation ? { grant: { principal: delegation.grant.principal, scopes: delegation.grant.scopes } } : {}) },
-      });
+      const context = { args: cedarArgs(args), facts: { ...Object.fromEntries(Object.entries(observed).map(([name, o]) => [name, o.value])), [ARRIVAL_FACT]: arrival, ...(verdict ? { [PARTNER_FACT]: verdict.value } : {}) }, ...(delegation ? { grant: { principal: delegation.grant.principal, scopes: delegation.grant.scopes, chain: delegation.chain } } : {}) };
+      const agents = delegation?.chain ?? [checkedAgent ? arrival.subject : "unknown"];
+      policy = chainDecision(agents, agents.map((agentId) => evaluate(policyText, { agentId, tool: route, context })));
     } catch (e) {
       policy = { decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest };
     }

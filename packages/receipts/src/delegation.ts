@@ -5,6 +5,9 @@
 // link is signed by the key its parent names, every scope is one its parent holds, every window lies inside its
 // parent's, and the principal is the same throughout. The receipt then names the sub-agent as the agent and the
 // principal as the principal, exactly as with a direct grant, and the whole chain travels inside the receipt.
+//
+// The principal signs only the first grant, so its signature attests only the first agent. Each agent below gets its id
+// from the agent above it. A caller that gives an agent rights by its id must therefore read every agent of `chain`.
 import { z } from "zod";
 import { DID_KEY_PREFIX, didKeyAgentFault } from "./did-key.ts";
 import { dsseSign, dsseVerify, publicKeyFromPem, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
@@ -153,6 +156,13 @@ export function grantDigest(env: Envelope): string {
 export function grantChainDigests(env: Envelope): string[] {
   const out: string[] = [];
   for (let e: Envelope | undefined = env; e && out.length <= MAX_DELEGATION_DEPTH; e = decodeDelegation(e)?.parent) out.push(grantDigest(e));
+  return out;
+}
+
+/** The agent of every grant in the chain as written, root first, without verifying it. For a grant that a verifier has accepted. */
+export function grantChainAgents(env: Envelope): string[] {
+  const out: string[] = [];
+  for (let d = decodeDelegation(env); d && out.length <= MAX_DELEGATION_DEPTH; d = d.parent ? decodeDelegation(d.parent) : null) out.unshift(d.agent);
   return out;
 }
 

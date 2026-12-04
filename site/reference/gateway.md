@@ -68,16 +68,16 @@ A separate process between the agent and its tools. The agent connects to it as 
 
 The first check runs before facts and Cedar; failures issue denial receipts even in observe mode. A valid approval does not override grants or Cedar. After awaited facts and any pre-commit append, a fresh check and exclusive consumption happen immediately before forwarding; expiry or a concurrent use then withholds the call. The receipt records `approval: { envelope?, requiredApprovers, fields?, checkedAt, status, reason?, approverKeyids, consumedAt?, provenance: "observed" }`. `status` is `"approved"` or `"denied"`; a malformed or untrusted approval statement is not embedded, and only individually verified trusted signatures are retained. Pre-commit authorizations include the initial approval record; the final receipt adds the consumption result.
 
-`usedDir` must persist across restarts and be shared by every gateway accepting these approvals, on a filesystem with consistent exclusive creation. A consumed id stays burned after crashes, log failures, or unknown upstream outcomes. Do not remove records while the approvals can remain valid. No automatic pruning or outcome reconciliation is supplied. An offline verifier checks approval signatures and action binding with separately trusted [`approvalKeys`](./verify#verify); it cannot establish global single use.
+`usedDir` must persist across restarts and be shared by every gateway accepting these approvals, on a filesystem with consistent exclusive creation. The gateway synchronizes the record, `usedDir`, and the directories it creates for it, and opens no directory above them. A consumed id stays burned after crashes, log failures, or unknown upstream outcomes. Do not remove records while the approvals can remain valid. No automatic pruning or outcome reconciliation is supplied. An offline verifier checks approval signatures and action binding with separately trusted [`approvalKeys`](./verify#verify); it cannot establish global single use.
 
 Under a private capture rule the receipt withholds `approval.envelope` and `approval.reason` as commitments, because the envelope carries the action fields and an unsalted full-argument digest that would disclose private values or confirm guesses. The status, times, and signer key ids stay in clear. Verifying the signatures and the full binding needs the capture key or a disclosure. When nothing under `request.args` is withheld for the call, an approved envelope stays in clear. The [approval guide](/receipts/approvals) covers the complete workflow and privacy boundary.
 
 
 ### Approval requests
 
-With `approvals.requests.dir`, a protected call that arrives with no approval in `_meta`, under a grant that covers the tool, also writes `<dir>/<requestId>.json` (mode `0600`, directory `0700`). It holds `{ version: "0.1", requestId, createdAt, binding: { principal, agent, tool, args, fields? }, argsDigest, requiredApprovers, receiptId, status: "pending" | "approved" | "denied", envelope?, decidedAt?, reason? }`. `requestId` is the first 32 hex characters of a SHA-256 over the principal, agent, tool, field mapping, and argument digest, so one exact call has one request. The refusal's text names the request, and its `_meta["agent-custody/approval-request"]` is `{ requestId, status }`. The receipt is the same denial receipt as without requests, with that text as its policy error.
+With `approvals.requests.dir`, a protected call that arrives with no approval in `_meta`, under a grant that covers the tool, also writes `<dir>/<requestId>.json` (mode `0600`, directory `0700`). It holds `{ version: "0.1", requestId, createdAt, binding: { principal, agent, tool, args, fields? }, argsDigest, requiredApprovers, receiptId, status: "pending" | "approved" | "denied", envelope?, decidedAt?, reason? }`. `requestId` is the SHA-256, 64 hex characters, over the principal, agent, tool, field mapping, and argument digest, so one exact call has one request. A file whose `requestId` or `argsDigest` is not that of its `binding` is not a request. The refusal's text names the request, and its `_meta["agent-custody/approval-request"]` is `{ requestId, status }`. The receipt is the same denial receipt as without requests, with that text as its policy error.
 
-The same call sent again with no approval in `_meta` takes `envelope` from an `approved` request and checks it as if the agent had sent it. If the envelope is consumed, or does not verify and bind this call, a new pending request replaces it, and the refusal says why. A `denied` request keeps that call refused until the file is removed; the refusal says it was denied and does not repeat the file's `reason`. Approvers use [`agent-custody approvals`](./cli). A request that cannot be written is logged to stderr, and the call is refused as without requests.
+The same call sent again with no approval in `_meta` takes `envelope` from an `approved` request and checks it as if the agent had sent it. If the envelope is consumed, or does not verify and bind this call, a new pending request replaces it, and the refusal says why. The same happens to a `pending` request whose first signature expired before the second approver signed. A `denied` request keeps that call refused until the file is removed; the refusal says it was denied and does not repeat the file's `reason`. Approvers use [`agent-custody approvals`](./cli). A request that cannot be written is logged to stderr, and the call is refused as without requests.
 
 ### A REST API as an upstream
 
@@ -183,6 +183,15 @@ agent-custody delegate --key keys/agent.key --parent grant.json --agent refunder
 
 `delegateFrom(parentEnvelope, agentKeyPair, { agent, scopes, issuedAt?, expiresAt?, agentKey? }): Envelope` refuses, before signing, a scope the parent lacks or a window outside the parent's. The verifier walks the chain to a trusted principal key, three delegations deep at most: every link signed by the key its parent names, no scope the parent lacks, a window inside the parent's, the same principal throughout. A receipt issued under a chained grant names the sub-agent as `agent`, the principal as `principal`, and carries the whole chain in `delegation.envelope`.
 
+The principal's signature attests only the first agent of a chain. Each agent below gets its id from the agent above it. The gateway therefore applies these rules to a delegated grant:
+
+- The policy decides one time for each agent in the chain, root first, with the same action, resource, and context. The call is allowed only when every decision is an allow. `chainDecision(agents, decisions): PolicyDecision` from `src/policy.ts` combines the decisions: the first agent that is not allowed decides, and `errors` names it when it is not the last agent. See [delegated grants](/receipts/policies#delegated-grants).
+- `context.grant.chain` (Rego: `input.context.grant.chain`) holds the agent ids of the chain, root first. A direct grant has one id.
+- A tool under an [approval rule](#human-approvals) is denied, and no approval request opens.
+- A delegated grant that names its agent by a did:key gets no session: `delegation grant rejected: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key`.
+
+`grantChainAgents(envelope): string[]` reads the agent ids of a chain, root first, without verifying it.
+
 ## Running it
 
 The grant is checked on every call, in every mode, and again just before the forward; over HTTP a session whose grant has expired or been revoked is closed on its next request with `403` and must initialize again with a current grant. `Gateway.grantProblem(at?)` says why a grant is not in force (`"has expired"`, `"is not yet valid"`, `"has been revoked"`), `Gateway.grantDigest` (sha256 over the grant's signed payload, `grantDigest(envelope)` from the package) is what `GatewayHost.revoke(digest)` and `agent-custody revoke` name, and `GatewayHost.revoked()` lists them. Revoking a grant revokes every grant delegated from it. `writeRevokedGrants(path, digests)` writes the file by rename, so a running gateway never reads half of it.
@@ -277,10 +286,10 @@ The agent may set `_meta["agent-custody/model"]` on a call to have a model id re
 Each call becomes a Cedar request: principal `Agent::"<agent>"`, action and resource the tool name, and a context:
 
 ```json
-{ "args": { "customer_id": "cust_123", "amount": 50000 }, "facts": { "customer": { "id": "cust_123", "verified": true } }, "grant": { "principal": "user_456", "scopes": ["customer.lookup", "stripe.refund"] } }
+{ "args": { "customer_id": "cust_123", "amount": 50000 }, "facts": { "customer": { "id": "cust_123", "verified": true } }, "grant": { "principal": "user_456", "scopes": ["customer.lookup", "stripe.refund"], "chain": ["support-agent"] } }
 ```
 
-`args` is what the agent sent (`claimed`); `facts` is what the gateway fetched itself (`observed`); `grant` is the signed delegation (`attested`). No match is a deny; a `forbid` beats every `permit`; an evaluation error is a deny recorded in the receipt. The decision object in the receipt:
+`args` is what the agent sent (`claimed`); `facts` is what the gateway fetched itself (`observed`); `grant` is the signed delegation (`attested`), and `grant.chain` holds the agent id of each grant in the chain, root first. For a [delegated grant](#delegation-chains) the policy decides one time for each agent in the chain, and every decision must be an allow. No match is a deny; a `forbid` beats every `permit`; an evaluation error is a deny recorded in the receipt. The decision object in the receipt:
 
 ```json
 { "decision": "allow", "reasons": ["policy1"], "errors": [], "policyDigest": "ba4e4461…", "provenance": "observed" }

@@ -12,6 +12,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, typ
 import { strictRefusals, type FactConfig, type GatewayConfig, type UpstreamConfig } from "./config.ts";
 import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, type Envelope } from "./crypto.ts";
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
+import { DID_KEY_PREFIX } from "./did-key.ts";
 import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, consumeApproval, verifyApproval, verifyApprovalStatement } from "./approval.ts";
 import { APPROVAL_REQUEST_META_KEY, pickupApproval, type ApprovalPickup } from "./approval-requests.ts";
 import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } from "./issue.ts";
@@ -21,7 +22,7 @@ import { upstreamEvidenceOf } from "./upstream.ts";
 import { restUpstream, type UpstreamClient } from "./rest.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
-import { evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
@@ -416,6 +417,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     if (!grant.ok) throw new Error(`delegation grant rejected: ${grant.error}`);
     if (!delegationValidAt(grant.delegation, new Date().toISOString())) throw new Error("delegation grant is outside its validity window");
     const delegation = grant.delegation;
+    // The principal's signature attests only the first agent of a chain. Each agent below is named by the agent above it.
+    const chainAgents = grant.chain.map((d) => d.agent);
+    const delegated = chainAgents.length > 1;
+    // A did:key names a key. Over this transport no caller shows that it holds one, and for a delegated grant no principal says so.
+    if (delegated && delegation.agent.startsWith(DID_KEY_PREFIX)) throw new Error("delegation grant rejected: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key");
     const principalKeyid = grant.keyid;
     const chainDigests = grantChainDigests(grantEnvelope);
     const grantDigest = chainDigests[0]!;
@@ -476,7 +482,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
       // Only for a call the grant allows: nobody is asked to approve a call that would be refused regardless.
-      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !grantProblem(timestamp) && delegation.scopes.includes(tool)) {
+      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !grantProblem(timestamp) && delegation.scopes.includes(tool)) {
         try {
           const maxLifetimeSeconds = cfg.approvals.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
           const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }));
@@ -497,8 +503,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const envelope = rawEnvelope ? { ...rawEnvelope, signatures: rawEnvelope.signatures.filter((signature) => dsseVerifiers({ ...rawEnvelope, signatures: [signature] }, approvalKeys).length > 0) } : undefined;
       const checkApproval = (at: string) => {
         if (!rule) return undefined;
-        const checked = verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
-        approval = { ...(envelope ? { envelope } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
+        // An approval names one agent, and the approver reads that id. A delegated grant gets its agent id from the agent
+        // above it, not from the principal, so no approval can count for it.
+        const checked = delegated
+          ? { ok: false as const, error: "the grant is delegated, and a tool under an approval rule needs a grant that the principal signed" }
+          : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
+        approval = { ...(envelope ? { envelope } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
         return checked;
       };
       const initialApproval = checkApproval(timestamp);
@@ -524,8 +534,13 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         try {
           ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
-          const request = { agentId: delegation.agent, tool, context: { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes } } };
-          policy = opaServer ? await opaServer.decide(request) : regoPolicy ? evaluateRego(regoPolicy, pDigest, request) : evaluate(policyText, request);
+          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } };
+          const decisions: PolicyDecision[] = [];
+          for (const agentId of chainAgents) {
+            const request = { agentId, tool, context };
+            decisions.push(opaServer ? await opaServer.decide(request) : regoPolicy ? evaluateRego(regoPolicy, pDigest, request) : evaluate(policyText, request));
+          }
+          policy = chainDecision(chainAgents, decisions);
         } catch (e) {
           policy = { decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest };
         }
