@@ -39,16 +39,34 @@ class Failure extends Error {
   }
 }
 
-/** Shopify's decimal string for an amount in minor units, with the exponent of the currency: 1999 USD is "19.99", 500 JPY is "500". */
+// The ISO 4217 minor units of the active currencies. Intl gives CLDR's display digits, which differ (RSD, IQD, ISK), so it is not used.
+const EXPONENTS: Record<string, number> = Object.fromEntries([
+  ...["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF"].map((c) => [c, 0]),
+  ...["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"].map((c) => [c, 3]),
+  ...["CLF", "UYW"].map((c) => [c, 4]),
+  ...`AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BMD BND BOB BOV BRL BSD BTN BWP BYN BZD CAD CDF CHE CHF CHW CNY
+    COP COU CRC CUP CVE CZK DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL HTG HUF IDR ILS INR IRR JMD
+    KES KGS KHR KPW KYD KZT LAK LBP LKR LRD LSL MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR
+    NZD PAB PEN PGK PHP PKR PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TOP TRY
+    TTD TWD TZS UAH USD USN UYU UZS VED VES WST XCD XCG YER ZAR ZMW ZWG`.split(/\s+/).map((c) => [c, 2]),
+]);
+
+function exponentOf(currency: string): number {
+  const digits = EXPONENTS[currency];
+  if (digits === undefined) throw new Failure(`the currency ${currency} is not one this app knows the minor unit of`, 422, true);
+  return digits;
+}
+
+/** Shopify's decimal string for an amount in minor units, with the ISO 4217 exponent of the currency: 1999 USD is "19.99", 500 JPY is "500". */
 export function toDecimal(minor: number, currency: string): string {
-  const digits = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2;
+  const digits = exponentOf(currency);
   if (digits === 0) return String(minor);
   const s = String(minor).padStart(digits + 1, "0");
   return `${s.slice(0, -digits)}.${s.slice(-digits)}`;
 }
 
-function toMinor(decimal: string, currency: string): number {
-  const digits = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2;
+export function toMinor(decimal: string, currency: string): number {
+  const digits = exponentOf(currency);
   const [whole = "0", fraction = ""] = decimal.split(".");
   return Number(whole + fraction.padEnd(digits, "0").slice(0, digits));
 }
@@ -56,7 +74,11 @@ function toMinor(decimal: string, currency: string): number {
 const gid = (kind: string, id: string) => (id.startsWith("gid://") ? id : `gid://shopify/${kind}/${id}`);
 const text = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300);
 
-type Stored = { fingerprint: string; state: "pending" } | { fingerprint: string; state: "done"; status: number; body: unknown };
+/** A refund key. `note` is the note of the first try, so that a retry sends the same mutation. `at` is when it was written. */
+type Stored = { fingerprint: string; at: number } & ({ state: "pending"; note: string } | { state: "done"; status: number; body: unknown });
+
+/** A `done` key older than this is dropped at start; a `pending` key is kept, since its outcome is unknown. */
+const KEEP_DONE_MS = 90 * 86_400_000;
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -69,6 +91,9 @@ function verifiedAgent(req: IncomingMessage): string | null {
   const ids = [...String(req.headers["signature-input"] ?? "").matchAll(/keyid="([^"]+)"/g)];
   return ids.length === 1 ? ids[0]![1]! : null;
 }
+
+/** The Shopify tag of the orders that an agent placed. A tag has at most 40 characters, so it holds a hash of the did:key. */
+export const agentTag = (agent: string) => `agent-custody-${sha256(agent).slice(0, 24)}`;
 
 /**
  * The app: both routes, behind `guard`. `dataDir` holds `idempotency.json`, the refund keys.
@@ -136,7 +161,7 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
     if (errors?.length) throw new Failure(`Shopify refused: ${errors.map((e) => e.message).join("; ")}`, 422, true);
   };
 
-  async function placeOrder(body: any, receiptId: string) {
+  async function placeOrder(agent: string, body: any, receiptId: string) {
     const lines: unknown = body?.lines;
     if (!Array.isArray(lines) || lines.length < 1 || lines.length > 50) throw new Failure("lines is 1 to 50 of { variant_id, quantity }", 400, true);
     const lineItems = lines.map((l: any) => {
@@ -144,10 +169,10 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
       return { variantId: gid("ProductVariant", String(l.variant_id)), quantity: l.quantity };
     });
     if (typeof body.email !== "string" || !/^[^\s@]{1,64}@[^\s@]{1,255}$/.test(body.email)) throw new Failure("email is the buyer's address", 400, true);
-    // the tag marks the order as an agent's; the note points the store's record at the door receipt
+    // the tags mark the order as an agent's, and as this agent's, which a refund checks; the note points the store's record at the door receipt
     const data = dataOf(await graphql(
       `mutation($input: DraftOrderInput!) { draftOrderCreate(input: $input) { draftOrder { id invoiceUrl totalPriceSet { shopMoney { amount currencyCode } } } userErrors { message } } }`,
-      { input: { email: body.email, lineItems, tags: ["agent-custody"], note: `agent-custody receipt ${receiptId}` } },
+      { input: { email: body.email, lineItems, tags: ["agent-custody", agentTag(agent)], note: `agent-custody receipt ${receiptId}` } },
     ));
     userErrors(data.draftOrderCreate?.userErrors);
     const d = data.draftOrderCreate?.draftOrder;
@@ -157,18 +182,19 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
     return { draft_order_id: d.id as string, total: { amount: toMinor(money.amount, money.currencyCode), currency: money.currencyCode }, invoice_url: d.invoiceUrl as string };
   }
 
-  /** The order's sale or capture, and its presentment currency. A read: it fails before anything is pending. */
-  async function saleOf(orderId: string) {
-    const found = dataOf(await graphql(`query($id: ID!) { order(id: $id) { transactions { id kind status gateway amountSet { presentmentMoney { currencyCode } } } } }`, { id: orderId }));
+  /** The order's sale or capture, and its presentment currency, for an order that this agent placed. A read: it fails before anything is pending. */
+  async function saleOf(agent: string, orderId: string) {
+    const found = dataOf(await graphql(`query($id: ID!) { order(id: $id) { tags transactions { id kind status gateway amountSet { presentmentMoney { currencyCode } } } } }`, { id: orderId }));
     if (!found.order) throw new Failure("no such order", 404, true);
+    if (!(found.order.tags as string[] | undefined)?.includes(agentTag(agent))) throw new Failure("this agent did not place the order", 403, true);
     const sale = (found.order.transactions as { id: string; kind: string; status: string; gateway: string | null; amountSet: { presentmentMoney: { currencyCode: string } } }[]).find((t) => (t.kind === "SALE" || t.kind === "CAPTURE") && t.status === "SUCCESS");
     if (!sale) throw new Failure("the order has no successful sale or capture to refund", 422, true);
     return sale;
   }
 
-  // ponytail: the lock and the keys live in one process; two processes on one data directory would not see each other's in-flight refunds (Shopify still dedupes by key), so run one process per store
+  // The lock and the keys live in one process; two processes on one data directory would not see each other's in-flight refunds (Shopify still dedupes by key), so run one process per store.
   const file = join(dataDir, "idempotency.json");
-  const keys = new Map<string, Stored>(existsSync(file) ? Object.entries(JSON.parse(readFileSync(file, "utf8")) as Record<string, Stored>) : []);
+  const keys = new Map<string, Stored>(existsSync(file) ? Object.entries(JSON.parse(readFileSync(file, "utf8")) as Record<string, Stored>).filter(([, v]) => v.state === "pending" || Date.now() - v.at < KEEP_DONE_MS) : []);
   const save = () => {
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(`${file}.tmp`, JSON.stringify(Object.fromEntries(keys)));
@@ -190,7 +216,7 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
     if (!Number.isSafeInteger(body.amount) || body.amount <= 0) throw new Failure("amount is a whole number of minor units above 0", 400, true);
     if (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 200)) throw new Failure("reason is text of at most 200 characters", 400, true);
     const orderId = gid("Order", String(body.order_id));
-    const fingerprint = sha256(`${orderId}|${body.amount}`);
+    const fingerprint = sha256(JSON.stringify([orderId, body.amount, body.reason ?? null]));
     // the record key: a hash of the agent and its key, and Shopify gets it in UUID form, so one agent cannot read or block another's key
     const shopifyKey = sha256(`${agent}|${key}`);
     const seen = keys.get(shopifyKey);
@@ -202,17 +228,24 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
     if (inFlightOrders.has(orderId)) return { status: 409, body: { error: "a refund of this order is in flight" } };
     inFlightKeys.add(shopifyKey);
     inFlightOrders.add(orderId);
+    let created = false;
     try {
-      const sale = await saleOf(orderId);
+      const sale = await saleOf(agent, orderId);
       const currency = sale.amountSet.presentmentMoney.currencyCode;
-      keys.set(shopifyKey, { fingerprint, state: "pending" });
-      save();
+      const amount = toDecimal(body.amount, currency);
+      // a retry sends the note of the first try: a new receipt id would change the input under the same Shopify key
+      const note = seen?.state === "pending" ? seen.note : `agent-custody receipt ${receiptId}${body.reason ? `: ${body.reason}` : ""}`;
+      if (!seen) {
+        keys.set(shopifyKey, { fingerprint, at: Date.now(), state: "pending", note });
+        created = true;
+        save();
+      }
       let j: { data?: any; errors?: unknown };
       try {
         j = await graphql(
           // Shopify's examples put the key on the field as a literal; it is hex and dashes, so it is safe in the query
           `mutation($input: RefundInput!) { refundCreate(input: $input) @idempotent(key: "${uuidOf(shopifyKey)}") { refund { id } userErrors { message } } }`,
-          { input: { orderId, currency, note: `agent-custody receipt ${receiptId}${body.reason ? `: ${body.reason}` : ""}`, transactions: [{ orderId, parentId: sale.id, ...(sale.gateway ? { gateway: sale.gateway } : {}), kind: "REFUND", amount: toDecimal(body.amount, currency) }] } },
+          { input: { orderId, currency, note, transactions: [{ orderId, parentId: sale.id, ...(sale.gateway ? { gateway: sale.gateway } : {}), kind: "REFUND", amount }] } },
         );
       } catch (e) {
         if (e instanceof Failure && !e.definite) throw new Failure(e.message, 504, false);
@@ -226,11 +259,17 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
         throw j.data ? new Failure("Shopify made no refund", 504, false) : new Failure("Shopify refused the query", 502, true);
       }
       const result = { refund_id: refundId, amount: body.amount as number, currency };
-      keys.set(shopifyKey, { fingerprint, state: "done", status: 201, body: result });
-      save();
+      keys.set(shopifyKey, { fingerprint, at: Date.now(), state: "done", status: 201, body: result });
+      // the refund exists: a failed write must not turn it into an error, or the agent may refund again under a new key
+      try {
+        save();
+      } catch (e) {
+        console.error(`agent-custody shopify: refund ${refundId} was made, and its key was not written: ${text(e)}`);
+      }
       return { status: 201, body: result };
     } catch (e) {
-      if (e instanceof Failure && e.definite && keys.get(shopifyKey)?.state === "pending") {
+      // only the key this try wrote: a pending key from an earlier try has an outcome that this failure does not tell
+      if (created && e instanceof Failure && e.definite) {
         keys.delete(shopifyKey);
         save();
       }
@@ -263,11 +302,11 @@ export function shopifyServer(guard: Guard, env: ShopifyEnv, dataDir: string): S
       return json(res, 400, { error: "the body is JSON" });
     }
     const receiptId = String(req.headers[RECEIPT_HEADER]);
-    if (path === "/orders") return json(res, 201, await placeOrder(body, receiptId));
+    const agent = verifiedAgent(req);
+    if (!agent) return json(res, 400, { error: "the request needs one signature that names the agent's key" });
+    if (path === "/orders") return json(res, 201, await placeOrder(agent, body, receiptId));
     const key = req.headers["idempotency-key"];
     if (typeof key !== "string" || !/^[\x21-\x7e]{1,128}$/.test(key)) return json(res, 400, { error: "a refund needs an Idempotency-Key header: 1 to 128 printable characters" });
-    const agent = verifiedAgent(req);
-    if (!agent) return json(res, 400, { error: "a refund needs one signature that names the agent's key" });
     const r = await refundOnce(agent, key, body, receiptId);
     json(res, r.status, r.body);
   }

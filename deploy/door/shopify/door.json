@@ -4,7 +4,7 @@
     { "name": "order", "methods": ["POST"], "path": "/orders" },
     { "name": "refund", "methods": ["POST"], "path": "/refunds" }
   ],
-  "trustedRegistryKeys": ["keys/registry.pub"],
+  "trustedRegistryKeys": [{ "key": "keys/registry.pub", "registry": "https://app.agent-custody.dev/" }],
   "webBotAuth": { "authorities": ["agents.your-shop.example"] },
   "admissionLists": "admission.json",
   "policyFile": "policy.cedar",
