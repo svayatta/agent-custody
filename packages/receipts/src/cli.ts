@@ -1337,11 +1337,12 @@ async function main(argv: string[]): Promise<number> {
           json: { type: "boolean", default: false },
         },
       });
-      const keyFiles = [...(values["issuer-key"] ?? []), ...(values["log-key"] ?? [])];
       if (!values.older || !values.newer) throw new Error("audit needs --older and --newer");
       const witnessKeys = [...(values["witness-key"] ?? []).map(loadPublicKey), ...(values["witness-url"] ? await fetchWitnessKeys(values["witness-url"]) : [])];
       if (!values.log === !values["log-url"]) throw new Error("audit needs exactly one of --log or --log-url");
-      const auditKeys = [...keyFiles.map(loadPublicKey), ...(values["log-url"] ? (await fetchLogKeys(values["log-url"])).keys : [])];
+      // as in verify: with a log key given, an issuer key vouches for no tree head
+      const logKeys = [...(values["log-key"] ?? []).map(loadPublicKey), ...(values["log-url"] ? (await fetchLogKeys(values["log-url"])).keys : [])];
+      const auditKeys = logKeys.length ? logKeys : (values["issuer-key"] ?? []).map(loadPublicKey);
       if (auditKeys.length === 0) throw new Error("audit needs a key: --issuer-key, --log-key, or a --log-url that publishes its keys");
       // --older and --newer take a receipt bundle, or a checkpoint file from the log's or the witness's host
       const headOf = (file: string): Envelope => {

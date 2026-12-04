@@ -10,7 +10,7 @@
  * attests, so the report says which kind of evidence it is. RFC 3161 anchors are not checked here.
  */
 import { createPublicKey, verify, type KeyObject } from "node:crypto";
-import { canonicalize, sha256Hex } from "./crypto.ts";
+import { canonicalize, sha256Hex, weakEd25519Fault } from "./crypto.ts";
 
 export const PERATHOS_RECEIPT_V1 = "perathos.receipt/v1";
 const KINDS = new Set(["pre", "post", "checkpoint"]);
@@ -78,6 +78,8 @@ function signatureOk(r: Receipt): string | null {
   if (s.verify_key !== signer) return "verify_key is not the signer";
   if (typeof s.signature !== "string" || !/^[0-9a-f]{128}$/.test(s.signature)) return "signature is not 64 bytes of hex";
   if (typeof r.receipt_hash !== "string" || !HEX64.test(r.receipt_hash)) return "no receipt_hash";
+  const fault = weakEd25519Fault(Buffer.from(signer, "hex"));
+  if (fault) return fault;
   try {
     return verify(null, Buffer.from(r.receipt_hash, "hex"), ed25519Key(signer), Buffer.from(s.signature, "hex")) ? null : "signature does not verify";
   } catch {

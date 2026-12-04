@@ -72,7 +72,7 @@ await plain.close();
 const refused = verifyBundle(bundleOf(plainCall._meta?.[RECEIPT_META_KEY]), { ...keys, logKeys: [], logFile: fx.logFile });
 const failing = refused.checks.filter((c) => !c.ok).map((c) => c.name);
 console.log("   FAIL", failing.join(", "));
-assert.deepEqual(failing, ["strict mode in force", "strict: call precommitted before forwarding"]);
+assert.deepEqual(failing, ["strict mode in force", "strict: tree head signed by a log key", "strict: call precommitted before forwarding"]);
 
 step(7, "the log goes down: a refund is not forwarded, and nothing waits in an outbox the operator could empty");
 await log.close();
