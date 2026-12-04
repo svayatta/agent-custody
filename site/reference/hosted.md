@@ -157,7 +157,15 @@ Writes `log.jsonl` (every leaf hash, in the format `verify --log` and `audit --l
 
 ## The operator's side
 
-For whoever runs a log: `agent-custody log-admin --db-env DATABASE_URL tenant add|list|disable|plan`, `token add|list|revoke`, `audit`, `import`, `user mfa-reset <email>`, `sso set|show|remove`; the admin page at `/admin` (or on its own host, `ADMIN_HOST` in the deployment) behind the admin token with the same operations, the registrations list (who signed up through the portal, plan, billing state, appends this month, leaves in total, with totals and a CSV), usage per tenant per month, a CSV for invoicing, and the activity list. The [runbook](https://github.com/svayatta/agent-custody/blob/main/deploy/RUNBOOK.md) is the operating manual.
+For whoever runs a log: `agent-custody log-admin --db-env DATABASE_URL tenant add|list|disable|plan`, `token add|list|revoke`, `audit`, `import`, `heads check`, `user mfa-reset <email>`, `sso set|show|remove`; the admin page at `/admin` (or on its own host, `ADMIN_HOST` in the deployment) behind the admin token with the same operations, the registrations list (who signed up through the portal, plan, billing state, appends this month, leaves in total, with totals and a CSV), usage per tenant per month, a CSV for invoicing, and the activity list. The [runbook](https://github.com/svayatta/agent-custody/blob/main/deploy/RUNBOOK.md) is the operating manual.
+
+`heads check` is the operator's check of the past. A checkpoint is a head the log signed and gave away, so it must stay a head of the history the log holds. The command compares every checkpoint in the database with the root the leaves have at that size, for every tenant or for the ones named, and exits 1 when one differs or lies beyond the last leaf:
+
+```sh
+agent-custody log-admin --db-env DATABASE_URL heads check --checkpoint-dir /checkpoints --checkpoint-dir ./witnessed
+```
+
+Each `--checkpoint-dir` adds a directory in the layout the log publishes (`<dir>/<tenant>/<tree size>.json`): the published checkpoints, or a copy of a witness's directory, whose countersigned checkpoints are in the same layout. A head is judged by its signed payload, not by the fields stored beside it.
 
 Single sign-on for a tenant, set by the operator only:
 

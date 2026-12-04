@@ -6,8 +6,13 @@ import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { dirCheckpoints, postgresCheckpoints, type CheckpointStore } from "../src/checkpoints.ts";
+import { generateKeyPair } from "../src/crypto.ts";
+import { leafHash, rootOf } from "../src/log.ts";
 import { PostgresTenancy } from "../src/log-store.ts";
 import { PortalStore } from "../src/portal.ts";
+import { TREEHEAD_TYPE } from "../src/receipt.ts";
+import { localSigner } from "../src/signer.ts";
 
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
 const standin = join(import.meta.dirname, "pg-standin.cjs");
@@ -62,4 +67,48 @@ describe("log-admin audit entries for single sign-on and MFA", () => {
     expect(r.stderr).toMatch(/no portal account/);
     expect((await audit()).length).toBe(before);
   }, 60_000);
+});
+
+// A checkpoint is a head the log signed and gave away. After anything that could have signed one from the wrong tree,
+// the operator needs one command that says whether every head kept, in the database and in the directories others
+// read, is a head of the history the table still holds, with the exit status as the answer.
+describe("log-admin heads check", () => {
+  it("exits 0 while every stored head is the table's root at its size, and 1 naming tenant and size once one is not", async () => {
+    const checkpointDir = join(dir, "checkpoints");
+    const signer = localSigner(generateKeyPair());
+    const save = async (store: CheckpointStore, treeSize: number, rootHash: string) => {
+      const signedAt = new Date().toISOString();
+      await store.save({ tenant: "kept", logId: "kept", treeSize, rootHash, signedAt, envelope: await signer.sign(TREEHEAD_TYPE, { treeSize, rootHash, timestamp: signedAt, log: "kept" }) });
+    };
+    const db = new PGlite(dir);
+    const tenancy = new PostgresTenancy(db);
+    await tenancy.addTenant("kept", "kept", "test");
+    const log = await tenancy.log("kept");
+    for (const leaf of ["a", "b", "c", "d", "e"]) await log.append(leaf);
+    for (const size of [2, 5]) {
+      await save(postgresCheckpoints(db), size, await log.root(size));
+      await save(dirCheckpoints(checkpointDir), size, await log.root(size));
+    }
+    await db.close();
+
+    const sound = run("heads", "check", "--checkpoint-dir", checkpointDir);
+    expect([sound.status, sound.stderr]).toEqual([0, ""]);
+    expect(sound.stdout).toMatch(/PASS {2}kept {13}database: 2 of 2 stored heads name the log's root at their size/);
+    expect(sound.stdout).toContain(`${checkpointDir}: 2 of 2 stored heads`);
+    expect(sound.stdout).toMatch(/PASS {2}acme {13}database: 0 of 0 stored heads/);
+    expect(sound.stdout.trimEnd()).toMatch(/RESULT: EVERY STORED HEAD IS IN THE LOG'S HISTORY$/);
+
+    // a head over leaves the table does not hold, in the directory others read
+    await save(dirCheckpoints(checkpointDir), 3, rootOf([leafHash("a"), leafHash("b"), leafHash("not c")]));
+    const forked = run("heads", "check", "kept", "--checkpoint-dir", checkpointDir);
+    expect(forked.status).toBe(1);
+    expect(forked.stdout).toMatch(/FAIL {2}kept {13}.*checkpoints: the head at size 3 names the log's root at that size {2}\(the log's root at that size is \w{12}, the head names \w{12}\)/);
+    expect(forked.stdout.trimEnd()).toMatch(/RESULT: A STORED HEAD IS NOT IN THE LOG'S HISTORY$/);
+    expect(forked.stdout).not.toContain("acme");
+    // the database's own heads are still sound, and a tenant that does not exist is an error, not a pass
+    expect(run("heads", "check", "kept").status).toBe(0);
+    const unknown = run("heads", "check", "nobody");
+    expect(unknown.status).not.toBe(0);
+    expect(unknown.stderr).toMatch(/unknown tenant nobody/);
+  }, 120_000);
 });

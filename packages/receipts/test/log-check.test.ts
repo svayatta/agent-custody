@@ -9,9 +9,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { dirCheckpoints } from "../src/checkpoints.ts";
 import { generateKeyPair, loadPrivateKey, writeKeyPair } from "../src/crypto.ts";
-import { checkLog, formatLogCheck } from "../src/log-check.ts";
+import { leafHash, rootOf } from "../src/log.ts";
+import { checkLog, checkStoredHeads, formatLogCheck } from "../src/log-check.ts";
 import { CheckpointPublisher, fileResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
-import { PostgresTenancy } from "../src/log-store.ts";
+import { fileBackend, PostgresTenancy } from "../src/log-store.ts";
+import { TREEHEAD_TYPE } from "../src/receipt.ts";
 import { localSigner } from "../src/signer.ts";
 import { Witness } from "../src/witness.ts";
 
@@ -91,6 +93,66 @@ describe("log-check", () => {
     const dead = await checkLog({ logUrl: "http://127.0.0.1:1/" });
     expect(failing(dead)).toEqual(["key document served"]);
     expect(formatLogCheck(dead)).toMatch(/NEEDS ATTENTION/);
+  });
+});
+
+// The probe above sees the log as it is now. This check is for the past: a head the log signed and published is held
+// by others, the witness among them, and it must be a head of the history the log still has. The operator runs it
+// beside the log's storage after anything that could have signed a head from the wrong tree.
+describe("the operator's check of stored heads", () => {
+  it("passes over every published and every countersigned head, and fails by name for a head the log's history does not contain", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "stored-heads-"));
+    const signer = localSigner(generateKeyPair());
+    const published = dirCheckpoints(join(dir, "checkpoints"));
+    const resolver = fileResolver(join(dir, "log.jsonl"), { logId: "kept" });
+    const log = await serveLog(resolver, signer, { port: 0, checkpoints: published });
+    const cpHost = await staticHost(join(dir, "checkpoints"));
+    const publisher = new CheckpointPublisher(resolver, signer, published, 60_000);
+    const witness = new Witness({ logUrl: log.url, checkpointsUrl: cpHost.url, tenants: ["default"], key: generateKeyPair(), outDir: join(dir, "witnessed"), warn: () => {} });
+    try {
+      for (const leaf of ["a", "b", "c"]) {
+        await fetch(new URL("append", log.url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ leaf }) });
+        await publisher.publishOnce();
+        expect((await witness.runOnce()).map((o) => o.outcome)).toEqual(["countersigned"]);
+      }
+      const backend = fileBackend(join(dir, "log.jsonl"));
+      const stores = { published, witnessed: dirCheckpoints(join(dir, "witnessed")) };
+      const sound = await checkStoredHeads(async () => backend, ["default"], stores);
+      expect(sound).toEqual({
+        ok: true,
+        checks: [
+          { tenant: "default", name: "published: 3 of 3 stored heads name the log's root at their size", ok: true },
+          { tenant: "default", name: "witnessed: 3 of 3 stored heads name the log's root at their size", ok: true },
+        ],
+      });
+
+      // the log's own key over two leaves it does not hold, and over more leaves than it has: what a head signed from
+      // the wrong tree, and a restore that lost leaves, leave behind
+      const elsewhere = dirCheckpoints(join(dir, "elsewhere"));
+      const other = rootOf([leafHash("a"), leafHash("not b")]);
+      for (const [treeSize, rootHash] of [[2, other], [3, rootOf([leafHash("a"), leafHash("b"), leafHash("c")])], [9, other]] as const) {
+        const signedAt = new Date().toISOString();
+        await elsewhere.save({ tenant: "default", logId: "kept", treeSize, rootHash, signedAt, envelope: await signer.sign(TREEHEAD_TYPE, { treeSize, rootHash, timestamp: signedAt, log: "kept" }) });
+      }
+      const forked = await checkStoredHeads(async () => backend, ["default"], { ...stores, elsewhere });
+      expect(forked.ok).toBe(false);
+      expect(forked.checks.filter((c) => !c.ok)).toEqual([
+        { tenant: "default", name: "elsewhere: the head at size 2 names the log's root at that size", ok: false, detail: `the log's root at that size is ${rootOf([leafHash("a"), leafHash("b")]).slice(0, 12)}, the head names ${other.slice(0, 12)}` },
+        { tenant: "default", name: "elsewhere: the head at size 9 names the log's root at that size", ok: false, detail: "the log holds 3 leaves" },
+        { tenant: "default", name: "elsewhere: 1 of 3 stored heads name the log's root at their size", ok: false },
+      ]);
+      expect(formatLogCheck(forked, ["SOUND", "NOT SOUND"])).toMatch(/^FAIL  default {10}elsewhere: the head at size 2 .*\n[^]*RESULT: NOT SOUND$/m);
+
+      // the fields beside an envelope only index it: a head is judged by what was signed
+      const relabelled = dirCheckpoints(join(dir, "relabelled"));
+      const [first] = await published.list("default");
+      await relabelled.save({ ...first!, treeSize: 2, rootHash: rootOf([leafHash("a"), leafHash("b")]) });
+      const r = await checkStoredHeads(async () => backend, ["default"], { relabelled });
+      expect(r.checks.map((c) => [c.ok, c.detail?.replace(/root \w+/g, "root …")])).toEqual([[false, "it is signed as size 1 with root …, and stored as size 2 with root …"], [false, undefined]]);
+    } finally {
+      await log.close();
+      cpHost.server.close();
+    }
   });
 });
 

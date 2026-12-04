@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { dsseSign, loadPublicKey, type Envelope, type KeyPair } from "./crypto.ts";
 import { createHash } from "node:crypto";
-import { MerkleLog } from "./log.ts";
+import { MerkleLog, verifyConsistency } from "./log.ts";
 import { type AuditEntry, type QuotaState, fileBackend, RateLimiter, type LogBackend, type PostgresTenancy, type RateLimitOptions , type PolicyRecord } from "./log-store.ts";
 import { localSigner, type Signer } from "./signer.ts";
 import type { Checkpoint, CheckpointStore } from "./checkpoints.ts";
@@ -28,9 +28,28 @@ async function signHead(e: { treeSize: number; rootHash: string }, signer: Signe
   return signer.sign(TREEHEAD_TYPE, head);
 }
 
+/** The largest head this process signed for each log after an append. */
+const lastSigned = new WeakMap<LogBackend, { treeSize: number; rootHash: string }>();
+
+/**
+ * A log never signs two histories. An append's head is signed only when it and the last head signed for the log are
+ * one history: the larger extends the smaller, by the backend's own consistency proof. A head that fails is not
+ * signed, the append is refused, and the operator is told. The leaf stays in the log, as a leaf with no receipt.
+ */
 async function appendSigned(log: LogBackend, signer: Signer, leaf: { leaf: string } | { leafHash: string }, logId?: string): Promise<LogAppend> {
   const e = "leaf" in leaf ? await log.append(leaf.leaf) : await log.appendHash(leaf.leafHash);
-  return { inclusion: { leafIndex: e.leafIndex, treeSize: e.treeSize, hashes: e.hashes }, treeHead: await signHead(e, signer, logId) };
+  const last = lastSigned.get(log);
+  if (last) {
+    const [older, newer] = last.treeSize <= e.treeSize ? [last, e] : [e, last];
+    if (!verifyConsistency(older.treeSize, older.rootHash, newer.treeSize, newer.rootHash, await log.consistencyProof(older.treeSize, newer.treeSize))) {
+      const reason = `the head at size ${e.treeSize} and the head signed at size ${last.treeSize} are not one history${logId ? ` (log ${logId})` : ""}; the new head was not signed`;
+      console.error(`agent-custody log: ALARM: ${reason}`);
+      throw new Error(reason);
+    }
+  }
+  const treeHead = await signHead(e, signer, logId);
+  if (!last || e.treeSize > last.treeSize) lastSigned.set(log, { treeSize: e.treeSize, rootHash: e.rootHash });
+  return { inclusion: { leafIndex: e.leafIndex, treeSize: e.treeSize, hashes: e.hashes }, treeHead };
 }
 
 /** A local JSONL Merkle log. Tree heads are signed with the given key, normally the issuer's own. */

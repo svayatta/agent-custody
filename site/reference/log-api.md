@@ -54,6 +54,7 @@ Current key first, retired keys after it, so heads they signed keep verifying. A
 | `413` | body over the cap |
 | `429 { "error": "too many appends; retry shortly" }` with `Retry-After: 1` | rate limit: 50 a second, burst 100, per token |
 | `429 { "error": "monthly quota reached: …" }` with `Retry-After: <seconds to month end>` | the tenant's [plan allowance](./hosted#plans) is used |
+| `500` | the server proves that each append's head extends the last head it signed, and this one did not: nothing was signed, and the operator's log has a line that starts `ALARM` and names the two heads. The leaf is in the log without a receipt; append again |
 | `503 { "error": "log unavailable: …" }` | the store or the signer did not answer |
 
 The client retries 429 and 5xx three times with backoff and then fails the call; nothing is issued for a leaf the log did not take.

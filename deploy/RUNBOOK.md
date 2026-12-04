@@ -132,6 +132,10 @@ The `monitor` workflow, or your own cron running `log-check`, fails for one of t
 | head extends the checkpoint | **the log's history changed.** | stop the log, keep every file, page whoever is on call, and do not restart until the cause is known; a consistency failure is the one alarm that must never be cleared by a restart |
 | witness countersigned / no alarm | the witness's view of the log disagrees with the log's | read the witness's `ALARM.json`; it names the two heads |
 
+**The log refused to sign a head.** An append is answered 500 and `docker compose logs log | grep ALARM` shows `the head at size … and the head signed at size … are not one history`. Before it signs an append's head, the log proves that the head extends the last one it signed for that tenant; this one did not, so it was not signed. Handle it as "head extends the checkpoint" above: keep every file, find the cause before anything else, and run the check below. The refused append's leaf is in the table without a receipt, and the client's retry appends it again.
+
+**Check the past.** `docker compose exec log agent-custody log-admin --db-env DATABASE_URL heads check --checkpoint-dir /checkpoints` compares every checkpoint in `log_heads`, and every file the checkpoints host serves, with the root the leaves table has at that size. Add `--checkpoint-dir <dir>` with a copy of the witness's directory for the heads it countersigned. Exit status 1 names the tenant and the size of each head that is not in the log's history: keep that head, and tell the tenant. Run it after a restore, after either incident above, and after an upgrade that changes how the log stores its tree. On a database that a release without the `log_nodes` table wrote, the first read or append for a tenant builds that tenant's rows in it, in pages of 4,096 leaves under the tenant's lock; this command does that for every tenant it checks.
+
 Write down, for each incident: when it was noticed, what failed, what was done, and when it cleared. Tenants whose logs were affected get that record.
 
 ## Contacts and cadence

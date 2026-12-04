@@ -1,8 +1,9 @@
 // Where a log server keeps its logs. The file backend is the reference server as it was: one JSONL file per log,
-// read into memory. The Postgres backend is a log run for other people: leaves in one table keyed by tenant, one
-// writer per tenant enforced by an advisory lock so a second instance is safe, tenants and their tokens in tables of
-// their own, and rate limits per token. The subtree cache stays in memory on every instance and resyncs from the
-// table whenever the table has moved on without it.
+// read into memory. The Postgres backend is a log run for other people: leaves in one table keyed by tenant, the
+// hashes of their complete subtrees in another, one writer per tenant at a time by an advisory lock, tenants and
+// their tokens in tables of their own, and rate limits per token. No instance keeps a tenant's tree in memory: an
+// append is answered from what its own transaction read and wrote under the lock, and a root or a proof from the
+// rows it is made of, so a second instance, or a second process such as `log-admin import`, is safe.
 import { sha256Hex } from "./crypto.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -110,69 +111,168 @@ async function singleConnectionTransaction<T>(client: PostgresLike, fn: (q: Post
   }
 }
 
-/** One tenant's log in Postgres. Leaves are hashes only; the table never holds a receipt. */
+type Query = PostgresLike["query"];
+type Range = [lo: number, hi: number];
+const keyOf = ([lo, hi]: Range) => `${lo}:${hi}`;
+const bytes = (v: Uint8Array | Buffer | string): Buffer => (typeof v === "string" ? Buffer.from(v.replace(/^\\x/, ""), "hex") : Buffer.from(v));
+const PLACEHOLDER = Buffer.alloc(32);
+/** How many leaves `fill` reads at a time. */
+const FILL_PAGE = 4096;
+
+/** The perfect subtrees a computation over the tree reads, without computing anything. */
+function plan(compute: (tree: SubtreeCache) => unknown): Range[] {
+  const asked = new Map<string, Range>();
+  compute(new SubtreeCache([], (lo, hi) => (asked.set(keyOf([lo, hi]), [lo, hi]), PLACEHOLDER)));
+  return [...asked.values()];
+}
+
+/** The subtrees of two or more leaves that the leaf at `index` completes, smallest first. */
+function completedBy(index: number): Range[] {
+  const out: Range[] = [];
+  for (let size = 2; (index + 1) % size === 0; size *= 2) out.push([index + 1 - size, index + 1]);
+  return out;
+}
+
+/**
+ * One tenant's log in Postgres. Leaves are hashes only; the table never holds a receipt. No process keeps the tree:
+ * the hash of every complete subtree is a row of the nodes table, written in the transaction that appends the leaf
+ * which completes it, and a root or a proof reads the few rows it is made of.
+ */
 export class PostgresLog implements LogBackend {
   readonly tenant: string;
   private readonly client: PostgresLike;
   private readonly leaves: string;
-  private hashes: Buffer[] = [];
-  private cache = new SubtreeCache(this.hashes);
+  private readonly nodes: string;
   private ready: Promise<void> | null = null;
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(client: PostgresLike, tenant: string, opts: PostgresLogOptions = {}) {
     this.client = client;
     this.tenant = tenant;
-    this.leaves = `${ident(opts.prefix ?? "log_", "prefix")}leaves`;
+    const prefix = ident(opts.prefix ?? "log_", "prefix");
+    this.leaves = `${prefix}leaves`;
+    this.nodes = `${prefix}nodes`;
   }
 
   static async ensureSchema(client: PostgresLike, prefix = "log_"): Promise<void> {
     const p = ident(prefix, "prefix");
     await client.query(`CREATE TABLE IF NOT EXISTS ${p}leaves (tenant_id TEXT NOT NULL, seq BIGINT NOT NULL, leaf_hash BYTEA NOT NULL, appended_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, seq))`);
+    // node (level, idx) is the hash of the leaves from idx * 2^level up to (idx + 1) * 2^level; level 0 is the leaves table
+    await client.query(`CREATE TABLE IF NOT EXISTS ${p}nodes (tenant_id TEXT NOT NULL, level SMALLINT NOT NULL, idx BIGINT NOT NULL, hash BYTEA NOT NULL, PRIMARY KEY (tenant_id, level, idx))`);
+  }
+
+  /** Statements outside a transaction. On a single connection they wait their turn, so none runs inside an append's transaction. */
+  private run<T>(fn: (q: Query) => Promise<T>): Promise<T> {
+    const direct = () => fn((t, v) => this.client.query(t, v));
+    return this.client.connect ? direct() : queued(this.client, direct);
   }
 
   private init(): Promise<void> {
-    if (!this.ready) this.ready = PostgresLog.ensureSchema(this.client, this.leaves.slice(0, -"leaves".length)).then(() => this.reload(this.client.query.bind(this.client)));
+    if (!this.ready) this.ready = this.run(() => PostgresLog.ensureSchema(this.client, this.leaves.slice(0, -"leaves".length)));
     return this.ready;
   }
 
-  /** Replaces the in-memory tree with what the table holds. Called when the table has moved on without this instance. */
-  private async reload(q: PostgresLike["query"]): Promise<void> {
-    const rows = (await q(`SELECT leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 ORDER BY seq`, [this.tenant])).rows as { leaf_hash: Uint8Array | Buffer | string }[];
-    this.hashes = rows.map((r) => (typeof r.leaf_hash === "string" ? Buffer.from(r.leaf_hash.replace(/^\\x/, ""), "hex") : Buffer.from(r.leaf_hash)));
-    this.cache = new SubtreeCache(this.hashes);
-  }
-
-  private async count(q: PostgresLike["query"]): Promise<number> {
+  private async count(q: Query): Promise<number> {
     return Number(((await q(`SELECT COALESCE(MAX(seq) + 1, 0) AS n FROM ${this.leaves} WHERE tenant_id = $1`, [this.tenant])).rows[0] as { n: string | number }).n);
   }
 
-  private async sync(): Promise<void> {
-    await this.init();
-    const n = await this.count(this.client.query.bind(this.client));
-    if (n !== this.hashes.length) await this.reload(this.client.query.bind(this.client));
+  /** The stored hashes of these perfect subtrees: a single leaf from the leaves table, anything larger from the nodes table. */
+  private async stored(q: Query, ranges: Range[]): Promise<Map<string, Buffer>> {
+    const out = new Map<string, Buffer>();
+    const leaves = ranges.filter(([lo, hi]) => hi - lo === 1).map(([lo]) => lo);
+    const nodes = ranges.filter(([lo, hi]) => hi - lo > 1).map(([lo, hi]) => [Math.log2(hi - lo), lo / (hi - lo)]);
+    if (leaves.length) {
+      const rows = (await q(`SELECT seq, leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 AND seq IN (SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, [this.tenant, JSON.stringify(leaves)])).rows as { seq: string | number; leaf_hash: Uint8Array | Buffer | string }[];
+      for (const r of rows) out.set(keyOf([Number(r.seq), Number(r.seq) + 1]), bytes(r.leaf_hash));
+    }
+    if (nodes.length) {
+      const rows = (await q(`SELECT level, idx, hash FROM ${this.nodes} WHERE tenant_id = $1 AND (level, idx) IN (SELECT (value->>0)::int, (value->>1)::bigint FROM jsonb_array_elements($2::jsonb))`, [this.tenant, JSON.stringify(nodes)])).rows as { level: string | number; idx: string | number; hash: Uint8Array | Buffer | string }[];
+      for (const r of rows) {
+        const size = 2 ** Number(r.level);
+        out.set(keyOf([Number(r.idx) * size, (Number(r.idx) + 1) * size]), bytes(r.hash));
+      }
+    }
+    return out;
+  }
+
+  private async storeNodes(q: Query, created: { range: Range; hash: Buffer }[]): Promise<void> {
+    if (!created.length) return;
+    const rows = created.map(({ range: [lo, hi], hash }) => [Math.log2(hi - lo), lo / (hi - lo), hash.toString("hex")]);
+    await q(`INSERT INTO ${this.nodes} (tenant_id, level, idx, hash) SELECT $1, (value->>0)::int, (value->>1)::bigint, decode(value->>2, 'hex') FROM jsonb_array_elements($2::jsonb) ON CONFLICT DO NOTHING`, [this.tenant, JSON.stringify(rows)]);
+  }
+
+  /**
+   * Stores the subtrees of leaves that have none: a log written by a release that kept the tree in memory, or leaves
+   * such a release appended beside this one. Called with the tenant's lock held, and reads the leaves a page at a time.
+   */
+  private async fill(q: Query, size: number): Promise<void> {
+    // nodes are written in leaf order, so the pairs of leaves that have their node are the first ones
+    const pairs = Number(((await q(`SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM ${this.nodes} WHERE tenant_id = $1 AND level = 1`, [this.tenant])).rows[0] as { n: string | number }).n);
+    let at = 2 * pairs;
+    let have = await this.stored(q, plan((t) => t.mth(0, at)));
+    while (at < size) {
+      const rows = (await q(`SELECT leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq`, [this.tenant, at, Math.min(at + FILL_PAGE, size)])).rows as { leaf_hash: Uint8Array | Buffer | string }[];
+      if (!rows.length) throw new Error(`log ${this.tenant}: no leaf at ${at}, below the size ${size}`);
+      rows.forEach((r, i) => have.set(keyOf([at + i, at + i + 1]), bytes(r.leaf_hash)));
+      const known = have;
+      const tree = new SubtreeCache([], (lo, hi) => known.get(keyOf([lo, hi])));
+      const created: { range: Range; hash: Buffer }[] = [];
+      for (let i = at; i < at + rows.length; i++) for (const range of completedBy(i)) created.push({ range, hash: tree.mth(...range) });
+      await this.storeNodes(q, created);
+      at += rows.length;
+      // what the next page builds on: the subtrees along the right edge, and nothing else of this page
+      have = new Map(plan((t) => t.mth(0, at)).map((range) => [keyOf(range), tree.mth(...range)]));
+    }
+  }
+
+  /** Runs a computation over the tree from the stored subtrees it reads. */
+  private async read<T>(compute: (tree: SubtreeCache) => T): Promise<T> {
+    const ranges = plan(compute);
+    const missing = (have: Map<string, Buffer>) => ranges.find((r) => !have.has(keyOf(r)));
+    let have = await this.run((q) => this.stored(q, ranges));
+    if (missing(have)) {
+      await transaction(this.client, async (q) => {
+        await q("SELECT pg_advisory_xact_lock(hashtext($1))", [this.tenant]);
+        await this.fill(q, await this.count(q));
+      });
+      have = await this.run((q) => this.stored(q, ranges));
+    }
+    const absent = missing(have);
+    if (absent) throw new Error(`log ${this.tenant}: the subtree of leaves ${absent[0]} to ${absent[1]} is not stored`);
+    const known = have;
+    return compute(new SubtreeCache([], (lo, hi) => known.get(keyOf([lo, hi]))));
   }
 
   async size(): Promise<number> {
-    await this.sync();
-    return this.hashes.length;
+    await this.init();
+    return this.run((q) => this.count(q));
   }
 
   private commit(hash: Buffer): Promise<AppendResult> {
     const run = async (): Promise<AppendResult> => {
       await this.init();
-      // One writer per tenant: the advisory lock serialises appends across instances, and the count check inside the
-      // lock catches a tree that another instance has extended, so the in-memory cache is rebuilt before this leaf.
-      await transaction(this.client, async (q) => {
+      // One writer per tenant: the advisory lock serialises appends across instances. Everything the answer is made of
+      // is read and written under the lock, so it describes the tree this transaction commits and no other.
+      return transaction(this.client, async (q) => {
         await q("SELECT pg_advisory_xact_lock(hashtext($1))", [this.tenant]);
         const n = await this.count(q);
-        if (n !== this.hashes.length) await this.reload(q);
-        await q(`INSERT INTO ${this.leaves} (tenant_id, seq, leaf_hash) VALUES ($1, $2, $3)`, [this.tenant, this.hashes.length, hash]);
+        const edge = plan((t) => t.mth(0, n));
+        let have = await this.stored(q, edge);
+        if (edge.some((r) => !have.has(keyOf(r)))) {
+          await this.fill(q, n);
+          have = await this.stored(q, edge);
+        }
+        const absent = edge.find((r) => !have.has(keyOf(r)));
+        if (absent) throw new Error(`log ${this.tenant}: the subtree of leaves ${absent[0]} to ${absent[1]} is not stored; the leaf was not appended`);
+        await q(`INSERT INTO ${this.leaves} (tenant_id, seq, leaf_hash) VALUES ($1, $2, $3)`, [this.tenant, n, hash]);
+        have.set(keyOf([n, n + 1]), hash);
+        const known = have;
+        const tree = new SubtreeCache([], (lo, hi) => known.get(keyOf([lo, hi])));
+        await this.storeNodes(q, completedBy(n).map((range) => ({ range, hash: tree.mth(...range) })));
+        return { leafIndex: n, treeSize: n + 1, hashes: tree.path(n, 0, n + 1).map((b) => b.toString("hex")), rootHash: tree.mth(0, n + 1).toString("hex") };
       });
-      this.hashes.push(hash);
-      const treeSize = this.hashes.length;
-      return { leafIndex: treeSize - 1, treeSize, hashes: this.cache.path(treeSize - 1, 0, treeSize).map((b) => b.toString("hex")), rootHash: this.cache.mth(0, treeSize).toString("hex") };
     };
+    // appends of one process take turns, so they wait in memory and not on connections of the pool
     const next = this.chain.then(run, run);
     this.chain = next.catch(() => {});
     return next;
@@ -188,23 +288,24 @@ export class PostgresLog implements LogBackend {
   }
 
   async leafHashes(from: number, to: number): Promise<string[]> {
-    const n = await this.size();
-    return this.hashes.slice(Math.max(0, from), Math.min(to, n)).map((h) => h.toString("hex"));
+    await this.init();
+    const rows = (await this.run((q) => q(`SELECT leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq`, [this.tenant, Math.max(0, from), Math.min(to, Number.MAX_SAFE_INTEGER)]))).rows as { leaf_hash: Uint8Array | Buffer | string }[];
+    return rows.map((r) => bytes(r.leaf_hash).toString("hex"));
   }
 
   async root(size?: number): Promise<string> {
-    await this.sync();
-    const n = size ?? this.hashes.length;
-    if (n < 0 || n > this.hashes.length) throw new Error("size out of range");
-    return this.cache.mth(0, n).toString("hex");
+    const current = await this.size();
+    const n = size ?? current;
+    if (!Number.isInteger(n) || n < 0 || n > current) throw new Error("size out of range");
+    return (await this.read((t) => t.mth(0, n))).toString("hex");
   }
 
   async consistencyProof(oldSize: number, newSize?: number): Promise<string[]> {
-    await this.sync();
-    const n = newSize ?? this.hashes.length;
-    if (oldSize < 0 || oldSize > n || n > this.hashes.length) throw new Error("sizes out of range");
+    const current = await this.size();
+    const n = newSize ?? current;
+    if (!Number.isInteger(oldSize) || !Number.isInteger(n) || oldSize < 0 || oldSize > n || n > current) throw new Error("sizes out of range");
     if (oldSize === 0 || oldSize === n) return [];
-    return this.cache.subproof(oldSize, 0, n, true).map((b) => b.toString("hex"));
+    return (await this.read((t) => t.subproof(oldSize, 0, n, true))).map((b) => b.toString("hex"));
   }
 }
 

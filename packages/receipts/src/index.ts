@@ -56,7 +56,7 @@ export type { CompletenessOptions, CompletenessReport, GitHubObject, GitHubSourc
 export type { AnchorChain, AnchorCheck, AnchorCheckOptions, AnchorOptions, AnchorRecord, AnchorRun, AnchorTenantOutcome, AnchorTxOutcome } from "./anchor.ts";
 export { evmChain } from "./anchor-evm.ts";
 export type { EvmChainOptions } from "./anchor-evm.ts";
-export { checkLog, formatLogCheck } from "./log-check.ts";
+export { checkLog, checkStoredHeads, formatLogCheck } from "./log-check.ts";
 export type { LogCheck, LogCheckOptions, LogCheckResult } from "./log-check.ts";
 export type { WitnessOptions, WitnessOutcome, WitnessedCheckpoint } from "./witness.ts";
 export type { AuditOptions } from "./verify.ts";

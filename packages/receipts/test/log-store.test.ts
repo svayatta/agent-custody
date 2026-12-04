@@ -58,6 +58,74 @@ describe("PostgresLog", () => {
     expect(await two.root()).toBe(await one.root());
   });
 
+  it("agrees with the file log at every size: each root, and proofs between sizes that share no power of two", async () => {
+    const file = new MerkleLog(join(mkdtempSync(join(tmpdir(), "pglog-sizes-")), "log.jsonl"));
+    const pg = new PostgresLog(db, "sizes");
+    for (let i = 0; i < 70; i++) expect(await pg.append(`leaf-${i}`)).toEqual(file.append(`leaf-${i}`));
+    for (let size = 0; size <= 70; size++) expect(await pg.root(size), `root at ${size}`).toBe(file.root(size));
+    for (const [older, newer] of [[1, 70], [3, 7], [7, 64], [31, 33], [32, 70], [45, 69], [63, 65], [64, 70], [69, 70]] as const) {
+      expect(await pg.consistencyProof(older, newer), `${older} to ${newer}`).toEqual(file.consistencyProof(older, newer));
+    }
+    expect(await pg.leafHashes(60, 1000)).toEqual(file.leafHashes(60));
+  }, 30_000);
+
+  it("takes over a table an older release wrote, and leaves an older release appends beside it: the tree is the same", async () => {
+    // an older release kept the tree in memory and stored the leaves only
+    const older = async (tenant: string, leaf: string, seq: number) => db.query("INSERT INTO log_leaves (tenant_id, seq, leaf_hash) VALUES ($1, $2, $3)", [tenant, seq, leafHash(leaf)]);
+    const file = new MerkleLog(join(mkdtempSync(join(tmpdir(), "pglog-older-")), "log.jsonl"));
+    await PostgresLog.ensureSchema(db);
+    for (let i = 0; i < 13; i++) {
+      await older("older", `old-${i}`, i);
+      file.append(`old-${i}`);
+    }
+    const pg = new PostgresLog(db, "older");
+    expect(await pg.root(11)).toBe(file.root(11));
+    expect(await pg.consistencyProof(5, 13)).toEqual(file.consistencyProof(5, 13));
+    expect(await pg.append("new-13")).toEqual(file.append("new-13"));
+    // during an upgrade both releases append for a while
+    for (let i = 14; i < 19; i++) {
+      await older("older", `old-${i}`, i);
+      file.append(`old-${i}`);
+    }
+    expect(await pg.append("new-19")).toEqual(file.append("new-19"));
+    await older("older", "old-20", 20);
+    file.append("old-20");
+    expect(await new PostgresLog(db, "older").root()).toBe(file.root());
+    for (let size = 0; size <= 21; size++) expect(await pg.root(size), `root at ${size}`).toBe(file.root(size));
+    expect(await pg.consistencyProof(13, 21)).toEqual(file.consistencyProof(13, 21));
+    // a table with no leaves at all is a log of size 0, and its first append starts the tree
+    const empty = new PostgresLog(db, "older-empty");
+    expect(await empty.root()).toBe(new MerkleLog(join(mkdtempSync(join(tmpdir(), "pglog-empty-")), "log.jsonl")).root());
+  }, 30_000);
+
+  it("reads the few rows an answer is made of, never a tenant's leaves: no statement returns more rows than a proof has hashes", async () => {
+    let most = 0;
+    const counting = {
+      query: async (text: string, values?: unknown[]) => {
+        const r = await db.query(text, values);
+        most = Math.max(most, r.rows.length);
+        return r;
+      },
+    };
+    const pg = new PostgresLog(counting, "few-rows");
+    for (let i = 0; i < 300; i++) await pg.append(`leaf-${i}`);
+    most = 0;
+    await pg.append("one more");
+    await pg.size();
+    await pg.root();
+    await pg.root(255);
+    await pg.root(171);
+    await pg.consistencyProof(171, 301);
+    await pg.consistencyProof(1, 300);
+    // a fresh instance, as after a restart, reads no more than a running one
+    const restarted = new PostgresLog(counting, "few-rows");
+    await restarted.append("after a restart");
+    await restarted.consistencyProof(255, 302);
+    expect(most).toBeGreaterThan(0);
+    expect(most).toBeLessThan(40);
+    expect(await pg.leafHashes(100, 110)).toHaveLength(10);
+  }, 60_000);
+
   it("tenants are separate trees", async () => {
     const a = new PostgresLog(db, "tenant-a");
     const b = new PostgresLog(db, "tenant-b");

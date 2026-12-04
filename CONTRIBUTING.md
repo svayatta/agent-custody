@@ -121,6 +121,8 @@ Memory:
 
 Web pages and the hosted log:
 
+- The Postgres log keeps no copy of a tenant's tree in a process. `PostgresLog` (`packages/receipts/src/log-store.ts`) answers an append from inside the append's transaction, under the tenant's advisory lock: the count and the right edge it reads, the leaf and the subtree hashes it writes, and the proof and the root it returns. A read computes from the rows it selects. Do not add a field that holds leaves, hashes, or a root between calls: the table can move on without the process, through another instance, `log-admin import`, or an answer that arrives late. `test/log-store-race.test.ts` holds answers back to show that every answer is the table's; `test/log-store-postgres.test.ts` runs two servers on one Postgres in Docker.
+- The log server signs an append's head only after it has proved that the head and the last head it signed for that log are one history (`appendSigned` in `packages/receipts/src/log-sink.ts`). A head that fails is not signed, the append is answered 500, and the operator's line starts `ALARM`. Do not catch the refusal, and do not sign before the proof.
 - The review pages, the portal, and the admin page load no outside content. Each sends a content security policy that starts with `default-src 'none'`.
 - The review server has no authentication of its own and binds to `127.0.0.1` by default. Keep that default.
 - The portal session cookie is `HttpOnly; SameSite=Strict`, and every portal API write requires a JSON body. Together they stop a cross-site page from acting as the user.
