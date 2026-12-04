@@ -361,7 +361,7 @@ export function createMemoryNonceStore(maxNonces: number, now: () => number = ()
   const nonces = new Map<string, number>();
   const perSigner = Math.max(1, Math.floor(maxNonces / 100));
   const counts = new Map<string, number>();
-  const signerOf = (key: string) => key.slice(0, key.indexOf(" "));
+  const signerOf = (key: string) => key.split(" ", 1)[0]!;
   const held = (key: string) => {
     const until = nonces.get(key);
     return until !== undefined && until > now();
