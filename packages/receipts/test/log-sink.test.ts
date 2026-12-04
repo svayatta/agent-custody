@@ -437,7 +437,8 @@ describe("the reference log server's refusal answers", () => {
     try {
       const r = await fetch(new URL("head", broken.url));
       expect(r.status).toBe(500);
-      expect(await errOf(r)).toMatch(/tree gone/);
+      // the detail goes to the operator's log, never to the caller
+      expect(await errOf(r)).toBe("internal error");
     } finally {
       await broken.close();
     }

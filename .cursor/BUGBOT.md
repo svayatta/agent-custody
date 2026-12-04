@@ -15,6 +15,8 @@ The full rules are in `CLAUDE.md` (every change) and `CONTRIBUTING.md` (by area)
 - **Network calls.** An outbound fetch in `packages/receipts` without `AbortSignal.timeout`. A test that uses the network.
 - **Money as a float.** Money is integer minor units. Cedar has no floats.
 - **Unescaped output in the portal and admin pages**, which are template literals. A value placed in HTML without escaping, or a page script that writes data other than with `textContent`.
+- **A request that can end a server.** `timingSafeEqual` on values whose byte lengths were not compared, request input read before a handler's `try`, or a handler promise with no `catch`.
+- **A portal route that changes a tenant it did not create**, or that decides a tenant id is free from `PostgresTenancy.tenant()`, which answers from a cache. The portal creates tenants with `createTenant` only.
 - **Caches and shared state** that can give one caller's decision, policy, or session to another. For example, an id reused while a live entry still holds it, or a session keyed only by a value the caller chooses.
 
 ## Flag as a gap
