@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { fsyncSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, fsyncSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -246,6 +246,33 @@ describe("persistent atomic consumption", () => {
     expect(() => consumeApproval(dir, approvalId, "receipt-one", at)).toThrow(/storage sync failure/);
     expect(readdirSync(dir)).toHaveLength(1);
     expect(() => consumeApproval(dir, approvalId, "receipt-two", at)).toThrow(/already been used/);
+  });
+
+  it("syncs the marker, its directory, and no directory above one that already exists", () => {
+    const sync = vi.mocked(fsyncSync);
+    const dir = join(directory(), "used");
+    mkdirSync(dir);
+    sync.mockClear();
+    consumeApproval(dir, approvalId, "receipt-one", at);
+    expect(sync).toHaveBeenCalledTimes(2);
+    // each directory that the call creates, and the directory that holds the first of them
+    sync.mockClear();
+    consumeApproval(join(directory(), "new", "parents", "used"), approvalId, "receipt-one", at);
+    expect(sync).toHaveBeenCalledTimes(5);
+  });
+
+  // root reads every directory, so the test shows nothing there
+  it.skipIf(process.getuid?.() === 0)("consumes below a directory that the process cannot open", () => {
+    const closed = join(directory(), "closed");
+    const dir = join(closed, "state", "used");
+    mkdirSync(dir, { recursive: true });
+    chmodSync(closed, 0o300);
+    try {
+      consumeApproval(dir, approvalId, "receipt-one", at);
+      expect(() => consumeApproval(dir, approvalId, "receipt-two", at)).toThrow(/already been used/);
+    } finally {
+      chmodSync(closed, 0o700);
+    }
   });
 
   it("refuses invalid ids and timestamps before creating a marker", () => {

@@ -9,7 +9,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
-import { approvalRequestPayload, denyApprovalRequest, listApprovalRequests, signApprovalRequest } from "./approval-requests.ts";
+import { approvalRequestPayload, approvalRequestSigners, denyApprovalRequest, listApprovalRequests, signApprovalRequest } from "./approval-requests.ts";
 import { checkConfig } from "./check.ts";
 import { loadConfig, type GatewayConfig } from "./config.ts";
 import { loadPrivateKey, loadPublicKey, type Envelope, type PublicKeyRef } from "./crypto.ts";
@@ -437,14 +437,17 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       if (!dir) return { configured: false };
       const all = listApprovalRequests(dir);
       const shown = [...all.filter((r) => r.status === "pending"), ...all.filter((r) => r.status !== "pending").reverse().slice(0, 50)];
+      const keys = approverKeys(cfg);
+      // the config's rule and the verified signatures, not the file's word for either
+      const required = (tool: string) => (cfg.approvals!.tools.find((t) => t.tool === tool) ?? cfg.approvals!.tools.find((t) => t.tool === "*"))?.minApprovers;
       return {
         configured: true,
         maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS,
-        trustedKeyids: approverKeys(cfg).map((k) => k.keyid),
+        trustedKeyids: keys.map((k) => k.keyid),
         requests: shown.map((r) => ({
           requestId: r.requestId, status: r.status, createdAt: r.createdAt, decidedAt: r.decidedAt ?? null, receiptId: r.receiptId,
           principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, fields: r.binding.fields ?? null,
-          requiredApprovers: r.requiredApprovers, signedBy: r.envelope?.signatures.map((s) => s.keyid) ?? [], reason: r.reason ?? null,
+          requiredApprovers: required(r.binding.tool) ?? r.requiredApprovers, signedBy: approvalRequestSigners(r, keys), reason: r.reason ?? null,
         })),
       };
     },
@@ -456,7 +459,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const max = cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
       const seconds = body.expiresInSeconds;
       if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds <= 0 || seconds > max) throw new HttpError(400, `expiresInSeconds is a whole number of seconds from 1 to ${max}, the gateway's approvals.maxLifetimeSeconds`);
-      return decided(() => approvalRequestPayload(dir, requestIdOf(body), { expiresAt: new Date(Date.now() + seconds * 1000).toISOString() }));
+      return decided(() => approvalRequestPayload(dir, requestIdOf(body), { expiresAt: new Date(Date.now() + seconds * 1000).toISOString(), trusted: approverKeys(cfg), maxLifetimeSeconds: max }));
     },
 
     "POST /api/approvals/sign": async (req, _url, by) => {
@@ -502,7 +505,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     return { dir, cfg };
   };
   const requestIdOf = (body: Record<string, unknown>): string => {
-    if (typeof body.requestId !== "string" || !/^[0-9a-f]{32}$/.test(body.requestId)) throw new HttpError(400, "a request id is 32 hex characters");
+    if (typeof body.requestId !== "string" || !/^[0-9a-f]{64}$/.test(body.requestId)) throw new HttpError(400, "a request id is 64 hex characters");
     return body.requestId;
   };
   // a request that is gone, already decided, or a signature that does not verify is the caller's conflict, not a crash

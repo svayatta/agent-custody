@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { describe, expect, it } from "vitest";
-import { evaluate, policyReasons } from "../src/policy.ts";
+import { chainDecision, evaluate, policyReasons } from "../src/policy.ts";
 import { compileRego, evaluateRego } from "../src/policy-rego.ts";
 
 const doc = readFileSync(new URL("../docs/policies.md", import.meta.url), "utf8");
@@ -19,7 +19,7 @@ const decide = (i: number, r: ReturnType<typeof req>) => evaluate(blocks[i]!, r)
 
 describe("docs/policies.md examples", () => {
   it("contains the expected number of examples", () => {
-    expect(blocks.length).toBe(17);
+    expect(blocks.length).toBe(18);
   });
 
   it("every block parses as a Cedar policy set", () => {
@@ -137,6 +137,17 @@ describe("docs/policies.md examples", () => {
     expect(evaluate(blocks[16]!, door("refund", { method: "POST", path: "/refunds", body: { amount: 0 } }, "verified")).decision).toBe("deny");
     // no JSON body at all: the amount comparison errors, and an error is a deny
     expect(evaluate(blocks[16]!, door("refund", { method: "POST", path: "/refunds" }, "verified")).decision).toBe("deny");
+  });
+
+  it("17: a delegated grant: every agent in the chain must be allowed, and the chain is in context.grant.chain", () => {
+    const under = (chain: string[], amount: number) => chainDecision(chain, chain.map((agentId) => evaluate(blocks[17]!, { agentId, tool: "stripe.refund", context: { args: { amount }, facts: {}, grant: { ...grant, chain } } })));
+    expect(under(["support-agent"], 100000).decision).toBe("allow");
+    expect(under(["intern-agent"], 1001).decision).toBe("deny");
+    expect(under(["intern-agent", "finance-agent"], 1000).decision).toBe("allow");
+    expect(under(["intern-agent", "finance-agent"], 1001)).toMatchObject({ decision: "deny", reasons: ["policy2"], errors: ['the policy does not allow agent "intern-agent", which is above "finance-agent" in the delegation chain'] });
+    expect(under(["support-agent", "intern-agent"], 1001)).toMatchObject({ decision: "deny", reasons: ["policy2"], errors: [] });
+    expect(under(["contractor-agent", "support-agent"], 1).decision).toBe("deny");
+    expect(under(["support-agent", "contractor-agent", "helper"], 1).decision).toBe("deny");
   });
 
   it("the Rego example compiles and keeps the promises its prose makes", () => {

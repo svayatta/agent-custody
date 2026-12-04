@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { isCommitment, pathText, restorePaths, under } from "./capture.ts";
 import { canonicalize, dsseVerify, type PublicKeyRef } from "./crypto.ts";
-import { decodeDelegation, DELEGATION_TYPE, delegationValidAt } from "./delegation.ts";
+import { decodeDelegation, DELEGATION_TYPE, delegationValidAt, grantChainAgents } from "./delegation.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
-import { evaluate, policyDigest, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, policyDigest, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego } from "./policy-rego.ts";
 import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
 import { structuralProblem } from "./verify.ts";
@@ -187,6 +187,8 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       args: p.request.args,
       facts: Object.fromEntries(Object.entries(p.facts).map(([name, fact]) => [name, fact.value])),
     };
+    // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it
+    let agents = [p.agent.id];
     // a door receipt carries a grant only when the arrival presented one; the policy then saw context.grant, else not
     if (p.issuer.kind === "gateway" || (p.issuer.kind === "door" && p.delegation)) {
       const envelope = p.delegation?.envelope;
@@ -196,12 +198,15 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       }
       if (!grant.scopes.includes(tool)) { skip("the tool is outside the recorded delegation scopes"); continue; }
       if (!delegationValidAt(grant, p.timestamp)) { skip("the recorded delegation was outside its validity window at receipt time"); continue; }
-      context.grant = { principal: grant.principal, scopes: grant.scopes };
+      agents = grantChainAgents(envelope!);
+      context.grant = { principal: grant.principal, scopes: grant.scopes, chain: agents };
     }
     let proposed: PolicyDecision;
     try {
-      const request = { agentId: p.agent.id, tool, context };
-      proposed = rego?.policy ? evaluateRego(rego.policy, report.policyDigest, request) : evaluate(policyText, request);
+      proposed = chainDecision(agents, agents.map((agentId) => {
+        const request = { agentId, tool, context };
+        return rego?.policy ? evaluateRego(rego.policy, report.policyDigest, request) : evaluate(policyText, request);
+      }));
     } catch (e) {
       // An evaluator exception is a deny, just as at the gateway; it must never become an allow in a replay.
       proposed = { decision: "deny", reasons: [], errors: [e instanceof Error ? e.message : String(e)], policyDigest: report.policyDigest };

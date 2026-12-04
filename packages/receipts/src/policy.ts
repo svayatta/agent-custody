@@ -20,6 +20,22 @@ export interface PolicyRequest {
   context: Record<string, unknown>;
 }
 
+/**
+ * The decision for a delegation chain. The principal signs only the first grant of a chain, so it attests only the first
+ * agent. Each agent below gets its id from the agent above it. The policy therefore decides for every agent of the
+ * chain, and the chain is allowed only when every agent is allowed: an agent gets no more than each agent above it,
+ * whatever id its grant names. `agents` and `decisions` are in the same order, root first. The first agent that is not
+ * allowed decides, and an error names it when it is not the last agent.
+ */
+export function chainDecision(agents: readonly string[], decisions: readonly PolicyDecision[]): PolicyDecision {
+  const last = agents.length - 1;
+  if (agents.length === 0 || decisions.length !== agents.length) return { decision: "deny", reasons: [], errors: ["the delegation chain has no decision for every agent"], policyDigest: decisions[0]?.policyDigest ?? "" };
+  const refused = decisions.findIndex((d) => d.decision !== "allow" || d.errors.length > 0);
+  if (refused < 0) return { ...decisions[last]!, reasons: [...new Set(decisions.flatMap((d) => d.reasons))] };
+  const d = decisions[refused]!;
+  return { ...d, decision: "deny", errors: refused === last ? d.errors : [...d.errors, `the policy does not allow agent "${agents[refused]}", which is above "${agents[last]}" in the delegation chain`] };
+}
+
 /** True when the policy set contains a permit rule. Cedar answers, so a `permit(` in a comment does not count. */
 export function hasPermitRule(policyText: string): boolean {
   const parts = cedar.policySetTextToParts(policyText);
