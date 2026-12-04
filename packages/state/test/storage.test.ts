@@ -81,6 +81,30 @@ describe("storage backends", () => {
     }
   });
 
+  it("sqlite: a forget whose checkpoint another connection blocks fails, and compact completes it later", async () => {
+    const f = join(dir(), "busy.sqlite");
+    const l = new Ledger(f);
+    const a = await l.assert({ subject: "s", predicate: "p", value: "still-in-the-log", space: "org", actor: "x" });
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as { DatabaseSync: new (p: string) => { exec(sql: string): void; prepare(sql: string): { get(): unknown }; close(): void } };
+    const reader = new DatabaseSync(f);
+    reader.exec("BEGIN");
+    reader.prepare("SELECT COUNT(*) FROM events").get();
+    await expect(l.forget({ factId: a.fact.factId, actor: "dpo", reason: "r" })).rejects.toThrow(/checkpoint did not complete/);
+    expect((await l.get(a.fact.factId))?.forgotten).toBeDefined();
+    await expect(l.compact()).rejects.toThrow(/checkpoint did not complete/);
+    reader.exec("COMMIT");
+    reader.close();
+    await l.compact();
+    await l.close();
+    for (const suffix of ["", "-wal"]) {
+      try {
+        expect(readFileSync(f + suffix, "latin1")).not.toContain("still-in-the-log");
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+    }
+  });
+
   it("export writes the auditable JSONL from a SQLite ledger, and a JSONL ledger reads it back identically", async () => {
     const d = dir();
     const l = new Ledger(join(d, "ledger.sqlite"));

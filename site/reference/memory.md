@@ -21,13 +21,13 @@ Every tool returns its JSON as one text content item; a refusal is `isError: tru
 { "factId": "70cea8ca-…", "subject": "acct:42", "predicate": "plan", "value": "enterprise", "space": "org", "actor": "support-agent", "source": { "receiptId": "2814…" }, "provenance": "attested", "validFrom": "2026-09-08T18:26:04.449Z", "validTo": null, "confidence": null, "external": { "mem0": "mem_7" } }
 ```
 
-`provenance` is `claimed` (a direct writer said so; quarantined), `attested` (written through the gateway under a signed grant), or `verified` (attested, and the value equals what the gateway itself fetched). A forgotten fact has `value: null` and `forgotten: { valueDigest, digestKind, at }`.
+`provenance` is `claimed` (a direct writer said so; quarantined), `attested` (written through the gateway under a signed grant), or `verified` (attested, and the value equals what the gateway itself fetched). A confirmed fact reads as `attested` in every tool and method. A forgotten fact has `value: null` and `forgotten: { valueDigest, digestKind, at }`. Each time is in one form: UTC with milliseconds. The ledger converts each time that a caller supplies to that form, and refuses a value that is not an ISO 8601 date-time with `Z` or an offset.
 
 ### `memory.write`
 
 **Request** `{ "subject", "predicate", "value", "space", "actor"?, "validFrom"?, "confidence"?, "supersedes"?, "evidence"?: { "fact", "path"? } }`
 
-`supersedes` names the fact this one replaces, which stops being believed. `evidence` names a fact the gateway fetched for this call (a configured lookup); the value must equal it, or the field at `path`, and the write is then `verified`; otherwise it is refused. Through the gateway the actor is the grant's agent regardless of `actor`. With stores configured, a write whose stores take more than five minutes is refused before its ledger append; [`memory.repair`](#memory-repair) removes what the stores took.
+`supersedes` names the fact this one replaces, which stops being believed. The two facts must have the same space, subject, and predicate, or the write is refused. A read applies the replacement only when it returns facts of the replacement's provenance: a quarantined replacement does not end the earlier fact for a read that leaves quarantined facts out, and an attested replacement does not end a verified fact for a `requireVerified` read. A later fact that the read returns and that supersedes the replacement ends the earlier fact too. `evidence` names a fact the gateway fetched for this call (a configured lookup); the value must equal it, or the field at `path`, and the write is then `verified`; otherwise it is refused. Through the gateway the actor is the grant's agent regardless of `actor`. With stores configured, a write whose stores take more than five minutes is refused before its ledger append; [`memory.repair`](#memory-repair) removes what the stores took.
 
 **Response** `{ "fact": {…}, "eventId": "…", "txTime": "…", "supersedes": "<factId>" | null }`
 
@@ -49,7 +49,7 @@ The fact leaves the present, stays visible to questions about the past, and what
 
 ### `memory.forget`
 
-Erases the value from the ledger, keeping its digest (keyed when the server has a forget key; none when `keepDigest` is false), and from every store; the fact stops being believed. The receipt of this call is the certificate. **Request** `{ "factId", "reason", "keepDigest"? }` → **Response** `{ "factId", "valueDigest", "digestKind": "sha256" | "hmac-sha256" | "none", "txTime", "actor", "reason", "source", "erasedFromLedger": true, "removedFrom": [...], "verification": { "<store>": "verified" | "stillIndexed" | "unverified" | "failed" } }`. Refused while a hold stands.
+Erases the value from the ledger, keeping its digest (keyed when the server has a forget key; none when `keepDigest` is false), and from every store; the fact stops being believed. A forget is not an undo: the fact that the forgotten fact superseded stays superseded. The digest covers the fact id and the value, so equal values in two facts give different digests. On SQLite, a forget fails when another connection blocks the checkpoint of the write-ahead log, which can then still hold the value; the forget event is recorded, and `compact()` completes the erasure. The receipt of this call is the certificate. **Request** `{ "factId", "reason", "keepDigest"? }` → **Response** `{ "factId", "valueDigest", "digestKind": "sha256" | "hmac-sha256" | "none", "txTime", "actor", "reason", "source", "erasedFromLedger": true, "removedFrom": [...], "verification": { "<store>": "verified" | "stillIndexed" | "unverified" | "failed" } }`. Refused while a hold stands.
 
 ### `memory.hold`, `memory.release`
 
@@ -80,16 +80,17 @@ const ledger = new Ledger("ledger.sqlite", { forgetKey?: process.env.FORGET_KEY 
 
 | method | request | response |
 | --- | --- | --- |
-| `assert({ subject, predicate, value, space, actor, source?, provenance?, external?, validFrom?, confidence?, supersedes?, factId? })` | | `AssertEvent { eventId, kind: "assert", txTime, fact, supersedes }` |
+| `assert({ subject, predicate, value, space, actor, source?, provenance?, external?, validFrom?, confidence?, supersedes?, factId? })` | | `AssertEvent { eventId, kind: "assert", txTime, fact, supersedes }`; throws when the ledger already holds `factId`, and when `supersedes` names a fact of another space, subject, or predicate |
 | `asOf({ validAt?, txAt?, space?, subject?, predicate?, include?: "attested" \| "verified" \| "all" })` | | `Fact[]` believed at that moment |
 | `retract({ factId, actor, reason, source? })` | | `RetractEvent` |
 | `confirm({ factId, actor, source? })` | | `ConfirmEvent` |
-| `forget({ factId, actor, reason, source?, keepDigest? })` | | `ForgetEvent { …, valueDigest, digestKind }` |
+| `forget({ factId, actor, reason, source?, keepDigest? })` | | `ForgetEvent { …, valueDigest, digestKind, digestInput?: "factId+value" }`; an event from an earlier version has no `digestInput`, and its digest covers the value alone |
+| `forgetDigest(factId, value, key?)` (a function, not a method) | | the digest that a forget keeps: SHA-256, or HMAC-SHA-256 under `key`, of the canonical JSON of `{ factId, value }`; compute it again to check an erasure |
 | `hold(input)`, `release(input)`, `held(factId)` | `{ factId, actor, reason, source? }` | `HoldEvent`, `boolean` |
 | `sweep({ before, space?, actor, reason, source?, keepDigest? })` | | `{ forgotten: ForgetEvent[], held: string[] }` |
 | `repair({ factId, store, externalId, actor, reason, source? })` | | `RepairEvent`; throws when the ledger knows the fact id; returns the event that the entry already has |
 | `get(factId)`, `history(factId)`, `facts()`, `spaces()`, `count()`, `learnedBefore(before, space?)` | | a fact, its events, every fact, the space names, the event count, the facts learned before an instant |
-| `compact()`, `close()` | | SQLite checkpoints the WAL, Postgres runs `VACUUM FULL`; releases the store |
+| `compact()`, `close()` | | SQLite checkpoints the WAL and throws when another connection blocks the checkpoint, Postgres runs `VACUUM FULL`; releases the store |
 
 The event stores behind it, `JsonlStore`, `SqliteStore`, and `PostgresStore`, implement one `EventStore` interface; `openStore(location)` picks by path.
 

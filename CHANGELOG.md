@@ -4,6 +4,17 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: the fact ledger keeps its integrity rules on every read and write** (`@agent-custody/state`). Part of svayatta/pm#152.
+  - A fact supersedes only a fact of the same space, subject, and predicate. `Ledger.assert`, `validateAssert`, and `memory.write` refuse any other `supersedes`, and a read does not apply a stored supersession that breaks the rule.
+  - A read applies a supersession only when it returns facts of the replacement's provenance. A quarantined (`claimed`) replacement does not end an attested or verified fact for the default `memory.read`, and an attested replacement does not end a verified fact for `requireVerified`. A confirmation of the replacement makes it apply, and so does a later fact that the read returns and that supersedes the replacement. `asOf({ include: "all" })` and `includeClaimed` still show the replacement in place of the earlier fact.
+  - `Ledger.get`, `facts`, `learnedBefore`, and `memory.get` report a confirmed fact as `attested`, as `asOf` does. Before, they reported `claimed`, so a policy that reads `context.facts.target.provenance` saw the wrong provenance.
+  - A forget erases the value and does not undo a supersession: the fact that the forgotten fact superseded stays superseded. Only a retraction makes it believed again, as the documents say.
+  - The ledger refuses an assert with a fact id that it already holds. Before, the second assert replaced the space, value, and provenance that reads reported for the id.
+  - The ledger converts each time that a caller supplies (`validFrom`, `validAt`, `txAt`, the `before` of a sweep) to one form, UTC with milliseconds, and refuses a value that is not an ISO 8601 date-time with `Z` or an offset. Before, times were compared as text, so `09:00:00Z` sorted after `09:00:00.150Z`. A `validFrom` that an earlier version stored in another ISO form is converted on each read; the stored events do not change, and transaction times were always in this form.
+  - `JsonlStore.eventsAbout` (`selectAbout`) returns the asserts that supersede a matched fact and no further asserts, as the interface says and as the SQL stores do. Before, it followed a chain of supersessions to its end.
+  - `SqliteStore.compact` throws when another connection blocks the checkpoint of the write-ahead log, which can then still hold an erased value. `Ledger.forget` and `sweep` then throw after they record the forget events, so `memory.forget` does not report the value as erased from the ledger; call `compact()` again to complete the erasure.
+  - The forget digest covers the fact id and the value: the SHA-256, or the HMAC-SHA-256 under the forget key, of the canonical JSON of `{ factId, value }`. Equal values in two facts give different digests. New `forgetDigest(factId, value, key?)` computes a digest again to check an erasure. New forget events carry `digestInput: "factId+value"`; an event without it is from an earlier version, and its digest covers the value alone.
+
 ## 0.16.15 — 2026-12-04
 
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.

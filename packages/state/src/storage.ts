@@ -15,7 +15,10 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { AssertEvent, LedgerEvent } from "./ledger.ts";
 
-/** Which facts a query is about. Every field narrows; an absent field means any. */
+/**
+ * Which facts a query is about. Every field narrows; an absent field means any. The stores compare instants as text,
+ * so each instant must be in the fixed-width UTC form with milliseconds that the ledger writes.
+ */
 export interface EventQuery {
   /** only events the ledger had recorded by this instant, inclusive; the transaction-time cut of a bitemporal read */
   txAtMost?: string;
@@ -45,7 +48,7 @@ export interface EventStore {
   append(event: LedgerEvent): Promise<void>;
   /** replaces one assert event in place, for forget: the value is gone from the store, not merely superseded */
   replaceAssert(event: AssertEvent): Promise<void>;
-  /** after erasures: reclaims whatever the store may still hold of the erased values. A no-op where nothing lingers. */
+  /** after erasures: reclaims whatever the store may still hold of the erased values. A no-op where nothing lingers. Throws when it cannot reclaim. */
   compact(): Promise<void>;
   close(): Promise<void>;
 }
@@ -64,7 +67,9 @@ export function selectAbout(events: LedgerEvent[], q: EventQuery): LedgerEvent[]
     if (q.predicate !== undefined && e.fact.predicate !== q.predicate) continue;
     ids.add(e.fact.factId);
   }
-  for (const e of events) if (e.kind === "assert" && e.supersedes && ids.has(e.supersedes)) ids.add(e.fact.factId);
+  // One hop: the asserts that supersede a matched fact, and not the asserts that supersede those.
+  const matched = new Set(ids);
+  for (const e of events) if (e.kind === "assert" && e.supersedes && matched.has(e.supersedes)) ids.add(e.fact.factId);
   return events.filter((e) => ids.has(factIdOf(e)) && (q.txAtMost === undefined || e.txTime <= q.txAtMost));
 }
 
@@ -219,7 +224,12 @@ export class SqliteStore implements EventStore {
   }
   async compact(): Promise<void> {
     // The old row image would otherwise linger in the write-ahead log; a truncating checkpoint removes it.
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    // Another connection that reads or writes can block the checkpoint, and the log then still holds the image.
+    // The checkpoint waits for such a connection only under a busy timeout.
+    this.db.exec("PRAGMA busy_timeout = 1000");
+    const { busy } = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
+    this.db.exec("PRAGMA busy_timeout = 0");
+    if (busy) throw new Error("sqlite: the checkpoint did not complete because another connection uses the database, so the write-ahead log can still hold an erased value; run compact again");
   }
   async close(): Promise<void> {
     this.db.exec("PRAGMA optimize");
