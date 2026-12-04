@@ -4,6 +4,14 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a delegated grant gets no more than each agent above it** (Part of svayatta/pm#152). The principal's signature attests only the first agent of a delegation chain. Each agent below gets its id from the agent above it. The gateway and the door now apply that to every decision that reads an agent id.
+  - The policy (Cedar, Rego, or an OPA server) decides one time for each agent in the chain, root first, and the call is allowed only when every decision is an allow. A `forbid` that names an agent applies to every agent below it, and a `permit` that names a sub-agent needs a permit for each agent above it. Before, only the last agent's id reached the policy. When an agent above the last one is not allowed, the receipt's `policy.errors` names it. New `chainDecision` in `src/policy.ts`. **A policy that permits a sub-agent by its id must now also permit each agent above it.**
+  - `context.grant.chain` (Rego: `input.context.grant.chain`) holds the agent id of each grant in the chain, root first, with one id for a direct grant. The gateway also sends it upstream as `_meta["agent-custody/chain"]` (`CHAIN_META_KEY`) under a delegated grant.
+  - `policy simulate` decides a receipt under a delegated grant in the same way. New `grantChainAgents` in `src/delegation.ts`.
+  - The gateway denies a tool under an approval rule to a delegated grant, and opens no approval request for it: an approval names one agent, and the approver reads that id.
+  - The gateway opens no session for a delegated grant that names its agent by a did:key, because no caller shows the gateway that key. The door accepts such a grant only on a request that the did:key signed; without that signature the arrival is `claimed` with `grant: "invalid"`. A did:key grant that the principal signed is unchanged.
+  - At the door, an arrival under a delegated grant is matched against `{ "agent" }` admission entries, and counted in `rate` and the behaviour history, as the first agent of its chain.
+
 ## 0.16.15 — 2026-12-04
 
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.

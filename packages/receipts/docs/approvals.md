@@ -6,6 +6,8 @@ The approval is a DSSE envelope signed with an approver's Ed25519 key. Its paylo
 
 ## Configure the gateway
 
+An approval names one agent, and the approver reads that id. So a tool under an approval rule needs a grant that the principal signed. Under a [delegated grant](policies.md#delegated-grants) the gateway denies the tool, opens no approval request, and records the reason in the receipt.
+
 Generate approver keys with `agent-custody keygen --dir keys --name approver`, keep their private halves with the people approving actions, and add their public halves to the gateway:
 
 ```json

@@ -8,12 +8,12 @@ For an intercepted call to tool `T` by the agent named in the grant:
 
 | Cedar slot | value |
 | --- | --- |
-| `principal` | `Agent::"<agent id from the grant>"` |
+| `principal` | `Agent::"<agent id from the grant>"`. For a [delegated grant](#delegated-grants), the policy decides one time for each agent in the chain. |
 | `action` | `Action::"<T>"` |
 | `resource` | `Tool::"<T>"` |
 | `context.args` | the call's arguments, exactly as the agent sent them. **Provenance: claimed.** |
 | `context.facts` | results of the gateway's own upstream lookups configured in `facts`. In Cedar, a `null` field is left out, because Cedar has no null, so `context.facts.payment has description` is false when Stripe returned `"description": null`; a `null` inside a list denies the call, because leaving it out would move the elements after it. The receipt keeps the result as returned, and Rego and OPA policies see it unchanged. **Provenance: observed.** |
-| `context.grant` | `{ principal, scopes }` from the signed delegation. **Provenance: attested.** |
+| `context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` holds the agent id of each grant in the chain, and has one id for a grant that the principal signed. **Provenance: attested.** |
 
 No entity hierarchy or schema is loaded yet, so policies reason about `context` and the three identifiers above.
 
@@ -178,12 +178,12 @@ The input is the Cedar request with plain strings for the three identifiers:
 
 | Rego | value |
 | --- | --- |
-| `input.principal` | the agent id from the grant |
+| `input.principal` | the agent id from the grant. For a [delegated grant](#delegated-grants), the policy decides one time for each agent in the chain. |
 | `input.action` | the tool name |
 | `input.resource` | the tool name |
 | `input.context.args` | the call's arguments. **Provenance: claimed.** |
 | `input.context.facts` | the gateway's own upstream lookups. **Provenance: observed.** |
-| `input.context.grant` | `{ principal, scopes }` from the signed delegation. **Provenance: attested.** |
+| `input.context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` is the list of agent ids in the chain, root first. **Provenance: attested.** |
 
 The policy declares `package agentcustody` and defines two rules:
 
@@ -333,7 +333,7 @@ The report is an analysis of the supplied receipt directory; it does not prove t
 
 ## How an arrival at the door becomes a Cedar request
 
-The [door](door.md) uses the same evaluator for arrivals at your own HTTP surface. `principal` is `Agent::"<agent>"` for the agent a verified grant names, and `Agent::"unknown"` for every other arrival: a declared name is a claim and stays in the arrival fact. `action` and `resource` are the route the arrival fell under. `context.args` is the request (`method`, `path`, `query`, `headers`, a JSON `body` when small, `bodyBytes`, `bodyDigest`; `bodyOversized: true` and no digest when the body passed `maxBodyBytes`), claimed. The policy reads it with `null` members dropped and numbers that are not safe integers as strings, since Cedar refuses both. `context.facts.arrival` is the door's own observation of the arrival: its `class` (`verified`, `claimed`, `unknown`), `subject`, what became of its `grant`, and its `remote` address. `context.grant` is present only for a verified arrival. A policy that lets `unknown` through on a route lets everything through on that route.
+The [door](door.md) uses the same evaluator for arrivals at your own HTTP surface. `principal` is `Agent::"<agent>"` for the agent a verified grant names (each agent of the chain in turn for a [delegated grant](#delegated-grants)), and `Agent::"unknown"` for every other arrival: a declared name is a claim and stays in the arrival fact. `action` and `resource` are the route the arrival fell under. `context.args` is the request (`method`, `path`, `query`, `headers`, a JSON `body` when small, `bodyBytes`, `bodyDigest`; `bodyOversized: true` and no digest when the body passed `maxBodyBytes`), claimed. The policy reads it with `null` members dropped and numbers that are not safe integers as strings, since Cedar refuses both. `context.facts.arrival` is the door's own observation of the arrival: its `class` (`verified`, `claimed`, `unknown`), `subject`, what became of its `grant`, and its `remote` address. `context.grant` is present only for a verified arrival. A policy that lets `unknown` through on a route lets everything through on that route.
 
 ```cedar
 permit(principal, action == Action::"catalogue", resource);
@@ -347,3 +347,34 @@ when {
 ```
 
 A bound on an amount needs both ends: `amount <= 5000` alone lets a negative refund through, and the door relays the body as it came. A permit that names an agent, `principal == Agent::"shopping-agent"`, is satisfied only by a verified grant for that agent: a declared name never reaches the principal slot. `agent-custody check` still warns on a permit that names an agent without requiring `context.facts.arrival.class == "verified"`, because a policy copied from the gateway reads as if it did.
+
+## Delegated grants
+
+A principal signs the first grant of a chain. That signature attests only the first agent. Each agent below gets its id from the agent above it, which signs its grant. So a policy does not take the id of a sub-agent as proof of who the sub-agent is.
+
+The gateway and the door apply one rule: authority gets smaller along the chain, and never larger.
+
+- The policy decides one time for each agent in the chain, from the first agent to the last. Each decision has that agent as `principal` and the same `action`, `resource`, and `context`.
+- The call is allowed only when every decision is an allow. A `forbid` that names an agent applies to every agent below it. A `permit` that names a sub-agent is not sufficient: each agent above the sub-agent must also be permitted.
+- When an agent above the last one is not allowed, the receipt records the deny with the rules of that decision in `reasons`, and `errors` names the agent: `the policy does not allow agent "planner", which is above "refunder" in the delegation chain`.
+- `context.grant.chain` holds the agent ids of the chain. Cedar reads a list as a set, so use `contains`. Rego and OPA read the list in order, root first.
+
+```cedar
+permit(principal, action == Action::"customer.lookup", resource);
+
+permit(principal, action == Action::"stripe.refund", resource)
+when { context.args.amount <= 100000 };
+
+forbid(principal == Agent::"intern-agent", action == Action::"stripe.refund", resource)
+when { context.args.amount > 1000 };
+
+forbid(principal, action == Action::"stripe.refund", resource)
+when { context.grant.chain.contains("contractor-agent") };
+```
+
+With this policy, a sub-agent of `intern-agent` refunds at most 1000, whatever id its grant names. A grant with `contractor-agent` at any position in its chain refunds nothing. `policy simulate` applies the same rule when it replays a receipt.
+
+Two more rules apply to a delegated grant at the gateway:
+
+- A tool under an [approval rule](approvals.md) is denied. An approval names one agent, and the approver reads that id. Give the agent a grant that the principal signs.
+- A delegated grant that names its agent by a did:key gets no session, because the gateway cannot check that the caller holds the key. The [door](door.md#a-did-key-agent) accepts such a grant only on a request that the key signed.
