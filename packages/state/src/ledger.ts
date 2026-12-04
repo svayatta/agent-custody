@@ -420,11 +420,13 @@ export class Ledger {
     });
   }
 
-  async release(input: HoldInput): Promise<HoldEvent> {
-    if (!(await this.held(input.factId))) throw new Error(`fact ${input.factId} is not on hold`);
-    const event: HoldEvent = { eventId: randomUUID(), kind: "release", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null } };
-    await this.store.append(event);
-    return event;
+  release(input: HoldInput): Promise<HoldEvent> {
+    return this.exclusive([input.factId], async () => {
+      if (!(await this.held(input.factId))) throw new Error(`fact ${input.factId} is not on hold`);
+      const event: HoldEvent = { eventId: randomUUID(), kind: "release", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null } };
+      await this.store.append(event);
+      return event;
+    });
   }
 
   /**
@@ -445,7 +447,7 @@ export class Ledger {
 
   /**
    * Runs one step at a time per fact id in this process, so the check and the append of two writes about one fact
-   * cannot interleave: an assert, a repair, a confirmation, a retraction, a hold, and a forget of one id, and an assert
+   * cannot interleave: an assert, a repair, a confirmation, a retraction, a hold, a release, and a forget of one id, and an assert
    * that supersedes a fact and a confirmation of that fact or of another replacement of it. The ids are locked in one
    * order, so two steps cannot wait on each other.
    * Two processes that share a store need the check and the append in one transaction (for example a per-fact-id advisory lock), which this version does not do.
@@ -476,12 +478,18 @@ export class Ledger {
   async sweep(input: SweepInput): Promise<{ forgotten: ForgetEvent[]; held: string[] }> {
     const forgotten: ForgetEvent[] = [];
     const held: string[] = [];
-    for (const f of await this.learnedBefore(input.before, input.space)) {
-      if (await this.held(f.factId)) {
-        held.push(f.factId);
-        continue;
+    try {
+      for (const f of await this.learnedBefore(input.before, input.space)) {
+        if (await this.held(f.factId)) {
+          held.push(f.factId);
+          continue;
+        }
+        forgotten.push(await this.forget({ factId: f.factId, actor: input.actor, reason: input.reason, ...(input.source ? { source: input.source } : {}), ...(input.keepDigest === undefined ? {} : { keepDigest: input.keepDigest }), compact: false }));
       }
-      forgotten.push(await this.forget({ factId: f.factId, actor: input.actor, reason: input.reason, ...(input.source ? { source: input.source } : {}), ...(input.keepDigest === undefined ? {} : { keepDigest: input.keepDigest }), compact: false }));
+    } catch (e) {
+      // The facts before the failure are forgotten, so the store still reclaims. The caller gets the first error.
+      if (forgotten.length > 0) await this.store.compact().catch(() => {});
+      throw e;
     }
     if (forgotten.length > 0) await this.store.compact();
     return { forgotten, held };
