@@ -101,6 +101,7 @@ class MemoryClient:
         return out["facts"]
 
     async def retract(self, fact_id: str, reason: str, *, actor: Optional[str] = None) -> Dict[str, Any]:
+        """Undoes a belief that is still claimed. The server refuses a direct writer's retraction of a fact a gateway attested, verified or confirmed."""
         return await self._call("memory.retract", {"factId": fact_id, "reason": reason, "actor": actor})
 
     async def history(self, fact_id: str) -> List[Dict[str, Any]]:

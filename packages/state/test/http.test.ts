@@ -1,6 +1,6 @@
 // One ledger shared over HTTP by a gateway and a direct writer: the deployment quarantine was built for. Each holds its
 // own token, and only the gateway's is believed about receipts, agents, and observed facts.
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -10,9 +10,11 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createDelegation, createGateway, generateKeyPair, loadConfig, writeKeyPair, type Gateway } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
 import { serveMemoryHttp, type RunningMemoryServer } from "../src/http.ts";
+import { MIN_CALLER, TOOLS } from "../src/server.ts";
 import type { Store } from "../src/stores.ts";
 
-const value = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
+const text = (r: CallToolResult) => (r.content[0] as { text: string }).text;
+const value = (r: CallToolResult) => JSON.parse(text(r));
 
 describe("memory server over HTTP", () => {
   let dir: string;
@@ -112,6 +114,91 @@ describe("memory server over HTTP", () => {
     await strict.close();
   });
 
+  /** A caller with the gateways' token and what a gateway sets on a call, for the tools this suite's own gateway has no scope for. */
+  async function gatewayToken() {
+    const c = new Client({ name: "gw", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: "Bearer gateway-secret" } } }));
+    const meta = { "agent-custody/receipt": "22222222-2222-4222-8222-222222222222", "agent-custody/agent": "records-agent" };
+    return { close: () => c.close(), call: async (name: string, args: Record<string, unknown>) => (await c.callTool({ name, arguments: args, _meta: meta })) as CallToolResult };
+  }
+  const asDirect = async (name: string, args: Record<string, unknown>) => (await direct.callTool({ name, arguments: args })) as CallToolResult;
+
+  // Nothing checks a direct writer's grant or policy, and no receipt names it. It may add to quarantine and read.
+  // Whatever erases, holds, releases, repairs or confirms needs a gateway, whose receipt then says who did it.
+  it("a direct token cannot confirm, sweep, release, forget, hold or repair: what a gateway attested and held is still there afterwards", async () => {
+    const g = await gatewayToken();
+    const kyc = value(await g.call("memory.write", { subject: "customer:42", predicate: "kyc_status", value: "passed on 2026-11-30", space: "org" })).fact;
+    const dispute = value(await g.call("memory.write", { subject: "customer:42", predicate: "dispute", value: "chargeback under litigation", space: "org" })).fact;
+    expect((await g.call("memory.hold", { factId: dispute.factId, reason: "litigation hold LH-7" })).isError).toBeFalsy();
+    const before = readFileSync(ledgerFile, "utf8");
+    const attempts: [string, Record<string, unknown>][] = [
+      ["memory.confirm", { factId: kyc.factId }],
+      ["memory.sweep", { before: "2099-01-01T00:00:00Z", reason: "x" }],
+      ["memory.release", { factId: dispute.factId, reason: "x" }],
+      ["memory.sweep", { before: "2099-01-01T00:00:00Z", reason: "x" }],
+      ["memory.forget", { factId: kyc.factId, reason: "x" }],
+      ["memory.hold", { factId: kyc.factId, reason: "x" }],
+      ["memory.repair", { reason: "x" }],
+    ];
+    for (const [name, args] of attempts) {
+      const r = await asDirect(name, args);
+      expect(r.isError, `${name}: ${text(r)}`).toBe(true);
+      expect(text(r), name).toMatch(/through the receipts gateway/);
+    }
+    expect(readFileSync(ledgerFile, "utf8")).toBe(before);
+    const ledger = new Ledger(ledgerFile);
+    expect((await ledger.asOf({ subject: "customer:42" })).map((f) => f.value).sort()).toEqual(["chargeback under litigation", "passed on 2026-11-30"]);
+    expect(await ledger.held(dispute.factId)).toBe(true);
+    await g.close();
+  });
+
+  it("every tool has a least caller, and the direct token reaches exactly the tools listed for it", async () => {
+    expect([...MIN_CALLER.keys()].sort()).toEqual(TOOLS.map((t) => t.name).sort());
+    const g = await gatewayToken();
+    const own = value(await asDirect("memory.write", { subject: "acct:7", predicate: "note", value: "call back", space: "team:support", actor: "sdk-agent" })).fact;
+    // arguments each tool accepts for a fact of the caller's own, so that a refusal can only be about who is calling
+    const args: Record<string, Record<string, unknown>> = {
+      "memory.write": { subject: "acct:7", predicate: "note", value: "called", space: "team:support", supersedes: own.factId },
+      "memory.read": { subject: "acct:7", includeClaimed: true },
+      "memory.get": { factId: own.factId },
+      "memory.history": { factId: own.factId },
+      "memory.retract": { factId: own.factId, reason: "x" },
+      "memory.confirm": { factId: own.factId },
+      "memory.forget": { factId: own.factId, reason: "x" },
+      "memory.hold": { factId: own.factId, reason: "x" },
+      "memory.release": { factId: own.factId, reason: "x" },
+      "memory.sweep": { before: "2000-01-01T00:00:00Z", reason: "x" },
+      "memory.repair": { reason: "x" },
+    };
+    for (const tool of TOOLS) {
+      const r = await asDirect(tool.name, args[tool.name]!);
+      if (MIN_CALLER.get(tool.name) === "direct") expect(r.isError, `${tool.name}: ${text(r)}`).toBeFalsy();
+      else expect(text(r), tool.name).toMatch(/through the receipts gateway/);
+    }
+    // a tool the table does not list is closed to a direct caller before the server looks for it; a gateway is told that it does not exist
+    expect(text(await asDirect("memory.shiny", {}))).toMatch(/only through the receipts gateway/);
+    expect(text(await g.call("memory.shiny", {}))).toMatch(/unknown tool/);
+    await g.close();
+  });
+
+  it("a direct writer cannot undo what a gateway stands behind: retracting an attested or confirmed fact is refused", async () => {
+    const g = await gatewayToken();
+    const attested = value(await g.call("memory.write", { subject: "acct:9", predicate: "owner", value: "dana", space: "org" })).fact;
+    const retracted = await asDirect("memory.retract", { factId: attested.factId, reason: "x" });
+    expect(retracted.isError, text(retracted)).toBe(true);
+    expect(text(retracted)).toMatch(/only through the receipts gateway/);
+    // a fact that a gateway confirmed has left quarantine, and with it the direct writer's reach
+    const note = value(await asDirect("memory.write", { subject: "acct:9", predicate: "note", value: "prefers email", space: "org" })).fact;
+    expect((await g.call("memory.confirm", { factId: note.factId })).isError).toBeFalsy();
+    expect((await asDirect("memory.retract", { factId: note.factId, reason: "x" })).isError).toBe(true);
+    // what is still in quarantine stays a direct writer's to correct
+    const draft = value(await asDirect("memory.write", { subject: "acct:9", predicate: "draft", value: 1, space: "org" })).fact;
+    const next = value(await asDirect("memory.write", { subject: "acct:9", predicate: "draft", value: 2, space: "org", supersedes: draft.factId })).fact;
+    expect((await asDirect("memory.retract", { factId: next.factId, reason: "wrong" })).isError).toBeFalsy();
+    expect((await new Ledger(ledgerFile).asOf({ subject: "acct:9", include: "attested" })).map((f) => [f.predicate, f.value]).sort()).toEqual([["note", "prefers email"], ["owner", "dana"]]);
+    await g.close();
+  });
+
   it("refuses to start with an empty token", async () => {
     await expect(serveMemoryHttp(new Ledger(join(dir, "e1.jsonl")), { port: 0, tokens: [""] })).rejects.toThrow(/token cannot be empty/);
     await expect(serveMemoryHttp(new Ledger(join(dir, "e2.jsonl")), { port: 0, tokens: ["t"], directTokens: [""], requireGateway: false })).rejects.toThrow(/token cannot be empty/);
@@ -151,7 +238,9 @@ describe("memory server over HTTP", () => {
     const server = await serveMemoryHttp(new Ledger(join(dir, "r.jsonl")), { port: 0, tokens: ["t"], stores: [store] });
     const c = new Client({ name: "x", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: { authorization: "Bearer t" } } }));
-    const results = (await Promise.all([1, 2, 3].map(() => c.callTool({ name: "memory.repair", arguments: { reason: "outage" } })))) as CallToolResult[];
+    // memory.repair is a gateway's tool, so each call carries what a gateway sets on one
+    const meta = { "agent-custody/receipt": "33333333-3333-4333-8333-333333333333", "agent-custody/agent": "records-agent" };
+    const results = (await Promise.all([1, 2, 3].map(() => c.callTool({ name: "memory.repair", arguments: { reason: "outage" }, _meta: meta })))) as CallToolResult[];
     expect(results.map((r) => r.isError === true)).toEqual([false, false, false]);
     expect(most).toBe(1);
     await c.close();
