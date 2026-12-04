@@ -22,34 +22,38 @@ export interface Source {
 export type FactProvenance = "claimed" | "attested" | "verified";
 const RANK: Record<FactProvenance, number> = { claimed: 0, attested: 1, verified: 2 };
 
-const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,3})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
 
 /**
  * An instant in one fixed-width UTC form with milliseconds (24 characters), so that text order is time order; null for
- * a text that is not an ISO 8601 date-time with Z or an offset, for a time outside the years 0000 to 9999, and for a
- * time with digits past the millisecond: the form cannot keep them, and two times that differ only there would become one.
+ * a text that is not an ISO 8601 date-time with Z or an offset, and for a time outside the years 0000 to 9999. The
+ * form cuts the digits past the millisecond.
  */
 function fixedWidth(value: string): string | null {
   const day = typeof value === "string" ? ISO_INSTANT.exec(value)?.[1] : undefined;
   const midnight = day === undefined ? NaN : Date.parse(`${day}T00:00:00Z`);
   // Date.parse moves a day that the month does not have into the next month. Such a value is refused.
   if (Number.isNaN(midnight) || !new Date(midnight).toISOString().startsWith(day!)) return null;
-  const t = Date.parse(value);
+  const t = Date.parse(value.replace(/(\.\d{3})\d+/, "$1"));
   const text = Number.isNaN(t) ? "" : new Date(t).toISOString();
   // An offset can move the last or the first year out of the four-digit range, and the longer form sorts wrongly.
   return text.length === 24 ? text : null;
 }
 
-/** The fixed-width form of a time that a caller supplies. The ledger applies it to every such time, and refuses any other text. */
+/**
+ * The fixed-width form of a time that a caller supplies. The ledger applies it to every such time, and refuses any
+ * other text. It also refuses digits past the millisecond: two times that differ only there would become one.
+ */
 function instant(value: string): string {
   const text = fixedWidth(value);
-  if (text === null) throw new Error(`not an ISO 8601 date-time with Z or an offset and at most three decimals of the second: ${JSON.stringify(value)}`);
+  if (text === null || /\.\d{4}/.test(value)) throw new Error(`not an ISO 8601 date-time with Z or an offset and at most three decimals of the second: ${JSON.stringify(value)}`);
   return text;
 }
 
 /**
  * A stored fact as a read returns it. A confirmation lifts claimed to attested. A validFrom that an earlier version
- * stored in another ISO form is put in the fixed-width form; any other stored text stays as it is.
+ * stored in another ISO form, or with digits past the millisecond, is put in the fixed-width form; any other stored
+ * text stays as it is.
  */
 function asRead(fact: Fact, confirmed: boolean): Fact {
   return { ...fact, provenance: confirmed && fact.provenance === "claimed" ? "attested" : fact.provenance, validFrom: fixedWidth(fact.validFrom) ?? fact.validFrom };
@@ -311,6 +315,13 @@ export class Ledger {
       if (await this.retractedAt(input.supersedes)) throw new Error(`fact ${input.supersedes} is retracted`);
       if (validFrom < prior.fact.validFrom) throw new Error(`replacement cannot start before the fact it supersedes`);
     }
+    if (input.factId !== undefined) {
+      const prior = await this.store.eventsFor(input.factId);
+      // A repair removed the stores' entries of this id, so an assert now would give the ledger a fact that no store holds.
+      if (prior.some((e) => e.kind === "repair")) throw new Error(`fact ${input.factId} was claimed by a repair, so the ledger refuses to record it`);
+      // A second assert of an id would replace the space, value, and provenance that every read reports for it.
+      if (prior.some((e) => e.kind === "assert" && e.fact.factId === input.factId)) throw new Error(`fact ${input.factId} is already in the ledger`);
+    }
   }
 
   assert(input: AssertInput): Promise<AssertEvent> {
@@ -319,13 +330,6 @@ export class Ledger {
 
   private async appendAssert(input: AssertInput): Promise<AssertEvent> {
     await this.validateAssert(input);
-    if (input.factId !== undefined) {
-      const prior = await this.store.eventsFor(input.factId);
-      // A repair removed the stores' entries of this id, so an assert now would give the ledger a fact that no store holds.
-      if (prior.some((e) => e.kind === "repair")) throw new Error(`fact ${input.factId} was claimed by a repair, so the ledger refuses to record it`);
-      // A second assert of an id would replace the space, value, and provenance that every read reports for it.
-      if (prior.some((e) => e.kind === "assert" && e.fact.factId === input.factId)) throw new Error(`fact ${input.factId} is already in the ledger`);
-    }
     const txTime = this.now().toISOString();
     const validFrom = input.validFrom === undefined ? txTime : instant(input.validFrom);
     const event: AssertEvent = {
@@ -352,39 +356,49 @@ export class Ledger {
     return event;
   }
 
-  async retract(input: RetractInput): Promise<RetractEvent> {
-    if (!(await this.factById(input.factId))) throw new Error(`cannot retract unknown fact ${input.factId}`);
-    if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is already retracted`);
-    const event: RetractEvent = {
-      eventId: randomUUID(),
-      kind: "retract",
-      txTime: this.now().toISOString(),
-      factId: input.factId,
-      actor: input.actor,
-      reason: input.reason,
-      source: input.source ?? { receiptId: null },
-    };
-    await this.store.append(event);
-    return event;
-  }
-
-  async confirm(input: ConfirmInput): Promise<ConfirmEvent> {
-    // The fact that an assert supersedes never changes, so the read before the lock gives the id to lock on.
-    const supersedes = (await this.factById(input.factId))?.supersedes ?? undefined;
-    return this.exclusive([input.factId, supersedes], async () => {
-      const prior = await this.factById(input.factId);
-      if (!prior) throw new Error(`cannot confirm unknown fact ${input.factId}`);
-      if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is retracted`);
-      if (prior.fact.provenance !== "claimed" || (await this.confirmedAt(input.factId))) throw new Error(`fact ${input.factId} is already attested`);
-      // A confirmation of a superseded fact would lift it above its replacement, and the supersession would stop.
-      if (prior.fact.validTo !== null) throw new Error(`fact ${input.factId} is superseded; confirm its replacement`);
-      // The confirmation puts a supersession of an attested fact in force. A fact has one replacement in force at most.
-      const target = supersedes ? await this.factById(supersedes) : undefined;
-      if (target && target.fact.provenance === "attested" && target.fact.validTo !== null && replaces(prior.fact, target.fact)) throw new Error(`fact ${input.factId} supersedes fact ${supersedes}, which already has a replacement; retract one of the two first`);
-      const event: ConfirmEvent = { eventId: randomUUID(), kind: "confirm", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, source: input.source ?? { receiptId: null } };
+  retract(input: RetractInput): Promise<RetractEvent> {
+    return this.exclusive([input.factId], async () => {
+      if (!(await this.factById(input.factId))) throw new Error(`cannot retract unknown fact ${input.factId}`);
+      if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is already retracted`);
+      const event: RetractEvent = {
+        eventId: randomUUID(),
+        kind: "retract",
+        txTime: this.now().toISOString(),
+        factId: input.factId,
+        actor: input.actor,
+        reason: input.reason,
+        source: input.source ?? { receiptId: null },
+      };
       await this.store.append(event);
       return event;
     });
+  }
+
+  async confirm(input: ConfirmInput): Promise<ConfirmEvent> {
+    // The lock includes the fact that this fact supersedes. An assert of this fact can be recorded after the read
+    // here, so the step reads that id again and, when the lock does not include it, a second turn locks it. The id
+    // never changes after the assert, so a third turn does not occur.
+    let supersedes = (await this.factById(input.factId))?.supersedes ?? undefined;
+    for (;;) {
+      const locked = supersedes;
+      const event = await this.exclusive([input.factId, locked], async () => {
+        const prior = await this.factById(input.factId);
+        if (!prior) throw new Error(`cannot confirm unknown fact ${input.factId}`);
+        supersedes = prior.supersedes ?? undefined;
+        if (supersedes !== locked) return null;
+        if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is retracted`);
+        if (prior.fact.provenance !== "claimed" || (await this.confirmedAt(input.factId))) throw new Error(`fact ${input.factId} is already attested`);
+        // A confirmation of a superseded fact would lift it above its replacement, and the supersession would stop.
+        if (prior.fact.validTo !== null) throw new Error(`fact ${input.factId} is superseded; confirm its replacement`);
+        // The confirmation puts a supersession of an attested fact in force. A fact has one replacement in force at most.
+        const target = supersedes ? await this.factById(supersedes) : undefined;
+        if (target && target.fact.provenance === "attested" && target.fact.validTo !== null && replaces(prior.fact, target.fact)) throw new Error(`fact ${input.factId} supersedes fact ${supersedes}, which already has a replacement; retract one of the two first`);
+        const event: ConfirmEvent = { eventId: randomUUID(), kind: "confirm", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, source: input.source ?? { receiptId: null } };
+        await this.store.append(event);
+        return event;
+      });
+      if (event) return event;
+    }
   }
 
   /** Whether a legal hold currently stands on the fact. */
@@ -394,14 +408,16 @@ export class Ledger {
     return held;
   }
 
-  async hold(input: HoldInput): Promise<HoldEvent> {
-    const prior = await this.factById(input.factId);
-    if (!prior) throw new Error(`cannot hold unknown fact ${input.factId}`);
-    if (prior.fact.forgotten) throw new Error(`fact ${input.factId} is already forgotten`);
-    if (await this.held(input.factId)) throw new Error(`fact ${input.factId} is already on hold`);
-    const event: HoldEvent = { eventId: randomUUID(), kind: "hold", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null } };
-    await this.store.append(event);
-    return event;
+  hold(input: HoldInput): Promise<HoldEvent> {
+    return this.exclusive([input.factId], async () => {
+      const prior = await this.factById(input.factId);
+      if (!prior) throw new Error(`cannot hold unknown fact ${input.factId}`);
+      if (prior.fact.forgotten) throw new Error(`fact ${input.factId} is already forgotten`);
+      if (await this.held(input.factId)) throw new Error(`fact ${input.factId} is already on hold`);
+      const event: HoldEvent = { eventId: randomUUID(), kind: "hold", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null } };
+      await this.store.append(event);
+      return event;
+    });
   }
 
   async release(input: HoldInput): Promise<HoldEvent> {
@@ -429,8 +445,9 @@ export class Ledger {
 
   /**
    * Runs one step at a time per fact id in this process, so the check and the append of two writes about one fact
-   * cannot interleave: an assert and a repair of one id, and an assert that supersedes a fact and a confirmation of
-   * that fact or of another replacement of it. The ids are locked in one order, so two steps cannot wait on each other.
+   * cannot interleave: an assert, a repair, a confirmation, a retraction, a hold, and a forget of one id, and an assert
+   * that supersedes a fact and a confirmation of that fact or of another replacement of it. The ids are locked in one
+   * order, so two steps cannot wait on each other.
    * Two processes that share a store need the check and the append in one transaction (for example a per-fact-id advisory lock), which this version does not do.
    */
   private async exclusive<T>(factIds: (string | undefined)[], step: () => Promise<T>): Promise<T> {
@@ -477,20 +494,23 @@ export class Ledger {
    * store's reclaim step is left to the caller, for a batch of forgets followed by one compact().
    */
   async forget(input: ForgetInput & { compact?: boolean }): Promise<ForgetEvent> {
-    const prior = await this.factById(input.factId);
-    if (!prior) throw new Error(`cannot forget unknown fact ${input.factId}`);
-    if (prior.fact.forgotten) throw new Error(`fact ${input.factId} is already forgotten`);
-    if (await this.held(input.factId)) throw new Error(`fact ${input.factId} is on legal hold; release it first`);
-    const txTime = this.now().toISOString();
-    const digestKind: DigestKind = input.keepDigest === false ? "none" : this.forgetKey ? "hmac-sha256" : "sha256";
-    const valueDigest = digestKind === "none" ? null : forgetDigest(input.factId, prior.fact.value, this.forgetKey ?? undefined);
-    for (const e of await this.store.eventsFor(input.factId)) {
-      if (e.kind === "assert" && e.fact.factId === input.factId) {
-        await this.store.replaceAssert({ ...e, fact: { ...e.fact, value: null, forgotten: { valueDigest, digestKind, ...(valueDigest === null ? {} : { digestInput: "factId+value" as const }), at: txTime } } });
+    const event = await this.exclusive([input.factId], async () => {
+      const prior = await this.factById(input.factId);
+      if (!prior) throw new Error(`cannot forget unknown fact ${input.factId}`);
+      if (prior.fact.forgotten) throw new Error(`fact ${input.factId} is already forgotten`);
+      if (await this.held(input.factId)) throw new Error(`fact ${input.factId} is on legal hold; release it first`);
+      const txTime = this.now().toISOString();
+      const digestKind: DigestKind = input.keepDigest === false ? "none" : this.forgetKey ? "hmac-sha256" : "sha256";
+      const valueDigest = digestKind === "none" ? null : forgetDigest(input.factId, prior.fact.value, this.forgetKey ?? undefined);
+      for (const e of await this.store.eventsFor(input.factId)) {
+        if (e.kind === "assert" && e.fact.factId === input.factId) {
+          await this.store.replaceAssert({ ...e, fact: { ...e.fact, value: null, forgotten: { valueDigest, digestKind, ...(valueDigest === null ? {} : { digestInput: "factId+value" as const }), at: txTime } } });
+        }
       }
-    }
-    const event: ForgetEvent = { eventId: randomUUID(), kind: "forget", txTime, factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null }, valueDigest, digestKind, ...(valueDigest === null ? {} : { digestInput: "factId+value" as const }) };
-    await this.store.append(event);
+      const event: ForgetEvent = { eventId: randomUUID(), kind: "forget", txTime, factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null }, valueDigest, digestKind, ...(valueDigest === null ? {} : { digestInput: "factId+value" as const }) };
+      await this.store.append(event);
+      return event;
+    });
     if (input.compact !== false) await this.store.compact();
     return event;
   }

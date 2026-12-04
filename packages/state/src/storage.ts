@@ -227,8 +227,12 @@ export class SqliteStore implements EventStore {
     // Another connection that reads or writes can block the checkpoint, and the log then still holds the image.
     // The checkpoint waits for such a connection only under a busy timeout.
     this.db.exec("PRAGMA busy_timeout = 1000");
-    const { busy } = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number };
-    this.db.exec("PRAGMA busy_timeout = 0");
+    let busy: number;
+    try {
+      ({ busy } = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number });
+    } finally {
+      this.db.exec("PRAGMA busy_timeout = 0");
+    }
     if (busy) throw new Error("sqlite: the checkpoint did not complete because another connection uses the database, so the write-ahead log can still hold an erased value; run compact again");
   }
   async close(): Promise<void> {

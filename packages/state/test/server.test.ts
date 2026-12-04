@@ -968,6 +968,29 @@ describe("repair: store entries whose ledger append failed", () => {
     await client.close();
   });
 
+  it("a sweep that fails on a later fact still reclaims for the facts that it forgot, and reports them", async () => {
+    const events = openStore(join(mkdtempSync(join(tmpdir(), "memory-sweep-")), "ledger.jsonl"));
+    const state = { failFor: "", compacts: 0 };
+    const ledger = new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? async () => void state.compacts++ : k === "replaceAssert" ? async (e: any) => (e.fact.factId === state.failFor ? Promise.reject(new Error("disk full")) : t.replaceAssert(e)) : Reflect.get(t, k)) }));
+    const client = await connect(ledger, []);
+    const first = value((await client.callTool(write("acct:30"))) as CallToolResult).fact;
+    const second = value((await client.callTool(write("acct:31"))) as CallToolResult).fact;
+    state.failFor = second.factId;
+    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString() } }) as Promise<CallToolResult>;
+    const r = await sweep();
+    expect(r.isError).toBe(true);
+    const out = JSON.parse((r.content[1] as { text: string }).text);
+    expect(out.forgotten.map((f: any) => f.factId)).toEqual([first.factId]);
+    expect(out).toMatchObject({ erasedFromLedger: false, stillHeld: [`ledger: the sweep stopped at fact ${second.factId}: disk full`] });
+    expect(state.compacts).toBe(1);
+    state.failFor = "";
+    const next = await sweep();
+    expect(next.isError).toBeFalsy();
+    expect(value(next)).toMatchObject({ erasedFromLedger: true, stillHeld: [] });
+    expect(value(next).forgotten.map((f: any) => f.factId)).toEqual([second.factId]);
+    await client.close();
+  });
+
   it("a second forget does not say verified from a search for a text that has no value", async () => {
     const { ledger } = flakyLedger();
     // A store without a listing, whose search finds an entry only by its exact text and still serves a deleted entry.

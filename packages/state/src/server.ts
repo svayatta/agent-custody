@@ -156,6 +156,12 @@ export const REPAIR_MIN_AGE_MS = 10 * 60_000;
  * HTTP server makes one instance for each request.
  */
 const repairTurns = new WeakMap<Ledger, Promise<void>>();
+/**
+ * A counter, by ledger, that is present while the ledger's store can still hold a value that a forget of this process
+ * erased. Each such forget and each compact that did not complete adds one. A compact that completes removes the
+ * counter only when no forget came after its start. The counter is at module level for the same reason as the repair turns.
+ */
+const unreclaimed = new WeakMap<Ledger, number>();
 
 const json = (v: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
 const fail = (msg: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: msg }] });
@@ -236,16 +242,19 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     return { removedFrom, stillHeld, verification };
   }
 
-  /** True after a compact of the ledger's store that did not complete. A second memory.forget of a forgotten fact, or the next memory.sweep, then runs the compact again. */
-  let compactPending = false;
-  /** Tells the ledger's store to reclaim what it can still hold of erased values. Returns null, or what to report when the store could not. */
+  const markUnreclaimed = () => unreclaimed.set(ledger, (unreclaimed.get(ledger) ?? 0) + 1);
+  /**
+   * Tells the ledger's store to reclaim what it can still hold of erased values. Returns null, or what to report when
+   * the store could not. A second memory.forget of a forgotten fact, or the next memory.sweep, then runs the compact again.
+   */
   async function compactLedger(): Promise<string | null> {
+    const atStart = unreclaimed.get(ledger);
     try {
       await ledger.compact();
-      compactPending = false;
+      if (unreclaimed.get(ledger) === atStart) unreclaimed.delete(ledger);
       return null;
     } catch (e) {
-      compactPending = true;
+      markUnreclaimed();
       return `ledger: ${e instanceof Error ? e.message : String(e)}`;
     }
   }
@@ -253,9 +262,10 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
   async function forgetOne(factId: string, reason: string, who: { actor: string; receiptId: string | null }, keepDigest?: boolean, compact = true) {
     const fact = await ledger.get(factId);
     // A forget can leave the value in a store, or in what the ledger's store did not reclaim. A second forget of that fact asks again, and the ledger keeps its one event.
-    const prior = fact?.forgotten && (inStores(fact) || compactPending) ? (await ledger.history(factId)).find((e): e is ForgetEvent => e.kind === "forget" && e.factId === factId) : undefined;
+    const prior = fact?.forgotten && (inStores(fact) || unreclaimed.has(ledger)) ? (await ledger.history(factId)).find((e): e is ForgetEvent => e.kind === "forget" && e.factId === factId) : undefined;
     // The compact comes last: when it does not complete, the event is recorded and the stores are already asked.
     const ev = prior ?? (await ledger.forget({ factId, actor: who.actor, reason, source: { receiptId: who.receiptId }, ...(keepDigest === undefined ? {} : { keepDigest }), compact: false }));
+    if (!prior) markUnreclaimed();
     const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
     const ledgerHolds = compact ? await compactLedger() : null;
     if (ledgerHolds) stillHeld.push(ledgerHolds);
@@ -400,17 +410,24 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           }
           const forgotten: Awaited<ReturnType<typeof forgetOne>>[] = [];
           const held: string[] = [];
+          let stopped: string | null = null;
           for (const f of targets) {
             if (await ledger.held(f.factId)) {
               held.push(f.factId);
               continue;
             }
-            forgotten.push(await forgetOne(f.factId, a.reason, who, a.keepDigest, false));
+            try {
+              forgotten.push(await forgetOne(f.factId, a.reason, who, a.keepDigest, false));
+            } catch (e) {
+              // The facts before this one are forgotten, so the sweep still reclaims and reports them.
+              stopped = `ledger: the sweep stopped at fact ${f.factId}: ${e instanceof Error ? e.message : String(e)}`;
+              break;
+            }
           }
-          const ledgerHolds = forgotten.length > 0 || compactPending ? await compactLedger() : null;
-          const stillHeld = [...(ledgerHolds ? [ledgerHolds] : []), ...forgotten.flatMap((o) => o.stillHeld)];
-          const out = { before: a.before ?? null, retention: a.before ? null : (opts.retention ?? null), space: a.space ?? null, forgotten: forgotten.map((o) => ({ factId: o.factId, valueDigest: o.valueDigest, digestKind: o.digestKind, ...(o.digestInput ? { digestInput: o.digestInput } : {}), removedFrom: o.removedFrom, verification: o.verification })), held, stillHeld, erasedFromLedger: ledgerHolds === null };
-          if (stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `swept the ledger, but some values are still held${ledgerHolds ? "" : " by stores"}: ${stillHeld.join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };
+          const ledgerHolds = forgotten.length > 0 || stopped || unreclaimed.has(ledger) ? await compactLedger() : null;
+          const stillHeld = [...(stopped ? [stopped] : []), ...(ledgerHolds ? [ledgerHolds] : []), ...forgotten.flatMap((o) => o.stillHeld)];
+          const out = { before: a.before ?? null, retention: a.before ? null : (opts.retention ?? null), space: a.space ?? null, forgotten: forgotten.map((o) => ({ factId: o.factId, valueDigest: o.valueDigest, digestKind: o.digestKind, ...(o.digestInput ? { digestInput: o.digestInput } : {}), removedFrom: o.removedFrom, verification: o.verification })), held, stillHeld, erasedFromLedger: ledgerHolds === null && stopped === null };
+          if (stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `swept the ledger, but some values are still held${ledgerHolds || stopped ? "" : " by stores"}: ${stillHeld.join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };
           return json(out);
         }
         case "memory.repair": {

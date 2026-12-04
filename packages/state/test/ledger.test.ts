@@ -280,14 +280,17 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
   });
 
   it("does not apply a stored supersession from another space, subject, or predicate", async () => {
+    // The facts have one provenance, so only the scope rule decides.
     const s = store();
-    await s.append(stored("kept", "2026-08-01T00:00:00.000Z", { provenance: "verified" }));
-    await s.append(stored("other-space", "2026-08-02T00:00:00.000Z", { space: "team:intern", provenance: "claimed" }, "kept"));
+    await s.append(stored("kept", "2026-08-01T00:00:00.000Z"));
+    await s.append(stored("other-space", "2026-08-02T00:00:00.000Z", { space: "team:intern" }, "kept"));
+    await s.append(stored("other-subject", "2026-08-03T00:00:00.000Z", { subject: "t" }, "kept"));
+    await s.append(stored("other-predicate", "2026-08-04T00:00:00.000Z", { predicate: "q" }, "kept"));
     const l = new Ledger(s, clock());
-    expect((await l.asOf({ space: "org", include: "verified" })).map((f) => f.factId)).toEqual(["kept"]);
-    expect((await l.asOf()).map((f) => f.factId)).toEqual(["kept", "other-space"]);
+    expect((await l.asOf({ space: "org", subject: "s", predicate: "p" })).map((f) => f.factId)).toEqual(["kept"]);
+    expect((await l.asOf()).map((f) => f.factId)).toEqual(["kept", "other-space", "other-subject", "other-predicate"]);
     expect((await l.get("kept"))?.validTo).toBeNull();
-    expect((await l.facts()).map((f) => f.validTo)).toEqual([null, null]);
+    expect((await l.facts()).map((f) => f.validTo)).toEqual([null, null, null, null]);
   });
 
   it("a replacement of lower provenance than its target does not apply, in any read, until a confirmation lifts it", async () => {
@@ -402,6 +405,29 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     expect((await l.asOf({ include: "attested" })).map((f) => f.value)).toEqual([2]);
   });
 
+  it("keeps one replacement in force when a confirmation starts before the assert of the fact that it confirms is recorded", async () => {
+    const l = new Ledger(file(), clock());
+    const fact = { subject: "s", predicate: "p", space: "org", actor: "x" };
+    await l.assert({ ...fact, factId: "a", value: 1, provenance: "attested" });
+    await Promise.allSettled([l.assert({ ...fact, factId: "b", value: 2, supersedes: "a" }), l.confirm({ factId: "b", actor: "support-agent" }), l.assert({ ...fact, factId: "c", value: 3, provenance: "attested", supersedes: "a" })]);
+    expect(await l.asOf({ include: "attested" })).toHaveLength(1);
+  });
+
+  it("runs a forget, a hold, a retraction, and a confirmation of one fact one at a time", async () => {
+    const l = new Ledger(file(), clock());
+    const fact = { subject: "s", predicate: "p", space: "org", actor: "x" };
+    const kinds = async (factId: string) => (await l.history(factId)).map((e) => e.kind);
+    const outcomes = (r: PromiseSettledResult<unknown>[]) => r.map((x) => x.status).sort();
+    const first = (await l.assert({ ...fact, value: 1 })).fact.factId;
+    await Promise.allSettled([l.forget({ factId: first, actor: "x", reason: "r" }), l.confirm({ factId: first, actor: "support-agent" })]);
+    expect(["assert,forget", "assert,confirm,forget"]).toContain((await kinds(first)).join());
+    const second = (await l.assert({ ...fact, subject: "t", value: 1 })).fact.factId;
+    expect(outcomes(await Promise.allSettled([l.hold({ factId: second, actor: "legal", reason: "r" }), l.forget({ factId: second, actor: "x", reason: "r" })]))).toEqual(["fulfilled", "rejected"]);
+    const third = (await l.assert({ ...fact, subject: "u", value: 1 })).fact.factId;
+    expect(outcomes(await Promise.allSettled([1, 2].map(() => l.retract({ factId: third, actor: "x", reason: "r" }))))).toEqual(["fulfilled", "rejected"]);
+    expect(await kinds(third)).toEqual(["assert", "retract"]);
+  });
+
   it("a replacement ends only the fact that it names, and not the target of a replacement that never applied", async () => {
     const l = new Ledger(file(), clock());
     const write = async (value: number, provenance: "claimed" | "attested", supersedes?: string) => (await l.assert({ subject: "s", predicate: "p", value, space: "org", actor: "x", provenance, ...(supersedes ? { supersedes } : {}) })).fact.factId;
@@ -462,6 +488,9 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     const l = new Ledger(file(), clock());
     const first = await l.assert({ factId: "dup-1", subject: "acct:7", predicate: "credit_limit", value: 1000, space: "org", actor: "finance", provenance: "verified" });
     await expect(l.assert({ factId: "dup-1", subject: "acct:7", predicate: "credit_limit", value: 1000000, space: "team:intern", actor: "intern" })).rejects.toThrow(/already in the ledger/);
+    await expect(l.validateAssert({ factId: "dup-1", subject: "acct:7", predicate: "credit_limit", value: 1, space: "org", actor: "x" })).rejects.toThrow(/already in the ledger/);
+    await l.repair({ factId: "orphan-9", store: "vec", externalId: "row-1", actor: "ops", reason: "append failed" });
+    await expect(l.validateAssert({ factId: "orphan-9", subject: "s", predicate: "p", value: 1, space: "org", actor: "x" })).rejects.toThrow(/claimed by a repair/);
     expect(await l.get("dup-1")).toEqual(first.fact);
     expect(await l.history("dup-1")).toEqual([first]);
     const both = await Promise.allSettled([1, 2].map((value) => l.assert({ factId: "dup-2", subject: "s", predicate: "p", value, space: "org", actor: "x" })));
@@ -520,6 +549,10 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     expect((await l.get("old"))?.validFrom).toBe("2026-10-15T09:00:00.000Z");
     await l.assert({ subject: "s", predicate: "p", value: 2, space: "org", actor: "x", provenance: "attested", supersedes: "old", validFrom: "2026-10-15T09:00:00.200Z" });
     expect((await l.asOf()).map((f) => f.value)).toEqual([2]);
+    // A stored time with digits past the millisecond is cut on read. A new write of such a time is refused.
+    await s.append(stored("micro", "2026-10-15T09:00:00.000Z", { subject: "t", validFrom: "2026-10-15T11:00:00.123456+02:00" }));
+    expect((await l.asOf({ subject: "t", validAt: "2026-10-15T09:00:01Z" })).map((f) => f.validFrom)).toEqual(["2026-10-15T09:00:00.123Z"]);
+    await expect(l.assert({ subject: "u", predicate: "p", value: 1, space: "org", actor: "x", validFrom: "2026-10-15T11:00:00.123456+02:00" })).rejects.toThrow(/at most three decimals/);
   });
 
   it("eventsAbout returns the matched facts and the asserts that supersede them, and no further asserts", async () => {
