@@ -118,6 +118,8 @@ export interface ResolvedLog {
   backend: LogBackend;
   logId: string | undefined;
   authorize(token: string | null): Promise<boolean>;
+  /** a disabled log takes no append; its reads and its export stay */
+  disabled?: boolean;
   /** this log's own metering for a month, where the store keeps it */
   usage?(month: string): Promise<TenantUsage>;
   /** administrative actions on this log, newest first, where the store keeps them */
@@ -172,11 +174,12 @@ export function postgresResolver(tenancy: PostgresTenancy, opts: { defaultTenant
     async resolve(tenant) {
       const id = tenant ?? def;
       const t = await tenancy.tenant(id);
-      if (!t || t.disabledAt) return null;
+      if (!t) return null;
       const backend = await tenancy.log(id);
       return {
         backend,
         logId: t.logId,
+        disabled: !!t.disabledAt,
         authorize: async (tok) => (tenant === null && (opts.staticTokens?.length ?? 0) > 0 && tokenMatches(opts.staticTokens!, tok)) || (await tenancy.authorize(id, tok)),
         usage: async (month) => {
           const u = await tenancy.usage(month);
@@ -279,6 +282,7 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
       res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(JSON.stringify(body));
     };
+    if (!URL.canParse(req.url ?? "/", "http://localhost")) return json(400, { error: "the request target is not a path" });
     const url = new URL(req.url ?? "/", "http://localhost");
     if (admin && (await admin(req, res, url))) return;
     if (req.method === "GET" && url.pathname === "/health") {
@@ -312,6 +316,8 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
     const { backend: log, logId } = which;
     try {
       if (req.method === "POST" && url.pathname.endsWith("/append")) {
+        // 404 is the status that a disabled log always gave an append
+        if (which.disabled) return json(404, { error: "this log is disabled; it takes no appends. Its reads and its export still answer" });
         const token = bearer(req);
         if (!(await which.authorize(token))) return json(401, { error: "unauthorized" });
         if (which.quota) {
@@ -415,7 +421,12 @@ export function serveLog(source: string | LogResolver, keyOrSigner: KeyPair | Si
   const host = opts.host ?? "127.0.0.1";
   const handler = logHandler(source, keyOrSigner, opts);
   const server = createServer((req, res) => {
-    void handler(req, res);
+    // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+    void handler(req, res).catch((e) => {
+      console.error(`agent-custody log: ${req.method} request failed outside the routes: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      if (res.headersSent) return void res.end();
+      res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "internal error" }));
+    });
   });
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {

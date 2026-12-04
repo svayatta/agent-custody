@@ -707,8 +707,10 @@ function readClaims(secret: string, cookie: string | undefined): { u: string; a?
   if (!cookie) return null;
   const [body, mac] = cookie.split(".");
   if (!body || !mac) return null;
-  const expected = createHmac("sha256", secret).update(body).digest("base64url");
-  if (expected.length !== mac.length || !timingSafeEqual(Buffer.from(expected), Buffer.from(mac))) return null;
+  // compared as bytes: timingSafeEqual throws on two strings of equal length whose byte lengths differ
+  const expected = Buffer.from(createHmac("sha256", secret).update(body).digest("base64url"));
+  const given = Buffer.from(mac);
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
   try {
     const { u, e, a, i } = JSON.parse(Buffer.from(body, "base64url").toString()) as { u: string; e: number; a?: string; i?: number };
     // a cookie from before the issue time was added counts as issued at 0, so a reset ends it too
@@ -736,13 +738,13 @@ export function verifyStripeSignature(header: string | undefined, rawBody: strin
   const parts = Object.fromEntries(header.split(",").map((kv) => kv.split("=") as [string, string]));
   const t = Number(parts.t);
   if (!Number.isFinite(t) || Math.abs(now - t * 1000) > toleranceMs) return false;
-  const expected = createHmac("sha256", secret).update(`${parts.t}.${rawBody}`).digest("hex");
+  const expected = Buffer.from(createHmac("sha256", secret).update(`${parts.t}.${rawBody}`).digest("hex"));
   return header
     .split(",")
     .filter((kv) => kv.startsWith("v1="))
     .some((kv) => {
-      const sig = kv.slice(3);
-      return sig.length === expected.length && timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+      const sig = Buffer.from(kv.slice(3));
+      return sig.length === expected.length && timingSafeEqual(sig, expected);
     });
 }
 
@@ -752,7 +754,8 @@ export interface RunningPortal {
 }
 
 const TENANT_ID = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// no whitespace and no character that opens a tag or closes a quoted attribute; an apostrophe is a valid character of an address
+const EMAIL = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 const ENFORCED = "Your organisation signs in through its identity provider. Use Sign in with single sign-on";
 const RESERVED = new Set(["default", "admin", "api", "www", "log", "checkpoints", "app", "portal", "stripe", "health", "t"]);
 
@@ -986,6 +989,11 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
   const keyList = async (tenantId: string) => (await o.tenancy.listTokens(tenantId)).map((k) => ({ label: k.label, hash: k.tokenHash.slice(0, 12), createdAt: k.createdAt, revokedAt: k.revokedAt, lastUsedAt: k.lastUsedAt }));
 
   return async (req, res) => {
+    // a request target that is not a path, such as "//", is answered here: the lines before the try below must not throw
+    if (!URL.canParse(req.url ?? "/", "http://localhost")) {
+      res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
+      return void res.end(JSON.stringify({ error: "the request target is not a path" }));
+    }
     const url = new URL(req.url ?? "/", "http://localhost");
     const addr = clientAddress(req, o.trustProxy);
     const json = (status: number, body: unknown, headers: Record<string, string | string[]> = {}) => {
@@ -1132,8 +1140,10 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       const onboard = async (user: PortalUser, parsed: { tenant: string; profile: Profile }): Promise<Refusal> => {
         const { tenant, profile } = parsed;
         if (await store.tenantOf(user.id)) return { status: 409, body: { error: "this account already has a tenant" } };
+        // The insert decides whether the id is free. The check in parseOnboarding reads a cache, so it only saves work.
+        const t = await o.tenancy.createTenant(tenant, tenant, `portal:${user.email}`);
+        if (!t) return { status: 409, body: { error: "that tenant id is taken" } };
         await store.updateProfile(user.id, profile);
-        const t = await o.tenancy.addTenant(tenant, tenant, `portal:${user.email}`);
         await store.addMember(user.id, tenant);
         const minted = await o.tenancy.addToken(tenant, "first key", `portal:${user.email}`);
         log(`agent-custody portal: ${user.email} registered tenant ${tenant}`);
@@ -1560,6 +1570,9 @@ document.getElementById("f").onsubmit = async (e) => {
         const role = String(b.role ?? "");
         if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
         if (!(ROLES as readonly string[]).includes(role)) return json(400, { error: `role must be one of ${ROLES.join(", ")}` });
+        // A tenant gets a second member only from an account that proved its address. An account that did not prove it
+        // stays the only member of its tenant, so findOrCreateSsoUser can give the address to the person the IdP names.
+        if (!user.emailVerifiedAt) return json(403, { error: "verify your email address first, then invite members" });
         if (ownerOnly(role, ...(await store.invitesOf(tenantId)).filter((i) => i.email === email).map((i) => i.role))) return json(403, OWNER_ONLY);
         await store.invite(tenantId, email, role as Role, user.email);
         log(`agent-custody portal: ${user.email} invited ${email} to tenant ${tenantId} as ${role}`);
@@ -1602,6 +1615,7 @@ document.getElementById("f").onsubmit = async (e) => {
       }
       if (req.method === "POST" && url.pathname === "/api/keys") {
         const b = await jsonBody();
+        if (tenant.disabledAt) return json(403, { error: "this tenant is disabled; it gets no new API key. Its keys still read and export its log" });
         const label = String(b.label ?? "").trim().slice(0, 64) || "key";
         const minted = await o.tenancy.addToken(tenantId, label, `portal:${user.email}`);
         return json(200, { token: minted.token, tokenHash: minted.tokenHash.slice(0, 12), label });
@@ -1677,6 +1691,7 @@ document.getElementById("f").onsubmit = async (e) => {
       if (req.method === "POST" && url.pathname === "/api/checkout") {
         if (!o.stripe) return json(503, { error: "billing is not configured on this portal yet; email us and we move the plan by hand" });
         await jsonBody();
+        if (tenant.disabledAt) return json(403, { error: "this tenant is disabled; it cannot start a subscription" });
         if (tenant.plan !== "free") return json(409, { error: `this tenant is already on the ${tenant.plan} plan` });
         const portalUrl = (o.portalUrl ?? "http://localhost/").replace(/\/?$/, "/");
         const session = await stripeRequest(o.stripe, "checkout/sessions", { mode: "subscription", "line_items[0][price]": o.stripe.priceTeam, "line_items[0][quantity]": "1", client_reference_id: tenantId, customer_email: user.email, success_url: `${portalUrl}?upgraded=1`, cancel_url: `${portalUrl}?cancelled=1`, "metadata[tenant]": tenantId });
@@ -1707,7 +1722,14 @@ document.getElementById("f").onsubmit = async (e) => {
 export function servePortal(o: PortalOptions, opts: { port: number; host?: string }): Promise<RunningPortal> {
   const host = opts.host ?? "127.0.0.1";
   const handler = portalHandler(o);
-  const server: HttpServer = createServer((req, res) => void handler(req, res));
+  // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+  const server: HttpServer = createServer((req, res) => void handler(req, res).catch((e) => {
+    try {
+      (o.log ?? console.error)(`agent-custody portal: ${req.method} request failed outside the routes: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    } catch {}
+    if (res.headersSent) return void res.end();
+    res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({ error: "internal error" }));
+  }));
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {
       const { port } = server.address() as AddressInfo;
@@ -2373,7 +2395,7 @@ ${DESIGN_CSS}
   addEventListener("focus", recheck);
   const accountNotice = (me) => {
     const parts = [];
-    if (me.emailVerified === false && me.mail) parts.push("Verify your email address: we sent a link to " + me.email + ". <button type=button id=resendVerify>Send it again</button>");
+    if (me.emailVerified === false && me.mail) parts.push("Verify your email address: we sent a link to " + esc(me.email) + ". <button type=button id=resendVerify>Send it again</button>");
     const unlinked = (me.providers || []).filter((p) => !(me.identities || []).includes(p));
     if (unlinked.length) parts.push("Sign in faster next time:" + unlinked.map((p) => "<a href='/auth/" + p + "?link=1'>Link " + (p === "github" ? "GitHub" : "Google") + "</a>").join(""));
     $("notice").innerHTML = parts.join(" &middot; ");

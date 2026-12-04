@@ -4,6 +4,13 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: the portal and the hosted log** (part of svayatta/pm#152). Found in an adversarial review of the portal.
+  - No request ends the portal or the log server. The portal compares a session signature and a `Stripe-Signature` as bytes of a checked equal length. A request target that is not a path answers `400`. `servePortal` and `serveLog` answer `500` when their handler rejects. Before, such a request left a rejected promise that nothing handled, and Node ends the process on one.
+  - A registration never changes a tenant that exists. `POST /api/onboard`, and `POST /api/register` with a tenant, create the tenant through the new `PostgresTenancy.createTenant`, which inserts and returns `null` when the id is taken. The insert decides, not the ten-second tenant cache. `409` when the id is taken: no member is added and no key is minted. `addTenant` still creates a tenant or renames its log id, for the operator (`log-admin tenant add`, the admin page).
+  - `POST /api/members` needs an account with a verified address: `403` otherwise. An account that never verified its address therefore stays the only member of its tenant, and a single sign-on proof of that address takes the address, as the threat model says.
+  - The portal page writes the address of the account as escaped text in the notice about an address that is not verified. An address with whitespace, `<`, `>`, or `"` is refused at registration, at an invite, and at a password reset request (`400`). An apostrophe stays valid.
+  - A disabled tenant reads its log. `GET /t/<tenant>/root`, `consistency`, `head`, and `checkpoints` answer as before the disable, and `leaves`, `usage`, `audit`, and `policies` answer to the tenant's token, so `log-export` works. Before, every route of a disabled tenant answered `404`, while the terms and the runbook say that the log stays readable. `POST /t/<tenant>/append` still answers `404`. The portal answers `403` on `POST /api/keys` and `POST /api/checkout` for a disabled tenant. `ResolvedLog` has `disabled`.
+
 ## 0.16.15 — 2026-12-04
 
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.

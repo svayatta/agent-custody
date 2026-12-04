@@ -51,6 +51,7 @@ Current key first, retired keys after it, so heads they signed keep verifying. A
 | status | meaning |
 | --- | --- |
 | `401 { "error": "unauthorized" }` | no token, or not this tenant's |
+| `404 { "error": "this log is disabled; …" }` | the operator disabled the tenant; its other routes still answer |
 | `413` | body over the cap |
 | `429 { "error": "too many appends; retry shortly" }` with `Retry-After: 1` | rate limit: 50 a second, burst 100, per token |
 | `429 { "error": "monthly quota reached: …" }` with `Retry-After: <seconds to month end>` | the tenant's [plan allowance](./hosted#plans) is used |
@@ -60,7 +61,7 @@ The client retries 429 and 5xx three times with backoff and then fails the call;
 
 ### A tenant's own routes
 
-Token required. What the [export](./verify#log-export) fetches.
+Token required. What the [export](./verify#log-export) fetches. A disabled tenant keeps these routes and the public ones, so it can still export and its receipts still verify; only its appends are refused.
 
 | route | response |
 | --- | --- |
