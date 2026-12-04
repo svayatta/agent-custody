@@ -1,30 +1,59 @@
 #!/bin/sh
-# Copies the nightly backups off the machine. The backup job writes the key tarball and the database dump to
-# /var/backups/agent-custody on the same disk as the data, which protects against nothing that takes the disk.
-# This job mirrors that directory to BACKUP_REMOTE with rclone, so a lost VM is a restore, not a lost key.
+# Copies the nightly backups off the machine, encrypted. backup.sh writes the key tarball and the database dump to
+# /var/backups/agent-custody on the same disk as the data, which protects against nothing that takes the disk. This
+# step encrypts each file with age to the public keys in BACKUP_AGE_RECIPIENT and copies the .age files to
+# BACKUP_REMOTE with rclone, so a lost VM is a restore, not a lost key. The private key that decrypts them is never
+# on this machine. backup.sh runs this step after the local backup; do not install it as a cron entry of its own.
 #
-# Install on the host, after `rclone config` has created the remote:
-#   cp backup-offsite.sh /etc/cron.daily/agent-custody-backup-offsite && chmod +x /etc/cron.daily/agent-custody-backup-offsite
-# BACKUP_REMOTE comes from deploy/.env, for example:
+# Both settings come from deploy/.env, for example:
 #   BACKUP_REMOTE=hetzner:agent-custody-backups        (Hetzner Object Storage, an S3 remote in rclone)
 #   BACKUP_REMOTE=storagebox:backups/agent-custody      (a Hetzner Storage Box, an sftp remote)
 #   BACKUP_REMOTE=s3:my-bucket/agent-custody            (any S3)
-# The remote keeps everything the local directory keeps (thirty days) plus whatever `--backup-dir` retains; nothing
-# is deleted remotely that is younger than ninety days.
+#   BACKUP_AGE_RECIPIENT=age1...                        (one or more age public keys, separated by spaces)
+# Each run sends every local backup that the remote does not have yet, so a night that failed is sent the next
+# night. The remote keeps each file for ninety days.
 set -eu
-ENV_FILE="${ENV_FILE:-/opt/agent-custody/deploy/.env}"
+ENV_FILE="${ENV_FILE:-$(dirname "$0")/.env}"
 SRC="${BACKUP_DIR:-/var/backups/agent-custody}"
 if [ -f "$ENV_FILE" ]; then
   BACKUP_REMOTE="${BACKUP_REMOTE:-$(sed -n 's/^BACKUP_REMOTE=//p' "$ENV_FILE" | tail -1)}"
+  BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-$(sed -n 's/^BACKUP_AGE_RECIPIENT=//p' "$ENV_FILE" | tail -1)}"
 fi
-if [ -z "${BACKUP_REMOTE:-}" ]; then
-  echo "agent-custody backup-offsite: BACKUP_REMOTE is not set in $ENV_FILE; backups stay on this disk only" >&2
-  exit 1
-fi
-command -v rclone >/dev/null 2>&1 || { echo "agent-custody backup-offsite: rclone is not installed (apt install rclone)" >&2; exit 1; }
-# yesterday's two files must exist, or the backup job itself is broken and copying an old directory would hide it
+fail() { echo "agent-custody backup-offsite: $*" >&2; exit 1; }
+[ -n "${BACKUP_REMOTE:-}" ] || fail "BACKUP_REMOTE is not set in $ENV_FILE; backups stay on this disk only"
+[ -n "${BACKUP_AGE_RECIPIENT:-}" ] || fail "BACKUP_AGE_RECIPIENT is not set in $ENV_FILE; no backup leaves this machine unencrypted"
+recipients=""
+for r in $BACKUP_AGE_RECIPIENT; do
+  # never print the value: a private key put here by mistake must not go into a log
+  case "$r" in
+    age1*) recipients="$recipients -r $r" ;;
+    AGE-SECRET-KEY-*) fail "BACKUP_AGE_RECIPIENT holds an age private key; put only the public key (age1...) on this machine, and treat that private key as exposed" ;;
+    *) fail "BACKUP_AGE_RECIPIENT holds a value that is not an age public key (age1...)" ;;
+  esac
+done
+command -v rclone >/dev/null 2>&1 || fail "rclone is not installed (apt install rclone)"
+command -v age >/dev/null 2>&1 || fail "age is not installed (apt install age)"
+# tonight's two files must exist, or the local backup is broken, and copying older files would hide that
 today=$(date +%F)
-[ -f "$SRC/log-$today.tgz" ] && [ -f "$SRC/db-$today.sql.gz" ] || { echo "agent-custody backup-offsite: no backup for $today in $SRC; run the backup job first" >&2; exit 1; }
-rclone sync "$SRC" "$BACKUP_REMOTE/current" --backup-dir "$BACKUP_REMOTE/replaced/$today" --min-age 0 --transfers 4 -q
-rclone delete "$BACKUP_REMOTE/replaced" --min-age 90d -q 2>/dev/null || true
-echo "agent-custody backup-offsite: $today copied to $BACKUP_REMOTE ($(rclone size "$BACKUP_REMOTE/current" --json 2>/dev/null | sed 's/.*"bytes":\([0-9]*\).*/\1/') bytes)"
+[ -s "$SRC/log-$today.tgz" ] && [ -s "$SRC/db-$today.sql.gz" ] || fail "no backup for $today in $SRC; the local backup did not run or failed (backup.sh)"
+
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+sent=$(rclone lsf "$BACKUP_REMOTE/current" 2>/dev/null || true)
+for f in "$SRC"/log-*.tgz "$SRC"/db-*.sql.gz; do
+  [ -f "$f" ] || continue
+  name="$(basename "$f").age"
+  printf '%s\n' "$sent" | grep -qxF "$name" && continue
+  # shellcheck disable=SC2086
+  age $recipients -o "$out/$name" "$f"
+done
+# only age files leave this machine: anything else in the outgoing directory stops the run
+for f in "$out"/*; do
+  [ -e "$f" ] || continue
+  case "$f" in *.age) ;; *) fail "refusing to send $(basename "$f"): it is not an .age file" ;; esac
+  [ "$(head -c 21 "$f")" = "age-encryption.org/v1" ] || fail "refusing to send $(basename "$f"): it is not age-encrypted"
+done
+count=$(find "$out" -type f | wc -l | tr -d ' ')
+rclone copy "$out" "$BACKUP_REMOTE/current" --include '*.age' --transfers 4 -q
+rclone delete "$BACKUP_REMOTE/current" --min-age 90d -q 2>/dev/null || true
+echo "agent-custody backup-offsite: $count encrypted file(s) copied to $BACKUP_REMOTE/current; it has every backup up to $today"
