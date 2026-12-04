@@ -6,11 +6,11 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDelegation, createGateway, generateKeyPair, loadPublicKey, publicKeyFromPem, RECEIPT_META_KEY, writeKeyPair, loadConfig, type ReceiptBundle } from "@agent-custody/receipts";
 import { decodeStatement } from "../src/explain.ts";
 import { Ledger } from "../src/ledger.ts";
-import { listReceipts, serveReview, writeReview } from "../src/review.ts";
+import { listReceipts, serveReview, writeReview, type ReviewOptions } from "../src/review.ts";
 
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
 
@@ -268,6 +268,39 @@ describe("a record that was changed after it was issued", () => {
       expect(index).toContain("1 receipt(s)");
       expect(index).toContain("partially indexed");
     } finally {
+      await running.close();
+    }
+  });
+});
+
+// Node ends a process on a rejection that nothing handles. The reviewer's page is gone then, so no request may leave one.
+describe("a request that no route of the review server expects", () => {
+  it("is answered 400 when its target is not a path, and the server stays up", async () => {
+    const running = await serveReview({ receiptsDir: mkdtempSync(join(tmpdir(), "review-target-")) }, { port: 0 });
+    try {
+      const res = await fetch(`${running.url}/`, { signal: AbortSignal.timeout(10_000) });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("the request target is not a path");
+      expect((await fetch(running.url)).status).toBe(200);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it("is answered 500 when the handler rejects, the operator is told, and the server stays up", async () => {
+    // the handler's own catch reads the error's message, so an error whose message cannot be read makes the handler reject
+    const unreadable = Object.defineProperty(new Error(), "message", { get: () => { throw new Error("the message could not be read"); } });
+    const o: ReviewOptions = { receiptsDir: mkdtempSync(join(tmpdir(), "review-reject-")), get search(): never { throw unreadable; } };
+    const running = await serveReview(o, { port: 0 });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await fetch(running.url, { signal: AbortSignal.timeout(10_000) });
+      expect(res.status).toBe(500);
+      expect(await res.text()).toBe("internal error");
+      expect(errors.mock.calls.flat().join("\n")).toContain("agent-custody-memory review: GET request failed: Error: the message could not be read");
+      expect((await fetch(new URL("r/not-a-receipt-id", running.url))).status).toBe(404);
+    } finally {
+      errors.mockRestore();
       await running.close();
     }
   });
