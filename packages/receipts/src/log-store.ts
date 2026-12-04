@@ -310,7 +310,7 @@ export class PostgresTenancy {
     return { id: String(r.id), logId: String(r.log_id), plan: (PLANS as readonly string[]).includes(String(r.plan)) ? (String(r.plan) as Plan) : "free", createdAt: new Date(r.created_at as string).toISOString(), disabledAt: r.disabled_at ? new Date(r.disabled_at as string).toISOString() : null };
   }
 
-  /** The tenant, or null. Answers from a ten-second cache, so a disabled tenant is refused within that. */
+  /** The tenant, or null. Answers from a ten-second cache, so a disabled tenant is refused within that. Never decide from a null here that an id is free: `createTenant` decides. */
   async tenant(id: string): Promise<Tenant | null> {
     await this.init();
     const hit = this.tenantCache.get(id);
@@ -355,7 +355,22 @@ export class PostgresTenancy {
     return l;
   }
 
-  /** Creates a tenant, or renames its log id. `by` names who did it in the audit trail. */
+  /**
+   * Creates a tenant and never changes one that exists: null when the id is taken. The insert decides, never the
+   * cache of `tenant`, so two callers cannot both get the id. For a caller that is not the operator, such as the portal.
+   */
+  async createTenant(id: string, logId = id, by?: string): Promise<Tenant | null> {
+    if (!/^[A-Za-z0-9_.-]+$/.test(id)) throw new Error(`tenant id must be a plain identifier; got "${id}"`);
+    if (!/^[A-Za-z0-9_.-]+$/.test(logId)) throw new Error(`log id must be a plain identifier; got "${logId}"`);
+    await this.init();
+    const rows = (await this.client.query(`INSERT INTO ${this.prefix}tenants (id, log_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id, log_id, plan, created_at, disabled_at`, [id, logId])).rows as Record<string, unknown>[];
+    this.tenantCache.delete(id);
+    if (!rows[0]) return null;
+    await this.record(by, "tenant.add", id, { logId });
+    return this.row(rows[0]);
+  }
+
+  /** Creates a tenant, or renames its log id: for the operator only. `by` names who did it in the audit trail. */
   async addTenant(id: string, logId = id, by?: string): Promise<Tenant> {
     if (!/^[A-Za-z0-9_.-]+$/.test(id)) throw new Error(`tenant id must be a plain identifier; got "${id}"`);
     if (!/^[A-Za-z0-9_.-]+$/.test(logId)) throw new Error(`log id must be a plain identifier; got "${logId}"`);
