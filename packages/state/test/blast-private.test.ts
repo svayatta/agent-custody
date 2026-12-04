@@ -108,3 +108,16 @@ describe("blast radius under a capture rule", () => {
     });
   }
 });
+
+describe("blast radius and quarantine", () => {
+  it("keeps a derived belief in the still-believed list when a write of lower provenance names it", async () => {
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "blast-quarantine-")), "ledger.jsonl"));
+    const root = await ledger.assert({ subject: "acct:42", predicate: "plan", value: "enterprise", space: "org", actor: "support-agent", provenance: "attested", source: { receiptId: "r-0" } });
+    const derived = await ledger.assert({ subject: "acct:42", predicate: "discount", value: "20%", space: "org", actor: "support-agent", provenance: "attested", source: { receiptId: "r-1" } });
+    await ledger.assert({ subject: "acct:42", predicate: "discount", value: "0%", space: "org", actor: "sdk-bot", supersedes: derived.fact.factId });
+    const call = { receiptId: "r-1", timestamp: new Date().toISOString(), tool: "memory.write", status: "executed", consumed: [root.fact.factId], consumedWithheld: false };
+    const radius = await blastRadius(ledger, [call], root.fact.factId);
+    expect(radius.stillBelieved.map((f) => f.factId)).toEqual([derived.fact.factId]);
+    expect((await ledger.asOf({ include: "attested" })).map((f) => f.factId)).toContain(derived.fact.factId);
+  });
+});

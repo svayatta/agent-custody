@@ -290,51 +290,87 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     expect((await l.facts()).map((f) => f.validTo)).toEqual([null, null]);
   });
 
-  it("a read applies a supersession only when it returns facts of the replacement's provenance", async () => {
+  it("a replacement of lower provenance than its target does not apply, in any read, until a confirmation lifts it", async () => {
     const c = clock();
     const l = new Ledger(file(), c);
-    const kept = await l.assert({ subject: "acct:7", predicate: "credit_limit", value: 1000, space: "org", actor: "finance", provenance: "verified" });
+    const kept = await l.assert({ subject: "acct:7", predicate: "credit_limit", value: 1000, space: "org", actor: "finance", provenance: "attested" });
     c.set("2026-09-02T00:00:00.000Z");
     const claim = await l.assert({ subject: "acct:7", predicate: "credit_limit", value: 1000000, space: "org", actor: "sdk-bot", supersedes: kept.fact.factId });
     const values = async (include: "all" | "attested" | "verified") => (await l.asOf({ space: "org", include })).map((f) => f.value);
-    expect(await values("verified")).toEqual([1000]);
     expect(await values("attested")).toEqual([1000]);
-    expect(await values("all")).toEqual([1000000]);
-    // a confirmation moves the replacement out of quarantine, and the reads of attested facts then apply it
+    expect(await values("all")).toEqual([1000, 1000000]);
+    expect((await l.get(kept.fact.factId))?.validTo).toBeNull();
+    expect((await l.facts()).map((f) => f.validTo)).toEqual([null, null]);
+    // a confirmation moves the replacement out of quarantine, and every read then applies it
     c.set("2026-09-03T00:00:00.000Z");
     await l.confirm({ factId: claim.fact.factId, actor: "support-agent" });
     expect(await values("attested")).toEqual([1000000]);
-    expect(await values("verified")).toEqual([1000]);
+    expect(await values("all")).toEqual([1000000]);
+    expect((await l.get(kept.fact.factId))?.validTo).toBe("2026-09-02T00:00:00.000Z");
     expect((await l.asOf({ include: "attested", txAt: "2026-09-02T12:00:00.000Z" })).map((f) => f.value)).toEqual([1000]);
   });
 
-  it("a fact that replaces a quarantined replacement also ends the fact that the quarantined one replaced", async () => {
+  it("a verified fact stays current and replaceable while a write of lower provenance names it, and after that write is forgotten", async () => {
     const c = clock();
     const l = new Ledger(file(), c);
     const write = async (value: number, provenance: "claimed" | "attested" | "verified", supersedes?: string) => (await l.assert({ subject: "acct:7", predicate: "credit_limit", value, space: "org", actor: "x", provenance, ...(supersedes ? { supersedes } : {}) })).fact.factId;
-    const values = async (q: { include: "all" | "attested" | "verified"; validAt?: string }) => (await l.asOf(q)).map((f) => f.value);
     const first = await write(1, "verified");
     c.set("2026-09-02T00:00:00.000Z");
     const claim = await write(2, "claimed", first);
+    await l.confirm({ factId: claim, actor: "support-agent" });
+    const note = await write(3, "attested", first);
+    for (const include of ["verified", "attested", "all"] as const) expect((await l.asOf({ include })).map((f) => f.value)).toContain(1);
+    expect((await l.get(first))?.validTo).toBeNull();
+    expect((await l.facts()).find((f) => f.factId === first)?.validTo).toBeNull();
+    await l.forget({ factId: note, actor: "x", reason: "request" });
+    expect((await l.get(first))?.validTo).toBeNull();
     c.set("2026-09-03T00:00:00.000Z");
-    const third = await write(3, "attested", claim);
-    expect(await values({ include: "attested" })).toEqual([3]);
-    expect(await values({ include: "all" })).toEqual([3]);
-    expect(await values({ include: "verified" })).toEqual([1]);
-    // for the read that leaves the claim out, the first fact holds until the third begins
-    expect(await values({ include: "attested", validAt: "2026-09-02T12:00:00.000Z" })).toEqual([1]);
-    expect(await values({ include: "all", validAt: "2026-09-02T12:00:00.000Z" })).toEqual([2]);
-    c.set("2026-09-04T00:00:00.000Z");
-    await write(4, "verified", third);
-    expect(await values({ include: "verified" })).toEqual([4]);
-    // a retraction of the quarantined replacement cuts the chain, as it does for every replacement
-    const other = new Ledger(file(), c);
-    const kept = (await other.assert({ subject: "s", predicate: "p", value: 1, space: "org", actor: "x", provenance: "attested" })).fact.factId;
-    const draft = (await other.assert({ subject: "s", predicate: "p", value: 2, space: "org", actor: "x", supersedes: kept })).fact.factId;
-    await other.assert({ subject: "s", predicate: "p", value: 3, space: "org", actor: "x", provenance: "attested", supersedes: draft });
-    await other.retract({ factId: draft, actor: "x", reason: "wrong" });
-    expect((await other.asOf({ include: "attested" })).map((f) => f.value)).toEqual([1, 3]);
-    expect((await other.asOf()).map((f) => f.value)).toEqual([1, 3]);
+    await write(4, "verified", first);
+    expect((await l.asOf({ include: "verified" })).map((f) => f.value)).toEqual([4]);
+    expect((await l.get(first))?.validTo).toBe("2026-09-03T00:00:00.000Z");
+  });
+
+  it("refuses the confirmation of a replacement when its target already has another replacement", async () => {
+    const c = clock();
+    const l = new Ledger(file(), c);
+    const write = async (value: number, provenance: "claimed" | "attested", supersedes?: string) => (await l.assert({ subject: "acct:7", predicate: "credit_limit", value, space: "org", actor: "x", provenance, ...(supersedes ? { supersedes } : {}) })).fact.factId;
+    const first = await write(1, "attested");
+    const claim = await write(2, "claimed", first);
+    const second = await write(3, "attested", first);
+    await expect(l.confirm({ factId: claim, actor: "support-agent" })).rejects.toThrow(/already has a replacement/);
+    expect((await l.asOf({ include: "attested" })).map((f) => f.value)).toEqual([3]);
+    // a claimed write cannot name a fact that already has a replacement in force
+    await expect(write(4, "claimed", first)).rejects.toThrow(/already superseded/);
+    // when the other replacement is retracted, the confirmation is accepted
+    await l.retract({ factId: second, actor: "x", reason: "wrong" });
+    await l.confirm({ factId: claim, actor: "support-agent" });
+    expect((await l.asOf({ include: "attested" })).map((f) => f.value)).toEqual([2]);
+  });
+
+  it("a replacement ends only the fact that it names, and not the target of a replacement that never applied", async () => {
+    const l = new Ledger(file(), clock());
+    const write = async (value: number, provenance: "claimed" | "verified", supersedes?: string) => (await l.assert({ subject: "s", predicate: "p", value, space: "org", actor: "x", provenance, ...(supersedes ? { supersedes } : {}) })).fact.factId;
+    const first = await write(1, "verified");
+    const draft = await write(2, "claimed", first);
+    await write(3, "verified", draft);
+    const values = async (include: "all" | "verified") => (await l.asOf({ include })).map((f) => f.value);
+    expect(await values("verified")).toEqual([1, 3]);
+    expect(await values("all")).toEqual([1, 3]);
+    await l.retract({ factId: draft, actor: "x", reason: "wrong" });
+    expect(await values("verified")).toEqual([1, 3]);
+    expect(await values("all")).toEqual([1, 3]);
+  });
+
+  it("the first assert of a fact id wins when a store holds two", async () => {
+    const s = store();
+    await s.append(stored("dup", "2026-08-01T00:00:00.000Z", { provenance: "verified", value: "first" }));
+    await s.append({ ...stored("dup", "2026-08-02T00:00:00.000Z", { space: "team:intern", provenance: "claimed", value: "second" }), eventId: "event-dup-2" });
+    const l = new Ledger(s, clock());
+    expect(await l.get("dup")).toMatchObject({ space: "org", provenance: "verified", value: "first" });
+    expect((await l.asOf({ space: "org", include: "verified" })).map((f) => f.value)).toEqual(["first"]);
+    expect(await l.asOf({ space: "team:intern" })).toEqual([]);
+    expect((await l.facts()).map((f) => f.value)).toEqual(["first"]);
+    expect((await l.learnedBefore("2026-09-01T00:00:00.000Z")).map((f) => f.value)).toEqual(["first"]);
   });
 
   it("a confirmed fact has the same provenance in asOf, get, facts, and learnedBefore", async () => {
@@ -396,7 +432,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
   it("refuses a time that is not an ISO 8601 date-time with Z or an offset", async () => {
     const l = new Ledger(file(), clock());
     const fact = { subject: "s", predicate: "p", value: 1, space: "org", actor: "x" };
-    for (const bad of ["yesterday", "", "2026-10-15", "2026-10-15T09:00:00", "2026-13-45T09:00:00Z", "2026-02-30T09:00:00Z", "2026-10-15T24:00:00Z"]) {
+    for (const bad of ["yesterday", "", "2026-10-15", "2026-10-15T09:00:00", "2026-13-45T09:00:00Z", "2026-02-30T09:00:00Z", "2026-10-15T24:00:00Z", "9999-12-31T23:59:59-05:00", "0000-01-01T00:00:00+05:00"]) {
       await expect(l.assert({ ...fact, validFrom: bad })).rejects.toThrow(/ISO 8601/);
       await expect(l.validateAssert({ ...fact, validFrom: bad })).rejects.toThrow(/ISO 8601/);
       await expect(l.asOf({ validAt: bad })).rejects.toThrow(/ISO 8601/);
@@ -414,7 +450,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     const l = new Ledger(s, c);
     expect((await l.asOf({ validAt: "2026-10-15T09:00:00.150Z" })).map((f) => f.validFrom)).toEqual(["2026-10-15T09:00:00.000Z"]);
     expect((await l.get("old"))?.validFrom).toBe("2026-10-15T09:00:00.000Z");
-    await l.assert({ subject: "s", predicate: "p", value: 2, space: "org", actor: "x", supersedes: "old", validFrom: "2026-10-15T09:00:00.200Z" });
+    await l.assert({ subject: "s", predicate: "p", value: 2, space: "org", actor: "x", provenance: "attested", supersedes: "old", validFrom: "2026-10-15T09:00:00.200Z" });
     expect((await l.asOf()).map((f) => f.value)).toEqual([2]);
   });
 
@@ -437,6 +473,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
       const eb = await l.forget({ factId: bob.fact.factId, actor: "dpo", reason: "request" });
       expect(ea.valueDigest).not.toBe(eb.valueDigest);
       expect(ea.digestInput).toBe("factId+value");
+      expect((await l.get(alice.fact.factId))?.forgotten).toEqual({ valueDigest: ea.valueDigest, digestKind: ea.digestKind, digestInput: "factId+value", at: ea.txTime });
       expect(ea.valueDigest).toBe(forgetDigest(alice.fact.factId, true, forgetKey));
       expect(eb.valueDigest).toBe(forgetDigest(bob.fact.factId, true, forgetKey));
       expect(ea.valueDigest).not.toBe(forgetDigest(alice.fact.factId, false, forgetKey));

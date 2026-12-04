@@ -23,22 +23,26 @@ const RANK: Record<FactProvenance, number> = { claimed: 0, attested: 1, verified
 
 const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
 
-/** The epoch milliseconds of an ISO 8601 date-time with Z or an offset; NaN for any other text. */
-function parseInstant(value: string): number {
+/**
+ * An instant in one fixed-width UTC form with milliseconds (24 characters), so that text order is time order; null for
+ * a text that is not an ISO 8601 date-time with Z or an offset, and for a time outside the years 0000 to 9999.
+ */
+function fixedWidth(value: string): string | null {
   const day = typeof value === "string" ? ISO_INSTANT.exec(value)?.[1] : undefined;
   const midnight = day === undefined ? NaN : Date.parse(`${day}T00:00:00Z`);
   // Date.parse moves a day that the month does not have into the next month. Such a value is refused.
-  return !Number.isNaN(midnight) && new Date(midnight).toISOString().startsWith(day!) ? Date.parse(value) : NaN;
+  if (Number.isNaN(midnight) || !new Date(midnight).toISOString().startsWith(day!)) return null;
+  const t = Date.parse(value);
+  const text = Number.isNaN(t) ? "" : new Date(t).toISOString();
+  // An offset can move the last or the first year out of the four-digit range, and the longer form sorts wrongly.
+  return text.length === 24 ? text : null;
 }
 
-/**
- * An instant in one fixed-width UTC form with milliseconds, so that text order is time order. Refuses a value that is
- * not an ISO 8601 date-time with Z or an offset. The ledger applies it to every time that a caller supplies.
- */
+/** The fixed-width form of a time that a caller supplies. The ledger applies it to every such time, and refuses any other text. */
 function instant(value: string): string {
-  const t = parseInstant(value);
-  if (Number.isNaN(t)) throw new Error(`not an ISO 8601 date-time with Z or an offset: ${JSON.stringify(value)}`);
-  return new Date(t).toISOString();
+  const text = fixedWidth(value);
+  if (text === null) throw new Error(`not an ISO 8601 date-time with Z or an offset: ${JSON.stringify(value)}`);
+  return text;
 }
 
 /**
@@ -46,13 +50,21 @@ function instant(value: string): string {
  * stored in another ISO form is put in the fixed-width form; any other stored text stays as it is.
  */
 function asRead(fact: Fact, confirmed: boolean): Fact {
-  const from = parseInstant(fact.validFrom);
-  return { ...fact, provenance: confirmed && fact.provenance === "claimed" ? "attested" : fact.provenance, validFrom: Number.isNaN(from) ? fact.validFrom : new Date(from).toISOString() };
+  return { ...fact, provenance: confirmed && fact.provenance === "claimed" ? "attested" : fact.provenance, validFrom: fixedWidth(fact.validFrom) ?? fact.validFrom };
 }
 
 /** A fact supersedes only a fact of the same space, subject, and predicate. Writes and reads both apply this rule. */
 function replaces(next: { space: string; subject: string; predicate: string }, prior: Fact): boolean {
   return next.space === prior.space && next.subject === prior.subject && next.predicate === prior.predicate;
+}
+
+/**
+ * Whether a recorded supersession is in force, for facts as a read returns them. A replacement of lower provenance
+ * than its target is recorded and not in force: a quarantined write changes no answer about an attested or verified
+ * fact. A confirmation can put it in force later. Every read path uses this one rule, so they agree.
+ */
+function inForce(next: Fact, prior: Fact): boolean {
+  return replaces(next, prior) && RANK[next.provenance] >= RANK[prior.provenance];
 }
 
 export interface Fact {
@@ -67,7 +79,7 @@ export interface Fact {
   source: Source;
   provenance: FactProvenance;
   /** present once the value has been erased: the value field is null and this is the digest of what it was, or null when none was kept */
-  forgotten?: { valueDigest: string | null; digestKind: DigestKind; at: string };
+  forgotten?: { valueDigest: string | null; digestKind: DigestKind; digestInput?: "factId+value"; at: string };
   /** ids of this fact in the retrieval stores it was written through to, by store name; absent when there are none */
   external?: Record<string, string>;
   /** ISO timestamps in fixed-width UTC form with milliseconds. validTo is null while the fact is believed to still hold. */
@@ -76,7 +88,11 @@ export interface Fact {
   confidence: number | null;
 }
 
-/** An assert creates a fact version. If it supersedes an earlier fact, that fact's validity ends where this one begins. */
+/**
+ * An assert creates a fact version. If it supersedes an earlier fact, that fact's validity ends where this one begins,
+ * when the supersession is in force: the two facts have the same space, subject, and predicate, and the replacement's
+ * provenance is not lower than the earlier fact's.
+ */
 export interface AssertEvent {
   eventId: string;
   kind: "assert";
@@ -234,9 +250,7 @@ export interface AsOf {
   predicate?: string;
   /**
    * The least provenance to return: "attested" leaves out quarantined facts, "verified" leaves out everything the
-   * agent only asserted; default "all". A read applies a supersession only when it returns facts of the replacement's
-   * provenance, so a fact that the read leaves out never ends the validity of a fact that the read returns. When a
-   * later fact that the read returns supersedes that replacement, it ends the earlier fact too.
+   * agent only asserted; default "all". The value selects facts and changes no validity interval.
    */
   include?: "attested" | "verified" | "all";
 }
@@ -355,6 +369,9 @@ export class Ledger {
     if (!prior) throw new Error(`cannot confirm unknown fact ${input.factId}`);
     if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is retracted`);
     if (prior.fact.provenance !== "claimed" || (await this.confirmedAt(input.factId))) throw new Error(`fact ${input.factId} is already attested`);
+    // The confirmation puts a supersession of an attested fact in force. A fact has one replacement in force at most.
+    const target = prior.supersedes ? await this.factById(prior.supersedes) : undefined;
+    if (target && target.fact.provenance === "attested" && target.fact.validTo !== null && replaces(prior.fact, target.fact)) throw new Error(`fact ${input.factId} supersedes fact ${prior.supersedes}, which already has a replacement; retract one of the two first`);
     const event: ConfirmEvent = { eventId: randomUUID(), kind: "confirm", txTime: this.now().toISOString(), factId: input.factId, actor: input.actor, source: input.source ?? { receiptId: null } };
     await this.store.append(event);
     return event;
@@ -420,7 +437,8 @@ export class Ledger {
     const cutoff = instant(before);
     const events = await this.store.eventsAbout({ txBefore: cutoff, ...(space === undefined ? {} : { space }) });
     const confirmed = new Set(events.filter((e): e is ConfirmEvent => e.kind === "confirm").map((e) => e.factId));
-    return events.filter((e): e is AssertEvent => e.kind === "assert" && e.txTime < cutoff && (space === undefined || e.fact.space === space) && !e.fact.forgotten).map((e) => asRead(e.fact, confirmed.has(e.fact.factId)));
+    const seen = new Set<string>();
+    return events.filter((e): e is AssertEvent => e.kind === "assert" && !seen.has(e.fact.factId) && !!seen.add(e.fact.factId) && e.txTime < cutoff && (space === undefined || e.fact.space === space) && !e.fact.forgotten).map((e) => asRead(e.fact, confirmed.has(e.fact.factId)));
   }
 
   /** Retention: forgets every fact the ledger learned of before the cutoff, in one space or all, skipping held and already-forgotten facts. Returns what it forgot and what it skipped. */
@@ -454,7 +472,7 @@ export class Ledger {
     const valueDigest = digestKind === "none" ? null : forgetDigest(input.factId, prior.fact.value, this.forgetKey ?? undefined);
     for (const e of await this.store.eventsFor(input.factId)) {
       if (e.kind === "assert" && e.fact.factId === input.factId) {
-        await this.store.replaceAssert({ ...e, fact: { ...e.fact, value: null, forgotten: { valueDigest, digestKind, at: txTime } } });
+        await this.store.replaceAssert({ ...e, fact: { ...e.fact, value: null, forgotten: { valueDigest, digestKind, ...(valueDigest === null ? {} : { digestInput: "factId+value" as const }), at: txTime } } });
       }
     }
     const event: ForgetEvent = { eventId: randomUUID(), kind: "forget", txTime, factId: input.factId, actor: input.actor, reason: input.reason, source: input.source ?? { receiptId: null }, valueDigest, digestKind, ...(valueDigest === null ? {} : { digestInput: "factId+value" as const }) };
@@ -482,18 +500,14 @@ export class Ledger {
     const confirmed = new Set(known.filter((e): e is ConfirmEvent => e.kind === "confirm").map((e) => e.factId));
     const included = (f: Fact) => q.include === undefined || q.include === "all" || RANK[f.provenance] >= RANK[q.include];
     const facts = new Map<string, Fact>();
-    // By the id of a replacement that the read leaves out: the facts that it replaces. They end when a fact that the read returns replaces that replacement.
-    const waiting = new Map<string, Fact[]>();
     for (const e of known) {
-      if (e.kind !== "assert") continue;
+      // The first assert of a fact id wins, in every read.
+      if (e.kind !== "assert" || facts.has(e.fact.factId)) continue;
       const fact = asRead(e.fact, confirmed.has(e.fact.factId));
       const prior = e.supersedes ? facts.get(e.supersedes) : undefined;
       facts.set(fact.factId, fact);
       // Only a retraction undoes a supersession; a forgotten replacement still ends the fact that it superseded.
-      if (!prior || !replaces(fact, prior) || retracted.has(fact.factId)) continue;
-      const replaced = [prior, ...(waiting.get(prior.factId) ?? [])];
-      if (included(fact)) for (const f of replaced) f.validTo = fact.validFrom;
-      else waiting.set(fact.factId, replaced);
+      if (prior && inForce(fact, prior) && !retracted.has(fact.factId)) prior.validTo = fact.validFrom;
     }
     return [...facts.values()].filter(
       (f) =>
@@ -520,11 +534,11 @@ export class Ledger {
     const confirmed = new Set(events.filter((e): e is ConfirmEvent => e.kind === "confirm").map((e) => e.factId));
     const out = new Map<string, Fact>();
     for (const e of events) {
-      if (e.kind !== "assert") continue;
+      if (e.kind !== "assert" || out.has(e.fact.factId)) continue;
       const fact = asRead(e.fact, confirmed.has(e.fact.factId));
       const prior = e.supersedes ? out.get(e.supersedes) : undefined;
       out.set(fact.factId, fact);
-      if (prior && replaces(fact, prior) && !retracted.has(fact.factId)) prior.validTo = fact.validFrom;
+      if (prior && inForce(fact, prior) && !retracted.has(fact.factId)) prior.validTo = fact.validFrom;
     }
     return [...out.values()];
   }
@@ -544,8 +558,12 @@ export class Ledger {
     let found: AssertEvent | undefined;
     for (const e of events) {
       if (e.kind !== "assert") continue;
-      if (e.fact.factId === factId) found = { ...e, fact: asRead(e.fact, confirmed) };
-      else if (e.supersedes === factId && found && replaces(e.fact, found.fact) && !(await this.store.eventsFor(e.fact.factId)).some((x) => x.kind === "retract" && x.factId === e.fact.factId)) found.fact.validTo = asRead(e.fact, false).validFrom;
+      if (e.fact.factId === factId) found ??= { ...e, fact: asRead(e.fact, confirmed) };
+      else if (e.supersedes === factId && found) {
+        const cited = (await this.store.eventsFor(e.fact.factId)).filter((x) => x.kind !== "assert" && x.factId === e.fact.factId);
+        const next = asRead(e.fact, cited.some((x) => x.kind === "confirm"));
+        if (inForce(next, found.fact) && !cited.some((x) => x.kind === "retract")) found.fact.validTo = next.validFrom;
+      }
     }
     return found;
   }
