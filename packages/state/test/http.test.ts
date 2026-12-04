@@ -10,6 +10,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createDelegation, createGateway, generateKeyPair, loadConfig, writeKeyPair, type Gateway } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
 import { serveMemoryHttp, type RunningMemoryServer } from "../src/http.ts";
+import type { Store } from "../src/stores.ts";
 
 const value = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
 
@@ -109,5 +110,48 @@ describe("memory server over HTTP", () => {
     expect((r.content[0] as any).text).toMatch(/only through the receipts gateway/);
     await c.close();
     await strict.close();
+  });
+
+  it("refuses to start with an empty token, which a request without a token would match", async () => {
+    await expect(serveMemoryHttp(new Ledger(join(dir, "e1.jsonl")), { port: 0, tokens: [""] })).rejects.toThrow(/token cannot be empty/);
+    await expect(serveMemoryHttp(new Ledger(join(dir, "e2.jsonl")), { port: 0, tokens: ["t"], directTokens: [""], requireGateway: false })).rejects.toThrow(/token cannot be empty/);
+  });
+
+  it("refuses at start a store that the memory server refuses, and answers 500 to a request that throws, without ending the process", async () => {
+    const legacy = { name: "legacy", put: async () => "id" } as unknown as Store;
+    await expect(serveMemoryHttp(new Ledger(join(dir, "s1.jsonl")), { port: 0, tokens: ["t"], stores: [legacy] })).rejects.toThrow(/store legacy has no delete\(entry\)/);
+    const store: Store = { name: "vec", put: async () => "id", delete: async () => {} };
+    const server = await serveMemoryHttp(new Ledger(join(dir, "s2.jsonl")), { port: 0, tokens: ["t"], stores: [store] });
+    const post = () => fetch(server.url, { method: "POST", headers: { authorization: "Bearer t", "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), signal: AbortSignal.timeout(5000) });
+    const remove = store.delete;
+    (store as { delete?: unknown }).delete = undefined;
+    expect((await post()).status).toBe(500);
+    store.delete = remove;
+    expect((await post()).status).toBe(200);
+    await server.close();
+  });
+
+  it("runs one repair sweep at a time over one ledger, although each request has its own server instance", async () => {
+    let active = 0;
+    let most = 0;
+    const store: Store = {
+      name: "vec",
+      put: async () => "id",
+      delete: async () => {},
+      list: async () => {
+        most = Math.max(most, ++active);
+        await new Promise((r) => setTimeout(r, 50));
+        active--;
+        return [];
+      },
+    };
+    const server = await serveMemoryHttp(new Ledger(join(dir, "r.jsonl")), { port: 0, tokens: ["t"], stores: [store] });
+    const c = new Client({ name: "x", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: { authorization: "Bearer t" } } }));
+    const results = (await Promise.all([1, 2, 3].map(() => c.callTool({ name: "memory.repair", arguments: { reason: "outage" } })))) as CallToolResult[];
+    expect(results.map((r) => r.isError === true)).toEqual([false, false, false]);
+    expect(most).toBe(1);
+    await c.close();
+    await server.close();
   });
 });

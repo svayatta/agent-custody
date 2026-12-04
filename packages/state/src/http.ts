@@ -33,6 +33,7 @@ export function memoryHttpHandler(ledger: Ledger, opts: MemoryHttpOptions): (req
   const directTokens = opts.directTokens ?? [];
   if (tokens.length === 0) throw new Error("memory server: a gateway token is required (tokens); without one, any caller that reaches the port could name its own receipt and agent");
   if (opts.requireGateway === false && directTokens.length === 0) throw new Error("memory server: direct writers need their own tokens (directTokens); a direct writer holding a gateway token could attest its own writes");
+  if ([...tokens, ...directTokens].some((t) => !t)) throw new Error("memory server: a token cannot be empty; a request without a token would match it");
   if (tokens.some((t) => directTokens.includes(t))) throw new Error("memory server: a token cannot be both a gateway token and a direct token");
   const matches = (list: string[], given: Buffer) => list.some((t) => Buffer.from(t).length === given.length && timingSafeEqual(Buffer.from(t), given));
   /** Which kind of caller this is, by the token it presented; null when it presented none that is known. */
@@ -43,7 +44,9 @@ export function memoryHttpHandler(ledger: Ledger, opts: MemoryHttpOptions): (req
     if (matches(directTokens, given)) return "direct";
     return null;
   };
-  return async (req, res) => {
+  // The memory server refuses a wrong option when it is made. This makes one at start, not only at the first request.
+  createMemoryServer(ledger, opts);
+  const answer = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const caller = callerOf(req);
     if (!caller) {
       res.writeHead(401, { "content-type": "application/json" });
@@ -66,6 +69,14 @@ export function memoryHttpHandler(ledger: Ledger, opts: MemoryHttpOptions): (req
     await server.connect(transport);
     await transport.handleRequest(req, res);
   };
+  // A request that throws answers 500. A rejection that nothing handles ends the process, and every other request with it.
+  return (req, res) =>
+    answer(req, res).catch((e) => {
+      console.error(`agent-custody-memory: request failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "internal error" }));
+    });
 }
 
 /** How long a stop waits for requests in flight before it cuts the connections that remain. */

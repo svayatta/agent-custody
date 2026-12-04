@@ -8,8 +8,8 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { signResult, type KeyPair } from "@agent-custody/receipts";
-import type { Fact, Ledger } from "./ledger.ts";
+import { canonicalize, signResult, type KeyPair } from "@agent-custody/receipts";
+import type { Fact, ForgetEvent, Ledger, RetractEvent } from "./ledger.ts";
 import { entryOf, type RemovalOutcome, type Store, type StoreEntry } from "./stores.ts";
 
 export const SERVER_VERSION = "0.1.0";
@@ -66,12 +66,12 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "memory.retract",
-    description: "Undo a belief: the fact leaves the present, stays visible to questions about the past, and whatever it superseded is believed again.",
+    description: "Undo a belief: the fact leaves the present, stays visible to questions about the past, and whatever it superseded is believed again. The result is an error while a store still holds the value; a second retract of that fact asks the stores again and adds no second event.",
     inputSchema: { type: "object", properties: { factId: str, reason: str, actor: actorStr }, required: ["factId", "reason"] },
   },
   {
     name: "memory.forget",
-    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key; none when keepDigest is false), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened.",
+    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key; none when keepDigest is false), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value; a second forget of that fact asks the stores again and adds no second event.",
     inputSchema: { type: "object", properties: { factId: str, reason: str, keepDigest: { type: "boolean" } }, required: ["factId", "reason"] },
   },
   {
@@ -112,9 +112,10 @@ export interface MemoryServerOptions {
   /**
    * Believe the `_meta` the call carries: the receipt id, the agent, the principal, and the facts the gateway observed.
    * Only the gateway may be believed, because those keys are what make a write attested or verified. Default: true
-   * exactly when `requireGateway` is not false, i.e. when the one caller is the gateway. A server that accepts direct
-   * writers must run with it false for them (the HTTP server does this per request, by which token the caller presented),
-   * so a direct writer's `_meta` is dropped and its write is claimed, whatever it says about itself.
+   * only when `requireGateway` is true, i.e. when the one caller is the gateway. A server with no options believes no
+   * caller. A server that accepts direct writers must run with it false for them (the HTTP server does this per
+   * request, by which token the caller presented), so a direct writer's `_meta` is dropped and its write is claimed,
+   * whatever it says about itself.
    */
   trustMeta?: boolean;
   /** Retrieval stores every write goes through to and every retraction reaches. A store that refuses a write fails the write; nothing is recorded. */
@@ -150,13 +151,19 @@ export function retentionCutoff(retention: Record<string, string>, space: string
  */
 export const REPAIR_MIN_AGE_MS = 10 * 60_000;
 
+/**
+ * The tail of the repair sweeps queued in this process, by ledger. The turn is not in the server instance, because the
+ * HTTP server makes one instance for each request.
+ */
+const repairTurns = new WeakMap<Ledger, Promise<void>>();
+
 const json = (v: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
 const fail = (msg: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: msg }] });
 
 export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {}): Server {
   const server = new Server({ name: "agent-custody-memory", version: SERVER_VERSION }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
-  const trustMeta = opts.trustMeta ?? opts.requireGateway !== false;
+  const trustMeta = opts.trustMeta ?? opts.requireGateway === true;
   // A store written for remove(externalId, fact) and verifyRemoved would get an entry where it expects an id, and its
   // check could then report an entry as gone that is still there: a false erasure certificate. Refuse it.
   for (const store of opts.stores ?? []) if (typeof store.delete !== "function") throw new Error(`store ${store.name} has no delete(entry); remove(externalId, fact) and verifyRemoved are now delete(entry) and verifyDeleted(entry)`);
@@ -197,16 +204,28 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     return "stillIndexed";
   }
 
-  /** Removes a fact from every store it was written to. */
-  async function removeFromStores(fact: Fact | undefined): Promise<{ removedFrom: string[]; stillHeld: string[]; verification: Record<string, RemovalOutcome> }> {
+  /** Whether a configured store has an entry for the fact. A second forget or retract of such a fact asks the stores again. */
+  const inStores = (fact: Fact | undefined) => (opts.stores ?? []).some((s) => fact?.external?.[s.name]);
+
+  /**
+   * Removes a fact from every store it was written to. A store whose search still serves the value still holds it.
+   * On a retry the listing of the store gives the entry, because the ledger no longer has a forgotten value. A store
+   * can fail the delete of an entry that the first call removed: when its listing does not hold the entry, the delete
+   * is done, and the usual check decides the outcome.
+   */
+  async function removeFromStores(fact: Fact | undefined, retry = false): Promise<{ removedFrom: string[]; stillHeld: string[]; verification: Record<string, RemovalOutcome> }> {
     const removedFrom: string[] = [];
     const stillHeld: string[] = [];
     const verification: Record<string, RemovalOutcome> = {};
     for (const store of opts.stores ?? []) {
       const id = fact?.external?.[store.name];
       if (!id) continue;
-      const { outcome, error } = await removeEntry(store, entryOf(fact!, id));
+      const listed = retry ? await store.list?.().catch(() => undefined) : undefined;
+      const entry = listed?.find((e) => e.externalId === id) ?? entryOf(fact!, id);
+      let { outcome, error } = await removeEntry(store, entry);
+      if (error && listed && !listed.some((e) => e.externalId === id)) ({ outcome, error } = { outcome: await verifyEntry(store, entry), error: undefined });
       verification[store.name] = outcome;
+      if (outcome === "stillIndexed") error = `${store.name}: the search of the store still serves the value`;
       if (error) stillHeld.push(error);
       else removedFrom.push(store.name);
     }
@@ -215,13 +234,12 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
 
   async function forgetOne(factId: string, reason: string, who: { actor: string; receiptId: string | null }, keepDigest?: boolean, compact = true) {
     const fact = await ledger.get(factId);
-    const ev = await ledger.forget({ factId, actor: who.actor, reason, source: { receiptId: who.receiptId }, ...(keepDigest === undefined ? {} : { keepDigest }), compact });
-    const { removedFrom, stillHeld, verification } = await removeFromStores(fact);
+    // A forget can leave the value in a store. A second forget of that fact asks the stores again, and the ledger keeps its one event.
+    const prior = fact?.forgotten && inStores(fact) ? (await ledger.history(factId)).find((e): e is ForgetEvent => e.kind === "forget" && e.factId === factId) : undefined;
+    const ev = prior ?? (await ledger.forget({ factId, actor: who.actor, reason, source: { receiptId: who.receiptId }, ...(keepDigest === undefined ? {} : { keepDigest }), compact }));
+    const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
     return { factId: ev.factId, valueDigest: ev.valueDigest, digestKind: ev.digestKind, txTime: ev.txTime, actor: ev.actor, reason: ev.reason, source: ev.source, erasedFromLedger: true, removedFrom, stillHeld, verification };
   }
-  /** The tail of the sweeps queued in this process. */
-  let repairTurn: Promise<void> = Promise.resolve();
-
   async function repairSweep(a: z.infer<typeof Repair>, who: { actor: string; receiptId: string | null }): Promise<CallToolResult> {
     // `before` can only move the cutoff earlier: a later one would reach the entries of a write in progress.
     const cutoff = Math.min(a.before ? Date.parse(a.before) : Infinity, Date.now() - REPAIR_MIN_AGE_MS);
@@ -277,7 +295,8 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     const actorFor = (claimed: string | undefined) => gatewayAgent ?? claimed ?? "anonymous";
     // A write is attested when it came through the gateway: the actor is from a signed grant and the receipt exists.
     const provenance: "attested" | "claimed" = receiptId && gatewayAgent ? "attested" : "claimed";
-    const observed = (meta[OBSERVED_META_KEY] ?? {}) as Record<string, unknown>;
+    const seen = meta[OBSERVED_META_KEY];
+    const observed = (seen && typeof seen === "object" ? seen : {}) as Record<string, unknown>;
     // Who this call is, carried as a value through the awaits below; never shared between concurrent calls.
     const who = { actor: actorFor(undefined), receiptId };
     try {
@@ -288,9 +307,10 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           if (a.evidence) {
             // Value-level quarantine: the agent may say where the value came from, and the gateway's own observation decides.
             if (provenance !== "attested") return fail("evidence needs the gateway: only a fact the gateway fetched itself can verify a value");
-            if (!(a.evidence.fact in observed)) return fail(`no fact named "${a.evidence.fact}" was fetched by the gateway for this call; configure a fact lookup for memory.write`);
-            const expected = a.evidence.path ? a.evidence.path.split(".").reduce<unknown>((v, k) => (v && typeof v === "object" ? (v as Record<string, unknown>)[k] : undefined), observed[a.evidence.fact]) : observed[a.evidence.fact];
-            if (JSON.stringify(sortKeys(expected)) !== JSON.stringify(sortKeys(a.value ?? null))) return fail(`value differs from what the gateway observed in "${a.evidence.fact}${a.evidence.path ? "." + a.evidence.path : ""}"; write refused`);
+            // Own properties only: an inherited member of an object is not a value that the gateway observed.
+            if (!Object.hasOwn(observed, a.evidence.fact)) return fail(`no fact named "${a.evidence.fact}" was fetched by the gateway for this call; configure a fact lookup for memory.write`);
+            const expected = a.evidence.path ? a.evidence.path.split(".").reduce<unknown>((v, k) => (v && typeof v === "object" && Object.hasOwn(v, k) ? (v as Record<string, unknown>)[k] : undefined), observed[a.evidence.fact]) : observed[a.evidence.fact];
+            if (canonicalize(expected) !== canonicalize(a.value ?? null)) return fail(`value differs from what the gateway observed in "${a.evidence.fact}${a.evidence.path ? "." + a.evidence.path : ""}"; write refused`);
             writeProvenance = "verified";
           }
           const input = { subject: a.subject, predicate: a.predicate, value: a.value ?? null, space: a.space, actor: actorFor(a.actor), source: { receiptId }, provenance: writeProvenance, ...(a.validFrom ? { validFrom: a.validFrom } : {}), ...(a.confidence !== undefined ? { confidence: a.confidence } : {}), ...(a.supersedes ? { supersedes: a.supersedes } : {}) } as const;
@@ -316,10 +336,12 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         case "memory.retract": {
           const a = Retract.parse(args);
           const fact = await ledger.get(a.factId);
-          const ev = await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId } });
+          // A retract can leave the value in a store. A second retract of that fact asks the stores again, and the ledger keeps its one event.
+          const prior = inStores(fact) ? (await ledger.history(a.factId)).find((e): e is RetractEvent => e.kind === "retract" && e.factId === a.factId) : undefined;
+          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId } }));
           // The ledger is retracted first: custody must not depend on a store being up. A store that fails to remove
           // is reported, so the caller knows recall may still serve the value.
-          const { removedFrom, stillHeld, verification } = await removeFromStores(fact);
+          const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
           const out = { eventId: ev.eventId, factId: ev.factId, txTime: ev.txTime, actor: ev.actor, reason: ev.reason, source: ev.source, removedFrom, verification };
           if (stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `retracted in the ledger, but still held by ${stillHeld.join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };
           return json(out);
@@ -372,9 +394,9 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         }
         case "memory.repair": {
           const a = Repair.parse(args);
-          // One sweep at a time in this process: a second sweep then lists after the first has removed its entries.
-          const turn = repairTurn.then(() => repairSweep(a, who));
-          repairTurn = turn.then(() => {}, () => {});
+          // One sweep at a time over one ledger in this process: a second sweep then lists after the first has removed its entries.
+          const turn = (repairTurns.get(ledger) ?? Promise.resolve()).then(() => repairSweep(a, who));
+          repairTurns.set(ledger, turn.then(() => {}, () => {}));
           return await turn;
         }
         case "memory.get": {
@@ -404,15 +426,5 @@ export async function serveStdio(server: Server): Promise<void> {
   await new Promise<void>((resolve) => {
     server.onclose = resolve;
   });
-}
-
-function sortKeys(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(sortKeys);
-  if (v && typeof v === "object") {
-    const o: Record<string, unknown> = {};
-    for (const k of Object.keys(v as object).sort()) o[k] = sortKeys((v as Record<string, unknown>)[k]);
-    return o;
-  }
-  return v;
 }
 

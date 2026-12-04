@@ -4,6 +4,14 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **State: the memory server believes less, and reports an erasure that is not complete** (part of svayatta/pm#152).
+  - `createMemoryServer(ledger)` with no options believes no caller's `_meta`. `trustMeta` now defaults to true only when `requireGateway` is true. Before, a server made with no options believed the receipt id, the agent, and the observed facts of any caller. **Change for code that makes its own server behind a gateway:** pass `requireGateway: true`. The CLI and `serveMemoryHttp` already tell the server which caller is the gateway, so they do not change.
+  - A `memory.write` with `evidence` is `verified` only against a fact that the gateway observed for the call. The fact name and each step of `path` name an own property, never an inherited member of an object, and every key of the value is compared, a key named `__proto__` included. The server uses the `canonicalize` of the receipts package for the comparison.
+  - `memory.forget`, `memory.retract`, and `memory.sweep` return an error while a store's search still serves the value (`stillIndexed`), as they do for a failed delete. The store is in `stillHeld` and not in `removedFrom`. **Change:** before, such a result was a success.
+  - A second `memory.forget` or `memory.retract` of a fact that a configured store has an entry for asks the stores again, and adds no second ledger event. Before, the ledger refused the second call (`already forgotten`, `already retracted`), so a removal that failed could never complete. A fact that no configured store holds is refused as before.
+  - `serveMemoryHttp` refuses an empty token: a request without a token matched it. It refuses at start a store that `createMemoryServer` refuses. A request that fails inside the server answers 500; before, the rejection ended the process.
+  - One `memory.repair` sweep runs at a time over one ledger in a process, over HTTP too. Before, each HTTP request had its own turn.
+
 ## 0.16.15 — 2026-12-04
 
 - **Security: passport and signature checks** (GHSA-4qj8-j7jm-w26v). Found in the review before the external audit of the passport.
