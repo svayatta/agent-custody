@@ -9,11 +9,11 @@ import { request as httpsRequest } from "node:https";
 import { z } from "zod";
 import { sha256Hex } from "./crypto.ts";
 import { internalAddress, isAddressLiteral } from "./addresses.ts";
-import { readCapped } from "./web-bot-auth.ts";
 import { publicOnlyLookup } from "./egress.ts";
 
 export { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, Erc8004LinkSchema, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
 import { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
+import { readCapped } from "./web-bot-auth.ts";
 
 export interface Erc8004ResolverOptions {
   /** a JSON-RPC URL for each chain id the registry reads; from the environment, since a provider's URL often carries its key */
@@ -136,12 +136,8 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     if (!res.ok) throw new ChainError(`the chain's RPC answered ${res.status}`);
     const bytes = await readCapped(res, maxRpcBytes).catch(() => Buffer.alloc(0));
     if (!bytes) throw new ChainError(`the chain's answer to ${method} is larger than ${maxRpcBytes} bytes`);
-    let body: { result?: unknown; error?: { message?: unknown } } | null = null;
-    try {
-      body = JSON.parse(bytes.toString("utf8")) as typeof body;
-    } catch {
-      // not JSON: refused below as an answer that is not a hex string
-    }
+    // an answer that is not JSON is refused below, as an answer that is not a hex string
+    const body = (() => { try { return JSON.parse(bytes.toString("utf8")) as unknown; } catch { return null; } })() as { result?: unknown; error?: { message?: unknown } } | null;
     if (body?.error) throw new ChainError(`the chain refused ${method}: ${String(body.error.message ?? "no message").slice(0, 200)}`);
     if (typeof body?.result !== "string") throw new ChainError(`the chain's answer to ${method} is not a hex string`);
     return body.result;
