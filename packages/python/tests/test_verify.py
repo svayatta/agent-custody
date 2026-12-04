@@ -40,6 +40,17 @@ def test_receipt_vector(case):
     assert report.ok is case["expected"]["ok"]
 
 
+# Retention replaces a leaf in the log file by {"pruned": <leaf hash>}. The root of the file is the same.
+def test_a_pruned_log_leaf_counts_as_its_hash():
+    case = next(c for c in RECEIPTS["cases"] if c["expected"]["ok"] and c["log"] and all(isinstance(line, str) for line in c["log"]))
+    trust = v.Trust(issuer=keys(case["issuerKeys"]), principal=keys(case["principalKeys"]), approval=keys(case.get("approvalKeys")), upstream=keys(case.get("upstreamKeys")), log=keys(case["logKeys"]), provider_secrets=case.get("providerSecrets") or {})
+    pruned = [{"pruned": v.leaf_hash(line.encode("utf-8")).hex()} for line in case["log"]]
+    report = v.verify_bundle(case["bundle"], trust, log=pruned, log_id=case.get("logId"))
+    assert report.ok, report.failing
+    for bad in ({"pruned": "00"}, {"pruned": 5}, {}):
+        assert "log file root matches tree head" in v.verify_bundle(case["bundle"], trust, log=[bad] + pruned[1:], log_id=case.get("logId")).failing
+
+
 def test_vector_keys_match_their_keyids():
     for name, k in RECEIPTS["keys"].items():
         assert KEYS[name].keyid == k["keyid"], name
