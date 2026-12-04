@@ -72,6 +72,15 @@ describe("parsing what the agent asked for", () => {
     // every IPv6 form that carries an IPv4 address is as internal as that address, and a prefix that is not routable is internal whatever it carries
     for (const a of ["::127.0.0.1", "::7f00:1", "::8.8.8.8", "::ffff:0:127.0.0.1", "::ffff:0:8.8.8.8", "2002:7f00:0001::", "2002:a9fe:a9fe::1", "2002:0a00:0001::1", "2001:0:7f00:1::1", "2001::1", "2001:db8::1", "3fff::1", "fec0::1", "feff::1", "100::1", "ff02::1", "fc00::1", "[::127.0.0.1]", "fe80::1%eth0"]) expect(internalAddress(a), a).toBe(true);
     for (const a of ["2002:0808:0808::1", "2001:4860:4860::8888", "2001:200::1", "100:0:0:1::1", "2a00:1450::1", "64:ff9b::1.1.1.1"]) expect(internalAddress(a), a).toBe(false);
+    // segment routing identifiers and the old 6bone block are not routed
+    for (const a of ["5f00::1", "3ffe::1"]) expect(internalAddress(a), a).toBe(true);
+    for (const a of ["5f01::1", "3ffd::1", "[2606:4700::1111]"]) expect(internalAddress(a), a).toBe(false);
+    // brackets go around a whole IPv6 address, as one pair; any other use is not an address
+    for (const a of ["[1.1.1.1]", "[2606:4700::1111", "2606:4700::1111]", "[[2606:4700::1111]]", "1.1.1.1%eth0"]) {
+      expect(internalAddress(a), a).toBe(true);
+      expect(isAddressLiteral(a), a).toBe(false);
+    }
+    expect(sameAddress("[::1]", "::1")).toBe(true);
     expect(sameAddress("::1", "0:0:0:0:0:0:0:1")).toBe(true);
     expect(sameAddress("10.0.0.1", "::ffff:10.0.0.1")).toBe(true);
     expect(sameAddress("8.8.8.8", "169.254.169.254")).toBe(false);

@@ -474,5 +474,14 @@ def test_egress_addresses_match_the_typescript_list():
         assert v._internal_address(a), a
     for a in ("1.1.1.1", "172.32.0.1", "2606:4700::1111", "::ffff:1.1.1.1", "64:ff9b::808:808", "2002:0808:0808::1", "2001:4860:4860::8888", "2001:200::1", "100:0:0:1::1"):
         assert not v._internal_address(a), a
+    for a in ("5f00::1", "3ffe::1"):
+        assert v._internal_address(a), a
+    for a in ("5f01::1", "3ffd::1", "[2606:4700::1111]"):
+        assert not v._internal_address(a), a
+    # brackets go around a whole IPv6 address, as one pair; any other use is not an address
+    for a in ("[1.1.1.1]", "[2606:4700::1111", "2606:4700::1111]", "[[2606:4700::1111]]", "1.1.1.1%eth0"):
+        assert v._internal_address(a), a
+        assert v._address(a) is None, a
+    assert v._address("[::1]") == v._address("::1")
     assert v._address("010.0.0.1") is None
     assert v._address("::1") == v._address("0:0:0:0:0:0:0:1")

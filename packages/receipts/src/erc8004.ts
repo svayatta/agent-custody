@@ -132,8 +132,10 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
       throw new ChainError("the chain's RPC could not be reached");
     }
     // the RPC URL often carries the provider's key, so the request goes to that URL and to no Location
-    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) throw new ChainError(`the chain's RPC answered a redirect (${res.status}), which the registry does not follow`);
-    if (!res.ok) throw new ChainError(`the chain's RPC answered ${res.status}`);
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new ChainError(res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) ? `the chain's RPC answered a redirect (${res.status}), which the registry does not follow` : `the chain's RPC answered ${res.status}`);
+    }
     const bytes = await readCapped(res, maxRpcBytes).catch(() => Buffer.alloc(0));
     if (!bytes) throw new ChainError(`the chain's answer to ${method} is larger than ${maxRpcBytes} bytes`);
     // an answer that is not JSON is refused below, as an answer that is not a hex string

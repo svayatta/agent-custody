@@ -366,8 +366,11 @@ describe("a redirect from the remote agent", () => {
 
   it("is not followed: the card fetch fails, and a call is an error result", async () => {
     const inits: RequestInit[] = [];
-    const moved = (async (_url: string | URL | Request, init?: RequestInit) => { inits.push(init ?? {}); return new Response(null, { status: 302, headers: { location: "https://other.example/card.json" } }); }) as typeof fetch;
+    let cancelled = 0;
+    const moved = (async (_url: string | URL | Request, init?: RequestInit) => { inits.push(init ?? {}); return new Response(new ReadableStream({ cancel() { cancelled += 1; } }), { status: 302, headers: { location: "https://other.example/card.json" } }); }) as typeof fetch;
     await expect(fetchAgentCard("https://docs-agent.example", {}, moved, 5000)).rejects.toThrow(/redirect/);
+    // the answer's body is let go, so the connection is free
+    expect(cancelled).toBe(1);
     expect(inits[0]!.redirect).toBe("manual");
 
     const posts: RequestInit[] = [];

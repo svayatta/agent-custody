@@ -160,8 +160,12 @@ describe("an ERC-8004 link", () => {
     expect((await watched.check({ agentRegistry: AGENT_REGISTRY, agentId: "31" }, did)).ok).toBe(true);
     expect(inits).toHaveLength(3);
     expect(inits.every((i) => i.redirect === "manual")).toBe(true);
-    const moved = createErc8004Resolver({ rpc: { [CHAIN]: RPC }, fetch: async () => new Response(null, { status: 307, headers: { location: "http://169.254.169.254/" } }) });
-    expect(await moved.check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toEqual({ ok: false, error: "the chain's RPC answered a redirect (307), which the registry does not follow" });
+    let cancelled = 0;
+    const unread = (status: number) => createErc8004Resolver({ rpc: { [CHAIN]: RPC }, fetch: async () => new Response(new ReadableStream({ cancel() { cancelled += 1; } }), { status, headers: { location: "http://169.254.169.254/" } }) });
+    expect(await unread(307).check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toEqual({ ok: false, error: "the chain's RPC answered a redirect (307), which the registry does not follow" });
+    expect(await unread(500).check({ agentRegistry: AGENT_REGISTRY, agentId: "7" }, did)).toEqual({ ok: false, error: "the chain's RPC answered 500" });
+    // the body of an answer that the registry does not read is let go, so the connection is free
+    expect(cancelled).toBe(2);
     // an answer far larger than any token URI the registry reads is not read to its end
     let pulled = 0;
     const endless = () => new Response(new ReadableStream<Uint8Array>({ pull(c) { pulled += 1; if (pulled > 10_000) return c.close(); c.enqueue(new Uint8Array(64 * 1024).fill(0x20)); } }), { status: 200, headers: { "content-type": "application/json" } });

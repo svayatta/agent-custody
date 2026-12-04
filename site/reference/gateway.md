@@ -243,7 +243,7 @@ agent-custody gateway --config gateway.json --a2a --port 8790 --host 127.0.0.1
 
 A delegation runs under the grant in `grantFile` or, when the request carries one, the grant in `Authorization: Bearer <base64url envelope>` or `X-Agent-Custody-Grant`, as for `--http`; one session per distinct grant. Without a `grantFile` a grant header is required, and a request without one, or with an envelope that does not verify, gets `403` with the reason. `<prefix>.send` receives `text` (the message's text parts joined), `message`, `method`, and the `taskId`, `contextId`, `configuration`, and `metadata` the request carried, so a policy reads `context.args.text`.
 
-The gateway follows no redirect to the agent card or from the agent's endpoint, so the `headerEnv` credentials go to the configured URL and to no `Location`: a card URL that redirects stops the gateway at start, and a redirect from the endpoint is a failed call.
+The gateway follows no redirect to the agent card, and none from the agent's endpoint on a `<prefix>.send` call, so the `headerEnv` credentials go to the configured URL and to no `Location` there: a card URL that redirects stops the gateway at start, and a redirect from the endpoint is a failed call.
 
 What the client gets back, in the remote agent's wire format:
 

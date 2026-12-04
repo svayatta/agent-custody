@@ -89,7 +89,10 @@ export async function fetchAgentCard(url: string, headers: Record<string, string
   for (const cardUrl of candidates) {
     // the configured headers, a credential among them, go to the configured URL and to no Location
     const res = await f(cardUrl, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
-    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) throw new Error(`agent card ${cardUrl}: the gateway follows no redirect; name the card's own URL`);
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`agent card ${cardUrl}: the gateway follows no redirect; name the card's own URL`);
+    }
     if (res.status === 404) {
       last = `${cardUrl}: 404`;
       continue;

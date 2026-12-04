@@ -8,10 +8,11 @@ const V4: [string, number][] = [
   ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ];
 // `::/96` holds the unspecified address, loopback, and the IPv4-compatible form; `::ffff:0:0:0/96` is SIIT; `2001::/23` is
-// the IETF protocol block, Teredo included. None of these prefixes is routed, so each is internal whatever it carries.
+// the IETF protocol block, Teredo included; `3ffe::/16` is the old 6bone block; `5f00::/16` holds segment routing
+// identifiers. None of these prefixes is routed, so each is internal whatever it carries.
 const V6: [string, number][] = [
-  ["::", 96], ["::ffff:0:0:0", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23], ["2001:db8::", 32], ["3fff::", 20],
-  ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+  ["::", 96], ["::ffff:0:0:0", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23], ["2001:db8::", 32], ["3ffe::", 16], ["3fff::", 20],
+  ["5f00::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
 ];
 
 function v4(ip: string): number | null {
@@ -46,6 +47,11 @@ function v6(ip: string): number[] | null {
   return groups.every((g) => Number.isInteger(g)) ? groups : null;
 }
 
+/** An IPv6 address without its brackets and its zone. Brackets count only as one pair around the whole text. */
+function bare(ip: string): string {
+  return (/^\[(.*)\]$/.exec(ip)?.[1] ?? ip).replace(/%.*$/, "");
+}
+
 function inV6(g: number[], base: number[], bits: number): boolean {
   for (let i = 0; i < 8 && bits > 0; i++, bits -= 16) {
     const mask = bits >= 16 ? 0xffff : (0xffff << (16 - bits)) & 0xffff;
@@ -58,7 +64,7 @@ function inV6(g: number[], base: number[], bits: number): boolean {
 export function internalAddress(ip: string): boolean {
   const n = v4(ip);
   if (n !== null) return V4.some(([base, bits]) => Math.floor(n / 2 ** (32 - bits)) === Math.floor(v4(base)! / 2 ** (32 - bits)));
-  const g = v6(ip.replace(/^\[|\]$/g, "").replace(/%.*$/, ""));
+  const g = v6(bare(ip));
   if (!g) return true;
   const embedded = embeddedV4(g);
   if (embedded) return internalAddress(embedded);
@@ -76,7 +82,7 @@ function embeddedV4(g: number[]): string | null {
 /** The address in a canonical form (IPv4 dotted, or eight IPv6 groups; a mapped IPv4 address as IPv4), or null when it is not one. */
 function canonicalAddress(ip: string): string | null {
   if (v4(ip) !== null) return ip.split(".").map(Number).join(".");
-  const g = v6(ip.replace(/^\[|\]$/g, "").replace(/%.*$/, ""));
+  const g = v6(bare(ip));
   if (!g) return null;
   if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return embeddedV4(g);
   return g.map((x) => x.toString(16)).join(":");
