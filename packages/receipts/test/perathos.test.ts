@@ -203,6 +203,18 @@ describe("verifyPerathosLog", () => {
     last.receipt_hash = perathosReceiptHash(last);
     expect(failed(verifyPerathosLog(jsonl(bad)))).toEqual(["checkpoint signatures verify"]);
   });
+
+  it("refuses a signer of small order, which verifies a signature that no private key made", () => {
+    const bad = session();
+    const last = bad.at(-1)!;
+    const neutral = "01" + "00".repeat(31);
+    last.signer = neutral;
+    last.receipt_hash = perathosReceiptHash(last);
+    last.signature = { algorithm: "ed25519", verify_key: neutral, signature: neutral + "00".repeat(32) };
+    const report = verifyPerathosLog(jsonl(bad));
+    expect(failed(report)).toEqual(["checkpoint signatures verify"]);
+    expect(report.checks.find((c) => c.name === "checkpoint signatures verify")?.detail).toMatch(/small order/);
+  });
 });
 
 describe("a log written by Perathos itself", () => {

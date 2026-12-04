@@ -183,6 +183,9 @@ def load_public_key(pem: str | bytes) -> PublicKey:
     key = serialization.load_pem_public_key(pem.encode() if isinstance(pem, str) else pem)
     if not isinstance(key, Ed25519PublicKey):
         raise ValueError("not an Ed25519 public key")
+    # such a key verifies a signature that no private key made
+    if _weak_ed25519(key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)):
+        raise ValueError("an Ed25519 public key of small order, not on the curve, or not canonically encoded")
     der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     return PublicKey(hashlib.sha256(der).hexdigest(), key)
 
@@ -774,11 +777,13 @@ def _tree_head(env: Any, trust: Trust, report: Report, prefix: str = "") -> Opti
     payload = dsse_payload(env)
     signer = ""
     if _is_envelope(env) and env["payloadType"] == TREEHEAD and isinstance(payload, dict):
+        # a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree
+        # head only when no log key is given
         log_signers = dsse_signers(env, trust.log)
-        issuer_signers = [] if log_signers else dsse_signers(env, trust.issuer)
+        issuer_signers = [] if trust.log else dsse_signers(env, trust.issuer)
         signer = f"log key {log_signers[0][:12]}" if log_signers else f"issuer key {issuer_signers[0][:12]}" if issuer_signers else ""
     ok = bool(signer) and _is_size(payload.get("treeSize")) and _is_str(payload.get("rootHash")) and bool(HEX64.fullmatch(payload["rootHash"]))
-    report.add(prefix + "tree head signature", ok, f"signed by the {signer}" if ok else "no trusted log or issuer key signed this tree head")
+    report.add(prefix + "tree head signature", ok, f"signed by the {signer}" if ok else "no trusted log key signed this tree head" if trust.log else "no trusted issuer key signed this tree head")
     return payload if ok else None
 
 
@@ -900,12 +905,16 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
     if "operation" in p:
         _operation_checks(p, kind, status, reconciliation, add)
     if "authorization" in p:
-        _authorization_checks(statement, bundle, trust, add, forwarded)
+        _authorization_checks(statement, bundle, trust, add, forwarded, log, log_id)
     if reconciliation and not nested:
-        _reconciliation_checks(p, bundle, trust, report, add, prefix)
+        _reconciliation_checks(p, bundle, trust, report, add, prefix, log, log_id, require_strict)
 
     if require_strict:
         add("strict mode in force", kind == "gateway" and p["issuer"].get("strict") is True)
+        # strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
+        # a tree head whose payload does not parse is no tree head, whoever signed it
+        by_log_key = bool(dsse_signers(bundle["treeHead"], trust.log)) and dsse_payload(bundle["treeHead"]) is not None
+        add("strict: tree head signed by a log key", by_log_key, "" if by_log_key else "none of the given log keys signed the tree head" if trust.log else "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote")
         add("strict: call precommitted before forwarding", not forwarded or reconciliation or "authorization" in p, status)
 
     head = _tree_head(bundle["treeHead"], trust, report, prefix)
@@ -917,16 +926,22 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
     add("tree head matches inclusion proof size", inclusion["treeSize"] == head["treeSize"], f"{inclusion['treeSize']} / {head['treeSize']}")
     add("log inclusion proof", _inclusion(_utf8(canonical_json(env)), inclusion, head), f"leaf {inclusion['leafIndex']} of {inclusion['treeSize']}")
     if log is not None:
-        hashes = [_log_leaf(line) for line in log[: head["treeSize"]]]
-        ok = len(hashes) == head["treeSize"] and None not in hashes and tree_root(hashes).hex() == head["rootHash"]
-        add("log file root matches tree head", ok, f"{len(log)} lines")
+        add("log file root matches tree head", _in_log_copy(log, head), f"{len(log)} lines")
+
+
+def _in_log_copy(log: list, head: dict) -> bool:
+    hashes = [_log_leaf(line) for line in log[: head["treeSize"]]]
+    return len(hashes) == head["treeSize"] and None not in hashes and tree_root(hashes).hex() == head["rootHash"]
 
 
 def _log_leaf(line: Any) -> Optional[bytes]:
     if isinstance(line, str):
         return leaf_hash(_utf8(line))
-    if isinstance(line, dict) and _is_str(line.get("hash")) and HEX64.fullmatch(line["hash"]):
-        return bytes.fromhex(line["hash"])
+    if isinstance(line, dict):
+        # a leaf appended by hash, or a leaf that retention replaced by its hash
+        for key in ("pruned", "hash"):
+            if _is_str(line.get(key)) and HEX64.fullmatch(line[key]):
+                return bytes.fromhex(line[key])
     return None
 
 
@@ -1149,41 +1164,97 @@ def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
     add("upstream signature (upstream key)", ok)
 
 
+_WORD = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+
+
+def _path_value(value: Any, path: Iterable[str]) -> Any:
+    """The value at a dot path: through keys of objects, and items of lists by index."""
+    for segment in path:
+        if isinstance(value, dict) and segment in value:
+            value = value[segment]
+        elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]{0,8}", segment) and int(segment) < len(value):
+            value = value[int(segment)]
+        else:
+            return _MISSING
+    return value
+
+
+def _identifier_text(value: Any) -> Optional[str]:
+    """The text of a value that a delivery can bind on: a string, or the digits of a safe integer. A boolean, an
+    object, or a list has none."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, (str, int)) or (isinstance(value, int) and abs(value) >= 2**53):
+        return None
+    return str(value)
+
+
+def _received_values(result: Any) -> list:
+    """Every string and number in what the agent received: values only, never a key, and never _meta, which
+    carries the delivery itself."""
+    out: list = []
+    stack = [result.get(k) for k in ("content", "isError", "structuredContent")] if isinstance(result, dict) else []
+    while stack:
+        v = stack.pop()
+        # NaN and Infinity are not JSON, and canonical_json refuses them
+        if isinstance(v, str) or (isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (float("inf"), float("-inf"))):
+            out.append(v)
+        elif isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return out
+
+
+def _has_word(text: str, word: str) -> bool:
+    """True when the text holds the identifier as a whole word, so that a longer identifier does not match."""
+    i = text.find(word)
+    while i >= 0:
+        end = i + len(word)
+        if text[max(i - 1, 0) : i] not in _WORD and text[end : end + 1] not in _WORD:
+            return True
+        i = text.find(word, i + 1)
+    return False
+
+
 def _provider_delivery(upstream: dict, result: Any, secret: str, receipt_time: Optional[float]) -> tuple[bool, str]:
     raw, signature, bind = upstream.get("rawBody"), upstream.get("signature"), upstream.get("bind")
     if not (_is_str(raw) and _is_str(signature) and _is_str(bind)):
         return False, "delivery has no raw body, signature, and binding"
     key = _utf8(secret)
     if upstream["provider"] == "stripe-webhook":
+        # one timestamp, and one v1 signature for each secret in use while a secret rolls
         parts = [item.split("=", 1) for item in signature.split(",") if "=" in item]
         stamps = [v for k, v in parts if k == "t"]
-        if len(stamps) != 1 or not stamps[0].isdigit():
+        if len(stamps) != 1 or not re.fullmatch(r"[0-9]{1,15}", stamps[0]):
             return False, "Stripe signature has no timestamp"
-        expected = hmac.new(key, _utf8(stamps[0] + "." + raw), hashlib.sha256).hexdigest()
-        if not any(k == "v1" and hmac.compare_digest(v, expected) for k, v in parts):
+        expected = _utf8(hmac.new(key, _utf8(stamps[0] + "." + raw), hashlib.sha256).hexdigest())
+        # bytes, because compare_digest refuses a string that is not ASCII
+        if not any(k == "v1" and hmac.compare_digest(_utf8(v), expected) for k, v in parts):
             return False, "HMAC does not verify"
         if receipt_time is None or abs(int(stamps[0]) - receipt_time) > STRIPE_TOLERANCE_SECONDS:
             return False, "Stripe timestamp outside tolerance of the receipt's"
     elif upstream["provider"] == "github-delivery":
-        expected = "sha256=" + hmac.new(key, _utf8(raw), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, expected):
+        expected = _utf8("sha256=" + hmac.new(key, _utf8(raw), hashlib.sha256).hexdigest())
+        if not hmac.compare_digest(_utf8(signature), expected):
             return False, "HMAC does not verify"
     else:
         return False, f"unknown provider {upstream['provider']}"
     try:
-        bound = _at(parse_json(raw), bind.split("."))
-    except ValueError:
+        bound = _path_value(parse_json(raw), bind.split("."))
+    except (ValueError, RecursionError):
         return False, "raw body is not JSON"
-    if bound is _MISSING or isinstance(bound, (dict, list)) or bound is None:
+    if bound is _MISSING or bound is None or bound == "":
         return False, f"{bind} is not a value in the delivery"
-    needle = bound if isinstance(bound, str) else canonical_json(bound)
-    texts = [c.get("text") for c in result.get("content", []) if isinstance(c, dict)] if isinstance(result, dict) and isinstance(result.get("content"), list) else []
-    if not any(_is_str(t) and needle in t for t in texts):
+    identifier = _identifier_text(bound)
+    if identifier is None:
+        return False, f"{bind} is not a string or an integer"
+    if not any(_has_word(v, identifier) if isinstance(v, str) else canonical_json(v) == identifier for v in _received_values(result)):
         return False, f"{bind} does not appear in the result"
     return True, f"attested (shared secret), bound {bind}"
 
 
-def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forwarded: bool) -> None:
+def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forwarded: bool, log: Optional[list], log_id: Optional[str]) -> None:
     p = statement["predicate"]
     a = p["authorization"]
     env = a["envelope"]
@@ -1226,12 +1297,16 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
     add("authorization tree head signature", head is not None)
     if head is None:
         return
+    if log_id is not None:
+        add("authorization tree head names the expected log", head.get("log") == log_id, str(head.get("log")))
     inclusion = a["inclusion"]
     included = inclusion["treeSize"] == head["treeSize"] and _inclusion(_utf8(canonical_json(env)), inclusion, head)
     add("authorization log inclusion proof", included)
     receipt = bundle["inclusion"]
     before = inclusion["leafIndex"] < receipt["leafIndex"] and inclusion["treeSize"] <= receipt["treeSize"]
     add("authorization logged before execution", before, f"leaf {inclusion['leafIndex']} before leaf {receipt['leafIndex']}")
+    if log is not None:
+        add("authorization log file root matches tree head", _in_log_copy(log, head), f"at tree size {head['treeSize']}")
 
 
 def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float], trust: Trust, envelope_withheld: bool, args_withheld: bool) -> bool:
@@ -1307,7 +1382,7 @@ def _operation_checks(p: dict, kind: Any, status: str, reconciliation: bool, add
     add("operation carries committed authorization", refused or "authorization" in p, "" if refused or "authorization" in p else f"a {status} financial call with no authorization committed first")
 
 
-def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, add, prefix: str) -> None:
+def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, add, prefix: str, log: Optional[list], log_id: Optional[str], require_strict: bool) -> None:
     r = p["reconciliation"]
     original = r["original"]
     signers = dsse_signers(original.get("envelope"), trust.issuer)
@@ -1318,9 +1393,10 @@ def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, 
     if eligible:
         sub = Report()
         if original_statement.get("predicateType") == RECEIPT_PREDICATE:
-            _verify(original, trust, sub, log=None, log_id=None, require_strict=False, prefix="", nested=True)
+            # the original is held to what the reader asks of the receipt: the log, its id, and strict mode
+            _verify(original, trust, sub, log=log, log_id=log_id, require_strict=require_strict, prefix="", nested=True)
         else:
-            _verify_authorization_bundle(original, trust, sub)
+            _verify_authorization_bundle(original, trust, sub, log, log_id)
         original_ok = sub.ok
         for c in sub.checks:
             report.add(prefix + "reconciliation original " + c.name, c.ok, c.detail)
@@ -1353,7 +1429,7 @@ def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, 
         add("reconciliation lookup args match request", canonical_json(lookup.get("args")) == canonical_json(p["request"]["args"]))
     included = original.get("inclusion")
     before = _is_inclusion(included) and included["leafIndex"] < bundle["inclusion"]["leafIndex"] and included["treeSize"] <= bundle["inclusion"]["treeSize"]
-    heads = [dsse_payload(h) if dsse_signers(h, trust.log + trust.issuer) else None for h in (original.get("treeHead"), bundle["treeHead"])]
+    heads = [dsse_payload(h) if dsse_signers(h, trust.log or trust.issuer) else None for h in (original.get("treeHead"), bundle["treeHead"])]
     same_log = all(isinstance(h, dict) for h in heads) and heads[0].get("log") == heads[1].get("log")
     add("reconciliation logged after original", before and same_log)
     terminal = isinstance(op, dict) and op.get("status") in ("confirmed", "failed")
@@ -1390,7 +1466,7 @@ def _provider_status(p: dict, lookup: dict, terminal: bool) -> tuple[bool, str]:
     return ok, f"provider state {state if state is not _MISSING else 'missing'} maps to {mapped}; the gateway observed the read, no provider signature is implied"
 
 
-def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report) -> None:
+def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log: Optional[list], log_id: Optional[str]) -> None:
     env = bundle.get("envelope")
     signers = dsse_signers(env, trust.issuer)
     st = dsse_payload(env) if signers else None
@@ -1428,8 +1504,12 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report) -> 
     report.add("request args digest", st["subject"][0]["digest"]["sha256"] == p["request"]["argsDigest"] and (args_withheld or digest(p["request"]["args"]) == p["request"]["argsDigest"]))
     head = _tree_head(bundle["treeHead"], trust, report)
     if head is not None:
+        if log_id is not None:
+            report.add("tree head names the expected log", head.get("log") == log_id)
         inclusion = bundle["inclusion"]
         report.add("log inclusion proof", inclusion["treeSize"] == head["treeSize"] and _inclusion(_utf8(canonical_json(env)), inclusion, head))
+        if log is not None:
+            report.add("log file root matches tree head", _in_log_copy(log, head))
 
 
 # Auditing across receipts
@@ -1462,7 +1542,7 @@ def _keys(paths: Optional[list[str]]) -> list[PublicKey]:
 
 
 def read_log(path: str) -> list:
-    """A log file: one JSON value per line, the leaf as a string or, in a hash-only log, {"hash"}."""
+    """A log file: one JSON value per line, the leaf as a string, {"hash"} in a hash-only log, or {"pruned"} after retention."""
     with open(path, encoding="utf-8") as f:
         return [parse_json(line) for line in f.read().splitlines() if line]
 
@@ -1478,7 +1558,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
     parser.add_argument("--log", help="a copy of the log, one leaf per line")
     parser.add_argument("--log-id", help="the log id the tree head must name")
-    parser.add_argument("--require-strict", action="store_true", help="require a strict gateway and a precommit on every forwarded call")
+    parser.add_argument("--require-strict", action="store_true", help="require a strict gateway, a tree head that a --log-key signed, and a precommit on every forwarded call")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
 
