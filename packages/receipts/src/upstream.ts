@@ -60,7 +60,7 @@ export interface ProviderAttestation {
   rawBody: string | Commitment;
   /** Stripe: the Stripe-Signature header; GitHub: the X-Hub-Signature-256 header. A MAC over the body: withheld with it under a private rule */
   signature: string | Commitment;
-  /** dot path into the parsed body whose value must appear in the receipt's result, e.g. data.object.id; upstream-chosen, withheld with the body under a private rule */
+  /** dot path into the parsed body whose value must appear in the receipt's result, e.g. data.object.id: a string or an integer. Name the field that identifies the object: a verifier accepts every path, and does not know which field that is; upstream-chosen, withheld with the body under a private rule */
   bind: string | Commitment;
   /** GitHub: the X-GitHub-Delivery id, for the record */
   deliveryId?: string;
@@ -102,7 +102,33 @@ export interface ProviderCheckContext {
   toleranceSeconds?: number;
 }
 
-const pathValue = (body: unknown, path: string): unknown => path.split(".").reduce<unknown>((v, k) => (v && typeof v === "object" ? (v as Record<string, unknown>)[k] : undefined), body);
+/** The value at a dot path: through own properties of objects, and items of lists by index. */
+const pathValue = (body: unknown, path: string): unknown => path.split(".").reduce<unknown>((v, k) => ((Array.isArray(v) ? /^(0|[1-9][0-9]{0,8})$/.test(k) : !!v && typeof v === "object") && Object.hasOwn(v as object, k) ? (v as Record<string, unknown>)[k] : undefined), body);
+
+/** The text of a value that a delivery can bind on: a string, or the digits of a safe integer. A boolean, an object, or a list has none. */
+const identifierText = (v: unknown): string | null => (typeof v === "string" ? v : Number.isSafeInteger(v) ? String(v) : null);
+
+/** Every string and number in what the agent received (`content`, `isError`, `structuredContent`): values only, never a key, and never `_meta`, which carries the delivery itself. */
+function receivedValues(result: unknown): (string | number)[] {
+  const out: (string | number)[] = [];
+  const r = result && typeof result === "object" && !Array.isArray(result) ? (result as Record<string, unknown>) : {};
+  const stack: unknown[] = [r.content, r.isError, r.structuredContent];
+  while (stack.length) {
+    const v = stack.pop();
+    if (typeof v === "string" || typeof v === "number") out.push(v);
+    else if (v && typeof v === "object") for (const x of Object.values(v)) stack.push(x);
+  }
+  return out;
+}
+
+const WORD = /[0-9A-Za-z_]/;
+/** True when the text holds the identifier as a whole word, so that a longer identifier does not match one that it starts or ends with. */
+function hasWord(text: string, id: string): boolean {
+  for (let i = text.indexOf(id); i >= 0; i = text.indexOf(id, i + 1)) {
+    if (!WORD.test(text[i - 1] ?? "") && !WORD.test(text[i + id.length] ?? "")) return true;
+  }
+  return false;
+}
 
 /** Stripe: header `t=<unix>,v1=<hex>`, HMAC-SHA256 over `<t>.<rawBody>`; GitHub: header `sha256=<hex>` over rawBody. */
 export function checkProvider(att: ProviderAttestation, secrets: ProviderSecrets, ctx: ProviderCheckContext): UpstreamCheck {
@@ -112,13 +138,17 @@ export function checkProvider(att: ProviderAttestation, secrets: ProviderSecrets
   const secret = att.provider === "stripe-webhook" ? secrets.stripe : secrets.github;
   if (!secret) return { ok: false, error: `no ${att.provider === "stripe-webhook" ? "Stripe" : "GitHub"} secret given` };
   const hmac = (data: string) => createHmac("sha256", secret).update(data).digest("hex");
-  const equal = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  // timingSafeEqual needs the same number of bytes, and a string's length counts UTF-16 units
+  const equal = (a: string, b: string) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
   if (att.provider === "stripe-webhook") {
-    const parts = Object.fromEntries(signature.split(",").map((kv) => kv.split("=") as [string, string]));
-    const t = parts.t;
-    const v1 = parts.v1;
-    if (!t || !v1) return { ok: false, error: "Stripe-Signature header lacks t or v1" };
-    if (!equal(hmac(`${t}.${att.rawBody}`), v1)) return { ok: false, error: "Stripe signature does not verify with this secret" };
+    // one timestamp, and one v1 signature for each secret in use while a secret rolls
+    const pairs = signature.split(",").filter((kv) => kv.includes("=")).map((kv) => kv.split(/=(.*)/s, 2) as [string, string]);
+    const stamps = pairs.filter(([k]) => k === "t").map(([, v]) => v);
+    const v1 = pairs.filter(([k, v]) => k === "v1" && v).map(([, v]) => v);
+    const t = stamps[0];
+    if (stamps.length !== 1 || !t || !/^[0-9]{1,15}$/.test(t) || !v1.length) return { ok: false, error: "Stripe-Signature header lacks t or v1" };
+    const expected = hmac(`${t}.${att.rawBody}`);
+    if (!v1.some((v) => equal(expected, v))) return { ok: false, error: "Stripe signature does not verify with this secret" };
     const skew = Math.abs(Number(t) * 1000 - Date.parse(ctx.timestamp)) / 1000;
     if (!(skew <= (ctx.toleranceSeconds ?? 300))) return { ok: false, error: `Stripe timestamp is ${Math.round(skew)}s from the receipt, beyond tolerance` };
   } else {
@@ -133,9 +163,9 @@ export function checkProvider(att: ProviderAttestation, secrets: ProviderSecrets
   }
   const bound = pathValue(body, bind);
   if (bound === undefined || bound === null || bound === "") return { ok: false, error: `delivery has no value at ${bind}` };
-  // what the agent received: the content and the flag, never _meta, which carries the delivery itself and so always contains the bound value
-  const received = ctx.result as { content: unknown; isError?: boolean; structuredContent?: unknown };
-  if (!JSON.stringify({ content: received.content, isError: received.isError, structuredContent: received.structuredContent }).includes(JSON.stringify(bound).replace(/^"|"$/g, ""))) return { ok: false, error: `delivery's ${bind} (${String(bound)}) does not appear in the receipt's result` };
+  const id = identifierText(bound);
+  if (id === null) return { ok: false, error: `delivery's ${bind} is not a string or an integer` };
+  if (!receivedValues(ctx.result).some((v) => (typeof v === "string" ? hasWord(v, id) : String(v) === id))) return { ok: false, error: `delivery's ${bind} (${id}) does not appear in the receipt's result` };
   return { ok: true, keyid: `shared secret (${att.provider}, bound on ${bind})` };
 }
 
