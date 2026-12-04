@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { cedarFactValue, evaluate, policyDigest, type PolicyRequest } from "../src/policy.ts";
+import { cedarFactValue, chainDecision, evaluate, policyDigest, type PolicyDecision, type PolicyRequest } from "../src/policy.ts";
 import { POLICY } from "../scripts/fixture.ts";
 
 const req = (tool: string, args: Record<string, unknown>, facts: Record<string, unknown> = {}) => ({
@@ -113,5 +113,27 @@ describe("facts with nulls", () => {
     const d = evaluate(policy, { agentId: "a", tool: "t", context: { args: {}, facts: { f: { tags: [null, "locked"] } } } } as PolicyRequest);
     expect(d.decision).toBe("deny");
     expect(d.errors[0]).toMatch(/facts\.f\.tags\[0\] is null inside a list/);
+  });
+});
+
+describe("the decision for a delegation chain", () => {
+  const allow = (...reasons: string[]): PolicyDecision => ({ decision: "allow", reasons, errors: [], policyDigest: "d" });
+  const deny = (reasons: string[] = [], errors: string[] = []): PolicyDecision => ({ decision: "deny", reasons, errors, policyDigest: "d" });
+
+  it("allows only when every agent is allowed, and keeps each determining rule one time", () => {
+    expect(chainDecision(["a"], [allow("policy0")])).toEqual(allow("policy0"));
+    expect(chainDecision(["a", "b", "c"], [allow("policy0"), allow("policy1"), allow("policy0")])).toEqual(allow("policy0", "policy1"));
+  });
+
+  it("denies with the first agent that is not allowed, and names it when it is not the last", () => {
+    expect(chainDecision(["a", "b"], [allow("policy0"), deny(["policy2"])])).toEqual(deny(["policy2"]));
+    expect(chainDecision(["a", "b", "c"], [allow("policy0"), deny(["policy2"]), deny(["policy3"])])).toEqual(deny(["policy2"], ['the policy does not allow agent "b", which is above "c" in the delegation chain']));
+    expect(chainDecision(["a", "b"], [deny([], ["an error"]), allow("policy0")])).toEqual(deny([], ["an error", 'the policy does not allow agent "a", which is above "b" in the delegation chain']));
+  });
+
+  it("denies an allow that carries an error, and a chain without a decision for every agent", () => {
+    expect(chainDecision(["a"], [{ ...allow("policy0"), errors: ["an error"] }]).decision).toBe("deny");
+    expect(chainDecision(["a", "b"], [allow("policy0")]).decision).toBe("deny");
+    expect(chainDecision([], []).decision).toBe("deny");
   });
 });

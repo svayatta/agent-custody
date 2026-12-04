@@ -2,7 +2,7 @@
 // accepts only a chain where every link is signed by the key its parent names, every scope is one the parent holds,
 // every window sits inside the parent's, and the principal never changes; a gateway opens a session for a chained
 // grant exactly as for a direct one, and the receipt names the sub-agent, the principal, and carries the chain.
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ import { createDelegation, delegateFrom, describeChain, verifyDelegation } from 
 import { didKeyOf } from "../src/did-key.ts";
 import { createGatewayHost, RECEIPT_META_KEY } from "../src/gateway.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
+import { simulatePolicy } from "../src/simulate.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
 import { buildFixture } from "../scripts/fixture.ts";
 
@@ -98,6 +99,61 @@ describe("delegation chains", () => {
     }
   });
 
+  it("a gateway decides the policy for every agent in the chain, so a sub-agent gets no more than each agent above it, whatever id its grant names", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "chain-policy-")));
+    writeFileSync(join(fx.dir, "policy.cedar"), `permit(principal == Agent::"finance-agent", action == Action::"stripe.refund", resource);
+permit(principal == Agent::"intern-agent", action == Action::"stripe.refund", resource);
+forbid(principal == Agent::"intern-agent", action == Action::"stripe.refund", resource) when { context.args.amount > 1000 };
+`);
+    const principalKey = loadPrivateKey(join(fx.dir, "keys", "principal.key"));
+    const intern = generateKeyPair();
+    const grant = (agent: string, agentKey?: string) => createDelegation(principalKey, { version: "0.1", principal: "user_456", agent, scopes: ["stripe.refund"], issuedAt: iso(now - hour), expiresAt: iso(now + hour), ...(agentKey ? { agentKey } : {}) });
+    const child = delegateFrom(grant("intern-agent", publicKeyToPem(intern.publicKey)), intern, { agent: "finance-agent", scopes: ["stripe.refund"] });
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    const predicateOf = (r: { _meta?: Record<string, unknown> }) => {
+      const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta?.[RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+      expect(verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)] }).ok).toBe(true);
+      return (JSON.parse(Buffer.from(bundle.envelope.payload, "base64").toString()) as ReceiptStatement).predicate;
+    };
+    try {
+      const refund = (session: ReturnType<typeof host.open>, amount: number) => session.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount } });
+      // the principal's own grant for finance-agent has no agent above it
+      expect((await refund(host.open(grant("finance-agent")), 2500)).isError).toBeFalsy();
+      const session = host.open(child);
+      expect(session.agentId).toBe("finance-agent");
+      const denied = await refund(session, 2500);
+      expect(denied.isError).toBe(true);
+      const p = predicateOf(denied);
+      expect(p.policy).toMatchObject({ decision: "deny", reasons: ["policy2"], errors: ['the policy does not allow agent "intern-agent", which is above "finance-agent" in the delegation chain'] });
+      expect(p.execution.status).toBe("denied");
+      // what every agent in the chain may do, the sub-agent may do
+      const allowed = await refund(session, 500);
+      expect(allowed.isError).toBeFalsy();
+      expect(predicateOf(allowed).policy).toMatchObject({ decision: "allow", reasons: ["policy1", "policy0"], errors: [] });
+      // a replay of the same policy decides for every agent in the chain, as the gateway did
+      expect(simulatePolicy(readFileSync(join(fx.dir, "policy.cedar"), "utf8"), [p, predicateOf(allowed)])).toMatchObject({ evaluated: 2, unchanged: 2, changes: [] });
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("a policy reads the agents of the chain, root first, in context.grant.chain; a direct grant has one", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "chain-context-")));
+    writeFileSync(join(fx.dir, "policy.cedar"), `permit(principal, action == Action::"customer.lookup", resource) when { context.grant.chain == ["support-agent"] || context.grant.chain == ["planner", "refunder"] };\n`);
+    const principalKey = loadPrivateKey(join(fx.dir, "keys", "principal.key"));
+    const planner = generateKeyPair();
+    const grant = (agent: string) => createDelegation(principalKey, { version: "0.1", principal: "user_456", agent, scopes: ["customer.lookup"], issuedAt: iso(now - hour), expiresAt: iso(now + hour), agentKey: publicKeyToPem(planner.publicKey) });
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    try {
+      const lookup = (g: Parameters<typeof host.open>[0]) => host.open(g).handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
+      expect((await lookup(grant("support-agent"))).isError).toBeFalsy();
+      expect((await lookup(delegateFrom(grant("planner"), planner, { agent: "refunder", scopes: ["customer.lookup"] }))).isError).toBeFalsy();
+      expect((await lookup(delegateFrom(grant("planner"), planner, { agent: "support-agent", scopes: ["customer.lookup"] }))).isError).toBe(true);
+    } finally {
+      await host.close();
+    }
+  });
+
   it("a gateway opens no session for a grant whose did:key agent does not decode, or is not the key in agentKey, on any link", async () => {
     const fx = buildFixture(mkdtempSync(join(tmpdir(), "chain-did-")));
     const principalKey = loadPrivateKey(join(fx.dir, "keys", "principal.key"));
@@ -114,6 +170,10 @@ describe("delegation chains", () => {
       // the parent's agentKey signs the sub-grant, so the chain verifies; the parent's did:key names another key
       const sub = delegateFrom(grant(did, publicKeyToPem(other.publicKey)), other, { agent: "refunder", scopes: ["stripe.refund"] });
       expect(() => host.open(sub)).toThrow(`delegation grant rejected: link 0 (${did}): the grant's agentKey is not the key its did:key agent names`);
+      // a did:key names a key, and a delegated grant gets its agent id from the agent above it: no caller shows the gateway that key
+      const lead = grant(did, publicKeyToPem(agent.publicKey));
+      expect(() => host.open(delegateFrom(lead, agent, { agent: didKeyOf(other.publicKey), scopes: ["stripe.refund"] }))).toThrow("delegation grant rejected: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key");
+      expect(host.open(delegateFrom(lead, agent, { agent: "refunder", scopes: ["stripe.refund"] })).agentId).toBe("refunder");
     } finally {
       await host.close();
     }
