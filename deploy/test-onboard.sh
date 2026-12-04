@@ -13,9 +13,11 @@ cp "$here/onboard-tenant.sh" "$work/deploy/"
 printf 'LOG_HOST=log.example.com\nCHECKPOINTS_HOST=checkpoints.example.com\n' > "$work/deploy/.env"
 cat > "$work/bin/docker" <<'STUB'
 #!/bin/sh
-# token add prints the token; with STUB_FIFO set, a FIFO with a reader appears at that path first
+# token add prints the token; with STUB_FIFO set, a FIFO with a reader appears at that path first, and with STUB_DIR
+# set, a directory
 case "$*" in
   *"token add"*)
+    if [ -n "${STUB_DIR:-}" ]; then mkdir "$STUB_DIR"; fi
     if [ -n "${STUB_FIFO:-}" ]; then mkfifo "$STUB_FIFO"; cat "$STUB_FIFO" > "$STUB_FIFO.read" & echo $! > "$STUB_FIFO.pid"; fi
     echo TOKEN-SECRET-VALUE ;;
 esac
@@ -42,4 +44,9 @@ reader=$(cat "$work/out/race.token.pid")
 sleep 1
 [ ! -s "$work/out/race.token.read" ] || fail "the token reached the FIFO"
 [ -z "$(find "$work/out" -name '.token.*')" ] || fail "a temporary file is left after a failure"
+
+# a directory made at the path while the script runs gets nothing, inside it either
+if STUB_DIR="$work/out/dir.token" onboard dir --token-out "$work/out/dir.token"; then fail "the script reported success with a directory at the path"; fi
+[ -z "$(ls -A "$work/out/dir.token")" ] || fail "the token was linked into the directory: $(ls -A "$work/out/dir.token")"
+if onboard acme --token-out -x.token; then fail "a path that starts with - was accepted"; fi
 echo "test-onboard: ok"

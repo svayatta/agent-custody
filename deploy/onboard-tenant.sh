@@ -26,11 +26,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$tenant" ] && [ -n "$out" ] || usage
+case "$out" in -*) echo "the --token-out path starts with -; write it as ./$out" >&2; exit 2 ;; esac
 # checked before the tenant exists; the link below checks again, because something can appear at the path meanwhile
 [ ! -e "$out" ] && [ ! -L "$out" ] || { echo "$out exists; name a new file" >&2; exit 2; }
 [ -d "$(dirname "$out")" ] || { echo "the directory of $out does not exist" >&2; exit 2; }
-# the token goes to a new 0600 file beside the target, which a hard link then publishes: ln fails for any entry at
-# the path, a file, a link, or a FIFO, so the token never reaches something that another user made there
+# the token goes to a new 0600 file beside the target, which link(1) then publishes. link fails for any entry at the
+# path (a file, a link, a FIFO, a directory) and never links into a directory, unlike ln, so the token never reaches
+# something that another user made there
 umask 077
 tmp=$(mktemp "$(dirname "$out")/.token.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
@@ -49,8 +51,7 @@ token=$(admin token add "$tenant" --label "$label" 2>/dev/null)
 [ -n "$token" ] || { echo "token was not created" >&2; exit 1; }
 
 printf '%s\n' "$token" > "$tmp"
-# ln into a directory made at the path would put the link inside it: that is a failure too
-if ! ln "$tmp" "$out" 2>/dev/null || { [ -d "$out" ] && rm -f "$out/$(basename "$tmp")"; }; then
+if ! link "$tmp" "$out" 2>/dev/null; then
   echo "could not write the token to $out; revoke it (log-admin token list $tenant, token revoke) and run token add again" >&2
   exit 1
 fi

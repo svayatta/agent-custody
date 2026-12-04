@@ -10,7 +10,7 @@
 #   ./backup.sh            the local backup, then the off-site copy
 #   ./backup.sh --local    the local backup only (upgrade.sh runs this before it changes anything)
 set -eu
-case "${1:-}" in "" | --local) ;; *) echo "usage: $0 [--local]" >&2; exit 2 ;; esac
+case "$#:${1:-}" in 0: | 1:--local) ;; *) echo "usage: $0 [--local]" >&2; exit 2 ;; esac
 cd "$(dirname "$0")"
 DIR="${BACKUP_DIR:-/var/backups/agent-custody}"
 day=$(date +%F)
