@@ -325,10 +325,10 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
     const { backend: log, logId } = which;
     try {
       if (req.method === "POST" && url.pathname.endsWith("/append")) {
-        // 404 is the status that a disabled log always gave an append
-        if (which.disabled) return json(404, { error: "this log is disabled; it takes no appends. Its reads and its export still answer" });
         const token = bearer(req);
         if (!(await which.authorize(token))) return json(401, { error: "unauthorized" });
+        // 404 is the status that a disabled log always gave an append; only a holder of the tenant's token learns why
+        if (which.disabled) return json(404, { error: "this log is disabled; it takes no appends. Its reads and its export still answer" });
         if (which.quota) {
           // The plan's monthly allowance. Over it, the append is refused with the numbers, and the gateway behind it
           // withholds pre-committed calls: a tenant out of quota never acts without evidence.

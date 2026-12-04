@@ -218,6 +218,18 @@ describe("an account that never verified its address does not keep the address f
     expect((await post("api/invites/accept", { tenant: "inviting-co" }, invited.cookie)).status).toBe(200);
   });
 
+  it("an invite whose sender is no longer a member does not count", async () => {
+    await tenancy.addTenant("parting-co", "parting-co", "test");
+    const owner = await account("owner@parting-co.example", { verified: true, tenant: "parting-co" });
+    const admin = await account("admin@parting-co.example", { verified: true });
+    await store.addMember(admin.id, "parting-co", "admin");
+    expect((await post("api/members", { email: "friend@elsewhere.example", role: "admin" }, admin.cookie)).status).toBe(200);
+    expect((await post(`api/members/${admin.id}/remove`, {}, owner.cookie)).status).toBe(200);
+    const friend = await account("friend@elsewhere.example", { verified: true });
+    expect((await get("api/me", friend.cookie)).json.invites).toEqual([]);
+    expect((await post("api/invites/accept", { tenant: "parting-co" }, friend.cookie)).status).toBe(404);
+  });
+
   it("an invite whose sender never verified their address does not count: it is not shown and not accepted", async () => {
     await tenancy.addTenant("early-co", "early-co", "test");
     const sender = await account("sender@early-co.example", { tenant: "early-co" });
@@ -305,6 +317,8 @@ describe("a disabled tenant", () => {
     // the tenant's reads still need the tenant's token
     expect((await send(log.url, "GET", "t/leaving-co/leaves")).status).toBe(401);
     expect((await send(log.url, "GET", "t/leaving-co/leaves", { token: "f".repeat(64) })).status).toBe(401);
+    // a caller with no token of the tenant learns nothing about the disable
+    expect((await send(log.url, "POST", "t/leaving-co/append", { body: { leafHash: "ef".repeat(32) } })).status).toBe(401);
     const refused = await append("ef".repeat(32));
     expect(refused.status).toBe(404);
     expect(refused.json.error).toMatch(/disabled/);
@@ -341,6 +355,28 @@ describe("a disabled tenant", () => {
     expect((await post(`api/keys/${tokenHash.slice(0, 12)}/revoke`, {}, owner.cookie)).json).toEqual({ revoked: 1 });
     // the billing portal is where a subscription is cancelled: 409 here only because this tenant has no billing record
     expect((await post("api/billing-portal", {}, owner.cookie)).status).toBe(409);
+  });
+
+  it("takes no new member: an invite from before the disable is not accepted, and single sign-on adds nobody", async () => {
+    await tenancy.addTenant("late-co", "late-co", "test");
+    const owner = await account("owner@late.example", { verified: true, tenant: "late-co" });
+    expect((await post("api/members", { email: "after-disable@elsewhere.example", role: "admin" }, owner.cookie)).status).toBe(200);
+    await store.setSso({ tenant: "late-co", protocol: "oidc", config: { issuer: "https://idp.corp.example", clientId: "client-1", clientSecret: "s3cret" }, domains: ["late.example"], defaultRole: "readonly", enforced: false });
+    await tenancy.disableTenant("late-co", "operator");
+
+    const late = await account("after-disable@elsewhere.example", { verified: true });
+    const accepted = await post("api/invites/accept", { tenant: "late-co" }, late.cookie);
+    expect(accepted.status).toBe(403);
+    expect(accepted.json.error).toMatch(/disabled/);
+    const ssoAs = async (sub: string, email: string) => {
+      const start = await get("auth/sso/late-co");
+      const back = new URL(idp.signIn(start.res.headers.get("location")!, { sub, email }));
+      return get(back.pathname.slice(1) + back.search, start.res.headers.get("set-cookie")!.split(";")[0]!);
+    };
+    expect((await ssoAs("newbie-1", "newbie@late.example")).status).toBe(403);
+    expect((await store.members("late-co")).map((m) => m.email)).toEqual(["owner@late.example"]);
+    // a member signs in as before
+    expect((await ssoAs("owner-1", "owner@late.example")).status).toBe(200);
   });
 
   it("as the default tenant, keeps the log's health at 503 as before, while its reads answer", async () => {

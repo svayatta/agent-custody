@@ -529,9 +529,9 @@ export class PortalStore {
     const rows = (await this.client.query(`SELECT email, role, invited_by, created_at FROM ${this.p}invites WHERE tenant_id = $1 ORDER BY created_at`, [tenantId])).rows as Record<string, unknown>[];
     return rows.map((r) => ({ email: String(r.email), role: r.role as Role, invitedBy: String(r.invited_by), createdAt: new Date(r.created_at as string).toISOString() }));
   }
-  // An invite counts only while its sender has a verified address. POST /api/members checks the same when it stores one.
+  // An invite counts only while its sender has a verified address and is a member of the invite's tenant. POST /api/members checks the address when it stores one.
   private get fromVerified(): string {
-    return `EXISTS (SELECT 1 FROM ${this.p}users s WHERE s.email = ${this.p}invites.invited_by AND s.email_verified_at IS NOT NULL)`;
+    return `EXISTS (SELECT 1 FROM ${this.p}users s JOIN ${this.p}members m ON m.user_id = s.id AND m.tenant_id = ${this.p}invites.tenant_id WHERE s.email = ${this.p}invites.invited_by AND s.email_verified_at IS NOT NULL)`;
   }
   async invitesFor(email: string): Promise<{ tenant: string; role: Role }[]> {
     await this.init();
@@ -621,7 +621,7 @@ export class PortalStore {
    * no tenant joins with the default role. A member that an admin removed joins again only through a new invite,
    * with the invited role.
    */
-  async findOrCreateSsoUser(s: SsoSetting, id: SsoIdentity): Promise<PortalUser> {
+  async findOrCreateSsoUser(s: SsoSetting, id: SsoIdentity, closed = false): Promise<PortalUser> {
     await this.init();
     const provider = `sso:${s.tenant}`;
     const parts = id.email.split("@");
@@ -633,6 +633,8 @@ export class PortalStore {
     const unverified = !!user && !known && !user.emailVerifiedAt;
     let home = user ? await this.tenantOf(user.id) : null;
     if (unverified && home === s.tenant) throw new UnverifiedAccountError(id.email);
+    // a disabled tenant takes no new member; a member signs in as before
+    if (closed && home !== s.tenant) throw new SsoRefusedError(`${s.tenant} is disabled; it takes no new member`);
     // deleting an unverified account would strand the other members of the tenant that it belongs to
     if (home && home !== s.tenant && (!unverified || (await this.client.query(`SELECT 1 FROM ${this.p}members WHERE tenant_id = $1 AND user_id <> $2 LIMIT 1`, [home, user!.id])).rows.length)) throw new SsoRefusedError(`the account ${id.email} belongs to another tenant`);
     let role = s.defaultRole;
@@ -1298,7 +1300,7 @@ fetch("/api/verify-email", { method: "POST", headers: { "content-type": "applica
         }
         let user: PortalUser;
         try {
-          user = await store.findOrCreateSsoUser(conf, id);
+          user = await store.findOrCreateSsoUser(conf, id, !!(await o.tenancy.tenant(t))?.disabledAt);
         } catch (e) {
           if (e instanceof UnverifiedAccountError) return refuse(409, e.message);
           if (e instanceof SsoRefusedError) return refuse(403, e.message);
@@ -1517,6 +1519,7 @@ document.getElementById("f").onsubmit = async (e) => {
         if (tenantId) return json(409, { error: "this account has a tenant already; one tenant per account" });
         if (!user.emailVerifiedAt) return json(403, { error: "verify your email address first, then accept the invite" });
         if ((await store.ssoOf(tenant))?.enforced) return json(409, { error: "members of this tenant join through its identity provider" });
+        if ((await o.tenancy.tenant(tenant))?.disabledAt) return json(403, { error: "this tenant is disabled; it takes no new member" });
         const role = await store.takeInvite(tenant, user.email);
         if (!role) return json(404, { error: "no invite to this address for that tenant, or it is older than seven days" });
         await store.addMember(user.id, tenant, role);
