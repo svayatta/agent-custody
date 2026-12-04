@@ -1,6 +1,7 @@
 // The door's decision runs wherever it is given a key, a policy, a revocation list, secrets, and an issuer. A Worker has
 // no files: if the core read one, the edge door could not exist, and if its I/O changed what is decided, a receipt from
 // the edge would not mean what a receipt from the Node door means. So these tests drive the core from memory alone.
+import { sign as edSign } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -152,6 +153,28 @@ permit(principal, action == Action::"refund", resource) when { context has grant
       expect(first).toMatchObject({ class: "verified", subject: "partner-agent", admission: { lists: ["blocked"] }, rate: { by: "agent", minute: 1 } });
       // a second sub-agent of the same agent, under another id, adds to the same count
       expect((await arrivalOf(delegateFrom(parent, intern, { agent: "another-agent", scopes: ["refund"] }))).rate).toMatchObject({ by: "agent", minute: 2 });
+    } finally {
+      core.close();
+    }
+  });
+
+  it("that names its agent by a did:key is verified on a request that the key signed, and is then on the lists that name the did:key", async () => {
+    const agent = generateKeyPair();
+    const did = didKeyOf(agent.publicKey);
+    const lists = JSON.stringify({ lists: { blocked: [{ agent: did }], partners: [{ agent: "lead-agent" }] } });
+    const s = setup({ readAdmission: () => ({ text: lists, key: "v1" }), admissionSource: "the test's lists" }, { webBotAuth: { agents: [], authorities: ["shop.example"] } });
+    const core = createDoorCoreWith(s.cfg, s.io, "test");
+    const signed = (grant: Parameters<typeof grantHeader>[0]) => {
+      const created = Math.floor(Date.now() / 1000);
+      const inner = `("@authority");created=${created};expires=${created + 60};keyid="${did}";alg="ed25519";nonce="${crypto.randomUUID()}";tag="web-bot-auth"`;
+      const sig = edSign(null, Buffer.from(`"@authority": shop.example\n"@signature-params": ${inner}`), agent.privateKey).toString("base64");
+      return request("POST", "/refunds", { "x-agent-custody-grant": grantHeader(grant), "signature-input": `sig1=${inner}`, signature: `sig1=:${sig}:` });
+    };
+    const arrivalOf = async (grant: Parameters<typeof grantHeader>[0]) => (await core.decide(signed(grant), crypto.randomUUID(), async () => ({ body: Buffer.alloc(0) }))).arrival;
+    const lead = generateKeyPair();
+    try {
+      expect(await arrivalOf(rootGrant(s.principal, did))).toMatchObject({ class: "verified", subject: did, admission: { lists: ["blocked"] } });
+      expect(await arrivalOf(delegateFrom(rootGrant(s.principal, "lead-agent", lead), lead, { agent: did, scopes: ["refund"] }))).toMatchObject({ class: "verified", subject: did, grant: "verified", signature: "verified", admission: { lists: ["blocked", "partners"] } });
     } finally {
       core.close();
     }

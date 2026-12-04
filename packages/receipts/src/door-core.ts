@@ -800,7 +800,11 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const admission = currentAdmission();
     // The principal attests only the first agent of a chain, so that agent's lists and rate count apply to the agents below it.
     const attested = delegation?.chain[0] ?? arrival.subject;
-    if (admission) arrival.admission = { lists: admission.match({ ...arrival, subject: attested }), digest: admission.digest };
+    if (admission) {
+      // A signature proves the key of the last agent, so the entries that name that agent apply as well.
+      const own = signer && attested !== arrival.subject ? admission.match(arrival) : [];
+      arrival.admission = { lists: [...new Set([...admission.match({ ...arrival, subject: attested }), ...own])].sort(), digest: admission.digest };
+    }
     const checkedAgent = arrival.class === "verified";
     const by = checkedAgent ? "agent" : "remote";
     const source = `${by}:${checkedAgent ? attested : arrival.remote}`;

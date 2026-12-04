@@ -39,8 +39,6 @@ export const LOG_PENDING_META_KEY = "agent-custody/log-pending";
 export const RETRY_RECEIPT_META_KEY = "agent-custody/retry-receipt";
 /** Set by the gateway on the call it forwards upstream: the receipt id, and the agent and principal from the attested grant. */
 export const AGENT_META_KEY = "agent-custody/agent";
-/** Set by the gateway on a call under a delegated grant: the agent of every grant in the chain, root first. The principal attests only the first. */
-export const CHAIN_META_KEY = "agent-custody/chain";
 export const PRINCIPAL_META_KEY = "agent-custody/principal";
 /** Set by the gateway on the forwarded call: the values of the facts it fetched itself for this call, by name, so an upstream can check a claimed value against what the gateway observed. */
 export const OBSERVED_META_KEY = "agent-custody/observed";
@@ -466,7 +464,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const modelClaim = params._meta?.[MODEL_META_KEY];
       // What the agent had been shown before this call; recorded before this call's own result is seen.
       const consumedNow = [...consumed];
-      const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: delegation.agent, [PRINCIPAL_META_KEY]: delegation.principal, ...(delegated ? { [CHAIN_META_KEY]: chainAgents } : {}) };
+      const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: delegation.agent, [PRINCIPAL_META_KEY]: delegation.principal };
 
       let facts: Record<string, FactRecord> = {};
       let factTemplates: Record<string, Record<string, string>> = {};

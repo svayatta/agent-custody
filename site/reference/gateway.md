@@ -187,7 +187,6 @@ The principal's signature attests only the first agent of a chain. Each agent be
 
 - The policy decides one time for each agent in the chain, root first, with the same action, resource, and context. The call is allowed only when every decision is an allow. `chainDecision(agents, decisions): PolicyDecision` from `src/policy.ts` combines the decisions: the first agent that is not allowed decides, and `errors` names it when it is not the last agent. See [delegated grants](/receipts/policies#delegated-grants).
 - `context.grant.chain` (Rego: `input.context.grant.chain`) holds the agent ids of the chain, root first. A direct grant has one id.
-- The forwarded call carries `_meta["agent-custody/chain"]` (`CHAIN_META_KEY`), the same list.
 - A tool under an [approval rule](#human-approvals) is denied, and no approval request opens.
 - A delegated grant that names its agent by a did:key gets no session: `delegation grant rejected: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key`.
 
