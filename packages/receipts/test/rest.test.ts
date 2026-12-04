@@ -65,6 +65,10 @@ describe("buildRequest", () => {
       expect(() => buildRequest("https://api.example.com/v1/", notes, { id }), JSON.stringify(id)).toThrow(/cannot fill a path parameter/);
       expect(() => buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}" }, { id }), JSON.stringify(id)).toThrow(RestRequestRefused);
     }
+    // a control or format character, in the text or between the parts of an escape; `;`; an escape that is not UTF-8
+    for (const id of ["%\t2e%\t2e", "%2\ne%2\ne", "%\r2f", "a\u0007b", "a%09b", "a\u200Bb", "a\uE000b", "..;", ".;", "a;b", "a%3Bb", "a%253bb", "\uFF1B", "%c0%ae%c0%ae", "%c0%af", "%e0%80%af", "caf%E9", "a\uD800"]) {
+      expect(() => buildRequest("https://api.example.com/v1/", notes, { id }), JSON.stringify(id)).toThrow(RestRequestRefused);
+    }
     // dots inside a longer value, and a `%` that is no escape, are plain text; the value goes out as it came
     for (const [id, segment] of [["a..b", "a..b"], ["...", "..."], ["50%", "50%25"], ["a%zzb", "a%25zzb"], ["a b", "a%20b"], ["caf\u00e9", "caf%C3%A9"]]) expect(buildRequest("https://api.example.com/v1/", notes, { id }).url.pathname).toBe(`/v1/customers/${segment}/notes`);
     expect(() => buildRequest("https://api.example.com/v1/", notes, {})).toThrow(RestRequestRefused);
@@ -73,6 +77,8 @@ describe("buildRequest", () => {
   it("checks a path argument only in the path: a parameter in the query of a template takes any text", () => {
     const search = { ...tool, path: "/search?q={q}" };
     for (const [q, query] of [["", "?q="], [".", "?q=."], ["a/b", "?q=a%2Fb"]]) expect(buildRequest("https://api.example.com/v1/", search, { q }).url.search).toBe(query);
+    // text that is not well formed has no encoded form, in the path or in the query
+    expect(() => buildRequest("https://api.example.com/v1/", search, { q: "a\uD800" })).toThrow(RestRequestRefused);
     expect(buildRequest("https://api.example.com/v1/", { ...tool, path: "/customers/{id}?expand=orders" }, { id: "c1", limit: 5 }).url.toString()).toBe("https://api.example.com/v1/customers/c1?expand=orders&limit=5");
   });
 

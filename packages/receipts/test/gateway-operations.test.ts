@@ -297,14 +297,16 @@ describe("financial operations through the gateway", () => {
     } finally { await host.close(); await fx.close(); }
   });
 
-  it("a call that the REST connector refuses before it sends is withheld, closes as failed, and holds no budget", async () => {
+  // Cedar denies an argument that is not well-formed text, so that argument reaches the connector only in observe mode.
+  it.each([["a dot segment", "enforce", ".."], ["text that is not well formed", "observe", "a\uD800"]])("a call that the REST connector refuses before it sends is withheld, closes as failed, and holds no budget: %s", async (_what, mode, resource) => {
     const fx = await fixture();
+    fx.config.mode = mode;
     fx.config.upstream.rest.tools[0].path = "/{resource}";
     writeFileSync(fx.configFile, JSON.stringify(fx.config));
     const host = await createGatewayHost(loadConfig(fx.configFile));
     try {
       const id = randomUUID();
-      const refused = await host.open(grant(fx)).handleCall(call(id, 60, { resource: ".." }));
+      const refused = await host.open(grant(fx)).handleCall(call(id, 60, { resource }));
       expect(refused.isError).toBe(true);
       const p = decode(bundleFor(fx, refused)).predicate;
       expect(p.execution.status).toBe("withheld");

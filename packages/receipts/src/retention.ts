@@ -74,8 +74,8 @@ function replaceFile(file: string, text: string): void {
  *
  * With `receiptsDir`, the prune also deletes the bundle file, the salts file, and the authorization file of each
  * pruned receipt id, and only of an id that no whole leaf has. It writes those ids to `<log>.prune-pending`, rewrites
- * the log, deletes the files, and then removes the pending file. A prune that finds a pending file finishes it first,
- * so a prune that stopped part way loses no delete. The log, the pending file, and their directories are
+ * the log, deletes the files, and then removes the pending file. A prune that finds a pending file adds its ids to its own
+ * deletes, so a prune that stopped part way loses no delete. The log, the pending file, and their directories are
  * synchronized. It holds the log lock, so a receipt that a hook appends during the prune is not lost.
  */
 export function pruneLog(logFile: string, before: string, receiptsDir?: string): PruneResult {
@@ -136,10 +136,7 @@ function pruneLocked(logFile: string, before: string, receiptsDir?: string): Pru
     });
   }
   if (left.length) throw new Error(`prune: the log is pruned, but these files could not be removed: ${left.join(", ")}. Remove what stops the delete, then run prune again.`);
-  if (ids.size) {
-    syncDir(receiptsDir);
-    if (existsSync(join(receiptsDir, SALTS_DIR))) syncDir(join(receiptsDir, SALTS_DIR));
-  }
+  if (ids.size) for (const dir of [receiptsDir, join(receiptsDir, SALTS_DIR)]) if (existsSync(dir)) syncDir(dir);
   rmSync(pendingFile, { force: true });
   return result;
 }

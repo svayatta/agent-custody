@@ -153,6 +153,13 @@ describe("receipt-log retention", () => {
     expect(existsSync(`${logFile}.prune-pending`)).toBe(false);
   });
 
+  it("prunes the log and leaves no pending file when the receipts directory does not exist", () => {
+    const { logFile, receiptsDir } = logWith([{ receiptId: "a", timestamp: "2026-12-01T00:00:00.000Z" }]);
+    rmSync(receiptsDir, { recursive: true });
+    expect(pruneLog(logFile, "2026-12-02T00:00:00Z", receiptsDir)).toMatchObject({ kept: 0, bundlesRemoved: 0 });
+    expect(existsSync(`${logFile}.prune-pending`)).toBe(false);
+  });
+
   it("sets the torn tail of the log aside one time, after the rewrite", () => {
     const { logFile, receiptsDir } = logWith([{ receiptId: "a", timestamp: "2026-12-01T00:00:00.000Z" }]);
     appendFileSync(logFile, '"half a le');
