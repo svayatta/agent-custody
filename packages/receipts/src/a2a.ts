@@ -274,6 +274,31 @@ function taskIdOf(value: unknown): string | null {
   return typeof id === "string" ? id : null;
 }
 
+/**
+ * Which agent each task belongs to, for one front door. A task belongs to the agent whose delegation made it: no other
+ * agent reads, cancels, follows, or continues it. The record is in memory, so a restart forgets every task, and a
+ * task that it forgot is refused.
+ */
+function taskOwners() {
+  const owned = new Map<string, string>();
+  const ownerOf = (gw: Gateway) => `${gw.delegation.principal}\n${gw.agentId}`;
+  return {
+    owns: (gw: Gateway, taskId: unknown) => typeof taskId === "string" && owned.get(taskId) === ownerOf(gw),
+    /** records the task that an answer names; the first agent keeps it, so a later answer that names the same id moves nothing */
+    own(gw: Gateway, value: unknown) {
+      const id = taskIdOf(value);
+      if (!id || owned.has(id)) return;
+      if (owned.size >= MAX_OWNED_TASKS) owned.delete(owned.keys().next().value!);
+      owned.set(id, ownerOf(gw));
+    },
+  };
+}
+
+const notOwned = (res: ServerResponse, rest: boolean, id: string | number | null) => {
+  const message = "task not found: the gateway serves a task only to the agent whose delegation through this gateway made it, and it forgets every task when it restarts";
+  sendBody(res, rest ? 404 : 200, "application/json", JSON.stringify(rest ? { error: message } : { jsonrpc: "2.0", id, error: { code: -32001, message } }));
+};
+
 /** Receipt id and reason out of a result the gateway refused: "Denied by policy: ... (receipt <id>)". */
 function refusalOf(result: CallToolResult): { kind: "rejected" | "failed"; reason: string } | null {
   if (!result.isError) return null;
@@ -314,6 +339,7 @@ function withReceipt(value: unknown, receiptId: string): unknown {
  */
 export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: A2aServerOptions): Promise<RunningA2aServer> {
   const bind = opts.host ?? "127.0.0.1";
+  const tasks = taskOwners();
   const log = opts.log ?? ((m) => console.error(m));
   const f = fetch;
   const headers = resolveHeaders("a2a", cfg, process.env);
@@ -321,23 +347,6 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
   const sendTool = `${cfg.prefix}.send`;
   const sessions = new Map<string, Gateway>();
   let self = "";
-
-  // A task belongs to the agent whose delegation made it: no other agent reads, cancels, follows, or continues it.
-  // The record is in memory, so a restart forgets every task, and a task that it forgot is refused.
-  const owned = new Map<string, string>();
-  const ownerOf = (gw: Gateway) => `${gw.delegation.principal}\n${gw.agentId}`;
-  const owns = (gw: Gateway, taskId: unknown) => typeof taskId === "string" && owned.get(taskId) === ownerOf(gw);
-  const own = (gw: Gateway, value: unknown) => {
-    const id = taskIdOf(value);
-    // the first agent keeps the task: an answer to another agent that names the same id moves nothing
-    if (!id || owned.has(id)) return;
-    if (owned.size >= MAX_OWNED_TASKS) owned.delete(owned.keys().next().value!);
-    owned.set(id, ownerOf(gw));
-  };
-  const notOwned = (res: ServerResponse, rest: boolean, id: string | number | null) => {
-    const message = "task not found: the gateway serves a task only to the agent whose delegation through this gateway made it, and it forgets every task when it restarts";
-    return sendBody(res, rest ? 404 : 200, "application/json", JSON.stringify(rest ? { error: message } : { jsonrpc: "2.0", id, error: { code: -32001, message } }));
-  };
 
   const session = (req: IncomingMessage): Gateway => {
     const raw = (typeof req.headers[GRANT_HEADER] === "string" && req.headers[GRANT_HEADER]) || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization : "");
@@ -406,7 +415,7 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
         const gw = session(req);
         const p = gw.grantProblem();
         problem = p && `the grant ${p}`;
-        foreign = TASK_ID_METHODS.has(method) && !owns(gw, (params as { id?: unknown } | null)?.id);
+        foreign = TASK_ID_METHODS.has(method) && !tasks.owns(gw, (params as { id?: unknown } | null)?.id);
       } catch (e) {
         problem = e instanceof Error ? e.message : String(e);
       }
@@ -425,16 +434,16 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
       const msg = e instanceof Error ? e.message : String(e);
       return sendBody(res, 403, "application/json", JSON.stringify(restSend ? { error: msg } : { jsonrpc: "2.0", id, error: { code: -32000, message: msg } }));
     }
-    if (message.taskId !== undefined && !owns(gw, message.taskId)) return notOwned(res, !!restSend, id);
+    if (message.taskId !== undefined && !tasks.owns(gw, message.taskId)) return notOwned(res, !!restSend, id);
     const args: Record<string, unknown> = { text: textOf(message), message, method, ...(message.taskId ? { taskId: message.taskId } : {}), ...(message.contextId ? { contextId: message.contextId } : {}), ...(params.configuration ? { configuration: params.configuration } : {}), ...(params.metadata ? { metadata: params.metadata } : {}) };
     const result = await gw.handleCall({ name: sendTool, arguments: args });
     const receiptId = String(result._meta?.[RECEIPT_META_KEY] ?? "");
     const refusal = refusalOf(result);
     const first = result.content.find((c) => c.type === "text");
     const answered: unknown = refusal ? null : first && first.type === "text" ? JSON.parse(first.text) : null;
-    if (!result.isError) for (const v of [answered, ...((result._meta?.[A2A_STREAM_META_KEY] as unknown[] | undefined) ?? [])]) own(gw, v);
 
     const wrap = (v: unknown) => (restSend ? v : { jsonrpc: "2.0", id, result: v });
+    if (!result.isError) for (const v of [answered, ...((result._meta?.[A2A_STREAM_META_KEY] as unknown[] | undefined) ?? [])]) tasks.own(gw, v);
     if (stream) {
       const events: unknown[] = refusal
         ? [legacy ? refusedTask(true, message, refusal.kind, refusal.reason, receiptId) : { task: refusedTask(false, message, refusal.kind, refusal.reason, receiptId) }]

@@ -292,73 +292,6 @@ describe("the gateway as an A2A agent in front of a 1.0 agent", () => {
   });
 });
 
-describe("the gateway as an A2A agent, and the tasks of its agents", () => {
-  it("serves a task only to the agent whose delegation made it: no other agent reads, cancels, follows, or continues it", async () => {
-    const agent = await fakeAgent("1.0");
-    const fx = fixtureFor(agent.url);
-    const cfg = loadConfig(fx.configFile);
-    const host = await createGatewayHost(cfg);
-    const proxy = await serveA2a(host, (cfg.upstream as { a2a: Parameters<typeof serveA2a>[1] }).a2a, { port: 0, grant: JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8")) as Envelope, log: () => {} });
-    type Answer = { result?: { id: string }; error?: { code: number } };
-    const rpc = async (method: string, params: unknown, headers: Record<string, string> = {}) =>
-      (await (await fetch(proxy.url, { method: "POST", headers: { "content-type": "application/json", "a2a-version": "1.0", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: "r1", method, params }) })).json()) as Answer;
-    const send = (text: string, taskId?: string) => ({ message: { messageId: "m1", role: "ROLE_USER", parts: [{ text }], ...(taskId ? { taskId } : {}) } });
-    const now = Date.now();
-    const other = { authorization: `Bearer ${grantHeader(createDelegation(loadPrivateKey(fx.principalKey), { version: "0.1", principal: "engagement_lead_12", agent: "other-agent", scopes: ["docs.send", "docs.card"], issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() }))}` };
-    const posts = () => agent.seen.filter((s) => s.method === "POST").length;
-    try {
-      // the stand-in names every new task task-1; the first agent that it answers keeps the task
-      expect((await rpc("SendMessage", send("summarise the evidence"))).result!.id).toBe("task-1");
-      expect((await rpc("SendMessage", send("summarise the evidence"), other)).result!.id).toBe("task-1");
-      const before = posts();
-      const refused: [string, unknown, Record<string, string>][] = [
-        ["GetTask", { id: "task-1" }, other], ["CancelTask", { id: "task-1" }, other], ["SubscribeToTask", { id: "task-1" }, other], ["tasks/get", { id: "task-1" }, other],
-        ["SendMessage", send("continue", "task-1"), other], ["SendStreamingMessage", send("continue", "task-1"), other],
-        // a task that no delegation through this gateway made, and a request that names no task
-        ["GetTask", { id: "task-9" }, {}], ["CancelTask", { id: "task-9" }, {}], ["GetTask", {}, {}], ["GetTask", { id: ["task-1"] }, {}], ["SendMessage", send("continue", "task-9"), {}],
-      ];
-      for (const [method, params, headers] of refused) {
-        const r = await rpc(method, params, headers);
-        expect(r.result, `${method} ${JSON.stringify(params)}`).toBeUndefined();
-        expect(r.error!.code).toBe(-32001);
-      }
-      const rest = await fetch(`${proxy.url}/message:send`, { method: "POST", headers: { "content-type": "application/a2a+json", ...other }, body: JSON.stringify(send("continue", "task-1")) });
-      expect(rest.status).toBe(404);
-      expect(posts()).toBe(before);
-      // the agent that made the task reads it and continues it
-      expect((await rpc("GetTask", { id: "task-1" })).result!.id).toBe("task-1");
-      expect((await rpc("SendMessage", send("continue", "task-1"))).result!.id).toBe("task-1");
-    } finally {
-      await proxy.close();
-      await host.close();
-      agent.server.close();
-    }
-  });
-});
-
-describe("a redirect from the remote agent", () => {
-  const card = () => new Response(JSON.stringify({ name: "document_agent", supportedInterfaces: [{ url: "https://docs-agent.example/a2a", protocolBinding: "JSONRPC" }] }), { status: 200, headers: { "content-type": "application/json" } });
-
-  it("is not followed: the card fetch fails, and a call is an error result", async () => {
-    const inits: RequestInit[] = [];
-    const moved = (async (_url: string | URL | Request, init?: RequestInit) => { inits.push(init ?? {}); return new Response(null, { status: 302, headers: { location: "https://other.example/card.json" } }); }) as typeof fetch;
-    await expect(fetchAgentCard("https://docs-agent.example", {}, moved, 5000)).rejects.toThrow(/redirect/);
-    expect(inits[0]!.redirect).toBe("manual");
-
-    const posts: RequestInit[] = [];
-    const f = (async (_url: string | URL | Request, init?: RequestInit) => {
-      if (init?.method !== "POST") return card();
-      posts.push(init);
-      return new Response(null, { status: 307, headers: { location: "https://other.example/a2a" } });
-    }) as typeof fetch;
-    const up = a2aUpstream("docs", { url: "https://docs-agent.example", timeoutMs: 5000, prefix: "docs" }, { fetch: f, env: {} });
-    const r = (await up.callTool({ name: "docs.send", arguments: { text: "summarise" } })) as { isError?: boolean };
-    expect(r.isError).toBe(true);
-    expect(posts).toHaveLength(1);
-    expect(posts[0]!.redirect).toBe("manual");
-  });
-});
-
 describe("the gateway as an A2A agent in front of a 0.3 agent", () => {
   let agent: Awaited<ReturnType<typeof fakeAgent>>;
   let fx: ReturnType<typeof fixtureFor>;
@@ -427,5 +360,72 @@ describe("the gateway as an A2A agent when the handler throws", () => {
       await proxy.close();
       await host.close();
     }
+  });
+});
+
+describe("the gateway as an A2A agent, and the tasks of its agents", () => {
+  it("serves a task only to the agent whose delegation made it: no other agent reads, cancels, follows, or continues it", async () => {
+    const agent = await fakeAgent("1.0");
+    const fx = fixtureFor(agent.url);
+    const cfg = loadConfig(fx.configFile);
+    const host = await createGatewayHost(cfg);
+    const proxy = await serveA2a(host, (cfg.upstream as { a2a: Parameters<typeof serveA2a>[1] }).a2a, { port: 0, grant: JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8")) as Envelope, log: () => {} });
+    type Answer = { result?: { id: string }; error?: { code: number } };
+    const rpc = async (method: string, params: unknown, headers: Record<string, string> = {}) =>
+      (await (await fetch(proxy.url, { method: "POST", headers: { "content-type": "application/json", "a2a-version": "1.0", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: "r1", method, params }) })).json()) as Answer;
+    const send = (text: string, taskId?: string) => ({ message: { messageId: "m1", role: "ROLE_USER", parts: [{ text }], ...(taskId ? { taskId } : {}) } });
+    const now = Date.now();
+    const other = { authorization: `Bearer ${grantHeader(createDelegation(loadPrivateKey(fx.principalKey), { version: "0.1", principal: "engagement_lead_12", agent: "other-agent", scopes: ["docs.send", "docs.card"], issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() }))}` };
+    const posts = () => agent.seen.filter((s) => s.method === "POST").length;
+    try {
+      // the stand-in names every new task task-1; the first agent that it answers keeps the task
+      expect((await rpc("SendMessage", send("summarise the evidence"))).result!.id).toBe("task-1");
+      expect((await rpc("SendMessage", send("summarise the evidence"), other)).result!.id).toBe("task-1");
+      const before = posts();
+      const refused: [string, unknown, Record<string, string>][] = [
+        ["GetTask", { id: "task-1" }, other], ["CancelTask", { id: "task-1" }, other], ["SubscribeToTask", { id: "task-1" }, other], ["tasks/get", { id: "task-1" }, other],
+        ["SendMessage", send("continue", "task-1"), other], ["SendStreamingMessage", send("continue", "task-1"), other],
+        // a task that no delegation through this gateway made, and a request that names no task
+        ["GetTask", { id: "task-9" }, {}], ["CancelTask", { id: "task-9" }, {}], ["GetTask", {}, {}], ["GetTask", { id: ["task-1"] }, {}], ["SendMessage", send("continue", "task-9"), {}],
+      ];
+      for (const [method, params, headers] of refused) {
+        const r = await rpc(method, params, headers);
+        expect(r.result, `${method} ${JSON.stringify(params)}`).toBeUndefined();
+        expect(r.error!.code).toBe(-32001);
+      }
+      const rest = await fetch(`${proxy.url}/message:send`, { method: "POST", headers: { "content-type": "application/a2a+json", ...other }, body: JSON.stringify(send("continue", "task-1")) });
+      expect(rest.status).toBe(404);
+      expect(posts()).toBe(before);
+      // the agent that made the task reads it and continues it
+      expect((await rpc("GetTask", { id: "task-1" })).result!.id).toBe("task-1");
+      expect((await rpc("SendMessage", send("continue", "task-1"))).result!.id).toBe("task-1");
+    } finally {
+      await proxy.close();
+      await host.close();
+      agent.server.close();
+    }
+  });
+});
+
+describe("a redirect from the remote agent", () => {
+  const card = () => new Response(JSON.stringify({ name: "document_agent", supportedInterfaces: [{ url: "https://docs-agent.example/a2a", protocolBinding: "JSONRPC" }] }), { status: 200, headers: { "content-type": "application/json" } });
+
+  it("is not followed: the card fetch fails, and a call is an error result", async () => {
+    const inits: RequestInit[] = [];
+    const moved = (async (_url: string | URL | Request, init?: RequestInit) => { inits.push(init ?? {}); return new Response(null, { status: 302, headers: { location: "https://other.example/card.json" } }); }) as typeof fetch;
+    await expect(fetchAgentCard("https://docs-agent.example", {}, moved, 5000)).rejects.toThrow(/redirect/);
+    expect(inits[0]!.redirect).toBe("manual");
+
+    const posts: RequestInit[] = [];
+    const f = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== "POST") return card();
+      posts.push(init);
+      return new Response(null, { status: 307, headers: { location: "https://other.example/a2a" } });
+    }) as typeof fetch;
+    const up = a2aUpstream("docs", { url: "https://docs-agent.example", timeoutMs: 5000, prefix: "docs" }, { fetch: f, env: {} });
+    const r = (await up.callTool({ name: "docs.send", arguments: { text: "summarise" } })) as { isError?: boolean };
+    expect(r.isError).toBe(true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.redirect).toBe("manual");
   });
 });
