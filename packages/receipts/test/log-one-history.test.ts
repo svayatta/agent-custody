@@ -22,7 +22,7 @@ const headOf = (env: Envelope) => JSON.parse(Buffer.from(env.payload, "base64").
 /** One process's view of a log: a server, and the two requests that make it sign. */
 async function started(source: string | LogResolver, key: KeyPair, checkpoints?: CheckpointStore) {
   const server = await serveLog(source, key, { port: 0, logId: "one-history", ...(checkpoints ? { checkpoints } : {}) });
-  const answer = async (r: Response) => ({ status: r.status, body: (await r.json()) as { treeHead?: Envelope; error?: string } });
+  const answer = async (r: Response) => ({ status: r.status, body: (await r.json()) as { treeHead?: Envelope } });
   return {
     append: async (leaf: string) => answer(await fetch(new URL("append", server.url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ leafHash: leafHash(leaf).toString("hex") }) })),
     head: async () => answer(await fetch(new URL("head", server.url))),
@@ -78,7 +78,6 @@ describe("a file log that is restarted", () => {
     const d = await third.append("d");
     expect(d.status).toBe(500);
     expect(d.body.treeHead).toBeUndefined();
-    expect(d.body.error).toMatch(/the head at size 1 and the head signed at size 3 are not one history/);
     expect(alarmLines().join("\n")).toMatch(/ALARM: the head at size 1 and the head signed at size 3 are not one history \(log one-history\); the new head was not signed/);
     await third.stop();
   });
@@ -154,7 +153,8 @@ describe("a file log that is restarted", () => {
     const refused = await server.append("a");
     expect(refused.status).toBe(500);
     expect(refused.body.treeHead).toBeUndefined();
-    expect(refused.body.error).toContain(`${file}.signed-head does not hold a tree size and a root hash`);
+    // the answer does not say why; the operator's log does
+    expect(alarms.mock.calls.flat().join("\n")).toContain(`${file}.signed-head does not hold a tree size and a root hash`);
     await server.stop();
   });
 });

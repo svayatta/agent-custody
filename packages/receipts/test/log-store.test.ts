@@ -291,7 +291,7 @@ describe("the log server over Postgres", () => {
     expect(big.status).toBe(413);
   }, 20_000);
 
-  it("a disabled tenant disappears from the paths within the cache window", async () => {
+  it("a disabled tenant takes no append within the cache window", async () => {
     await tenancy.addTenant("gone", "gone");
     const tok = (await tenancy.addToken("gone", "x")).token;
     expect((await post("t/gone/append", tok, { leaf: "y" })).status).toBe(200);

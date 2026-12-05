@@ -11,6 +11,7 @@ import { createDelegation, createGateway, generateKeyPair, loadConfig, writeKeyP
 import { Ledger } from "../src/ledger.ts";
 import { serveMemoryHttp, type RunningMemoryServer } from "../src/http.ts";
 import { MIN_CALLER, TOOLS } from "../src/server.ts";
+import { openStore } from "../src/storage.ts";
 import type { Store } from "../src/stores.ts";
 
 const text = (r: CallToolResult) => (r.content[0] as { text: string }).text;
@@ -245,5 +246,52 @@ describe("memory server over HTTP", () => {
     expect(most).toBe(1);
     await c.close();
     await server.close();
+  });
+});
+
+describe("memory server over HTTP: an erasure that the ledger's store did not reclaim", () => {
+  /** A server on a ledger whose store cannot reclaim while `blocked.on` is set. The HTTP server makes one memory server for each request. */
+  async function blockedServer() {
+    const blocked = { on: true, compacts: 0 };
+    const events = openStore(join(mkdtempSync(join(tmpdir(), "memory-http-compact-")), "ledger.jsonl"));
+    const compact = async () => {
+      blocked.compacts++;
+      if (blocked.on) throw new Error("the checkpoint did not complete");
+    };
+    const running = await serveMemoryHttp(new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) })), { port: 0, tokens: ["gateway-secret"], directTokens: ["direct-secret"], requireGateway: false });
+    const client = new Client({ name: "sdk-agent", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: "Bearer direct-secret" } } }));
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<CallToolResult>;
+    const write = async (subject: string) => value(await call("memory.write", { subject, predicate: "plan", value: "pro", space: "org" })).fact.factId as string;
+    return { blocked, call, write, close: async () => (await client.close(), running.close()) };
+  }
+
+  it("a second memory.forget, in another request, completes an erasure that the store did not reclaim", async () => {
+    const { blocked, call, write, close } = await blockedServer();
+    const factId = await write("acct:40");
+    const first = await call("memory.forget", { factId, reason: "request" });
+    expect(first.isError).toBe(true);
+    expect(JSON.parse((first.content[1] as { text: string }).text)).toMatchObject({ factId, erasedFromLedger: false });
+    blocked.on = false;
+    const second = await call("memory.forget", { factId, reason: "request" });
+    expect(second.isError).toBeFalsy();
+    expect(value(second)).toMatchObject({ factId, erasedFromLedger: true });
+    expect(blocked.compacts).toBe(2);
+    await close();
+  });
+
+  it("the next memory.sweep, in another request, completes an erasure that the store did not reclaim", async () => {
+    const { blocked, call, write, close } = await blockedServer();
+    const factId = await write("acct:41");
+    const sweep = () => call("memory.sweep", { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString() });
+    const first = await sweep();
+    expect(first.isError).toBe(true);
+    expect(JSON.parse((first.content[1] as { text: string }).text)).toMatchObject({ erasedFromLedger: false, forgotten: [{ factId }] });
+    // while the store has not reclaimed, a sweep does not report a complete erasure
+    expect(JSON.parse(((await sweep()).content[1] as { text: string }).text)).toMatchObject({ erasedFromLedger: false, forgotten: [] });
+    blocked.on = false;
+    expect(value(await sweep())).toMatchObject({ erasedFromLedger: true, forgotten: [] });
+    expect(blocked.compacts).toBe(3);
+    await close();
   });
 });

@@ -2,7 +2,7 @@
 export { AUTHORIZATION_PREDICATE_TYPE, buildAuthorizationStatement } from "./receipt.ts";
 export type { AuthorizationBundle, AuthorizationPredicate, AuthorizationStatement } from "./receipt.ts";
 export type { GatewayOptions } from "./gateway.ts";
-export { buildRequest, restUpstream } from "./rest.ts";
+export { buildRequest, RestRequestRefused, restUpstream } from "./rest.ts";
 export { openExporter, otlpExporter, spanFor } from "./otel.ts";
 export { hecEvent, splunkExporter } from "./splunk.ts";
 export { serveConsole, type ConsoleOptions, type RunningConsole } from "./console.ts";

@@ -221,6 +221,7 @@ PASS  authorization names this call  (form for receipt 74c1e645-3b3)
 PASS  authorization tree head signature  (keyid e316d40ebc50)
 PASS  authorization log inclusion proof  (leaf 0 of 1)
 PASS  authorization logged before execution  (authorization leaf 0, receipt leaf 1)
+PASS  authorization log file root matches tree head  (recomputed at tree size 1)
 PASS  tree head signature  (issuer key e316d40ebc50)
 PASS  tree head matches inclusion proof size
 PASS  log inclusion proof  (leaf 1 of 2, root 67f4115b31c2)

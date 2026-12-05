@@ -529,9 +529,13 @@ export class PortalStore {
     const rows = (await this.client.query(`SELECT email, role, invited_by, created_at FROM ${this.p}invites WHERE tenant_id = $1 ORDER BY created_at`, [tenantId])).rows as Record<string, unknown>[];
     return rows.map((r) => ({ email: String(r.email), role: r.role as Role, invitedBy: String(r.invited_by), createdAt: new Date(r.created_at as string).toISOString() }));
   }
+  // An invite counts only while its sender has a verified address and is a member of the invite's tenant. POST /api/members checks the address when it stores one.
+  private get fromVerified(): string {
+    return `EXISTS (SELECT 1 FROM ${this.p}users s JOIN ${this.p}members m ON m.user_id = s.id AND m.tenant_id = ${this.p}invites.tenant_id WHERE s.email = ${this.p}invites.invited_by AND s.email_verified_at IS NOT NULL)`;
+  }
   async invitesFor(email: string): Promise<{ tenant: string; role: Role }[]> {
     await this.init();
-    const rows = (await this.client.query(`SELECT tenant_id, role FROM ${this.p}invites WHERE email = $1 AND created_at > now() - interval '7 days' ORDER BY created_at`, [email])).rows as { tenant_id: string; role: Role }[];
+    const rows = (await this.client.query(`SELECT tenant_id, role FROM ${this.p}invites WHERE email = $1 AND created_at > now() - interval '7 days' AND ${this.fromVerified} ORDER BY created_at`, [email])).rows as { tenant_id: string; role: Role }[];
     return rows.map((r) => ({ tenant: r.tenant_id, role: r.role }));
   }
   async removeInvite(tenantId: string, email: string): Promise<boolean> {
@@ -540,7 +544,7 @@ export class PortalStore {
   }
   async takeInvite(tenantId: string, email: string): Promise<Role | null> {
     await this.init();
-    const rows = (await this.client.query(`DELETE FROM ${this.p}invites WHERE tenant_id = $1 AND email = $2 AND created_at > now() - interval '7 days' RETURNING role`, [tenantId, email])).rows as { role: Role }[];
+    const rows = (await this.client.query(`DELETE FROM ${this.p}invites WHERE tenant_id = $1 AND email = $2 AND created_at > now() - interval '7 days' AND ${this.fromVerified} RETURNING role`, [tenantId, email])).rows as { role: Role }[];
     return rows[0]?.role ?? null;
   }
   async mfa(userId: string): Promise<{ secret: string | null; enabled: boolean; recoveryCodes: number }> {
@@ -617,7 +621,7 @@ export class PortalStore {
    * no tenant joins with the default role. A member that an admin removed joins again only through a new invite,
    * with the invited role.
    */
-  async findOrCreateSsoUser(s: SsoSetting, id: SsoIdentity): Promise<PortalUser> {
+  async findOrCreateSsoUser(s: SsoSetting, id: SsoIdentity, closed = false): Promise<PortalUser> {
     await this.init();
     const provider = `sso:${s.tenant}`;
     const parts = id.email.split("@");
@@ -629,6 +633,8 @@ export class PortalStore {
     const unverified = !!user && !known && !user.emailVerifiedAt;
     let home = user ? await this.tenantOf(user.id) : null;
     if (unverified && home === s.tenant) throw new UnverifiedAccountError(id.email);
+    // a disabled tenant takes no new member; a member signs in as before
+    if (closed && home !== s.tenant) throw new SsoRefusedError(`${s.tenant} is disabled; it takes no new member`);
     // deleting an unverified account would strand the other members of the tenant that it belongs to
     if (home && home !== s.tenant && (!unverified || (await this.client.query(`SELECT 1 FROM ${this.p}members WHERE tenant_id = $1 AND user_id <> $2 LIMIT 1`, [home, user!.id])).rows.length)) throw new SsoRefusedError(`the account ${id.email} belongs to another tenant`);
     let role = s.defaultRole;
@@ -707,8 +713,10 @@ function readClaims(secret: string, cookie: string | undefined): { u: string; a?
   if (!cookie) return null;
   const [body, mac] = cookie.split(".");
   if (!body || !mac) return null;
-  const expected = createHmac("sha256", secret).update(body).digest("base64url");
-  if (expected.length !== mac.length || !timingSafeEqual(Buffer.from(expected), Buffer.from(mac))) return null;
+  // compared as bytes: timingSafeEqual throws on two strings of equal length whose byte lengths differ
+  const expected = Buffer.from(createHmac("sha256", secret).update(body).digest("base64url"));
+  const given = Buffer.from(mac);
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
   try {
     const { u, e, a, i } = JSON.parse(Buffer.from(body, "base64url").toString()) as { u: string; e: number; a?: string; i?: number };
     // a cookie from before the issue time was added counts as issued at 0, so a reset ends it too
@@ -736,13 +744,13 @@ export function verifyStripeSignature(header: string | undefined, rawBody: strin
   const parts = Object.fromEntries(header.split(",").map((kv) => kv.split("=") as [string, string]));
   const t = Number(parts.t);
   if (!Number.isFinite(t) || Math.abs(now - t * 1000) > toleranceMs) return false;
-  const expected = createHmac("sha256", secret).update(`${parts.t}.${rawBody}`).digest("hex");
+  const expected = Buffer.from(createHmac("sha256", secret).update(`${parts.t}.${rawBody}`).digest("hex"));
   return header
     .split(",")
     .filter((kv) => kv.startsWith("v1="))
     .some((kv) => {
-      const sig = kv.slice(3);
-      return sig.length === expected.length && timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+      const sig = Buffer.from(kv.slice(3));
+      return sig.length === expected.length && timingSafeEqual(sig, expected);
     });
 }
 
@@ -752,7 +760,10 @@ export interface RunningPortal {
 }
 
 const TENANT_ID = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// no whitespace and no character that opens a tag or closes a quoted attribute; an apostrophe is a valid character of an address
+const EMAIL = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+// An address is at most 254 characters. The length is checked first, so the time that the pattern takes has a bound.
+const isEmail = (v: string) => v.length <= 254 && EMAIL.test(v);
 const ENFORCED = "Your organisation signs in through its identity provider. Use Sign in with single sign-on";
 const RESERVED = new Set(["default", "admin", "api", "www", "log", "checkpoints", "app", "portal", "stripe", "health", "t"]);
 
@@ -986,7 +997,12 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
   const keyList = async (tenantId: string) => (await o.tenancy.listTokens(tenantId)).map((k) => ({ label: k.label, hash: k.tokenHash.slice(0, 12), createdAt: k.createdAt, revokedAt: k.revokedAt, lastUsedAt: k.lastUsedAt }));
 
   return async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    // a request target that is not a path is answered here: the lines before the try below must not throw
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
+    if (!url) {
+      res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
+      return void res.end(JSON.stringify({ error: "the request target is not a path" }));
+    }
     const addr = clientAddress(req, o.trustProxy);
     const json = (status: number, body: unknown, headers: Record<string, string | string[]> = {}) => {
       res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
@@ -996,7 +1012,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", ...headers });
       res.end(resultPage(title, `<p>${body}</p>`));
     };
-    const esc = (v: string) => v.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+    const esc = escapeHtml;
     const setCookie = (value: string | null) => `${cookieName}=${value ?? ""}; Path=/; HttpOnly; SameSite=Strict${o.trustProxy ? "; Secure" : ""}; Max-Age=${value ? 14 * 86_400 : 0}`;
     // the state between the first step and the code; never a session
     const mfaCookie = (id: string | null) => `custody_mfa=${id ? signSession(o.secret, `mfa:${id}`, 300_000) : ""}; Path=/api/login; HttpOnly; SameSite=Strict${o.trustProxy ? "; Secure" : ""}; Max-Age=${id ? 300 : 0}`;
@@ -1028,11 +1044,14 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       if (!(req.headers["content-type"] ?? "").startsWith("application/json")) throw new ClientError(400, "expected a JSON body");
       const t = await rawBody();
       if (!t) return {};
+      let b: unknown;
       try {
-        return JSON.parse(t) as Record<string, unknown>;
+        b = JSON.parse(t);
       } catch {
         throw new ClientError(400, "the body is not valid JSON");
       }
+      if (!b || typeof b !== "object" || Array.isArray(b)) throw new ClientError(400, "the body is not a JSON object");
+      return b as Record<string, unknown>;
     };
 
     try {
@@ -1132,8 +1151,10 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       const onboard = async (user: PortalUser, parsed: { tenant: string; profile: Profile }): Promise<Refusal> => {
         const { tenant, profile } = parsed;
         if (await store.tenantOf(user.id)) return { status: 409, body: { error: "this account already has a tenant" } };
+        // The insert decides whether the id is free. The check in parseOnboarding reads a cache, so it only saves work.
+        const t = await o.tenancy.createTenant(tenant, tenant, `portal:${user.email}`);
+        if (!t) return { status: 409, body: { error: "that tenant id is taken" } };
         await store.updateProfile(user.id, profile);
-        const t = await o.tenancy.addTenant(tenant, tenant, `portal:${user.email}`);
         await store.addMember(user.id, tenant);
         const minted = await o.tenancy.addToken(tenant, "first key", `portal:${user.email}`);
         log(`agent-custody portal: ${user.email} registered tenant ${tenant}`);
@@ -1158,7 +1179,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
         const b = await jsonBody();
         const email = String(b.email ?? "").trim().toLowerCase();
         const password = String(b.password ?? "");
-        if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
+        if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (password.length < 10) return json(400, { error: "the password needs at least ten characters" });
         const oneStep = "tenant" in b || "company" in b || "name" in b;
         let parsed: { tenant: string; profile: Profile } | null = null;
@@ -1279,7 +1300,7 @@ fetch("/api/verify-email", { method: "POST", headers: { "content-type": "applica
         }
         let user: PortalUser;
         try {
-          user = await store.findOrCreateSsoUser(conf, id);
+          user = await store.findOrCreateSsoUser(conf, id, !!(await o.tenancy.tenant(t))?.disabledAt);
         } catch (e) {
           if (e instanceof UnverifiedAccountError) return refuse(409, e.message);
           if (e instanceof SsoRefusedError) return refuse(403, e.message);
@@ -1384,7 +1405,7 @@ fetch("/api/verify-email", { method: "POST", headers: { "content-type": "applica
       if (req.method === "POST" && url.pathname === "/api/password/forgot") {
         const email = String((await jsonBody()).email ?? "").trim().toLowerCase();
         if (!o.mail) return json(503, { error: "mail is not configured on this portal" });
-        if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
+        if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (!resetsByClient.take(`reset:${addr}`)) return json(429, { error: "too many reset requests from this address; try again later" });
         // the lookup runs after the answer, so the time to answer does not tell whether the address has an account
         if (resetsByEmail.take(email)) void (async () => {
@@ -1498,6 +1519,7 @@ document.getElementById("f").onsubmit = async (e) => {
         if (tenantId) return json(409, { error: "this account has a tenant already; one tenant per account" });
         if (!user.emailVerifiedAt) return json(403, { error: "verify your email address first, then accept the invite" });
         if ((await store.ssoOf(tenant))?.enforced) return json(409, { error: "members of this tenant join through its identity provider" });
+        if ((await o.tenancy.tenant(tenant))?.disabledAt) return json(403, { error: "this tenant is disabled; it takes no new member" });
         const role = await store.takeInvite(tenant, user.email);
         if (!role) return json(404, { error: "no invite to this address for that tenant, or it is older than seven days" });
         await store.addMember(user.id, tenant, role);
@@ -1519,6 +1541,9 @@ document.getElementById("f").onsubmit = async (e) => {
       const needs: [RegExp, Role][] = [[/^\/api\/(checkout|billing-portal)$/, "owner"], [/^\/api\/policies(\/|$)/, "reviewer"]];
       const least: Role = req.method === "GET" ? "readonly" : needs.find(([re]) => re.test(url.pathname))?.[1] ?? "admin";
       if (ROLES.indexOf(myRole) < ROLES.indexOf(least)) return json(403, { error: `this needs the ${least} role or higher; you are ${myRole}` });
+      // A disabled tenant gets nothing new: no key, invite, policy change, or checkout. It keeps its reads, and the
+      // writes that take access away or that end its billing. The agent routes refuse it below.
+      if (tenant.disabledAt && req.method === "POST" && /^\/api\/(keys|checkout|members|policies(\/[^/]+\/remove)?)$/.test(url.pathname)) return json(403, { error: "this tenant is disabled; it cannot change its keys, invites, policies, or plan. It still reads and exports its log" });
 
       if (req.method === "GET" && url.pathname === "/api/me") {
         const q = await o.tenancy.quota(tenantId);
@@ -1558,8 +1583,11 @@ document.getElementById("f").onsubmit = async (e) => {
         const b = await jsonBody();
         const email = String(b.email ?? "").trim().toLowerCase();
         const role = String(b.role ?? "");
-        if (!EMAIL.test(email)) return json(400, { error: "a valid email address is needed" });
+        if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (!(ROLES as readonly string[]).includes(role)) return json(400, { error: `role must be one of ${ROLES.join(", ")}` });
+        // A tenant gets a second member only from an account that proved its address. An account that did not prove it
+        // stays the only member of its tenant, so findOrCreateSsoUser can give the address to the person the IdP names.
+        if (!user.emailVerifiedAt) return json(403, { error: "verify your email address first, then invite members" });
         if (ownerOnly(role, ...(await store.invitesOf(tenantId)).filter((i) => i.email === email).map((i) => i.role))) return json(403, OWNER_ONLY);
         await store.invite(tenantId, email, role as Role, user.email);
         log(`agent-custody portal: ${user.email} invited ${email} to tenant ${tenantId} as ${role}`);
@@ -1707,7 +1735,14 @@ document.getElementById("f").onsubmit = async (e) => {
 export function servePortal(o: PortalOptions, opts: { port: number; host?: string }): Promise<RunningPortal> {
   const host = opts.host ?? "127.0.0.1";
   const handler = portalHandler(o);
-  const server: HttpServer = createServer((req, res) => void handler(req, res));
+  // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+  const server: HttpServer = createServer((req, res) => void handler(req, res).catch((e) => {
+    try {
+      (o.log ?? console.error)(`agent-custody portal: ${req.method} request failed outside the routes: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    } catch {}
+    if (res.headersSent) return void res.end();
+    res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify({ error: "internal error" }));
+  }));
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {
       const { port } = server.address() as AddressInfo;
@@ -2113,7 +2148,7 @@ ${DESIGN_CSS}
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
-  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const api = async (method, path, body) => {
     const r = await fetch(path, { method, headers: body !== undefined ? { "content-type": "application/json" } : {}, body: body !== undefined ? JSON.stringify(body) : undefined, credentials: "same-origin" });
     const j = await r.json().catch(() => ({}));
@@ -2377,7 +2412,7 @@ ${DESIGN_CSS}
   addEventListener("focus", recheck);
   const accountNotice = (me) => {
     const parts = [];
-    if (me.emailVerified === false && me.mail) parts.push("Verify your email address: we sent a link to " + me.email + ". <button type=button id=resendVerify>Send it again</button>");
+    if (me.emailVerified === false && me.mail) parts.push("Verify your email address: we sent a link to " + esc(me.email) + ". <button type=button id=resendVerify>Send it again</button>");
     const unlinked = (me.providers || []).filter((p) => !(me.identities || []).includes(p));
     if (unlinked.length) parts.push("Sign in faster next time:" + unlinked.map((p) => "<a href='/auth/" + p + "?link=1'>Link " + (p === "github" ? "GitHub" : "Google") + "</a>").join(""));
     $("notice").innerHTML = parts.join(" &middot; ");
