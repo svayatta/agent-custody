@@ -239,9 +239,10 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
  * The operator's check of the past, run beside the log's own storage and not from outside: every head the log signed
  * and kept names the root its leaves have at that size. `stores` are wherever heads were kept, by name: the rows the
  * API lists from, the directory the checkpoints host serves, a copy of the witness's directory. A head that fails is
- * one the log's history does not contain, and whoever holds it can show that.
+ * one the log's history does not contain, and whoever holds it can show that. A head counts only when one of
+ * `logKeys` signed it as a tree head: what a holder can show is a signature.
  */
-export async function checkStoredHeads(logOf: (tenant: string) => Promise<Pick<LogBackend, "size" | "root">>, tenants: string[], stores: Record<string, CheckpointStore>): Promise<LogCheckResult> {
+export async function checkStoredHeads(logOf: (tenant: string) => Promise<Pick<LogBackend, "size" | "root">>, tenants: string[], stores: Record<string, CheckpointStore>, logKeys: PublicKeyRef[]): Promise<LogCheckResult> {
   const checks: LogCheck[] = [];
   for (const tenant of tenants) {
     const log = await logOf(tenant);
@@ -253,8 +254,10 @@ export async function checkStoredHeads(logOf: (tenant: string) => Promise<Pick<L
         let problem: string | null;
         try {
           // what was signed is what a holder has: the fields stored beside the envelope only index it
-          const signed = treeHeadOf(JSON.parse(Buffer.from(c.envelope.payload, "base64").toString("utf8")));
-          if (!signed) problem = "what is signed is not a tree head";
+          const v = dsseVerify(c.envelope, logKeys);
+          const signed = v.ok && c.envelope.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
+          if (!v.ok) problem = "it is not signed by a key of the log";
+          else if (!signed) problem = "what is signed is not a tree head";
           else if (signed.treeSize !== c.treeSize || signed.rootHash !== c.rootHash) problem = `it is signed as size ${signed.treeSize} with root ${short(String(signed.rootHash))}, and stored as size ${c.treeSize} with root ${short(String(c.rootHash))}`;
           else if (c.treeSize > size) problem = `the log holds ${size} leaves`;
           else {

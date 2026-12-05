@@ -273,10 +273,10 @@ const USAGE = `agent-custody <command>
                                                  token of their own, printed once
   log-admin --db-env NAME token add <tenant> --label <text> | token list <tenant> | token revoke <tenant> <hash-prefix>
   log-admin --db-env NAME audit [--tenant <id>]   who did what to tenants and tokens, newest first
-  log-admin --db-env NAME heads check [<tenant>]... [--checkpoint-dir <dir>]...
+  log-admin --db-env NAME heads check (--log-url <url> | --log-key <pub>...) [<tenant>]... [--checkpoint-dir <dir>]...
                                                  the operator's check of the past: every checkpoint in the database, and in each directory
-                                                 given (the published checkpoints, a copy of the witness's), names the root the log's
-                                                 leaves have at that size; exit status 1 when one does not
+                                                 given (the published checkpoints, a copy of the witness's), is signed by a key of the log
+                                                 and names the root the log's leaves have at that size; exit status 1 when one fails
   log-admin --db-env NAME sso set <tenant> --domains a.com,b.com [--default-role readonly] [--enforce]
             (--oidc-issuer <url> --oidc-client-id <id> --oidc-secret-env NAME | --saml-entry-point <url> --saml-cert <pem file> [--saml-idp-issuer <id>])
   log-admin --db-env NAME sso show <tenant> | sso remove <tenant>   enterprise sign-in through the tenant's own identity provider
@@ -876,7 +876,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "log-admin": {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { "db-env": { type: "string" }, "log-id": { type: "string" }, label: { type: "string" }, file: { type: "string" }, "checkpoint-dir": { type: "string", multiple: true }, tenant: { type: "string", default: "default" }, domains: { type: "string" }, "default-role": { type: "string", default: "readonly" }, enforce: { type: "boolean", default: false }, "oidc-issuer": { type: "string" }, "oidc-client-id": { type: "string" }, "oidc-secret-env": { type: "string" }, "saml-entry-point": { type: "string" }, "saml-cert": { type: "string" }, "saml-idp-issuer": { type: "string" } } });
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { "db-env": { type: "string" }, "log-id": { type: "string" }, "log-key": { type: "string", multiple: true }, "log-url": { type: "string" }, label: { type: "string" }, file: { type: "string" }, "checkpoint-dir": { type: "string", multiple: true }, tenant: { type: "string", default: "default" }, domains: { type: "string" }, "default-role": { type: "string", default: "readonly" }, enforce: { type: "boolean", default: false }, "oidc-issuer": { type: "string" }, "oidc-client-id": { type: "string" }, "oidc-secret-env": { type: "string" }, "saml-entry-point": { type: "string" }, "saml-cert": { type: "string" }, "saml-idp-issuer": { type: "string" } } });
       if (!values["db-env"]) throw new Error("log-admin needs --db-env NAME");
       const tenancy = new PostgresTenancy(openPostgres(values["db-env"]));
       const [what, verb, ...args] = positionals;
@@ -951,9 +951,11 @@ async function main(argv: string[]): Promise<number> {
         for (const e of await tenancy.audit({ ...(values.tenant !== "default" ? { tenant: values.tenant } : {}), limit: 100 })) console.log(`${e.at}  ${e.actor.padEnd(40)} ${e.action.padEnd(14)} ${(e.tenantId ?? "").padEnd(20)} ${Object.entries(e.detail).map(([k, v]) => `${k}=${v}`).join(" ")}`);
       } else if (what === "heads" && verb === "check") {
         for (const id of args) if (!(await tenancy.tenant(id))) throw new Error(`unknown tenant ${id}`);
+        const logKeys = [...(values["log-key"] ?? []).map(loadPublicKey), ...(values["log-url"] ? (await fetchLogKeys(values["log-url"])).keys : [])];
+        if (!logKeys.length) throw new Error("heads check needs --log-url <url> or --log-key <pub>: a stored head counts only when a key of the log signed it");
         const stores: Record<string, CheckpointStore> = { database: postgresCheckpoints(openPostgres(values["db-env"])) };
-        for (const dir of values["checkpoint-dir"] ?? []) stores[dir] = dirCheckpoints(dir);
-        const r = await checkStoredHeads((id) => tenancy.log(id), args.length ? args : (await tenancy.listTenants()).map((t) => t.id), stores);
+        for (const dir of values["checkpoint-dir"] ?? []) stores[dir] = dirCheckpoints(dir, { strict: true });
+        const r = await checkStoredHeads((id) => tenancy.log(id), args.length ? args : (await tenancy.listTenants()).map((t) => t.id), stores, logKeys);
         console.log(formatLogCheck(r, ["EVERY STORED HEAD IS IN THE LOG'S HISTORY", "A STORED HEAD IS NOT IN THE LOG'S HISTORY"]));
         return r.ok ? 0 : 1;
       } else if (what === "import") {

@@ -75,7 +75,9 @@ describe("log-admin audit entries for single sign-on and MFA", () => {
 describe("log-admin heads check", () => {
   it("exits 0 while every stored head is the table's root at its size, and 1 naming tenant and size once one is not", async () => {
     const checkpointDir = join(dir, "checkpoints");
-    const signer = localSigner(generateKeyPair());
+    const key = generateKeyPair();
+    const signer = localSigner(key);
+    const logKey = ["--log-key", writeKeyPair(key, join(dir, "keys"), "log").pubFile];
     const save = async (store: CheckpointStore, treeSize: number, rootHash: string) => {
       const signedAt = new Date().toISOString();
       await store.save({ tenant: "kept", logId: "kept", treeSize, rootHash, signedAt, envelope: await signer.sign(TREEHEAD_TYPE, { treeSize, rootHash, timestamp: signedAt, log: "kept" }) });
@@ -91,7 +93,7 @@ describe("log-admin heads check", () => {
     }
     await db.close();
 
-    const sound = run("heads", "check", "--checkpoint-dir", checkpointDir);
+    const sound = run("heads", "check", ...logKey, "--checkpoint-dir", checkpointDir);
     expect([sound.status, sound.stderr]).toEqual([0, ""]);
     expect(sound.stdout).toMatch(/PASS {2}kept {13}database: 2 of 2 stored heads name the log's root at their size/);
     expect(sound.stdout).toContain(`${checkpointDir}: 2 of 2 stored heads`);
@@ -100,16 +102,21 @@ describe("log-admin heads check", () => {
 
     // a head over leaves the table does not hold, in the directory others read
     await save(dirCheckpoints(checkpointDir), 3, rootOf([leafHash("a"), leafHash("b"), leafHash("not c")]));
-    const forked = run("heads", "check", "kept", "--checkpoint-dir", checkpointDir);
+    const forked = run("heads", "check", "kept", ...logKey, "--checkpoint-dir", checkpointDir);
     expect(forked.status).toBe(1);
     expect(forked.stdout).toMatch(/FAIL {2}kept {13}.*checkpoints: the head at size 3 names the log's root at that size {2}\(the log's root at that size is \w{12}, the head names \w{12}\)/);
     expect(forked.stdout.trimEnd()).toMatch(/RESULT: A STORED HEAD IS NOT IN THE LOG'S HISTORY$/);
     expect(forked.stdout).not.toContain("acme");
     // the database's own heads are still sound, and a tenant that does not exist is an error, not a pass
-    expect(run("heads", "check", "kept").status).toBe(0);
-    const unknown = run("heads", "check", "nobody");
+    expect(run("heads", "check", "kept", ...logKey).status).toBe(0);
+    const unknown = run("heads", "check", "nobody", ...logKey);
     expect(unknown.status).not.toBe(0);
     expect(unknown.stderr).toMatch(/unknown tenant nobody/);
+    // a head counts only under the log's key, and a directory that is not there is an error, not a directory of no heads
+    const keyless = run("heads", "check", "kept");
+    expect([keyless.status, keyless.stderr]).toEqual([1, "error: heads check needs --log-url <url> or --log-key <pub>: a stored head counts only when a key of the log signed it\n"]);
+    const typo = run("heads", "check", "kept", ...logKey, "--checkpoint-dir", `${checkpointDir}-typo`);
+    expect([typo.status, typo.stderr]).toEqual([1, `error: ${checkpointDir}-typo is not a directory\n`]);
   }, 120_000);
 });
 
