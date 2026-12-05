@@ -225,6 +225,8 @@ function providerIdOf(p: ReceiptPredicate, idPath: string): { id: string } | { r
 
 /** A call argument, or that a capture rule withholds it: listed fields stay in clear beside one `$rest` commitment. */
 function argOf(args: Record<string, unknown>, field: string): { value: unknown } | { withheld: true } {
+  // arguments withheld whole: a field beside the commitment is not one the issuer wrote
+  if (isCommitment(args)) return { withheld: true };
   if (Object.hasOwn(args, field)) return isCommitment(args[field]) ? { withheld: true } : { value: args[field] };
   return isCommitment(args[REST]) ? { withheld: true } : { value: undefined };
 }

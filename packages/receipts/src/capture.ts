@@ -86,16 +86,16 @@ export function captureKeyId(key: Buffer): string {
 }
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX32 = /^[0-9a-f]{32}$/;
-const B64 = /^[A-Za-z0-9+/]+=*$/;
 /** A well-formed commitment: the sha256 a verifier checks, and for an encrypted one the fields the key needs. A `$custody` tag alone is not one. */
 export function isCommitment(v: unknown): v is Commitment {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const c = v as Record<string, unknown>;
   if (typeof c.sha256 !== "string" || !HEX64.test(c.sha256)) return false;
-  if (c.$custody === "withheld") return true;
-  if (c.$custody !== "encrypted") return false;
+  // exactly the fields of its variant: a field beside a commitment would be a clear value that the restored one replaces
+  if (c.$custody === "withheld") return exactKeys(c, ["$custody", "sha256"]);
+  if (c.$custody !== "encrypted" || !exactKeys(c, ["$custody", "alg", "keyid", "iv", "ciphertext", "tag", "sha256"])) return false;
   // a 12-byte iv and a 16-byte tag, as AES-256-GCM is used here; a shorter tag would be accepted by the cipher and must not be
-  return c.alg === "A256GCM" && typeof c.keyid === "string" && HEX64.test(c.keyid) && typeof c.ciphertext === "string" && c.ciphertext.length > 0 && B64.test(c.ciphertext) && typeof c.iv === "string" && canonicalBase64(c.iv, 12) && typeof c.tag === "string" && canonicalBase64(c.tag, 16);
+  return c.alg === "A256GCM" && typeof c.keyid === "string" && HEX64.test(c.keyid) && typeof c.ciphertext === "string" && c.ciphertext.length > 0 && canonicalBase64(c.ciphertext) && typeof c.iv === "string" && canonicalBase64(c.iv, 12) && typeof c.tag === "string" && canonicalBase64(c.tag, 16);
 }
 /** What an encrypted commitment is bound to: the receipt and the path, so a ciphertext moved to another receipt or path does not decrypt. */
 export function aadFor(receiptId: unknown, path: Path): string {
@@ -221,7 +221,9 @@ export function isPlainEnvelope(envelope: unknown, receiptId: unknown, tool: unk
   }
 }
 /** exactly these own keys: a joined list would let one key named "a,b" stand for two, and an inherited one would not count */
-const exactKeys = (o: Record<string, unknown>, keys: string[]) => Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+function exactKeys(o: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+}
 /** base64 that decodes and encodes back to itself, so no character rides along unread; of `length` bytes when given */
 function canonicalBase64(s: string, length?: number): boolean {
   const b = Buffer.from(s, "base64");
@@ -608,14 +610,18 @@ export function restorePaths<P>(predicate: P, note: CaptureNote | undefined, dis
     const merged: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(parent)) if (k !== REST) merged[k] = v;
     const rest = parent[REST];
+    if (!isObject(rest)) {
+      r.problems.push({ path, error: `${pathText(path)} must restore to an object` });
+      continue;
+    }
     // the issuer puts each field either in clear or in the rest, never in both: a field in both would show one value
     // to a reader without the key and another to a reader with it
-    const twice = isObject(rest) ? Object.keys(rest).find((k) => Object.hasOwn(merged, k)) : undefined;
+    const twice = Object.keys(rest).find((k) => Object.hasOwn(merged, k));
     if (twice !== undefined) {
       r.problems.push({ path, error: `${pathText([...parentPath, twice])} is both in clear and in the withheld rest` });
       continue;
     }
-    if (isObject(rest)) for (const [k, v] of Object.entries(rest)) merged[k] = v;
+    for (const [k, v] of Object.entries(rest)) merged[k] = v;
     r.predicate = setAt(r.predicate, parentPath, merged);
   }
   return r;

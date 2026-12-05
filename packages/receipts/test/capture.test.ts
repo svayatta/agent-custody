@@ -102,6 +102,11 @@ describe("the view of a statement under a rule", () => {
     expect(isCommitment({ ...e.commitment, tag: "AAAAAA==================" })).toBe(false);
     expect(isCommitment({ ...e.commitment, tag: "AAAAAAAAAAAAAAAAAAAAAB==" })).toBe(false);
     expect(isCommitment({ ...e.commitment, iv: "AAAAAAAAAAAAAAAB" })).toBe(true);
+    // the ciphertext is non-empty canonical base64 too, and a commitment has exactly the fields of its variant
+    for (const ciphertext of ["", "A", "AAAA====", `${e.commitment.$custody === "encrypted" ? e.commitment.ciphertext : ""}=`]) expect(isCommitment({ ...e.commitment, ciphertext }), ciphertext).toBe(false);
+    expect(isCommitment({ ...e.commitment, amount: 100 })).toBe(false);
+    expect(isCommitment({ $custody: "withheld", sha256: "00".repeat(32), amount: 100 })).toBe(false);
+    expect(isCommitment(JSON.parse(`{"$custody":"withheld","sha256":"${"00".repeat(32)}","__proto__":1}`))).toBe(false);
     // a key is 64 hex characters or 44 of strict base64: a string with stray characters never decodes to a different key by accident
     expect(() => captureKeyFrom(`${KEY_HEX.slice(0, 63)}g`)).toThrow(/64 hex characters or 44 characters of base64/);
     expect(() => captureKeyFrom(`${Buffer.from(KEY_HEX, "hex").toString("base64").slice(0, 43)}!`)).toThrow(/64 hex/);
@@ -237,6 +242,14 @@ describe("the view of a statement under a rule", () => {
           expect(getAt(back.predicate, [...parent, field])).toBe(100);
         }
       }
+    }
+    // a restored rest that is not an object is a problem, never dropped
+    for (const value of [[1], null, 5, "x"]) {
+      const w = withhold(value);
+      const p = setAt({ receiptId: "r-1" } as Record<string, unknown>, ["request", "args"], { amount: 100, [REST]: w.commitment });
+      const restPath = ["request", "args", REST];
+      const back = restorePaths(p, { mode: "digest", withheld: [restPath] }, setAt({} as Record<string, unknown>, restPath, { $custody: "disclosed", salt: w.salt, value }));
+      expect(back.problems.map((x) => x.error), JSON.stringify(value)).toEqual(["request.args.$rest must restore to an object"]);
     }
     // the issuer never writes such a receipt: each field goes either to the view or to the rest
     const args = JSON.parse('{"__proto__":1,"constructor":2,"amount":3,"$rest":4}') as Record<string, unknown>;
@@ -624,6 +637,24 @@ describe("private evidence through the gateway", () => {
     expect(withKey.ok).toBe(false);
     expect(check("request args digest", withKey).ok).toBe(false);
     expect(check("request args digest", withKey).detail).toMatch(/request.args.amount is both in clear and in the withheld rest/);
+  });
+
+  it("a re-signed receipt with a clear field beside the commitment over the whole arguments fails the args digest check, with the key or without", async () => {
+    const args = { customer_id: "cust_123", amount: 999999, reason: "duplicate charge" };
+    const r = await gw.handleCall({ name: "stripe.refund", arguments: { ...args, amount: 100 } });
+    const bundle = bundleOf(r);
+    const st = decode(bundle);
+    const w = withhold(args, key, aadFor(st.predicate.receiptId, ["request", "args"]));
+    st.predicate.request.args = { ...w.commitment, amount: 100 };
+    st.predicate.capture = { ...st.predicate.capture!, withheld: [["request", "args"], ...st.predicate.capture!.withheld.filter((p) => p[0] !== "request" || p[1] !== "args")] };
+    st.predicate.request.argsDigest = digestOf(args, digestSalt([w.salt]));
+    st.subject[0]!.digest.sha256 = st.predicate.request.argsDigest;
+    const forged = { ...bundle, envelope: dsseSign(RECEIPT_TYPE, st, loadPrivateKey(join(fx.dir, "keys", "gateway.key"))) };
+    for (const o of [opts, { ...opts, captureKey: key }]) {
+      const v = verifyBundle(forged, o);
+      expect(check("request args digest", v).ok).toBe(false);
+      expect(check("request args digest", v).detail).toMatch(/says request.args is withheld, but the receipt carries no commitment/);
+    }
   });
 
   it("a fact argument is withheld by the call argument it copies, whatever it is called, and a constant stays in clear", async () => {
