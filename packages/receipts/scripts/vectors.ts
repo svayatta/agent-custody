@@ -277,6 +277,27 @@ for (const variant of ["clear", "private"] as const) {
     authorization.envelope = dsseSign(RECEIPT_TYPE, original, clearGatewayKey);
     hideEnvelope(st, commitment);
   }), ...C });
+  /** The receipt re-signed after `edit` changes the predicate of its precommit, which is re-signed too. */
+  const editPrecommit = (edit: (ap: Parameters<typeof hideEnvelope>[0]["predicate"] & { request: { args: unknown } }, st: Parameters<typeof hideEnvelope>[0] & { predicate: { request: { args: unknown } } }) => void) => resigned(clearBundle, clearGatewayKey, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString());
+    edit(original.predicate, st as never);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, clearGatewayKey);
+  });
+  for (const [name, withheld] of [["resigned-precommit-capture-note-not-a-list", "not-an-array"], ["resigned-precommit-capture-note-null-path", [null]]] as const) {
+    addCase({ name, description: `The precommit's capture note is malformed (\`withheld\` is ${JSON.stringify(withheld)}), and its approval envelope is a commitment. A malformed note names nothing, so no verifier counts the envelope as withheld, and none throws: \`authorization carries this approval\` and \`authorization approval was valid\` fail.`, bundle: editPrecommit((ap) => {
+      ap.approval!.envelope = withhold(ap.approval!.envelope).commitment;
+      (ap as { capture?: unknown }).capture = { mode: "digest", withheld };
+    }), ...C });
+  }
+  addCase({ name: "resigned-approval-repeated-signer", description: "The receipt's approval record names the same trusted signer two times for a 1-of-1 approval. Each approver key id counts once: `approval consistent with execution` fails.", bundle: resigned(clearBundle, clearGatewayKey, (st) => { st.predicate.approval!.approverKeyids = [st.predicate.approval!.approverKeyids[0]!, st.predicate.approval!.approverKeyids[0]!]; }), ...C });
+  addCase({ name: "resigned-precommit-args-clear-receipt-args-withheld", description: "The receipt withholds the arguments and the approval envelope. Its precommit carries the same envelope commitment, and its note names only the envelope, with the arguments in clear. Both withheld paths are read from the precommit's own note, so the precommit's envelope is withheld beside clear arguments: `authorization approval was valid` fails.", bundle: editPrecommit((ap, st) => {
+    const commitment = withhold(st.predicate.approval!.envelope).commitment;
+    hideEnvelope({ predicate: ap }, commitment);
+    hideEnvelope(st, commitment);
+    st.predicate.request.args = withhold(st.predicate.request.args).commitment;
+    st.predicate.capture = { mode: "digest", withheld: [["request", "args"], ...st.predicate.capture!.withheld.filter((w) => w[0] !== "request")] };
+  }), ...C });
 }
 // a private args rule whose clear list covers every argument of the call: nothing is withheld under request.args, so the
 // approved envelope stays in clear and the binding check runs, as it does under a rule that keeps the arguments whole

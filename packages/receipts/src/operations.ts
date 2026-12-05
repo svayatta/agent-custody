@@ -265,11 +265,14 @@ export class OperationStore {
    * transaction. The record never holds a claim without `prepared`, so no later process signs the receipt again with
    * new salts. An earlier claim wins: its prepared receipt is returned, or it takes this one.
    */
-  claimPrepared(id: string, predicate: unknown, prepared: unknown): unknown {
+  claimPrepared(id: string, predicate: { receiptId: string }, prepared: unknown): unknown {
     return this.transaction(() => {
       const operation = this.get(id);
       if (!operation) throw new Error("operation not found");
       const earlier = operation.reconciliation as Record<string, unknown> | undefined;
+      closedCheck(operation);
+      const named = (earlier?.predicate as { receiptId?: unknown } | undefined)?.receiptId;
+      if (named !== undefined && named !== predicate.receiptId) throw new Error("the operation is claimed for another closing receipt");
       if (earlier?.prepared !== undefined) return earlier.prepared;
       const reconciliation = earlier ? { ...earlier, prepared } : { predicate, prepared };
       this.db.prepare("UPDATE operations SET json = ? WHERE id = ?").run(JSON.stringify({ ...operation, reconciliation, updatedAt: new Date().toISOString() }), id);
@@ -282,6 +285,7 @@ export class OperationStore {
     return this.transaction(() => {
       const operation = this.get(id);
       if (!operation || !operation.reconciliation) throw new Error("reconciliation intent is required");
+      closedCheck(operation);
       const reconciliation = operation.reconciliation as Record<string, unknown>;
       if (reconciliation.prepared !== undefined) return reconciliation.prepared;
       const updated = { ...operation, reconciliation: { ...reconciliation, prepared }, updatedAt: new Date().toISOString() };
@@ -305,4 +309,23 @@ export class OperationStore {
       throw error;
     }
   }
+}
+
+/**
+ * Thrown when a closing receipt is prepared for an operation that another process closed meanwhile. It carries the
+ * receipt that closed it: the caller returns that receipt, and appends nothing.
+ */
+export class OperationClosed extends Error {
+  readonly bundle: unknown;
+  constructor(bundle: unknown) {
+    super("the operation is closed");
+    this.bundle = bundle;
+  }
+}
+
+/** Nothing is prepared for a closed operation: its closing receipt is in the log, or an earlier version closed it. */
+function closedCheck(operation: OperationRecord): void {
+  const bundle = (operation.reconciliation as { bundle?: unknown } | undefined)?.bundle;
+  if (bundle !== undefined) throw new OperationClosed(bundle);
+  if (operation.status === "confirmed" || operation.status === "failed") throw new Error("the operation is closed");
 }

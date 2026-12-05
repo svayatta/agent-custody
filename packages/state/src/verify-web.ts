@@ -545,21 +545,31 @@ const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal",
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
 const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]) };
 const pathTextOf = (w: string[]) => w.map((s) => (/^[A-Za-z0-9_$-]+$/.test(s) ? s : JSON.stringify(s))).join(".");
+/** Why a capture note is malformed or names a structural part, or null. */
+function noteProblem(note: unknown): string | null {
+  if (!isObj(note) || (note.mode !== "digest" && note.mode !== "encrypted") || !Array.isArray(note.withheld)) return "the capture note is malformed";
+  if (new Set(note.withheld.map((w: unknown) => JSON.stringify(w))).size !== note.withheld.length) return "the capture note names a path twice";
+  for (const w of note.withheld) {
+    if (!Array.isArray(w) || w.length === 0 || !w.every((s: unknown) => typeof s === "string")) return "the capture note names a malformed path";
+    const path = w as string[];
+    if (note.withheld.some((o: unknown) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
+    const head = path[0]!;
+    const named = STRUCTURAL_TOP.has(head) || (path.length === 1 && Object.hasOwn(STRUCTURAL_IN, head)) || (path.length === 2 && Object.hasOwn(STRUCTURAL_IN, head) && STRUCTURAL_IN[head]!.has(path[1]!)) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path.length === 2 && path[1] === "upstream") || (head === "execution" && path.length === 3 && path[1] === "upstream" && path[2] === "provider") || (head === "execution" && path.length === 3 && path[1] === "result" && path[2] === "isError");
+    if (named) return `the capture note names a structural part: ${pathTextOf(path)}`;
+  }
+  return null;
+}
+/** The paths a well-formed capture note names; a malformed note names none, as in the Python verifier. */
+function notePaths(p: { capture?: unknown } | undefined): string[][] {
+  const note = p?.capture;
+  return note === undefined || noteProblem(note) !== null ? [] : (note as { withheld: string[][] }).withheld;
+}
 /** mirrors src/verify.ts structuralProblem: a capture note may never name what a verifier reads to run its checks, and those parts must be what every check assumes */
 export function structuralProblem(p: unknown): string | null {
   if (!isObj(p)) return "the predicate is not an object";
-  const note = p.capture;
-  if (note !== undefined) {
-    if (!isObj(note) || (note.mode !== "digest" && note.mode !== "encrypted") || !Array.isArray(note.withheld)) return "the capture note is malformed";
-    if (new Set(note.withheld.map((w: unknown) => JSON.stringify(w))).size !== note.withheld.length) return "the capture note names a path twice";
-    for (const w of note.withheld) {
-      if (!Array.isArray(w) || w.length === 0 || !w.every((s: unknown) => typeof s === "string")) return "the capture note names a malformed path";
-      const path = w as string[];
-      if (note.withheld.some((o: unknown) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
-      const head = path[0]!;
-      const named = STRUCTURAL_TOP.has(head) || (path.length === 1 && Object.hasOwn(STRUCTURAL_IN, head)) || (path.length === 2 && Object.hasOwn(STRUCTURAL_IN, head) && STRUCTURAL_IN[head]!.has(path[1]!)) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path.length === 2 && path[1] === "upstream") || (head === "execution" && path.length === 3 && path[1] === "upstream" && path[2] === "provider") || (head === "execution" && path.length === 3 && path[1] === "result" && path[2] === "isError");
-      if (named) return `the capture note names a structural part: ${pathTextOf(path)}`;
-    }
+  if (p.capture !== undefined) {
+    const problem = noteProblem(p.capture);
+    if (problem) return problem;
   }
   if (typeof p.receiptId !== "string" || typeof p.timestamp !== "string") return "receiptId or timestamp is not a string";
   if (!isObj(p.issuer) || !isObj(p.principal) || !isObj(p.agent) || !isObj(p.session) || !isObj(p.model)) return "issuer, principal, agent, session, or model is not an object";
@@ -737,7 +747,9 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   if (p.approval) {
     const a = p.approval;
     const consumed = a.consumedAt !== undefined && Date.parse(a.consumedAt) >= Date.parse(a.checkedAt) && Date.parse(a.checkedAt) >= Date.parse(p.timestamp);
-    add("approval consistent with execution", !forwarded || (a.status === "approved" && consumed), a.status === "denied" ? `approval refused: ${typeof a.reason === "string" ? a.reason : "not approved"}` : "single use is enforced by the gateway's persistent store; one receipt cannot prove absence of reuse elsewhere");
+    // each approver key id counts once, as in the Python verifier
+    const distinct = Array.isArray(a.approverKeyids) && new Set(a.approverKeyids).size === a.approverKeyids.length && a.approverKeyids.length >= a.requiredApprovers;
+    add("approval consistent with execution", !forwarded || (a.status === "approved" && consumed && distinct), a.status === "denied" ? `approval refused: ${typeof a.reason === "string" ? a.reason : "not approved"}` : "single use is enforced by the gateway's persistent store; one receipt cannot prove absence of reuse elsewhere");
     // Only a forwarded call must rest on a valid approval; a refusal is an authentic record whatever its approval was.
     if (forwarded && a.status === "approved") {
       const sealed = region(["approval", "envelope"]);
@@ -898,7 +910,9 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
         // A refusal needs no human keys, so the precommit's approval is checked for a forwarded call only.
         if (forwarded) {
           const ac = ap.approval;
-          const { valid, sealed } = await precommitApproval(ac, declaresEnvelope(ap.capture?.withheld ?? []), args.paths.length > 0, p.timestamp, p.approval?.checkedAt ?? "", opts);
+          // both read from the authorization's own note, as the Python verifier does; a malformed note names nothing
+          const named = notePaths(ap);
+          const { valid, sealed } = await precommitApproval(ac, declaresEnvelope(named), named.some((w) => w[0] === "request" && w[1] === "args"), p.timestamp, p.approval?.checkedAt ?? "", opts);
           add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
         }
       }

@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { GatewayConfigSchema, loadConfig } from "../src/config.ts";
 import { createGatewayHost } from "../src/gateway.ts";
-import { OperationStore, ownerAlive, processStamp, psStamp, type OperationReservation } from "../src/operations.ts";
+import { OperationClosed, OperationStore, ownerAlive, processStamp, psStamp, type OperationReservation } from "../src/operations.ts";
 import { buildFixture } from "../scripts/fixture.ts";
 
 const database = () => join(mkdtempSync(join(tmpdir(), "custody-operations-")), "operations.sqlite");
@@ -75,6 +75,28 @@ describe("durable financial operation reservations", () => {
     } finally { two.close(); }
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(statSync(resolve(file, "..")).mode & 0o777).toBe(0o700);
+  });
+
+  it("prepares no closing receipt for a closed operation, or for another receipt id", () => {
+    const store = new OperationStore(database());
+    try {
+      const reservation = input();
+      store.reserve(reservation);
+      const id = reservation.id;
+      const predicate = { receiptId: reservation.originalReceiptId };
+      expect(() => store.claimPrepared(id, { receiptId: randomUUID() }, "other")).not.toThrow();
+      expect(() => store.claimPrepared(id, predicate, "first")).toThrow(/another closing receipt/);
+      store.update(id, { reconciliation: { predicate, prepared: "first" } });
+      expect(store.claimPrepared(id, predicate, "second")).toBe("first");
+      expect(store.prepareReconciliation(id, "second")).toBe("first");
+      store.update(id, { status: "failed", reconciliation: { bundle: "closing", receiptId: predicate.receiptId } });
+      for (const prepare of [() => store.claimPrepared(id, predicate, "late"), () => store.prepareReconciliation(id, "late")]) {
+        const thrown = (() => { try { prepare(); } catch (e) { return e; } })();
+        expect(thrown).toBeInstanceOf(OperationClosed);
+        expect((thrown as OperationClosed).bundle).toBe("closing");
+      }
+      expect(store.get(id)?.reconciliation).toEqual({ bundle: "closing", receiptId: predicate.receiptId });
+    } finally { store.close(); }
   });
 
   it("rejects changed arguments, identity, destination, amount, currency, or budget for an existing id", () => {

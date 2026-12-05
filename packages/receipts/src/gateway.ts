@@ -28,7 +28,7 @@ import { createOpaServerPolicy } from "./opa-server.ts";
 import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
 export { writeRevokedGrants } from "./revocation.ts";
-import { OPERATION_META_KEY, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
+import { OPERATION_META_KEY, OperationClosed, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
 
 export const GATEWAY_VERSION = "0.1.0";
 export const RECEIPT_META_KEY = "agent-custody/receipt";
@@ -385,9 +385,15 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const closeOperation = async (id: string, intent: OperationClosing): Promise<ReceiptBundle> => {
     if (intent.bundle) return intent.bundle;
     const ctx = intent.predicate!.reconciliation ? undefined : { unknownTool: !owner.has(intent.predicate!.tool.name) };
-    const bundle = await issuer.issue(intent.predicate!, ctx, (prepared) => operations!.prepareReconciliation(id, prepared) as PreparedReceipt);
-    finishOperation(id, bundle);
-    return bundle;
+    try {
+      const bundle = await issuer.issue(intent.predicate!, ctx, (prepared) => operations!.prepareReconciliation(id, prepared) as PreparedReceipt);
+      finishOperation(id, bundle);
+      return bundle;
+    } catch (e) {
+      // another process closed the operation after this one read it: its receipt is the one in the log
+      if (e instanceof OperationClosed) return e.bundle as ReceiptBundle;
+      throw e;
+    }
   };
   const outcome = (op: OperationRecord, result: CallToolResult): OperationStatus => {
     if (result.isError) return "unknown";
@@ -744,8 +750,13 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           // The claim and the signed bytes are stored in one transaction, with the salts of the authorization's view,
           // so that `reconcile` appends exactly this receipt when the append below fails.
           const earlier = (operations!.get(unsent.id)!.reconciliation as OperationClosing | undefined)?.bundle;
-          issued = earlier ?? await issuer.issue(predicate, captureCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
-          finishOperation(unsent.id, issued);
+          try {
+            issued = earlier ?? await issuer.issue(predicate, captureCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
+            finishOperation(unsent.id, issued);
+          } catch (e) {
+            if (!(e instanceof OperationClosed)) throw e;
+            issued = e.bundle as ReceiptBundle;
+          }
         } else issued = await issuer.issue(predicate, captureCtx, undefined, { deferLog: !operation && !cfg.strict });
       } catch (e) {
         if (!(e instanceof ReceiptPending)) throw e;

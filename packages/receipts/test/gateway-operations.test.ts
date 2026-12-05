@@ -369,6 +369,46 @@ describe("financial operations through the gateway", () => {
     } finally { await host.close(); await fx.close(); }
   });
 
+  it("a reconcile that read the operation before another process closed it returns that receipt and appends nothing", async () => {
+    const fx = await fixture();
+    fx.config.upstream.rest.tools[0].path = "/{resource}";
+    fx.config.capture = { "*": { args: { mode: "digest" }, result: { mode: "digest" } } };
+    writeFileSync(fx.configFile, JSON.stringify(fx.config));
+    const inner = fileLog(fx.logFile, loadPrivateKey(join(fx.dir, "keys/gateway.key")));
+    const log: LogSink = { ...inner, async append(leaf) {
+      if (!JSON.parse(Buffer.from(JSON.parse(leaf).payload, "base64").toString()).predicateType.includes("authorization")) throw new Error("log unavailable");
+      return inner.append(leaf);
+    } };
+    let host = await createGatewayHost(loadConfig(fx.configFile), { log });
+    const original = OperationStore.prototype.prepareReconciliation;
+    const spy = vi.spyOn(OperationStore.prototype, "prepareReconciliation");
+    try {
+      const params = call(randomUUID(), 60, { resource: ".." });
+      const id = params._meta[OPERATION_META_KEY];
+      await expect(host.open(grant(fx)).handleCall(params)).rejects.toThrow(/log unavailable/);
+      await host.close();
+      const open = readRecord(fx, id);
+      // process A closes the operation
+      host = await createGatewayHost(loadConfig(fx.configFile));
+      const closed = await host.reconcile(id);
+      await host.close();
+      const done = readRecord(fx, id);
+      const leaves = readFileSync(fx.logFile, "utf8");
+      const salts = readFileSync(join(fx.receiptsDir, "salts", `${open.originalReceiptId}.json`), "utf8");
+      // process B read the open record; process A closes it before B prepares its receipt
+      patchRecord(fx, id, { status: open.status, reconciliation: open.reconciliation, result: open.result, unsent: open.unsent });
+      spy.mockImplementationOnce(function (this: OperationStore, opId: string, prepared: unknown) {
+        patchRecord(fx, opId, { status: done.status, reconciliation: done.reconciliation, result: done.result, unsent: undefined });
+        return original.call(this, opId, prepared);
+      });
+      host = await createGatewayHost(loadConfig(fx.configFile));
+      expect(await host.reconcile(id)).toEqual(closed);
+      expect(readFileSync(fx.logFile, "utf8")).toBe(leaves);
+      expect(readFileSync(join(fx.receiptsDir, "salts", `${open.originalReceiptId}.json`), "utf8")).toBe(salts);
+      expect(readRecord(fx, id)).toEqual(done);
+    } finally { spy.mockRestore(); await host.close(); await fx.close(); }
+  });
+
   it("claims no closing receipt that it has not signed", async () => {
     const fx = await fixture();
     fx.config.upstream.rest.tools[0].path = "/{resource}";
