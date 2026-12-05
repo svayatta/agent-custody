@@ -260,8 +260,10 @@ describe("memory server over HTTP: an erasure that the ledger's store did not re
     };
     const running = await serveMemoryHttp(new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) })), { port: 0, tokens: ["gateway-secret"], directTokens: ["direct-secret"], requireGateway: false });
     const client = new Client({ name: "sdk-agent", version: "0" });
-    await client.connect(new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: "Bearer direct-secret" } } }));
-    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<CallToolResult>;
+    await client.connect(new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: "Bearer gateway-secret" } } }));
+    // memory.forget and memory.sweep are a gateway's tools, so each call carries what a gateway sets on one
+    const meta = { "agent-custody/receipt": "44444444-4444-4444-8444-444444444444", "agent-custody/agent": "records-agent" };
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args, _meta: meta }) as Promise<CallToolResult>;
     const write = async (subject: string) => value(await call("memory.write", { subject, predicate: "plan", value: "pro", space: "org" })).fact.factId as string;
     return { blocked, call, write, close: async () => (await client.close(), running.close()) };
   }
