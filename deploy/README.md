@@ -1,8 +1,8 @@
 # Deploying the log
 
-This directory runs the log server as a container: on one VM with docker compose, or on Kubernetes with the manifests in `k8s/`. Both use the same image and the same environment variables, so a deployment moves between them by changing where it runs, not what it is.
+This directory runs the log server as a container: on one VM with docker compose, or on Kubernetes with the manifests in `k8s/`. Both use the same image. They do not deploy the same thing: the compose file runs the tenanted log described below, and the manifests in `k8s/` run the single-file log server only ([Kubernetes](#kubernetes)).
 
-What it deploys is the log service from `@agent-custody/receipts` as it runs at log.agent-custody.dev: tenants with their own logs and bearer tokens (hashed at rest) in Postgres, hash-only leaves, a separate signer process that alone holds the key, signed checkpoints published on a second host, the key document at `/.well-known/agent-custody-log.json`, the operator's page at `/admin`, and per-tenant usage for invoicing. The witness is a separate stack for a machine the operator does not control. The single-file server is still there behind `--profile file` for a second machine of your own. Day-two operations, restore, key rotation, token and tenant lifecycle, incidents, are in [RUNBOOK.md](RUNBOOK.md).
+What the compose file deploys is the log service from `@agent-custody/receipts` as it runs at log.agent-custody.dev: tenants with their own logs and bearer tokens (hashed at rest) in Postgres, hash-only leaves, a separate signer process, the only one that loads the key, signed checkpoints published on a second host, the key document at `/.well-known/agent-custody-log.json`, the operator's page at `/admin`, and per-tenant usage for invoicing. The witness is a separate stack for a machine the operator does not control. The single-file server is still there behind `--profile file` for a second machine of your own. Day-two operations, restore, key rotation, token and tenant lifecycle, incidents, are in [RUNBOOK.md](RUNBOOK.md).
 
 Operators who log here should set `"hashOnly": true` in their `log` config, so the server commits to receipts without ever holding them; the log file then contains hashes only. Without it, the server stores whole receipt envelopes, arguments and results included, which is fine for your own second machine and not for other people's receipts.
 
@@ -49,11 +49,11 @@ If a pull or an inspect fails with `pull access denied` or `insufficient_scope` 
 | `ROLE=portal` with `PORTAL_SECRET`, `PORTAL_HOST`, and optionally `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_TEAM` (the last two written by `stripe-setup.sh`), `MAIL_API_KEY`, `MAIL_FROM`, `MAIL_NOTIFY`, `MAIL_REPLY_TO`, `MAIL_SIGNER`, `MAIL_SIGNER_ROLE` (the last two only for `followup.sh`), `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | the tenant portal: registration, first key, usage against plan, keys, billing, export; the compose file runs it as the `portal` service and Caddy serves it at `PORTAL_HOST`. The image installs `pg` and `@node-saml/node-saml` (SAML sign-in) beside the CLI, as optional peers | unset |
 | `AGENT_CUSTODY_CHECKPOINT_DIR`, `AGENT_CUSTODY_CHECKPOINT_EVERY`, `AGENT_CUSTODY_CHECKPOINT_HEARTBEAT` | where signed checkpoints are written, how often the publisher looks for growth, and how often a quiet log's head is re-signed anyway so the checkpoint stays fresh; the compose file serves the directory from `CHECKPOINTS_HOST` | unset, 300, 21600 |
 
-The volume at `/data` is the whole state: the log and the key. Back it up; a lost key means every tree head it signed is still verifiable, but new heads will be signed by a different key, which verifiers must be told about.
+For the single-file server (`--profile file`, and the manifests in `k8s/`), the volume at `/data` is the whole state: the log and the key. In the default compose deployment the volume holds the key, and Postgres holds the leaves, the tenants, the token hashes, the checkpoints, and the portal's tables. Back both up; a lost key means every tree head it signed is still verifiable, but new heads will be signed by a different key, which verifiers must be told about.
 
 ## Checking a change to deploy/
 
-- `docker-compose.yaml` and `k8s/` share the variables in the table above.
+- `docker-compose.yaml` and `k8s/` take their variables from the table above. The manifests set `AGENT_CUSTODY_LOG_FILE`, `AGENT_CUSTODY_LOG_KEY`, `AGENT_CUSTODY_LOG_PORT`, `AGENT_CUSTODY_LOG_ID`, and `AGENT_CUSTODY_LOG_TOKEN`, and no other.
 - In `docker-compose.yaml`, the `log`, `signer`, and `portal` services get only the variables that their `environment` blocks list, never the whole `.env`: a new variable needs a line there. Only `signer` and `log` get `SIGNER_TOKEN`, and only they join the `signer` network.
 - The profiles `public` (Caddy TLS and the docs site) and `file` (the file-backed log, no Postgres) are off by default. Their variables must stay optional, so that `docker compose config` passes without them.
 - Check with `docker compose -f deploy/docker-compose.yaml config -q` and `kubectl kustomize deploy/k8s`. CI runs both, `shellcheck deploy/*.sh`, `test-upgrade.sh`, `test-backup.sh`, `test-onboard.sh`, and the image smoke test on every pull request that touches `deploy/`. The gateway's files in `deploy/gateway` are checked the same way by the `gateway-image` workflow.
@@ -118,7 +118,7 @@ Verifiers add `--log-url https://log.example.com/ --log-id log.example.com`, whi
 
 **Onboarding a tenant.** Open `https://admin.example.com/` (`ADMIN_HOST`), or `https://log.example.com/admin`; the browser asks for a user name (anything) and a password, which is `ADMIN_TOKEN` from `.env`. Create the tenant, mint a token: the token is shown once beside the welcome sheet, ready to copy. Nothing under `/admin` answers without the token, wrong attempts are throttled, and tenants never see the page. The same from the server: `./onboard-tenant.sh acme --token-out /dev/shm/acme.token --log-id acme-eu --label "support fleet"` creates the tenant and its first token, writes the token to the new file that `--token-out` names (mode 0600), and prints the welcome sheet: their URL, log id, checkpoints URL, the one config line, and the two verifier commands. Hand the token over once by a channel you trust, then delete the file; the server keeps only its hash. Revoke with `log-admin token revoke acme <hash-prefix>`, disable with `log-admin tenant disable acme`.
 
-**Backups.** `backup.sh`, one nightly cron entry, tars the data volume (the key) and `pg_dump`s the database (leaves, tenants, token hashes, checkpoints) into `/var/backups/agent-custody`, keeping thirty days. That directory is on the same disk as the data, so the same script then runs `backup-offsite.sh`, which encrypts each file with age to the public key in `BACKUP_AGE_RECIPIENT` and copies only the encrypted files with rclone to the remote named by `BACKUP_REMOTE` in `.env`. The key that decrypts them is never on the VM. The runbook has the setup; restore from it once a quarter the way the runbook describes, since a backup that has never been restored is a hope. Keep at least one signed tree head somewhere the VM cannot touch; that is what an auditor compares against, and the witness does it continuously.
+**Backups.** `backup.sh`, one nightly cron entry, tars the data volume (the key) and `pg_dump`s the database (leaves, tenants, token hashes, checkpoints, and the portal's tables) into `/var/backups/agent-custody`, keeping thirty days. These local files are not encrypted; the script gives them mode 0600 in a directory of mode 0700. That directory is on the same disk as the data, so the same script then runs `backup-offsite.sh`, which encrypts each file with age to the public key in `BACKUP_AGE_RECIPIENT` and copies only the encrypted files with rclone to the remote named by `BACKUP_REMOTE` in `.env`. The key that decrypts them is never on the VM. The runbook has the setup; restore from it once a quarter the way the runbook describes, since a backup that has never been restored is a hope. Keep at least one signed tree head somewhere the VM cannot touch; that is what an auditor compares against, and the witness does it continuously.
 
 **Upgrades.** Bump `AGENT_CUSTODY_VERSION` in `.env`, then `docker compose --profile public pull && docker compose --profile public up -d`. The log format and the endpoints are stable within a major version; rolling back is the same two commands with the previous version.
 
@@ -132,7 +132,9 @@ kubectl apply -k k8s
 kubectl -n agent-custody logs deploy/agent-custody-log | grep -A3 "public key"
 ```
 
-One replica, `Recreate` strategy, a `ReadWriteOnce` volume: a log has one writer, and this keeps it that way. With `DATABASE_URL` in the secret the leaves live in Postgres and the volume holds only the key.
+One replica, `Recreate` strategy, a `ReadWriteOnce` volume: a log has one writer, and this keeps it that way.
+
+The manifests deploy the single-file log server: one container that holds the signing key and writes `/data/log.jsonl`, the same server as `--profile file` in the compose file. They do not deploy Postgres, the signer, the portal, or the checkpoints host, and they do not set `AGENT_CUSTODY_HASH_ONLY`, so the server accepts full leaves. The Deployment reads only `AGENT_CUSTODY_LOG_TOKEN` from the secret: a `DATABASE_URL` in the secret does not reach the container.
 
 ## Monitoring and metering
 
@@ -178,7 +180,7 @@ What a verifier does after a rotation:
 
 Yes, and it is the right order. Nothing here depends on a cloud provider: a container, a database, a volume, a hostname, and a certificate. A Hetzner VM runs the compose file as written. Moving to AWS later, when a tenant's procurement asks for it or an integration needs it, is:
 
-1. Run the same image on ECS or EKS (the `k8s/` manifests apply to EKS unchanged apart from the ingress class and the storage class).
+1. Run the same image on ECS or EKS. The `k8s/` manifests apply to EKS apart from the ingress class and the storage class, and they deploy the single-file log server only ([Kubernetes](#kubernetes)): the signer, the portal, and Postgres need manifests that this directory does not have.
 2. Copy the volume: the key. `tar` out, `tar` in, start. The key moves with it, so verifiers notice nothing; if you prefer a fresh key in AWS's secret store, rotate as the runbook describes and keep the old public key published.
 3. `pg_dump` from Hetzner to RDS.
 4. Point the DNS record at the new address. The gateway's config does not change.
