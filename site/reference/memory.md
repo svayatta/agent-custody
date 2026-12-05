@@ -53,7 +53,7 @@ Lifts a quarantined fact to `attested`. Gateway only. **Request** `{ "factId" }`
 
 ### `memory.retract`
 
-The fact leaves the present, stays visible to questions about the past, and whatever it superseded is believed again. The ledger is retracted first, then every store. A direct caller can retract a fact that is still claimed, and no other. **Request** `{ "factId", "reason", "actor"? }` → **Response** `{ "eventId", "factId", "txTime", "actor", "reason", "source", "removedFrom": ["mem0"], "verification": { "mem0": "verified" } }`. A store that still holds the value (`failed`, or `stillIndexed`) makes the result `isError` with the reason and the same JSON second. A second `memory.retract` of that fact asks the stores again and returns the first event; a retracted fact that no configured store holds is refused.
+The fact leaves the present, stays visible to questions about the past, and whatever it superseded is believed again. The ledger is retracted first, then every store. A direct caller can retract a fact that is still claimed, and no other; a confirmation that is recorded while the retraction is in progress stands, and the retraction is refused. **Request** `{ "factId", "reason", "actor"? }` → **Response** `{ "eventId", "factId", "txTime", "actor", "reason", "source", "removedFrom": ["mem0"], "verification": { "mem0": "verified" } }`. A store that still holds the value (`failed`, or `stillIndexed`) makes the result `isError` with the reason and the same JSON second. A second `memory.retract` of that fact asks the stores again and returns the first event; a retracted fact that no configured store holds is refused.
 
 ### `memory.forget`
 
@@ -90,7 +90,7 @@ const ledger = new Ledger("ledger.sqlite", { forgetKey?: process.env.FORGET_KEY 
 | --- | --- | --- |
 | `assert({ subject, predicate, value, space, actor, source?, provenance?, external?, validFrom?, confidence?, supersedes?, factId? })` | | `AssertEvent { eventId, kind: "assert", txTime, fact, supersedes }`; throws when the ledger already holds `factId`, when `supersedes` names a fact of another space, subject, or predicate, and when it names a verified fact and the new fact is not verified |
 | `asOf({ validAt?, txAt?, space?, subject?, predicate?, include?: "attested" \| "verified" \| "all" })` | | `Fact[]` believed at that moment |
-| `retract({ factId, actor, reason, source? })` | | `RetractEvent` |
+| `retract({ factId, actor, reason, source?, claimedOnly? })` | | `RetractEvent`; with `claimedOnly`, throws when the fact is attested or confirmed, in the step that appends the event, so a confirmation cannot be recorded between the check and the retraction |
 | `confirm({ factId, actor, source? })` | | `ConfirmEvent`; throws when the fact is superseded, and when it supersedes an attested fact that already has a replacement |
 | `forget({ factId, actor, reason, source?, keepDigest? })` | | `ForgetEvent { …, valueDigest, digestKind, digestInput?: "factId+value" }`, and the fact's `forgotten` record carries the same `digestInput`; an event from an earlier version has no `digestInput`, and its digest covers the value alone |
 | `forgetDigest(factId, value, key?)` (a function, not a method) | | the digest that a forget keeps: SHA-256, or HMAC-SHA-256 under `key`, of the canonical JSON of `{ factId, value }`; compute it again to check an erasure |

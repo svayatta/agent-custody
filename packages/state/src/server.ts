@@ -400,7 +400,8 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           if (provenance !== "attested" && fact && (fact.provenance !== "claimed" || (await ledger.history(a.factId)).some((e) => e.kind === "confirm" && e.factId === a.factId))) return fail(`memory.retract of an attested or verified fact is accepted only through the receipts gateway`);
           // A retract can leave the value in a store. A second retract of that fact asks the stores again, and the ledger keeps its one event.
           const prior = inStores(fact) ? (await ledger.history(a.factId)).find((e): e is RetractEvent => e.kind === "retract" && e.factId === a.factId) : undefined;
-          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId } }));
+          // A confirmation can be recorded after the check above, so for a direct caller the ledger checks again as it appends.
+          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId }, claimedOnly: provenance !== "attested" }));
           // The ledger is retracted first: custody must not depend on a store being up. A store that fails to remove
           // is reported, so the caller knows recall may still serve the value.
           const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);

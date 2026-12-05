@@ -3,7 +3,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -198,6 +198,38 @@ describe("memory server over HTTP", () => {
     expect((await asDirect("memory.retract", { factId: next.factId, reason: "wrong" })).isError).toBeFalsy();
     expect((await new Ledger(ledgerFile).asOf({ subject: "acct:9", include: "attested" })).map((f) => [f.predicate, f.value]).sort()).toEqual([["note", "prefers email"], ["owner", "dana"]]);
     await g.close();
+  });
+
+  // The server checks that the fact is still claimed, and then the ledger appends the retraction. A confirmation that
+  // is recorded between the two must stand: its gateway was told that the fact is confirmed.
+  it("a gateway's confirmation that is recorded after the server's check of a direct writer's retraction stands, and the retraction is refused", async () => {
+    const ledger = new Ledger(join(dir, "race.jsonl"));
+    const server = await serveMemoryHttp(ledger, { port: 0, tokens: ["gateway-secret"], directTokens: ["direct-secret"], requireGateway: false });
+    const connect = async (token: string) => {
+      const c = new Client({ name: "race", version: "0" });
+      await c.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      return c;
+    };
+    const [writer, gateway] = [await connect("direct-secret"), await connect("gateway-secret")];
+    const meta = { "agent-custody/receipt": "33333333-3333-4333-8333-333333333333", "agent-custody/agent": "records-agent" };
+    try {
+      const note = value((await writer.callTool({ name: "memory.write", arguments: { subject: "acct:11", predicate: "note", value: "prefers email", space: "org" } })) as CallToolResult).fact;
+      const retract = ledger.retract.bind(ledger);
+      let confirmed: CallToolResult | undefined;
+      const reached = vi.spyOn(ledger, "retract").mockImplementationOnce(async (input) => {
+        confirmed = (await gateway.callTool({ name: "memory.confirm", arguments: { factId: note.factId }, _meta: meta })) as CallToolResult;
+        return retract(input);
+      });
+      const refused = (await writer.callTool({ name: "memory.retract", arguments: { factId: note.factId, reason: "x" } })) as CallToolResult;
+      expect(reached).toHaveBeenCalledTimes(1);
+      expect(confirmed?.isError, confirmed && text(confirmed)).toBeFalsy();
+      expect(refused.isError, text(refused)).toBe(true);
+      expect((await ledger.history(note.factId)).map((e) => e.kind)).toEqual(["assert", "confirm"]);
+    } finally {
+      await writer.close();
+      await gateway.close();
+      await server.close();
+    }
   });
 
   it("refuses to start with an empty token", async () => {
