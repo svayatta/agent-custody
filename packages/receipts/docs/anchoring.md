@@ -22,11 +22,13 @@ The anchor host is not trusted. A record it publishes is checked against the cha
 - a successful transaction from the pinned address to itself must carry exactly that root;
 - that transaction must be the newest the address has sent.
 
-The last point is why every anchor transaction covers every watched log. A log that did not move goes in again at its last checkpoint, so the newest transaction always holds each log's current anchor, and a host that serves an older, genuine record is caught by the address's transaction count. The address must therefore send nothing but anchors.
+The last point is why an anchor transaction covers each watched log that the anchor verified in that run. A log whose checkpoint did not move goes in again at that checkpoint, so the newest transaction holds each such log's current anchor, and a host that serves an older, genuine record is caught by the address's transaction count. The address must therefore send nothing but anchors.
+
+A log that the anchor refused, or whose checkpoint or proof it could not read, stays out of the transaction. Its record keeps the block that it has, so a newer transaction for another log gives it no newer time. The record is then not from the newest transaction, and the monitor fails `anchor is the newest from its address` for that log until the anchor verifies the log again.
 
 Pin the address, the chain, and each log's id from a source other than the anchor's host, such as the welcome sheet, the security page, or the log id in your own receipts' tree heads. Tenant logs share the log's keys and the anchor's address, so only the id tells one tenant's checkpoint from another's. The anchor's `/.well-known/agent-custody-anchor.json` is for discovery only.
 
-JSON-RPC endpoints are trusted to report the chain. With several `--anchor-rpc-env` endpoints from different providers, each one must agree on the transaction and its block. A block counts as finalized only when every endpoint says so.
+JSON-RPC endpoints are trusted to report the chain. With several `--anchor-rpc-env` endpoints from different providers, each one must agree on the transaction, its block, and the time of that block. A block counts as finalized only when every endpoint says so. With one endpoint, that endpoint alone gives the time of the block.
 
 ## How it works
 
@@ -34,20 +36,22 @@ Each run, for each watched log, the anchor:
 
 1. fetches `latest.json` from the checkpoints host and verifies it against the log's published keys;
 2. proves, with the log's `GET /consistency`, that it extends the last checkpoint this anchor committed;
-3. refuses, and writes `<dir>/<tenant>/ALARM.json` and `ALARM-<time>.json`, when it does not, when a second root appears at the same size, or when an unpublished key signed it.
+3. refuses, and writes `<dir>/<tenant>/ALARM.json` and `ALARM-<time>.json`, when it does not, when a second root appears at the same size, when an unpublished key signed it, or when the signed head is malformed (its size is not a count, for example).
 
-When any log has moved, every watched log's checkpoint becomes a leaf of one Merkle tree: the new one for a log that moved, the last one anchored for the rest. Each leaf is the RFC 9162 leaf hash of the checkpoint's canonical envelope. The anchor sends one zero-value transaction from its address to itself, with calldata `0x` + hex(`agent-custody/anchor/1:`) + the 32-byte root. Once the transaction is in a block, each log gets `<dir>/<tenant>/<treeSize>.json` and `latest.json`: its own checkpoint, the transaction, the block, the root, and its inclusion proof. A log's record names no other log.
+When any log has moved, the checkpoint of each log that the run verified becomes a leaf of one Merkle tree: the new one for a log that moved, and the one anchored for a log that did not. A log that was refused, or that could not be read, is not in the tree. Each leaf is the RFC 9162 leaf hash of the checkpoint's canonical envelope. The anchor sends one zero-value transaction from its address to itself, with calldata `0x` + hex(`agent-custody/anchor/1:`) + the 32-byte root. Once the transaction is in a block, each log gets `<dir>/<tenant>/<treeSize>.json` and `latest.json`: its own checkpoint, the transaction, the block, the root, and its inclusion proof. A log's record names no other log.
 
-Nothing is sent when no checkpoint has moved, so an idle log costs nothing.
+Nothing is sent when no checkpoint has moved, so an idle log costs nothing. There is one exception: a log that an earlier transaction left out gets a transaction in the first run that verifies it again, so that its record is from the newest transaction again.
 
 A transaction in flight holds the address's nonce, and no new one is sent until its block is finalized:
 - **In a block:** the records are published at once, and the run reports `included`.
 - **Moved by a reorg:** if the transaction lands in another block, the records are written again with that block.
-- **Dropped by a reorg:** if it stays out of every block for 30 minutes (`resendAfterMs`), the same root is sent again.
+- **In no block:** if it stays out of every block for 30 minutes (`resendAfterMs`), the same root is sent again. The time starts at the reorg that took the transaction out of its block, or at the send when no block took it. The new transaction has the same nonce as the old one, so the two cannot both land, and the new one does not wait behind the old one. The anchor keeps the fees of the transaction in `state.json`. The new transaction pays one eighth more than those fees, or the current fees when they are higher, so a node that holds the old transaction takes the new one in its place. When that fee is above the fee cap, the anchor sends nothing and its warning names the fee: raise `--max-fee-gwei` to at least that fee, or wait for the old transaction to land. This holds after a restart, and when the endpoint does not show the old transaction. Each resend pays more than the one before it, up to the cap: a fee above the cap stops the resend, and the next check tries again. `resendAfterMs` is one minute at least. Two limits: a state that an earlier version wrote holds no fees, so the first resend from it reads them from the endpoint; and when the old transaction lands in place of the new one, the anchor does not see it, because it follows the new hash: the next resend goes out at the next nonce, and the same root is then on the chain two times.
 - **Finalized:** only now do its checkpoints become the ones that later checkpoints must extend.
 - **Failed:** it is reported, and the next run sends the same checkpoints again.
 
 While a transaction is pending, the service checks it every minute, so a record is published soon after it lands.
+
+The anchor keeps the transaction in flight and the anchored checkpoints in `<dir>/state.json`. Only a missing file means that nothing is anchored yet. If the file is there and the anchor cannot read a state from it, the anchor sends nothing until the file is restored. The anchor writes the state, each record, and each alarm as a whole copy that is on the disk before its name points at it.
 
 ## Running it
 
@@ -100,8 +104,9 @@ agent-custody log-check --log-url https://log.example.com/ --tenant acme \
   --anchor-chain ethereum --anchor-log-id acme=acme
 ```
 
-Each log being checked needs its id pinned with `--anchor-log-id <tenant>=<log id>` (repeatable). Five checks are added per log:
+Each log being checked needs its id pinned with `--anchor-log-id <tenant>=<log id>` (repeatable). Six checks are added per log:
 
+- **`anchor has raised no alarm`**: the anchor's host has no `<tenant>/ALARM.json`. Only a `404` passes. The anchor writes the file when it refuses a checkpoint, and never removes it: the anchor's operator removes it when the cause is known.
 - **`anchor verifies on chain`**: the record checks out against the chain as described above. The detail says whether the block is finalized yet.
 - **`anchor and head name the pinned log`**: the anchored checkpoint and the log's current head both carry the pinned id, so another tenant's record cannot stand in for this log's.
 - **`anchor is the newest from its address`**: the chain's count of transactions from the address shows that none came after this record's.
@@ -112,4 +117,4 @@ Each log being checked needs its id pinned with `--anchor-log-id <tenant>=<log i
 
 An `--anchor-url` without `--anchor-address`, at least one `--anchor-rpc-env`, and a pinned log id for each log is a failure, never a skipped check.
 
-In code, `checkAnchorRecord(record, { rpcUrls, address, chainId, logKeys })` checks one record and needs no Ethereum library. Its `newer` is the number of transactions the address has sent since the record's, so 0 means this is the current anchor. `new Anchor({ logUrl, checkpointsUrl, tenants, chain, outDir })` runs the anchor with any `AnchorChain`, and `evmChain({ rpcUrl, privateKey, chainId, maxFeeGwei })` is the EVM one. `resolveAnchorChain("base")` gives a named chain's id and default cap, and `ANCHOR_CHAINS` lists them. Example 33 runs the whole loop against an in-memory chain; the tests drive real signed transactions.
+In code, `checkAnchorRecord(record, { rpcUrls, address, chainId, logKeys })` checks one record and needs no Ethereum library. Its `newer` is the number of transactions the address has sent since the record's, so 0 means this is the current anchor. `new Anchor({ logUrl, checkpointsUrl, tenants, chain, outDir })` runs the anchor with any `AnchorChain`. Its `send(data, replaces?)` sends at the address's first nonce that is not in a block. `replaces` is `{ txHash, fees? }` of an earlier send of the same data that is in no block, and the new transaction must take its place. `send` resolves to the hash, or to `{ txHash, fees }`: the anchor keeps `fees` in its state and gives them back in `replaces`. `evmChain({ rpcUrl, privateKey, chainId, maxFeeGwei })` is the EVM one. `resolveAnchorChain("base")` gives a named chain's id and default cap, and `ANCHOR_CHAINS` lists them. Example 33 runs the whole loop against an in-memory chain; the tests drive real signed transactions.

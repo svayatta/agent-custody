@@ -151,6 +151,9 @@ Web pages and the hosted log:
 - The log rate-limits each token and caps the request body (64 KiB by default). A tenant route answers only to that tenant's token.
 - The log stores tenant tokens as sha256 hashes, never as plain text. An audit row never holds a token.
 - The witness must not run on the log operator's machine.
+- The witness and the anchor treat only a missing `state.json` as "nothing signed" or "nothing anchored". A state file that they cannot read stops the run for that log. The witness writes its state, whole and synchronized to the disk, before it publishes a signature. Do not reverse that order. The witness holds `.state.lock` in the log's folder from the read of the state to the last file, and stops when the state is absent or behind beside a published `latest.json`. Both write every file with `replaceFile`.
+- A signed tree head is used only after `treeHeadOf` accepts its shape: a signature shows who signed a payload, not that its size is a count. `log-check` and `log-export` take a size, a root, and a time from the signed head, never from a field beside the envelope. The time of `GET /head` is always the present, so it measures no lag, and a signed time in the future is no time to measure from. Logs under one key differ only by the `log` of the signed head: `log-check` compares it before it takes a checkpoint, or a countersigned one, for a log.
+- An anchor transaction covers only the logs that the run verified. A log that was refused or could not be read keeps its older record, so that another log's transaction gives it no newer block time. A resend takes the nonce of the transaction that it replaces, and pays more than the fees that the anchor's state holds for it.
 
 ## Tests
 

@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { keccak256, parseTransaction, recoverTransactionAddress, toHex } from "viem";
@@ -47,24 +47,44 @@ interface Tx {
   nonce: number;
   blockNumber: number | null;
   status: "0x1" | "0x0";
+  maxFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
 }
 
-/** A chain in a Map: transactions are parsed and their sender recovered from the signature, blocks are mined on demand. */
+/**
+ * A chain in a Map: transactions are parsed and their sender recovered from the signature, blocks are mined on demand.
+ * Nonces are the chain's: a block takes a sender's transactions in nonce order, and a second transaction at a nonce
+ * replaces the one that waits there only when it pays a tenth more.
+ */
 function devnet(chainId = 1) {
   const txs = new Map<string, Tx>();
+  const mined = (from: string) => [...txs.values()].filter((t) => t.from === from && t.blockNumber !== null).length;
   const blocks: { number: number; hash: string; timestamp: number }[] = [{ number: 0, hash: keccak256(toHex(`genesis ${chainId}`)), timestamp: Math.floor(Date.now() / 1000) - 3600 }];
   let forks = 0;
   const net = {
     baseFeeGwei: 2n,
     finalizedLag: 0,
     revertNext: false,
+    /** an endpoint that does not show a transaction until it is in a block, as some providers do */
+    hideWaiting: false,
     sent: [] as Tx[],
     mine(include = true) {
       const prev = blocks[blocks.length - 1]!;
       const b = { number: prev.number + 1, hash: keccak256(toHex(`block ${prev.number + 1} fork ${forks}`)), timestamp: prev.timestamp + 12 };
       blocks.push(b);
-      if (include) for (const tx of txs.values()) if (tx.blockNumber === null) tx.blockNumber = b.number;
+      for (let more = include; more; ) {
+        more = false;
+        for (const tx of txs.values()) {
+          if (tx.blockNumber !== null || tx.nonce !== mined(tx.from)) continue;
+          tx.blockNumber = b.number;
+          more = true;
+        }
+      }
       return b.number;
+    },
+    /** the nodes forget a transaction that waits */
+    drop(hash: string) {
+      txs.delete(hash);
     },
     /** drops every block from `n` on; their transactions go back to the mempool, or are lost with `drop` */
     reorg(n: number, drop = false) {
@@ -77,8 +97,8 @@ function devnet(chainId = 1) {
       }
     },
     /** another sender's transaction, e.g. someone else posting a root that looks like ours */
-    inject(tx: Omit<Tx, "blockNumber">) {
-      txs.set(tx.hash, { ...tx, blockNumber: null });
+    inject(tx: Omit<Tx, "blockNumber" | "maxFeePerGas" | "maxPriorityFeePerGas">) {
+      txs.set(tx.hash, { ...tx, blockNumber: null, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n });
     },
     blockHash(n: number) {
       return blocks[n]!.hash;
@@ -87,7 +107,7 @@ function devnet(chainId = 1) {
       const p = (params ?? []) as unknown[];
       const head = blocks[blocks.length - 1]!;
       const blockJson = (b: (typeof blocks)[number]) => ({ number: toHex(b.number), hash: b.hash, parentHash: blocks[b.number - 1]?.hash ?? `0x${"00".repeat(32)}`, timestamp: toHex(b.timestamp), baseFeePerGas: toHex(net.baseFeeGwei * 1_000_000_000n), gasLimit: toHex(30_000_000), gasUsed: "0x0", transactions: [], miner: `0x${"00".repeat(20)}`, difficulty: "0x0", extraData: "0x", logsBloom: `0x${"00".repeat(256)}`, nonce: "0x0000000000000000", sha3Uncles: `0x${"00".repeat(32)}`, size: "0x0", stateRoot: `0x${"00".repeat(32)}`, receiptsRoot: `0x${"00".repeat(32)}`, transactionsRoot: `0x${"00".repeat(32)}`, mixHash: `0x${"00".repeat(32)}`, totalDifficulty: "0x0", uncles: [] });
-      const txJson = (t: Tx) => ({ hash: t.hash, from: t.from, to: t.to, input: t.input, nonce: toHex(t.nonce), blockNumber: t.blockNumber === null ? null : toHex(t.blockNumber), blockHash: t.blockNumber === null ? null : blocks[t.blockNumber]!.hash, transactionIndex: t.blockNumber === null ? null : "0x0", value: "0x0", gas: toHex(30_000), type: "0x2", chainId: toHex(chainId), maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1", v: "0x0", r: "0x1", s: "0x1", yParity: "0x0", accessList: [] });
+      const txJson = (t: Tx) => ({ hash: t.hash, from: t.from, to: t.to, input: t.input, nonce: toHex(t.nonce), blockNumber: t.blockNumber === null ? null : toHex(t.blockNumber), blockHash: t.blockNumber === null ? null : blocks[t.blockNumber]!.hash, transactionIndex: t.blockNumber === null ? null : "0x0", value: "0x0", gas: toHex(30_000), type: "0x2", chainId: toHex(chainId), maxFeePerGas: toHex(t.maxFeePerGas), maxPriorityFeePerGas: toHex(t.maxPriorityFeePerGas), v: "0x0", r: "0x1", s: "0x1", yParity: "0x0", accessList: [] });
       switch (method) {
         case "eth_chainId":
           return toHex(chainId);
@@ -114,7 +134,13 @@ function devnet(chainId = 1) {
           const parsed = parseTransaction(raw);
           if (parsed.chainId !== chainId) throw new Error("wrong chain id");
           const from = (await recoverTransactionAddress({ serializedTransaction: raw as never })).toLowerCase();
-          const tx: Tx = { hash: keccak256(raw), from, to: parsed.to?.toLowerCase() ?? null, input: parsed.data ?? "0x", nonce: parsed.nonce ?? 0, blockNumber: null, status: net.revertNext ? "0x0" : "0x1" };
+          const tx: Tx = { hash: keccak256(raw), from, to: parsed.to?.toLowerCase() ?? null, input: parsed.data ?? "0x", nonce: parsed.nonce ?? 0, blockNumber: null, status: net.revertNext ? "0x0" : "0x1", maxFeePerGas: parsed.maxFeePerGas ?? 0n, maxPriorityFeePerGas: parsed.maxPriorityFeePerGas ?? 0n };
+          if (tx.nonce < mined(from)) throw new Error("nonce too low");
+          const waiting = [...txs.values()].find((t) => t.from === from && t.nonce === tx.nonce && t.blockNumber === null);
+          if (waiting) {
+            if (tx.maxFeePerGas * 10n < waiting.maxFeePerGas * 11n || tx.maxPriorityFeePerGas * 10n < waiting.maxPriorityFeePerGas * 11n) throw new Error("replacement transaction underpriced");
+            txs.delete(waiting.hash);
+          }
           net.revertNext = false;
           txs.set(tx.hash, tx);
           net.sent.push(tx);
@@ -122,7 +148,7 @@ function devnet(chainId = 1) {
         }
         case "eth_getTransactionByHash": {
           const t = txs.get(String(p[0]));
-          return t ? txJson(t) : null;
+          return t && !(net.hideWaiting && t.blockNumber === null) ? txJson(t) : null;
         }
         case "eth_getTransactionReceipt": {
           const t = txs.get(String(p[0]));
@@ -276,6 +302,15 @@ describe("anchoring the log's checkpoints on a chain", () => {
     expect(await check(record(), { rpcUrls: [RPC, RPC2], fetch: rpcFetch({ [RPC]: net, [RPC2]: forkedAt(net, record().anchor.blockNumber) }) })).toMatchObject({ ok: false, error: expect.stringMatching(/disagree on block/) });
   });
 
+  it("with several endpoints, no single endpoint gives the time of the anchor's block", async () => {
+    const RPC2 = "http://rpc2.devnet.test/";
+    // the same chain and the same block hash, but a time for the block that makes the anchor look a day newer
+    const newer = answering(net, "eth_getBlockByNumber", (b, p) => (p[0] === "finalized" ? b : { ...(b as object), timestamp: toHex(Math.floor(Date.now() / 1000) + 86_400) }));
+    for (const rpcUrls of [[RPC, RPC2], [RPC2, RPC]]) {
+      expect(await check(record(), { rpcUrls, fetch: rpcFetch({ [RPC]: net, [RPC2]: newer }) })).toMatchObject({ ok: false, error: expect.stringMatching(/disagree on block/) });
+    }
+  });
+
   it("sends no transaction while no log has grown, so an idle log costs nothing", async () => {
     await publisher.publishOnce();
     const before = net.sent.length;
@@ -308,6 +343,16 @@ describe("anchoring the log's checkpoints on a chain", () => {
     expect(net.sent.length).toBe(before);
     expect(readdirSync(join(outDir(), "default")).filter((n) => n.startsWith("ALARM-"))).toHaveLength(3);
     expect(record().treeSize).toBe(3);
+    // the monitor reads the alarm from the anchor's host: the record alone still checks out against the chain
+    const alarmed = await watch();
+    expect(named(alarmed, "anchor has raised no alarm")).toMatchObject({ ok: false, detail: expect.stringMatching(/the anchor refused a checkpoint/) });
+    expect(named(alarmed, "anchor verifies on chain")).toMatchObject({ ok: true });
+    expect(alarmed.ok).toBe(false);
+    // a host that does not say "no such file" has not shown that there is no alarm
+    const noAnswer: typeof fetch = async (input, init) => (String(input).endsWith("/ALARM.json") ? new Response(null, { status: 503 }) : rpcFetch({ [RPC]: net })(input, init));
+    expect(named(await watch({ fetch: noAnswer }), "anchor has raised no alarm")).toMatchObject({ ok: false, detail: "ALARM.json answers 503" });
+    // the anchor never removes the alarm: its operator does, once the cause is known
+    rmSync(join(outDir(), "default", "ALARM.json"));
     await publisher.publishOnce();
     expect((await anchor.runOnce()).tenants).toEqual([{ tenant: "default", outcome: "moved", treeSize: 4 }]);
     net.mine();
@@ -378,7 +423,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
     expect(record().treeSize).toBe(8);
 
     // this time the reorg drops the transaction for good: after resendAfterMs the same root goes out again
-    const resending = new Anchor({ logUrl: log.url, checkpointsUrl: host.url, tenants: ["default"], chain, outDir: outDir(), waitMs: 0, resendAfterMs: 0, warn: () => {} });
+    const resending = new Anchor({ logUrl: log.url, checkpointsUrl: host.url, tenants: ["default"], chain, outDir: outDir(), waitMs: 0, resendAfterMs: 60_000, warn: () => {} });
     await post("i");
     await publisher.publishOnce();
     net.finalizedLag = 3;
@@ -388,12 +433,22 @@ describe("anchoring the log's checkpoints on a chain", () => {
     expect((await resending.runOnce()).tx.outcome).toBe("included");
     net.reorg(n, true);
     const before = net.sent.length;
-    expect((await resending.runOnce()).tx.outcome).toBe("pending");
-    expect((await resending.runOnce()).tx.outcome).toBe("pending");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      expect((await resending.runOnce()).tx.outcome).toBe("pending");
+      vi.setSystemTime(Date.now() + 59_000);
+      expect((await resending.runOnce()).tx.outcome).toBe("pending");
+      expect(net.sent.length).toBe(before);
+      vi.setSystemTime(Date.now() + 1_000);
+      expect((await resending.runOnce()).tx.outcome).toBe("pending");
+    } finally {
+      vi.useRealTimers();
+    }
     expect(net.sent.length).toBe(before + 1);
-    // the same root, sent again: with the dropped transaction's nonce free, it may even be the same signed transaction
+    // the same root at the same nonce, which the dropped transaction left free
     const resent = net.sent[net.sent.length - 1]!;
     expect(resent.input).toBe(lost.input);
+    expect(resent.nonce).toBe(lost.nonce);
     net.finalizedLag = 0;
     net.mine();
     expect((await resending.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: resent.hash });
@@ -450,7 +505,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
   it("log-check catches a rewritten tree from the chain alone, with the log's checkpoints host out of the picture", async () => {
     const honest = await watch();
     expect(honest.ok).toBe(true);
-    expect(honest.checks.map((c) => c.name)).toEqual(["key document served", "head verifies against the published keys", "anchor verifies on chain", "anchor and head name the pinned log", "anchor is the newest from its address", "head extends the anchored checkpoint", "anchor keeps up with the log"]);
+    expect(honest.checks.map((c) => c.name)).toEqual(["key document served", "head verifies against the published keys", "anchor has raised no alarm", "anchor verifies on chain", "anchor and head name the pinned log", "anchor is the newest from its address", "head extends the anchored checkpoint", "anchor keeps up with the log"]);
     const forged = await forgedLog(["a", "b", "x", "y", "z", "w", "v", "u", "t", "s"]);
     try {
       expect(named(await watch({ logUrl: forged.url }), "head extends the anchored checkpoint")).toMatchObject({ ok: false, detail: expect.stringMatching(/history was rewritten/) });
@@ -604,6 +659,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
 // track of a sent transaction leaves the log unanchored. Each failure here must end in an outcome that says so, with
 // nothing sent, and the next good run must carry on.
 describe("the anchor, when the log, its hosts, or the chain fail", () => {
+  const RPC = "http://rpc.devnet.test/";
   let dir: string;
   let log: RunningLog;
   let host: { server: Server; url: string };
@@ -647,7 +703,7 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     publisher = new CheckpointPublisher(resolver, signer, store, 60_000);
     host = await staticHost(join(dir, "checkpoints"));
     net = devnet();
-    chain = await evmChain({ rpcUrl: "http://rpc.devnet.test/", privateKey: generatePrivateKey(), maxFeeGwei: 20, provider: net });
+    chain = await evmChain({ rpcUrl: RPC, privateKey: generatePrivateKey(), maxFeeGwei: 20, provider: net });
     await post("a");
     await post("b");
     await publisher.publishOnce();
@@ -658,6 +714,7 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     warnings.length = 0;
     net.baseFeeGwei = 2n;
     net.finalizedLag = 0;
+    net.hideWaiting = false;
     vi.useRealTimers();
   });
   afterAll(async () => {
@@ -753,20 +810,22 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
   });
 
   it("keeps the root of a transaction that a reorg dropped when the resend fails, and sends it on a later run", async () => {
-    const a = make("resend-error", { resendAfterMs: 0 });
+    const a = make("resend-error", { resendAfterMs: 60_000 });
     net.finalizedLag = 3;
     await a.runOnce();
     const lost = net.sent[net.sent.length - 1]!;
     const n = net.mine();
     expect((await a.runOnce()).tx.outcome).toBe("included");
     net.reorg(n, true);
+    vi.useFakeTimers({ toFake: ["Date"] });
     expect((await a.runOnce()).tx.outcome).toBe("pending");
+    vi.setSystemTime(Date.now() + 60_000);
     // the fee is above the cap at the time of the resend
     net.baseFeeGwei = 50n;
     const before = net.sent.length;
     expect((await a.runOnce()).tx.outcome).toBe("pending");
     expect(net.sent.length).toBe(before);
-    expect(warnings.some((w) => /resending after a reorg: .*above the cap/.test(w))).toBe(true);
+    expect(warnings.some((w) => /sending the root of 0x[0-9a-f]+ again: .*above the cap/.test(w))).toBe(true);
     expect(a.pending).toBe(true);
     net.baseFeeGwei = 2n;
     expect((await a.runOnce()).tx.outcome).toBe("pending");
@@ -776,6 +835,195 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     net.finalizedLag = 0;
     net.mine();
     expect((await a.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: resent.hash });
+  });
+
+  it("sends the same root again in the place of a transaction that no block takes, so one lost transaction does not stop the anchor", async () => {
+    const a = make("never-mined", { resendAfterMs: 1_800_000 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    const first = net.sent[net.sent.length - 1]!;
+    const before = net.sent.length;
+    // blocks go by without it: its fee fell behind. It was never in a block, so no reorg is there to notice
+    net.mine(false);
+    vi.setSystemTime(Date.now() + 1_799_000);
+    expect((await a.runOnce()).tx).toMatchObject({ outcome: "pending", txHash: first.hash });
+    expect(net.sent.length).toBe(before);
+    vi.setSystemTime(Date.now() + 1_000);
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    expect(net.sent.length).toBe(before + 1);
+    const second = net.sent[net.sent.length - 1]!;
+    expect(second.hash).not.toBe(first.hash);
+    expect(second.input).toBe(first.input);
+    // the first one's nonce and a higher fee: the nodes take it in place of the first, and it does not wait behind it
+    expect(second.nonce).toBe(first.nonce);
+    expect(second.maxFeePerGas).toBeGreaterThan(first.maxFeePerGas);
+    expect(warnings.some((w) => w.includes(`transaction ${first.hash} is in no block; sent the same root again as ${second.hash}`))).toBe(true);
+    net.mine();
+    expect((await a.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: second.hash });
+    // a transaction that the nodes forgot is sent again too, and one that landed after all is not sent twice
+    vi.useRealTimers(); // the log counts appends by the clock
+    await post("n");
+    await publisher.publishOnce();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    const forgotten = net.sent[net.sent.length - 1]!;
+    net.drop(forgotten.hash);
+    vi.setSystemTime(Date.now() + 1_800_000);
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    expect(net.sent[net.sent.length - 1]!.nonce).toBe(forgotten.nonce);
+    net.mine();
+    const done = await a.runOnce();
+    expect(done.tx.outcome).toBe("anchored");
+    const sent = net.sent.length;
+    const landed = { txHash: (done.tx as { txHash: string }).txHash };
+    expect(await chain.send(forgotten.input, landed)).toBe(landed);
+    expect(net.sent.length).toBe(sent);
+  });
+
+  it("pays more than the transaction it replaces from its own record of the fees, also after a restart and when the endpoint does not show that transaction", async () => {
+    const a = make("hidden", { resendAfterMs: 1_800_000 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    const first = net.sent[net.sent.length - 1]!;
+    // the nodes hold the transaction, and the endpoint says that it knows no such transaction
+    net.hideWaiting = true;
+    net.mine(false);
+    vi.setSystemTime(Date.now() + 1_800_000);
+    // a new process: what it knows of the first send is what the state holds
+    const restarted = make("hidden", { resendAfterMs: 1_800_000 });
+    expect((await restarted.runOnce()).tx.outcome).toBe("pending");
+    expect(warnings.filter((w) => /underpriced/.test(w))).toEqual([]);
+    const second = net.sent[net.sent.length - 1]!;
+    expect(second.hash).not.toBe(first.hash);
+    expect(second.nonce).toBe(first.nonce);
+    expect(second.maxFeePerGas * 10n).toBeGreaterThanOrEqual(first.maxFeePerGas * 11n);
+    expect(second.maxPriorityFeePerGas * 10n).toBeGreaterThanOrEqual(first.maxPriorityFeePerGas * 11n);
+    // and a third send pays more than the second
+    net.mine(false);
+    vi.setSystemTime(Date.now() + 1_800_000);
+    expect((await restarted.runOnce()).tx.outcome).toBe("pending");
+    const third = net.sent[net.sent.length - 1]!;
+    expect(third.maxFeePerGas * 10n).toBeGreaterThanOrEqual(second.maxFeePerGas * 11n);
+    net.mine();
+    expect((await restarted.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: third.hash });
+  });
+
+  it("names the fee and the remedy when only the rule for a replacement is above the cap", async () => {
+    const a = make("near-cap", { resendAfterMs: 1_800_000 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    // the first send pays a fee near the cap, and then the market falls
+    net.baseFeeGwei = 15n;
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    const first = net.sent[net.sent.length - 1]!;
+    expect(first.maxFeePerGas * 9n).toBeGreaterThan(20_000_000_000n * 8n);
+    net.mine(false);
+    net.baseFeeGwei = 2n;
+    vi.setSystemTime(Date.now() + 1_800_000);
+    const before = net.sent.length;
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    expect(net.sent.length).toBe(before);
+    expect(warnings.some((w) => /a replacement must pay [0-9.]+ gwei per gas.*above the cap of 20: raise --max-fee-gwei/.test(w))).toBe(true);
+    // the earlier transaction lands, and the anchor goes on
+    net.mine();
+    expect((await a.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: first.hash });
+  });
+
+  it("takes no resend time under a minute and no log name that is a directory, and a run does not reject when a warning or the state cannot be written", async () => {
+    expect(() => make("bounds", { resendAfterMs: 0 })).toThrow(/resendAfterMs must be 60000 or more/);
+    for (const tenant of ["..", ".", ""]) expect(() => make("bounds", { tenants: [tenant] })).toThrow(/is not the name of a log/);
+    const closed = () => {
+      throw new Error("stderr is closed");
+    };
+    const a = make("no-warn", { warn: closed });
+    failing.set("agent-custody-log.json", 503);
+    expect((await a.runOnce()).tenants).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/serves no key document: 503/) }]);
+    failing.clear();
+    // the state cannot be written after the send: the run says so, and does not reject
+    const b = make("no-state");
+    mkdirSync(join(dir, "no-state", `state.json.${process.pid}.tmp`), { recursive: true });
+    expect((await b.runOnce()).tx).toMatchObject({ outcome: "failed", reason: expect.stringMatching(/EISDIR|EACCES|EPERM/) });
+    // that transaction is in no state, so it must land before the next test sends from this address
+    net.mine();
+  });
+
+  it("leaves a log that it refused or could not read out of the transaction, so that log's record keeps its older block", async () => {
+    const a = make("left-out", { tenants: ["default", "acme"] });
+    const rec = (tenant: string) => JSON.parse(readFileSync(join(dir, "left-out", tenant, "latest.json"), "utf8")) as AnchorRecord;
+    const onChain = (r: AnchorRecord) => checkAnchorRecord(r, { rpcUrls: [RPC], address: chain.address, chainId: 1, logKeys: [logKey], fetch: rpcFetch({ [RPC]: net }) });
+    const grow = async (leaf: string) => {
+      await post(leaf);
+      await publisher.publishOnce();
+    };
+    const anchored = async (tenants: string[]) => {
+      net.mine();
+      expect((await a.runOnce()).tx).toMatchObject({ outcome: "anchored", tenants });
+    };
+    expect((await a.runOnce()).tenants.map((t) => t.outcome)).toEqual(["moved", "moved"]);
+    await anchored(["default", "acme"]);
+    const acme = rec("acme");
+    const honest = readFileSync(cpFile("acme"));
+    // acme shows a second history at the anchored size while the default log grows
+    publish("acme", { treeSize: 9, rootHash: "ee".repeat(32), log: "acme-log" });
+    await grow("o");
+    expect((await a.runOnce()).tenants.map((t) => t.outcome)).toEqual(["moved", "refused"]);
+    await anchored(["default"]);
+    // acme's record is the one it had, with the block it had: the new transaction gives it no newer time
+    expect(rec("acme")).toEqual(acme);
+    expect(await onChain(rec("acme"))).toMatchObject({ ok: true, newer: 1 });
+    expect(await onChain(rec("default"))).toMatchObject({ ok: true, newer: 0 });
+    // acme's checkpoint is the anchored one again: no log moved, but the newest transaction does not cover acme, so one is sent
+    writeFileSync(cpFile("acme"), honest);
+    expect((await a.runOnce()).tenants.map((t) => t.outcome)).toEqual(["unchanged", "unchanged"]);
+    await anchored(["default", "acme"]);
+    expect(await onChain(rec("acme"))).toMatchObject({ ok: true, newer: 0 });
+    const before = net.sent.length;
+    expect((await a.runOnce()).tx).toEqual({ outcome: "none" });
+    // a checkpoint that cannot be read is no better than a refused one
+    failing.set("/acme/latest.json", 500);
+    const covered = rec("acme");
+    await grow("p");
+    expect((await a.runOnce()).tenants.map((t) => t.outcome)).toEqual(["moved", "unavailable"]);
+    await anchored(["default"]);
+    expect(rec("acme")).toEqual(covered);
+    expect(await onChain(rec("acme"))).toMatchObject({ ok: true, newer: 1 });
+    expect(net.sent.length).toBe(before + 1);
+  });
+
+  it("sends nothing while its state file does not hold a state, and does not start again from nothing", async () => {
+    const a = make("bad-state");
+    const size = await anchorNow(a);
+    const file = join(dir, "bad-state", "state.json");
+    const good = readFileSync(file);
+    await post("q");
+    await publisher.publishOnce();
+    const before = net.sent.length;
+    for (const bad of ["{ cut off", "null", "{}"]) {
+      writeFileSync(file, bad);
+      expect(await a.runOnce()).toEqual({ tenants: [{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/does not hold the anchor's state/) }], tx: { outcome: "none" } });
+    }
+    expect(net.sent.length).toBe(before);
+    expect(() => a.pending).toThrow(/does not hold the anchor's state/);
+    writeFileSync(file, good);
+    expect((await a.runOnce()).tenants).toEqual([{ tenant: "default", outcome: "moved", treeSize: size + 1 }]);
+    net.mine();
+    expect((await a.runOnce()).tx.outcome).toBe("anchored");
+  });
+
+  it("refuses a signed checkpoint whose size is not a count, before the size reaches a file name", async () => {
+    const a = make("bad-size");
+    const honest = readFileSync(cpFile("default"));
+    const before = net.sent.length;
+    try {
+      for (const treeSize of ["../../escaped", -1, 1.5, 2 ** 60]) {
+        publish("default", { treeSize: treeSize as number, rootHash: "ab".repeat(32), log: "anchored-log" });
+        expect(await a.runOnce()).toEqual({ tenants: [{ tenant: "default", outcome: "refused", reason: expect.stringMatching(/not a tree head/) }], tx: { outcome: "none" } });
+      }
+    } finally {
+      writeFileSync(cpFile("default"), honest);
+    }
+    expect(net.sent.length).toBe(before);
+    expect(alarms("bad-size")).toHaveLength(4);
+    expect(existsSync(join(dir, "escaped.json"))).toBe(false);
   });
 
   it("one run that is given time to wait looks its transaction up again until the block is finalized", async () => {
