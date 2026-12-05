@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { dsseSign, generateKeyPair } from "../src/crypto.ts";
 import { dirCheckpoints } from "../src/checkpoints.ts";
-import { MerkleLog } from "../src/log.ts";
+import { MerkleLog, rootOf } from "../src/log.ts";
 import { exportLog, formatExport } from "../src/log-export.ts";
 import { CheckpointPublisher, fileResolver, httpLog, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { fileBackend, PostgresTenancy } from "../src/log-store.ts";
@@ -170,6 +170,18 @@ describe("leaves and export on a file-backed log", () => {
     expect(r.problems).toContain("audit trail: 404 from /audit");
     expect(r.problems).toContain("policies: 404 from /policies");
     expect(formatExport(r)).toMatch(/EXPORT DOES NOT ADD UP/);
+  });
+
+  it("judges a checkpoint by the size and the root that the log signed, not by the fields beside the envelope", async () => {
+    const ctx = await startFileLog(7);
+    await new CheckpointPublisher(ctx.resolver, localSigner(ctx.kp), ctx.store, 60_000).publishOnce();
+    // the log's key over a root at size 5 that the leaves do not have, listed with the root that they do have
+    const rootAt5 = rootOf(new MerkleLog(ctx.file).leafHashes(0).map((h) => Buffer.from(h, "hex")), 5);
+    const at = new Date().toISOString();
+    await ctx.store.save({ tenant: "default", logId: "file-log", treeSize: 5, rootHash: rootAt5, signedAt: at, envelope: dsseSign(TREEHEAD_TYPE, { treeSize: 5, rootHash: "ab".repeat(32), timestamp: at, log: "file-log" }, ctx.kp) });
+    const r = await exportLog({ logUrl: ctx.server.url, token: "any-token", outDir: join(mkdtempSync(join(tmpdir(), "export-file-")), "out"), months: [] });
+    expect(r.checkpoints).toBe(2);
+    expect(r.problems.filter((p) => p.startsWith("checkpoint"))).toEqual([`checkpoint listed at 5 with root ${rootAt5.slice(0, 12)} is signed as size 5 with root abababababab`]);
   });
 
   it("with no months given, the export asks for the current month and the previous one", async () => {

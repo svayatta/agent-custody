@@ -2,13 +2,15 @@
 // only after proving it extends the last head it signed; a log that rewrites history, or shows a second history at
 // the same size, gets an alarm instead of a signature. Everything here runs in-process: a log with published
 // checkpoints, a static server for them, and a witness pointed at both.
+import { spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { dirCheckpoints } from "../src/checkpoints.ts";
 import { dsseSign, dsseVerifiers, generateKeyPair, loadPublicKey, writeKeyPair, type Envelope, type KeyPair } from "../src/crypto.ts";
+import { leafHash, rootOf } from "../src/log.ts";
 import { CheckpointPublisher, fileResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { TREEHEAD_TYPE } from "../src/receipt.ts";
 import { localSigner } from "../src/signer.ts";
@@ -209,8 +211,8 @@ describe("the witness, when the log or its hosts fail", () => {
     const w = make("no-keys", ["default", "acme"]);
     failing.set("agent-custody-log.json", 503);
     expect(await w.runOnce()).toEqual([
-      { tenant: "default", outcome: "unavailable", reason: "log key document: 503" },
-      { tenant: "acme", outcome: "unavailable", reason: "log key document: 503" },
+      { tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/serves no key document: 503/) },
+      { tenant: "acme", outcome: "unavailable", reason: expect.stringMatching(/serves no key document: 503/) },
     ]);
     expect(files("no-keys")).toEqual([]);
     expect(files("no-keys", "acme")).toEqual([]);
@@ -220,6 +222,19 @@ describe("the witness, when the log or its hosts fail", () => {
       { tenant: "default", outcome: "countersigned", treeSize: 2 },
       { tenant: "acme", outcome: "countersigned", treeSize: 9 },
     ]);
+  });
+
+  it("signs nothing under a key document that lists a key under another key's id", async () => {
+    const relabelled: typeof fetch = async (input, init) => {
+      const res = await timedFetch(input, init);
+      if (!String(input).endsWith("agent-custody-log.json")) return res;
+      const doc = (await res.json()) as { keys: { keyid: string }[] };
+      doc.keys[0]!.keyid = "00".repeat(32);
+      return Response.json(doc);
+    };
+    const w = new Witness({ logUrl: log.url, checkpointsUrl: host.url, tenants: ["default"], key: witnessKey, outDir: join(dir, "relabelled-key"), fetch: relabelled, warn: () => {} });
+    expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/whose pem has keyid/) }]);
+    expect(files("relabelled-key")).toEqual([]);
   });
 
   it("leaves one tenant unavailable when its checkpoint cannot be fetched, and still countersigns the others", async () => {
@@ -262,6 +277,164 @@ describe("the witness, when the log or its hosts fail", () => {
     expect(files("log-id")).toContain("ALARM.json");
     expect(files("log-id")).not.toContain(`${size + 1}.json`);
     expect(signedSize("log-id")).toBe(size);
+  });
+
+  it("puts a head into its state before it publishes the signature, and publishes on the next run when a stop came between the two", async () => {
+    const w = make("stopped");
+    const [first] = await w.runOnce();
+    const next = (first as { treeSize: number }).treeSize + 1;
+    await post("s");
+    await publisher.publishOnce();
+    // the temporary copy of the next file cannot be written, so the run stops after the state
+    const blocked = join(dir, "stopped", "default", `${next}.json.${process.pid}.tmp`);
+    mkdirSync(blocked);
+    expect((await w.runOnce())[0]).toMatchObject({ outcome: "unavailable" });
+    // no signature at that size is published, and the state already holds the head
+    expect(files("stopped")).not.toContain(`${next}.json`);
+    expect(signedSize("stopped")).toBe(next - 1);
+    expect((JSON.parse(readFileSync(join(dir, "stopped", "default", "state.json"), "utf8")) as { treeSize: number }).treeSize).toBe(next);
+    // so a second history at that size is refused from here on
+    await withForged({ treeSize: next, rootHash: "ee".repeat(32), log: "watched-log" }, async () => {
+      expect((await w.runOnce())[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/two histories/) });
+    });
+    rmSync(blocked, { recursive: true });
+    expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "countersigned", treeSize: next }]);
+    expect(signedSize("stopped")).toBe(next);
+    expect(files("stopped")).toContain(`${next}.json`);
+    expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "unchanged", treeSize: next }]);
+  });
+
+  it("signs nothing while its state file does not hold the last head it signed, and does not start again from nothing", async () => {
+    const w = make("bad-state");
+    const [first] = await w.runOnce();
+    const size = (first as { treeSize: number }).treeSize;
+    const file = join(dir, "bad-state", "default", "state.json");
+    const good = readFileSync(file);
+    // a second history at the signed size: a witness that forgot its last head would sign it
+    await withForged({ treeSize: size, rootHash: "ee".repeat(32), log: "watched-log" }, async () => {
+      for (const bad of ["{ cut off", "null", JSON.stringify({ treeSize: String(size), rootHash: "ee".repeat(32) })]) {
+        writeFileSync(file, bad);
+        expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/does not hold a head/) }]);
+      }
+      // a state that is there and cannot be read is not a state that does not exist
+      rmSync(file);
+      mkdirSync(file);
+      expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/cannot be read/) }]);
+      // and a state that does not exist, beside a head that the witness published, is not "nothing signed"
+      rmSync(file, { recursive: true });
+      expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/state\.json is absent, and the witness published size/) }]);
+      writeFileSync(file, good);
+      expect((await w.runOnce())[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/two histories/) });
+    });
+    expect(signedSize("bad-state")).toBe(size);
+    expect((JSON.parse(readFileSync(join(dir, "bad-state", "default", "latest.json"), "utf8")) as { rootHash: string }).rootHash).not.toBe("ee".repeat(32));
+    expect(alarms("bad-state")).toHaveLength(1);
+  });
+
+  // A log that shows two histories, each with its own true proof: one leaf, then a second leaf that differs by view.
+  // The real log in these tests cannot prove a forged root, so these tests give the witness a log that can.
+  const twoFaced = () => {
+    const key = generateKeyPair();
+    const first = leafHash("first");
+    const shown = { size: 1 };
+    const view = (second: string, gate?: { reached: () => void; open: Promise<void> }) => {
+      const other = leafHash(second);
+      const root = rootOf([first, other]);
+      const f = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("agent-custody-log.json")) return Response.json({ keys: [{ keyid: key.keyid, alg: "ed25519", publicKeyPem: key.publicKey.export({ type: "spki", format: "pem" }), validFrom: "2026-01-01T00:00:00.000Z" }] });
+        if (url.includes("consistency")) {
+          gate?.reached();
+          await gate?.open;
+          return Response.json({ hashes: [other.toString("hex")] });
+        }
+        const head = shown.size === 1 ? { treeSize: 1, rootHash: first.toString("hex") } : { treeSize: 2, rootHash: root };
+        return Response.json({ envelope: dsseSign(TREEHEAD_TYPE, { ...head, timestamp: "t", log: "two-faced" }, key) });
+      }) as typeof fetch;
+      return { root, witness: (name: string) => new Witness({ logUrl: "http://log.test/", checkpointsUrl: "http://checkpoints.test/", tenants: ["default"], key: witnessKey, outDir: join(dir, name), fetch: f, warn: () => {} }) };
+    };
+    return { shown, view };
+  };
+  const rootIn = (name: string, file: string) => (JSON.parse(readFileSync(join(dir, name, "default", file), "utf8")) as { rootHash: string }).rootHash;
+
+  it("lets one run at a time sign for a log, so two processes on one directory do not sign two roots at one size", async () => {
+    const log2 = twoFaced();
+    let reached!: () => void;
+    let open!: () => void;
+    const atProof = new Promise<void>((r) => (reached = r));
+    const a = log2.view("a", { reached, open: new Promise<void>((r) => (open = r)) });
+    const b = log2.view("b");
+    const [wa, wb] = [a.witness("two-processes"), b.witness("two-processes")];
+    expect(await wa.runOnce()).toEqual([{ tenant: "default", outcome: "countersigned", treeSize: 1 }]);
+    expect(await wb.runOnce()).toEqual([{ tenant: "default", outcome: "unchanged", treeSize: 1 }]);
+    log2.shown.size = 2;
+    // the first run has read the state and waits for its proof; the log shows the second run its other history
+    const slow = wa.runOnce();
+    await atProof;
+    expect(await wb.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/another witness run holds/) }]);
+    open();
+    expect(await slow).toEqual([{ tenant: "default", outcome: "countersigned", treeSize: 2 }]);
+    expect((await wb.runOnce())[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/two histories/) });
+    expect(rootIn("two-processes", "2.json")).toBe(a.root);
+    expect(rootIn("two-processes", "latest.json")).toBe(a.root);
+    expect(files("two-processes").filter((n) => n.endsWith(".tmp") || n.endsWith(".lock"))).toEqual([]);
+  });
+
+  it("does not go on from a state that is behind the head it published", async () => {
+    const log2 = twoFaced();
+    const a = log2.view("a");
+    const wa = a.witness("behind");
+    const state = join(dir, "behind", "default", "state.json");
+    expect((await wa.runOnce())[0]).toMatchObject({ outcome: "countersigned", treeSize: 1 });
+    const atOne = readFileSync(state);
+    log2.shown.size = 2;
+    expect((await wa.runOnce())[0]).toMatchObject({ outcome: "countersigned", treeSize: 2 });
+    // a restore puts the state back to size 1, and the log shows its other history, with a true proof from size 1
+    writeFileSync(state, atOne);
+    const wb = log2.view("b").witness("behind");
+    expect(await wb.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/holds size 1, and the witness published size 2/) }]);
+    expect(rootIn("behind", "2.json")).toBe(a.root);
+    // with latest.json lost too, the file of that size still shows what the witness signed there
+    rmSync(join(dir, "behind", "default", "latest.json"));
+    expect((await wb.runOnce())[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/than the one this witness published/) });
+    expect(rootIn("behind", "2.json")).toBe(a.root);
+  });
+
+  it("takes no log name that is the directory itself or the one above it, and one run exits 1 for a log that it could not check", () => {
+    for (const tenant of ["..", ".", ""]) expect(() => make("names", [tenant])).toThrow(/is not the name of a log/);
+    const key = writeKeyPair(generateKeyPair(), join(dir, "cli-keys"), "witness");
+    const cli = join(import.meta.dirname, "..", "src", "cli.ts");
+    const r = spawnSync(process.execPath, ["--import", "tsx", cli, "witness", "--key", key.keyFile, "--log-url", "http://127.0.0.1:9/", "--checkpoints-url", "http://127.0.0.1:9/", "--out", join(dir, "cli-out"), "--once"], { encoding: "utf8", timeout: 60_000 });
+    expect(r.stdout).toMatch(/^default\s+unavailable/);
+    expect(r.status).toBe(1);
+  });
+
+  it("refuses a signed checkpoint whose size is not a count, before the size reaches a file name", async () => {
+    const w = make("bad-size");
+    for (const treeSize of ["../../escaped", -1, 1.5, 2 ** 60]) {
+      await withForged({ treeSize: treeSize as number, rootHash: "ab".repeat(32), log: "watched-log" }, async () => {
+        expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "refused", reason: expect.stringMatching(/not a tree head/) }]);
+      });
+    }
+    expect(existsSync(join(dir, "escaped.json"))).toBe(false);
+    expect(files("bad-size").filter((n) => !n.startsWith("ALARM"))).toEqual([]);
+    expect(alarms("bad-size")).toHaveLength(4);
+  });
+
+  it("overlapping runs share one pass, and a run does not reject when its warning cannot be written", async () => {
+    let keyFetches = 0;
+    const down = (async () => {
+      keyFetches++;
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
+    const closed = () => {
+      throw new Error("stderr is closed");
+    };
+    const w = new Witness({ logUrl: "http://log.test/", checkpointsUrl: "http://checkpoints.test/", tenants: ["default"], key: witnessKey, outDir: join(dir, "shared"), fetch: down, warn: closed });
+    const [a, b] = await Promise.all([w.runOnce(), w.runOnce()]);
+    expect(a).toBe(b);
+    expect(a).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/serves no key document: 503/) }]);
+    expect(keyFetches).toBe(1);
   });
 
   it("keeps both alarms when two refusals fall in the same millisecond", async () => {
@@ -312,6 +485,12 @@ describe("the witness, when the log or its hosts fail", () => {
         writeFileSync(join(empty, ".well-known", "agent-custody-witness.json"), JSON.stringify(doc));
         await expect(fetchWitnessKeys(wHost.url, timedFetch)).rejects.toThrow(/lists no keys/);
       }
+      // a key listed under another key's id is not the key that id pins
+      const publicKeyPem = witnessKey.publicKey.export({ type: "spki", format: "pem" });
+      writeFileSync(join(empty, ".well-known", "agent-custody-witness.json"), JSON.stringify({ keys: [{ keyid: "00".repeat(32), alg: "ed25519", publicKeyPem }] }));
+      await expect(fetchWitnessKeys(wHost.url, timedFetch)).rejects.toThrow(/whose pem has keyid/);
+      writeFileSync(join(empty, ".well-known", "agent-custody-witness.json"), JSON.stringify({ keys: [{ keyid: witnessKey.keyid, alg: "ed25519", publicKeyPem }] }));
+      expect((await fetchWitnessKeys(wHost.url, timedFetch)).map((k) => k.keyid)).toEqual([witnessKey.keyid]);
     } finally {
       wHost.server.close();
     }
