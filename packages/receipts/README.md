@@ -274,7 +274,7 @@ src/config.ts      gateway and SDK config schemas, path resolution
 src/crypto.ts      canonical JSON, sha256, Ed25519 keys, DSSE sign/verify
 src/merkle.ts      RFC 6962 / RFC 9162 Merkle hashing, inclusion and consistency proofs and their checks: pure functions, re-exported by log.ts
 src/log.ts         Merkle log: append, root, inclusion and consistency proofs, verify, JSONL persistence; a lock file makes an append safe when several processes share one log file, and a partial last line from a killed writer is moved to `<file>.torn`
-src/lock.ts        the one lock file design (owner token, liveness check, rename to break a stale lock) that the local log, prune, and the gateway outbox share
+src/lock.ts        the one lock file design (owner token, liveness check by PID and start time, `<lock>.break` around every removal) that the local log, prune, the gateway outbox, the witness, and the revocation file share
 src/log-check.ts   the outside monitor: verifies the head, checkpoints, witness, and anchor of a running log
 src/design.ts      the design tokens and shared components (button, select, card, dialog, headings) that the site, the portal, and the consoles share; the app pages inline DESIGN_CSS
 src/portal.ts      the tenant portal: register, first key, usage against plan, activity, keys with last use, Stripe billing, export, member roles, password reset and change, TOTP MFA with a QR code and recovery codes, single sign-on, on the log's Postgres
@@ -297,7 +297,7 @@ src/opa-server.ts  an OPA server's Data API as the policy, with bundle revisions
 src/simulate.ts    replay recorded policy decisions against a proposed Cedar or Rego policy, grouped changes and run digest
 src/delegation.ts  signed delegation grants
 src/did-key.ts     did:key identifiers for Ed25519 keys (base58btc, multicodec 0xed01): an agent named by its key in a grant
-src/revocation.ts  the revoked-grants file the gateway and the door share: re-read when it changes, written by rename
+src/revocation.ts  the revoked-grants file the gateway and the door share: re-read when it changes, written under its lock by rename
 src/approval.ts    exact-action human approvals, distinct trusted signatures, persistent single-use consumption
 src/approval-requests.ts human in the loop: the requests a gateway leaves for calls with no approval, signed by an approver and picked up on retry
 src/receipt.ts     receipt and authorization statement types and provenance labels

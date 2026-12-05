@@ -15,7 +15,7 @@ import { approvalRequestExpiresAt, approvalRequestSigners, approveApprovalReques
 import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
-import { createGateway, createGatewayHost, serveStdio, writeRevokedGrants } from "./gateway.ts";
+import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
 import { bothCheckpoints, dirCheckpoints, postgresCheckpoints, type CheckpointStore } from "./checkpoints.ts";
@@ -45,6 +45,7 @@ import { CheckpointPublisher, fileResolver, type LogResolver } from "./log-sink.
 import type { AdminOptions } from "./log-admin.ts";
 import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
+import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
 import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig } from "./check.ts";
 import { serveConsole } from "./console.ts";
@@ -459,9 +460,8 @@ async function main(argv: string[]): Promise<number> {
       const chain = decodeDelegation(envelope);
       if (!chain) throw new Error(`${values.grant} is not a delegation grant`);
       const digest = grantDigest(envelope);
-      const list = existsSync(cfg.revokedGrants) ? (JSON.parse(readFileSync(cfg.revokedGrants, "utf8")) as string[]) : [];
-      if (!list.includes(digest)) writeRevokedGrants(cfg.revokedGrants, [...list, digest]);
-      console.log(`revoked ${chain.agent}'s grant from ${chain.principal} (${digest.slice(0, 12)}…): ${cfg.revokedGrants} now lists ${list.includes(digest) ? list.length : list.length + 1} grant(s); ${door ? "a running door classifies it as revoked on its next arrival" : "a running gateway refuses it on its next call"}`);
+      const { count } = revokeGrant(cfg.revokedGrants, digest);
+      console.log(`revoked ${chain.agent}'s grant from ${chain.principal} (${digest.slice(0, 12)}…): ${cfg.revokedGrants} now lists ${count} grant(s); ${door ? "a running door classifies it as revoked on its next arrival" : "a running gateway refuses it on its next call"}`);
       return 0;
     }
     case "gateway": {

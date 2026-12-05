@@ -58,6 +58,7 @@ export interface Gateway {
   grantDigest: string;
   /** null while the grant is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
   grantProblem(at?: string): string | null;
+  /** the tools in the grant's scopes; throws, as a call refuses, when the grant is not in force (`grantProblem`) */
   listTools(): Promise<Tool[]>;
   handleCall(params: CallParams): Promise<CallToolResult>;
   close(): Promise<void>;
@@ -789,6 +790,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       grantDigest,
       grantProblem,
       async listTools() {
+        const problem = grantProblem();
+        if (problem) throw new Error(`delegation grant ${problem}`);
         return advertised.filter((t) => delegation.scopes.includes(t.name));
       },
       handleCall,

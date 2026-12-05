@@ -1,8 +1,9 @@
-// One lock file design for the files that many processes write: the outbox and the local receipt log.
+// One lock file design for the files that many processes write: the outbox, the local receipt log, the witness state,
+// and the revocation list.
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { ownerAlive, ownProcessStamp } from "./operations.ts";
+import { ownerState, ownProcessStamp } from "./operations.ts";
 
 /** A lock file that holds no readable owner is a lock that is being written. After this age it is a leftover. */
 const UNREADABLE_STALE_MS = 60_000;
@@ -19,61 +20,74 @@ function readOwner(lockFile: string): LockOwner | undefined {
   }
 }
 
-type Judgment = "held" | "gone" | { token: string | undefined; ino: number };
-
 /**
- * A lock is stale when its owner on this host is gone. A live owner on this host keeps its lock, so a laptop that
- * sleeps while it holds the lock keeps it. The owner on another host, and a file with no readable owner, are judged by age.
+ * A lock is stale when its owner is gone: on this host, no process has its PID, the process is a zombie, its start
+ * time shows another process, or the PID is not valid. A live owner on this host, shown by its start time, keeps its
+ * lock for as long as it runs, so a holder that is slow, or a laptop that sleeps, never loses it. `staleMs` applies
+ * only to an owner whose state this host cannot see: an owner on another host, or one whose start time cannot be
+ * compared. Such a lock is stale when nobody has touched it for `staleMs`. A file with no readable owner is stale
+ * after a minute.
  */
-function judge(lockFile: string, staleMs: number): Judgment {
+function judge(lockFile: string, staleMs: number): "held" | "gone" | "stale" {
   try {
-    const st = statSync(lockFile);
-    const age = Date.now() - st.mtimeMs;
+    const age = Date.now() - statSync(lockFile).mtimeMs;
     const owner = readOwner(lockFile);
-    const stale = { token: owner?.token, ino: st.ino };
-    if (!owner) return age > UNREADABLE_STALE_MS ? stale : "held";
-    if (owner.host === hostname()) return ownerAlive({ ownerPid: owner.pid, ...(owner.start ? { ownerStart: owner.start } : {}) }) ? "held" : stale;
-    return age > staleMs ? stale : "held";
+    if (!owner) return age > UNREADABLE_STALE_MS ? "stale" : "held";
+    const state = owner.host === hostname() ? ownerState(owner.pid, owner.start) : "unknown";
+    if (state === "unknown") return age > staleMs ? "stale" : "held";
+    return state === "alive" ? "held" : "stale";
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return "gone";
     throw e;
   }
 }
 
-/** Moves the lock away only if it is still the file that was judged stale. One breaker at a time holds `<lock>.break`. */
-export function breakLock(lockFile: string, judged: { token: string | undefined; ino: number }): void {
+/**
+ * Runs `fn` while this process holds `<lock>.break`, and returns true; returns false when another process holds it.
+ * A break, and the release of a lock that a process could judge stale, run under it, so no removal comes between the
+ * check of another and its removal.
+ */
+function asBreaker(lockFile: string, fn: () => void): boolean {
   const breaker = `${lockFile}.break`;
   try {
     closeSync(openSync(breaker, "wx", 0o600));
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     try {
+      // A holder keeps it for a few calls; one this old stopped while it held it. ponytail: two processes that remove
+      // such a file at the same moment can then both hold `.break`; that needs a holder that stopped inside those calls.
       if (Date.now() - statSync(breaker).mtimeMs > UNREADABLE_STALE_MS) rmSync(breaker, { force: true });
     } catch {}
-    return;
+    return false;
   }
   try {
-    // between the judgment and now, the judged owner can release and a live caller can take the lock
-    if (statSync(lockFile).ino !== judged.ino || readOwner(lockFile)?.token !== judged.token) return;
-    const gone = `${lockFile}.stale-${randomUUID()}`;
-    renameSync(lockFile, gone);
-    rmSync(gone, { force: true });
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    fn();
   } finally {
     rmSync(breaker, { force: true });
   }
+  return true;
+}
+
+/**
+ * Removes the lock if it is stale. The judgment is made again under `<lock>.break`: a judgment from before that can
+ * be old, because another process may have broken the same lock and taken a new one since.
+ */
+export function breakLock(lockFile: string, staleMs: number): void {
+  asBreaker(lockFile, () => {
+    if (judge(lockFile, staleMs) === "stale") rmSync(lockFile, { force: true });
+  });
 }
 
 /**
  * Takes the lock with an exclusive create, and returns its release. The release removes the file only when it still
- * holds this call's token, so a holder whose lock was broken never removes the lock of the next holder. Returns
- * undefined when a live holder has the lock. A lock file that is gone between the create and the judgment is no
- * reason to break anything: the caller tries the create again.
+ * holds this call's token, and for a lock that another process could judge stale it checks and removes under
+ * `<lock>.break`, so a holder whose lock was broken never removes the lock of the next holder. Returns undefined when a live holder has the lock. A lock file that is gone
+ * between the create and the judgment is no reason to break anything: the caller tries the create again.
  */
 export function takeLock(lockFile: string, staleMs: number): (() => void) | undefined {
   const token = randomUUID();
   const body = JSON.stringify({ token, pid: process.pid, start: ownProcessStamp(), host: hostname() });
+  const mine = () => readOwner(lockFile)?.token === token;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const fd = openSync(lockFile, "wx", 0o600);
@@ -83,14 +97,18 @@ export function takeLock(lockFile: string, staleMs: number): (() => void) | unde
         closeSync(fd);
       }
       return () => {
-        if (readOwner(lockFile)?.token === token) rmSync(lockFile, { force: true });
+        // While its owner runs, a lock is stale to nobody before `staleMs`. A younger lock stays this holder's from the
+        // check to the removal, so its release skips `.break`; half of `staleMs` leaves room for the clock of another host.
+        const age = Date.now() - (statSync(lockFile, { throwIfNoEntry: false })?.mtimeMs ?? 0);
+        if (age < staleMs / 2 && mine()) return rmSync(lockFile, { force: true });
+        while (mine() && !asBreaker(lockFile, () => { if (mine()) rmSync(lockFile, { force: true }); })) pause(2 + Math.random() * 8);
       };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
     const j = judge(lockFile, staleMs);
     if (j === "held") return undefined;
-    if (j !== "gone") breakLock(lockFile, j);
+    if (j === "stale") breakLock(lockFile, staleMs);
   }
   return undefined;
 }

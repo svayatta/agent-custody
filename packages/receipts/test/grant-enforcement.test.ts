@@ -95,6 +95,7 @@ describe("the grant on every call", () => {
       const no = await session.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
       expect(no.isError).toBe(true);
       expect(text(no)).toMatch(/delegation grant has been revoked/);
+      await expect(session.listTools()).rejects.toThrow(/has been revoked/);
       // the verifier's report says why the call was refused, as the signed receipt records it
       const deniedBundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(no._meta?.[RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
       expect(formatReport(verifyBundle(deniedBundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile }))).toMatch(/^execution\s+observed\s+denied: delegation grant has been revoked$/m);

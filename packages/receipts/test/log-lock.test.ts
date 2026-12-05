@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { breakLock, takeLock, withLock } from "../src/lock.ts";
 import { leafHash, MerkleLog, rootOf } from "../src/log.ts";
+import { processStamp } from "../src/operations.ts";
 import { pruneLog } from "../src/retention.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "mlock-"));
@@ -39,11 +40,20 @@ describe("the lock", () => {
     writeFileSync(lock, ownerBody({ pid: deadPid() }));
     expect(takeLock(lock, 60_000)).toBeTypeOf("function");
 
-    writeFileSync(lock, ownerBody({ pid: process.pid }));
+    writeFileSync(lock, ownerBody({ pid: process.pid, start: processStamp(process.pid) }));
     expect(takeLock(lock, 60_000)).toBeUndefined();
     const old = new Date(Date.now() - 120_000);
     utimesSync(lock, old, old);
     expect(takeLock(lock, 60_000)).toBeUndefined();
+  });
+
+  it("judges an owner on this host with no start time by age, as an owner on another host, because its PID can be another process now", () => {
+    const lock = join(dir(), "x.lock");
+    writeFileSync(lock, ownerBody({ pid: process.pid }));
+    expect(takeLock(lock, 60_000)).toBeUndefined();
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    expect(takeLock(lock, 60_000)).toBeTypeOf("function");
   });
 
   it("loses no acknowledged leaf when many processes append at the same time", async () => {
@@ -234,21 +244,38 @@ describe("lock contention and break races", () => {
     expect(existsSync(lock)).toBe(false);
   });
 
-  it("breakLock never takes a live lock judged stale under another owner", () => {
+  it("breakLock judges the lock that is there now: a live lock that took the place of a stale one stays", () => {
     const d = dir();
     const lock = join(d, "x.lock");
-    // Record a stale owner's judgement, then put a live owner's file at the
-    // lock path: breakLock with the old judgement must leave it alone. This
-    // fails without the inode/token check and passes with it, every time.
-    // (The old swap test could not make the interleaving deterministic: the
-    // breaker kept seeing the same stale owner it had just judged.)
     writeFileSync(lock, ownerBody({ pid: deadPid(), token: "stale-0" }));
-    const judged = { token: "stale-0", ino: statSync(lock).ino };
-    const live = ownerBody({ pid: process.pid, token: "live-0" });
+    const live = ownerBody({ pid: process.pid, start: processStamp(process.pid), token: "live-0" });
     writeFileSync(join(d, "live.json"), live);
     renameSync(join(d, "live.json"), lock);
-    breakLock(lock, judged);
+    breakLock(lock, 60_000);
     expect(readFileSync(lock, "utf8")).toBe(live);
     expect(existsSync(`${lock}.break`)).toBe(false);
   });
+
+  it("the release of a lock older than staleMs waits while a breaker holds <lock>.break, and then leaves a lock that is no longer its own", async () => {
+    const lock = join(dir(), "x.lock");
+    const lockModule = join(import.meta.dirname, "..", "src", "lock.ts");
+    // this process holds `.break`, as a breaker does from its judgment to the removal
+    writeFileSync(`${lock}.break`, "");
+    const script = `import { takeLock } from ${JSON.stringify(lockModule)}; const release = takeLock(${JSON.stringify(lock)}, 60_000); process.stdout.write("taken\\n"); process.stdin.once("data", () => { release(); process.exit(0); });`;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["pipe", "pipe", "inherit"] });
+    const exited = new Promise<number | null>((done) => child.on("exit", done));
+    await new Promise((done) => child.stdout.once("data", done));
+    // a lock that nobody touched for longer than staleMs is one that a process could have judged stale
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    child.stdin.write("release\n");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(existsSync(lock)).toBe(true);
+    // the breaker removes the child's lock and the next holder takes it; then `.break` is free
+    const next = ownerBody({ pid: process.pid, start: processStamp(process.pid), token: "next" });
+    writeFileSync(lock, next);
+    rmSync(`${lock}.break`);
+    expect(await exited).toBe(0);
+    expect(readFileSync(lock, "utf8")).toBe(next);
+  }, 30_000);
 });
