@@ -173,6 +173,9 @@ const repairTurns = new WeakMap<Ledger, Promise<void>>();
  */
 const unreclaimed = new WeakMap<Ledger, { gen: number; pending: boolean }>();
 
+/** True after this process printed that a gateway call had no delegation chain. At module level, for the same reason as the repair turns. */
+let warnedNoChain = false;
+
 const json = (v: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
 const fail = (msg: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: msg }] });
 
@@ -342,6 +345,11 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     // version sends no chain, and its agent is the actor as before.
     const chain = Object.hasOwn(meta, CHAIN_META_KEY) ? Chain.safeParse(meta[CHAIN_META_KEY]).data : undefined;
     if (Object.hasOwn(meta, CHAIN_META_KEY) && (!chain || chain.at(-1) !== gatewayAgent)) return fail(`the gateway's delegation chain is malformed: it must be 1 to ${MAX_DELEGATION_DEPTH} agent ids, and the last id must be the gateway's agent; call refused`);
+    // A gateway of this version sends a chain on each call. One line, one time, lets an operator see an earlier gateway.
+    if (receiptId && gatewayAgent && !chain && !warnedNoChain) {
+      warnedNoChain = true;
+      console.error("agent-custody-memory: a gateway call carries no delegation chain, so it comes from a gateway of an earlier version. Under a delegated grant, the actor that this server records for such a call is an id that no principal attested. Update the gateway with the memory server. This line is printed one time.");
+    }
     // The principal's signature attests only the first agent of a chain. That agent is the actor.
     const gatewayActor = chain ? chain[0]! : gatewayAgent;
     const actorFor = (claimed: string | undefined) => gatewayActor ?? claimed ?? "anonymous";
