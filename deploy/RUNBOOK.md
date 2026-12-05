@@ -1,6 +1,6 @@
 # Running the log: the runbook
 
-Day-two procedures for the deployment in this directory, written against the live one at log.agent-custody.dev. Every command runs on the log's host in `deploy/` unless it says otherwise. Nothing here prints a token; tokens live in `.env` and in `/root/agent-custody-tenants/<tenant>.token`, and are handed over once by a channel you trust.
+Day-two procedures for the deployment in this directory, written against the live one at log.agent-custody.dev. Every command runs on the log's host in `deploy/` unless it says otherwise. Nothing here prints a token. Tokens live in `.env`. A new tenant's token goes to a file that you name, which you delete after you hand the token over once by a channel you trust.
 
 What the pieces hold, so the blast radius of each procedure is clear:
 
@@ -35,19 +35,28 @@ docker compose exec -T caddy grep -c '<a line you changed>' /etc/caddy/Caddyfile
 
 The second command proves the container sees the new file; a count of 0 means it is still on the old one.
 
-**Backups.** `/etc/cron.daily/agent-custody-log-backup` runs nightly:
+**Backups.** One cron entry runs `backup.sh` every night. It writes the key tarball and the database dump to `/var/backups/agent-custody` and keeps thirty days of them. Then it runs `backup-offsite.sh`, which encrypts each file with [age](https://age-encryption.org) and copies the `.age` files off the machine with rclone. The off-site step runs after the local backup, in the same script, and fails with a message when tonight's two files are not there. It sends only age-encrypted files, and it refuses to run without a destination or without a recipient key. `upgrade.sh` runs `./backup.sh --local` before it changes anything, and a failed backup stops the upgrade.
+
+Set up, once:
+
+1. On a machine that is not the log's host, make the key pair that decrypts the backups: `age-keygen -o backup-key.txt`. The command prints the public key (`age1...`). Keep `backup-key.txt` offline, in two places. Never copy it to the host. Without it, nobody can read the off-site backups.
+2. On the host, `apt install age rclone`, then `rclone config` to make the remote.
+3. In `.env`, set `BACKUP_REMOTE` to the destination (`hetzner:agent-custody-backups`, `s3:bucket/prefix`, or an sftp storage box), and `BACKUP_AGE_RECIPIENT` to the public key from step 1. For more than one key, for example a second operator's, separate the keys with spaces.
+4. Install the cron entry. It runs the script in place, so a new release brings its changes:
 
 ```bash
-cd /opt/agent-custody/deploy
-docker run --rm -v agent-custody_logdata:/data:ro -v /var/backups/agent-custody:/backup alpine tar czf "/backup/log-$(date +%F).tgz" -C / data
-docker compose exec -T postgres pg_dump -U custody custody_log | gzip > "/var/backups/agent-custody/db-$(date +%F).sql.gz"
-find /var/backups/agent-custody -name 'log-*.tgz' -mtime +30 -delete
-find /var/backups/agent-custody -name 'db-*.sql.gz' -mtime +30 -delete
+printf '#!/bin/sh\nexec /opt/agent-custody/deploy/backup.sh\n' > /etc/cron.daily/agent-custody-backup && chmod +x /etc/cron.daily/agent-custody-backup
+rm -f /etc/cron.daily/agent-custody-log-backup /etc/cron.daily/agent-custody-backup-offsite   # the two entries of an earlier setup
+/etc/cron.daily/agent-custody-backup
 ```
 
-The tarball is the key; the dump is everything else. Both land on the same disk as the data, so `backup-offsite.sh` copies the directory off the machine with rclone every night, an hour after the dump; `BACKUP_REMOTE` in `.env` names the destination (`hetzner:agent-custody-backups`, `s3:bucket/prefix`, or an sftp storage box) and the script refuses to run without it, so a missing destination is loud. Install: `cp backup-offsite.sh /etc/cron.daily/agent-custody-backup-offsite` after `rclone config` on the host. Check the directory has yesterday's two files whenever you log in, and that the remote listing matches.
+The last line runs the backup one time; read its output. A remote that an earlier setup filled holds files that are not encrypted. When the first night of `.age` files is on the remote, delete the others: `rclone delete <BACKUP_REMOTE> --exclude '*.age'`.
 
-**Restore drill, quarterly.** `./restore-drill.sh [YYYY-MM-DD]` on the log's host restores that night's dump and key tarball into a second compose project on its own volumes, with no ports and no Caddy, starts postgres, signer, and log there, checks the restored log's head against its own key document, requires the restored key id to equal the live log's, prints the leaf and tenant counts, and tears the project down. It touches nothing in the live project. Exit 0 is a pass; record the date and result below. To rebuild on a fresh VM for real, the same steps by hand: clone, `.env` with the same secrets, `up -d postgres`, pipe the dump into `psql`, untar the key into the `logdata` volume, `up -d`.
+The tarball is the key; the dump is everything else. Each night the off-site step sends every local backup that the remote does not have yet, so a failed night is sent the next night. The remote keeps each `.age` file for ninety days. Whenever you log in, check that the directory has yesterday's two files, and that `rclone lsf <BACKUP_REMOTE>/current` lists the same two names with `.age` added.
+
+**Restore from the off-site copy.** On the machine that holds `backup-key.txt`, get the two files of a night from the remote (`rclone copy <BACKUP_REMOTE>/current ./restore --include '*<date>*'`, or the provider's console). Decrypt each one: `age -d -i backup-key.txt -o log-<date>.tgz log-<date>.tgz.age`, and the same for `db-<date>.sql.gz.age`. Copy the two decrypted files to the host, into `/var/backups/agent-custody` or a directory of their own, then follow the drill or the rebuild below. After the restore, delete the decrypted files from both machines.
+
+**Restore drill, quarterly.** `./restore-drill.sh [YYYY-MM-DD]` on the log's host restores that night's dump and key tarball into a second compose project on its own volumes, with no ports and no Caddy, starts postgres, signer, and log there, checks the restored log's head against its own key document, requires the restored key id to equal the live log's, prints the leaf and tenant counts, and tears the project down. It touches nothing in the live project. It reads the local backups. To drill the off-site copy, decrypt a night as the paragraph above says, put the two files in a directory on the host, and run `BACKUP_DIR=<that directory> ./restore-drill.sh <date>`. Exit 0 is a pass; record the date and result below. To rebuild on a fresh VM for real, the same steps by hand: clone, `.env` with the same secrets, `up -d postgres`, pipe the dump into `psql`, untar the key into the `logdata` volume, `up -d`.
 
 Drills: 2026-09-09, backups of 2026-09-08, PASS (first drill).
 
@@ -55,7 +64,7 @@ Drills: 2026-09-09, backups of 2026-09-08, PASS (first drill).
 
 ## Tenants and tokens
 
-**Onboard.** `./onboard-tenant.sh <id> --log-id <id> --label "<team>"` creates the tenant and its first token, keeps the token in `/root/agent-custody-tenants/<id>.token`, and prints the welcome sheet to hand over. Or the admin page, at `https://<ADMIN_HOST>/` from an address in `ADMIN_ALLOW`, signed in with your operator token; its Registrations section is where to see who has signed up, on what plan, whether they pay, and how much they have logged this month and in total.
+**Onboard.** `./onboard-tenant.sh <id> --token-out /dev/shm/<id>.token --log-id <id> --label "<team>"` creates the tenant and its first token, writes the token to the new file that `--token-out` names (mode 0600; `/dev/shm` keeps it off the disk), and prints the welcome sheet to hand over. The script prints no token. Hand the token over once, by a channel you trust, then delete the file: `rm /dev/shm/<id>.token`. The server keeps only the hash, so a lost token is replaced, not recovered. On a host where an earlier version kept tokens in `/root/agent-custody-tenants/`, hand over each token there that its tenant does not have yet, then delete the directory: `rm -r /root/agent-custody-tenants`. Or the admin page, at `https://<ADMIN_HOST>/` from an address in `ADMIN_ALLOW`, signed in with your operator token; its Registrations section is where to see who has signed up, on what plan, whether they pay, and how much they have logged this month and in total.
 
 **Change a tenant's plan.** `docker compose exec log agent-custody log-admin --db-env DATABASE_URL tenant plan <id> team`, or the plan column on the admin page. The new allowance applies from the next append; the change is in the audit trail. Free allows ten thousand appends a month, team a million, enterprise has no allowance.
 
@@ -128,7 +137,7 @@ The witness has its own key, and its rotation is different: see "The witness, on
 
 **A leaked operator token.** `log-admin --db-env DATABASE_URL operator revoke <name>`, which takes effect on the next request, then `operator add <name>` for a new one. Then read the Activity list on the admin page, or `log-admin audit`: every tenant and token change carries the operator's account and the address it came from, so what that account did and its owner did not stands out; revoke those tokens and disable or re-enable the tenants. A token alone is of use only from an address in `ADMIN_ALLOW`, and requests it was refused for are in the trail as `admin.denied`. Appends made through a token the attacker minted are hashes in that tenant's log, worthless to them and harmless to others.
 
-**A leaked signer token.** Same with `SIGNER_TOKEN`, restarting both `signer` and `log`. The signer is reachable only inside the compose network, so a leaked token alone signs nothing from outside; treat it as a sign the host may be compromised and rotate the key as well.
+**A leaked signer token.** Same with `SIGNER_TOKEN`, restarting both `signer` and `log`. Only the log shares a network with the signer, and the signer signs tree heads only, so a leaked token alone signs nothing from outside; treat it as a sign the host may be compromised and rotate the key as well.
 
 **A compromised host.** Assume the private key was read. Rotate the key as above with the old one retired, rotate every secret in `.env`, revoke every tenant token and mint new ones, rebuild the VM from a clean image, and restore Postgres from the last backup you trust. Tell tenants the window between the last checkpoint the witness countersigned and the rotation; heads signed inside it are the ones a verifier should treat as unwitnessed. This is the case the witness exists for: with one running, `audit --witness-url` proves any head from the window that the attacker did not manage to get countersigned.
 

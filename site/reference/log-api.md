@@ -78,7 +78,7 @@ Every `--checkpoint-every` seconds (default 300) the server signs the head of ea
 
 ### The signer
 
-`agent-custody signer --key log.key --port 8790 --token-env SIGNER_TOKEN [--retired-key old.pub]…` is the one process that holds the key. `POST /sign` `{ "payloadType", "payload" }` with the shared token → the signed envelope; `GET /keys` → the key document. The log runs with `--signer-url` and never holds the key.
+`agent-custody signer --key log.key --port 8790 --token-env SIGNER_TOKEN [--retired-key old.pub]… [--signs treehead|passport]` is the one process that holds the key. `POST /sign` `{ "payloadType", "payload" }` with the shared token → the signed envelope; `GET /keys` → the key document. The log runs with `--signer-url` and never holds the key. A signer signs one payload type: the log's tree head (`application/vnd.agent-custody.treehead+json`) by default, or with `--signs passport` the registry's passport (`application/vnd.agent-custody.passport+json`). It answers `400` for any other type.
 
 ### The admin API
 

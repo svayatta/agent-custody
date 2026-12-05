@@ -264,8 +264,9 @@ const USAGE = `agent-custody <command>
                                                  anchored, sends one transaction with a Merkle root over them from the key's address,
                                                  and writes each log's record and inclusion proof into <dir>; refuses and writes an alarm
                                                  otherwise. Needs the optional package viem. Serve <dir> read-only.
-  signer  --key <log.key> --port 8790 [--host 127.0.0.1] [--token-env NAME] [--retired-key <pub>]...
-                                                 the one process that holds the log's key: POST /sign, GET /keys
+  signer  --key <log.key> --port 8790 [--host 127.0.0.1] [--token-env NAME] [--retired-key <pub>]... [--signs treehead|passport]
+                                                 the one process that holds the log's key: POST /sign, GET /keys; signs tree heads
+                                                 only, or with --signs passport a registry's passports only
   log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant enable <id> | tenant plan <id> <free|team|enterprise>
   log-admin --db-env NAME operator add <name> | operator list | operator revoke <name>
                                                  the people who may use the admin page: each has a name, which the audit trail records, and a
@@ -765,13 +766,15 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "signer": {
-      const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, port: { type: "string", default: "8790" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "retired-key": { type: "string", multiple: true } } });
+      const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, port: { type: "string", default: "8790" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, signs: { type: "string", default: "treehead" } } });
       if (!values.key) throw new Error("signer needs --key");
+      if (values.signs !== "treehead" && values.signs !== "passport") throw new Error("signer --signs takes treehead or passport");
+      const payloadType = values.signs === "passport" ? (await import("./passport.ts")).PASSPORT_TYPE : TREEHEAD_TYPE;
       const token = values["token-env"] ? process.env[values["token-env"]] : undefined;
       if (values["token-env"] && !token) throw new Error(`signer: environment variable ${values["token-env"]} is not set`);
       const kp = loadPrivateKey(values.key);
-      const running = await serveSigner(kp, { port: Number(values.port), host: values.host, ...(token ? { token } : {}), retired: (values["retired-key"] ?? []).map(retiredKey) });
-      console.error(`agent-custody signer: ${running.url} keyid=${kp.keyid} ${token ? "token required" : "open: bind this to a private network"}${values["retired-key"]?.length ? ` retired=${values["retired-key"].length}` : ""}`);
+      const running = await serveSigner(kp, { port: Number(values.port), host: values.host, ...(token ? { token } : {}), retired: (values["retired-key"] ?? []).map(retiredKey), payloadType });
+      console.error(`agent-custody signer: ${running.url} keyid=${kp.keyid} signs=${values.signs} ${token ? "token required" : "open: bind this to a private network"}${values["retired-key"]?.length ? ` retired=${values["retired-key"].length}` : ""}`);
       await untilStopped();
       await running.close();
       return 0;
