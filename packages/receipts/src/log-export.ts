@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { dsseVerify, type Envelope } from "./crypto.ts";
 import { rootOf } from "./log.ts";
-import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
+import { TREEHEAD_TYPE, treeHeadOf } from "./receipt.ts";
 import { fetchLogKeys, type KeyDocument } from "./signer.ts";
 
 export interface ExportOptions {
@@ -58,7 +58,8 @@ export async function exportLog(o: ExportOptions): Promise<ExportResult> {
   const { treeHead } = (await get(path("head"), false)) as { treeHead: Envelope };
   const v = dsseVerify(treeHead, keys);
   if (!v.ok || treeHead.payloadType !== TREEHEAD_TYPE) throw new Error(`the head does not verify against the published keys: ${v.ok ? "not a tree head" : v.error}`);
-  const head = v.payload as TreeHead;
+  const head = treeHeadOf(v.payload);
+  if (!head) throw new Error("the head verifies against the published keys, but it is not a tree head: its size, root, time, or log id is malformed");
 
   // every leaf, in pages, as of the head's size; leaves appended meanwhile are the next export's
   const leaves: string[] = [];
@@ -74,8 +75,12 @@ export async function exportLog(o: ExportOptions): Promise<ExportResult> {
   const cps = (await get(path("checkpoints"), false)) as { checkpoints: { treeSize: number; rootHash: string; signedAt: string; treeHead: Envelope }[] };
   for (const c of cps.checkpoints) {
     const cv = dsseVerify(c.treeHead, keys);
-    if (!cv.ok) problems.push(`checkpoint at ${c.treeSize} does not verify: ${cv.error}`);
-    else if (c.treeSize <= head.treeSize && rootOf(hashes, c.treeSize) !== c.rootHash) problems.push(`checkpoint at ${c.treeSize} has root ${c.rootHash.slice(0, 12)}, the leaves give ${rootOf(hashes, c.treeSize).slice(0, 12)}`);
+    // A checkpoint is what the log signed. The size and the root beside the envelope are not signed: they must repeat
+    // the signed ones, and the leaves are compared with the signed ones.
+    const signed = cv.ok && c.treeHead.payloadType === TREEHEAD_TYPE ? treeHeadOf(cv.payload) : null;
+    if (!signed) problems.push(`checkpoint at ${c.treeSize} does not verify: ${cv.ok ? "not a tree head" : cv.error}`);
+    else if (signed.treeSize !== c.treeSize || signed.rootHash !== c.rootHash) problems.push(`checkpoint listed at ${c.treeSize} with root ${String(c.rootHash).slice(0, 12)} is signed as size ${signed.treeSize} with root ${signed.rootHash.slice(0, 12)}`);
+    else if (signed.treeSize <= head.treeSize && rootOf(hashes, signed.treeSize) !== signed.rootHash) problems.push(`checkpoint at ${signed.treeSize} has root ${signed.rootHash.slice(0, 12)}, the leaves give ${rootOf(hashes, signed.treeSize).slice(0, 12)}`);
   }
 
   const usage: ExportResult["usage"] = [];

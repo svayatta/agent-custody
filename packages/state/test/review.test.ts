@@ -128,7 +128,7 @@ describe("a record that was changed after it was issued", () => {
     for (const withKeys of [o, { receiptsDir: dir }]) {
       const rows = listReceipts(withKeys);
       expect(rows).toHaveLength(2);
-      expect(rows.map((r) => r.file).sort()).toEqual([id, "copy of receipt"]);
+      expect(rows.map((r) => r.file).sort()).toEqual([id, "copy of receipt"].sort());
       for (const r of rows) {
         expect(r.verified).toBe(false);
         expect(r.problem).toBe("file name does not match receipt id");

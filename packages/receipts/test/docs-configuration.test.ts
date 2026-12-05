@@ -36,6 +36,13 @@ describe("docs/configuration.md", () => {
     expect(cfg.precommit).toContain("billing.refund");
   });
 
+  it("refuses a fact whose argument template has an empty name, which a capture note could not name", () => {
+    const raw = JSON.parse(json[0]!);
+    const withArgs = (args: Record<string, string>) => GatewayConfigSchema.safeParse({ ...raw, facts: [{ ...raw.facts[0], args }] }).success;
+    expect(withArgs({ customer: "$args.customer_id" })).toBe(true);
+    expect(withArgs({ "": "$args.customer_id" })).toBe(false);
+  });
+
   it("every tool name the config mentions is one the REST and A2A upstreams define, or the prose says the server defines", () => {
     const cfg = GatewayConfigSchema.parse(JSON.parse(json[0]!));
     const rest = (cfg.upstreams ?? []).flatMap((u) => ("rest" in u ? u.rest.tools.map((t) => t.name) : []));

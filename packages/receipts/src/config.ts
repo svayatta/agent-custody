@@ -75,8 +75,8 @@ const FactSchema = z.object({
   name: z.string().min(1),
   /** upstream tool the gateway calls to obtain the fact */
   tool: z.string().min(1),
-  /** argument template; values of the form "$args.<key>" are taken from the intercepted call */
-  args: z.record(z.string(), z.string()),
+  /** argument template; values of the form "$args.<key>" are taken from the intercepted call. A name is not empty: a capture note cannot name an empty path segment */
+  args: z.record(z.string().min(1), z.string()),
   /** which intercepted tools trigger this lookup */
   forTools: z.array(z.string().min(1)).min(1),
   /** when true and a "$args.<key>" the template needs is absent from the call, the lookup is skipped and the fact is simply not present */

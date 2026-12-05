@@ -53,7 +53,7 @@ export { fetchWitnessKeys, Witness } from "./witness.ts";
 export { Anchor, ANCHOR_CHAINS, anchorCalldata, anchorLeaf, checkAnchorRecord, resolveAnchorChain } from "./anchor.ts";
 export { checkCompleteness, formatCompleteness, githubSource, stripeSource } from "./completeness.ts";
 export type { CompletenessOptions, CompletenessReport, GitHubObject, GitHubSourceOptions, ProviderObject, ProviderSource, StripeObject, StripeSourceOptions } from "./completeness.ts";
-export type { AnchorChain, AnchorCheck, AnchorCheckOptions, AnchorOptions, AnchorRecord, AnchorRun, AnchorTenantOutcome, AnchorTxOutcome } from "./anchor.ts";
+export type { AnchorChain, AnchorCheck, AnchorCheckOptions, AnchorOptions, AnchorRecord, AnchorRun, AnchorSent, AnchorTenantOutcome, AnchorTxOutcome } from "./anchor.ts";
 export { evmChain } from "./anchor-evm.ts";
 export type { EvmChainOptions } from "./anchor-evm.ts";
 export { checkLog, checkStoredHeads, formatLogCheck } from "./log-check.ts";

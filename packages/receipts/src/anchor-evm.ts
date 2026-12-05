@@ -41,10 +41,34 @@ export async function evmChain(o: EvmChainOptions): Promise<AnchorChain> {
   return {
     chainId,
     address: account.address.toLowerCase(),
-    async send(data) {
+    async send(data, replaces) {
       const fees = await client.estimateFeesPerGas();
-      if (fees.maxFeePerGas > cap) throw new Error(`fees are ${viem.formatGwei(fees.maxFeePerGas)} gwei per gas, above the cap of ${o.maxFeeGwei}`);
-      return client.sendTransaction({ to: account.address, value: 0n, data: data as `0x${string}`, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas });
+      let { maxFeePerGas, maxPriorityFeePerGas } = fees;
+      if (replaces) {
+        const earlier = await client.getTransaction({ hash: replaces.txHash as `0x${string}` }).catch((e: unknown) => {
+          if (e instanceof viem.TransactionNotFoundError) return null;
+          throw e;
+        });
+        // it landed after all: it is the transaction that carries the data
+        if (earlier && earlier.blockNumber !== null) return replaces;
+        // A node that holds the earlier transaction takes another at its nonce only for a higher fee, a tenth more as a
+        // rule, so the new one pays an eighth more. The fees come from the record of the earlier send: an endpoint
+        // that does not show a waiting transaction is no sign that no node holds it.
+        const wei = (text: string | undefined) => (text !== undefined && /^[0-9]+$/.test(text) ? BigInt(text) : undefined);
+        const raised = (fee: bigint | undefined, now: bigint) => (fee === undefined || now > fee + fee / 8n ? now : fee + fee / 8n + 1n);
+        maxFeePerGas = raised(wei(replaces.fees?.maxFeePerGas) ?? earlier?.maxFeePerGas, maxFeePerGas);
+        maxPriorityFeePerGas = raised(wei(replaces.fees?.maxPriorityFeePerGas) ?? earlier?.maxPriorityFeePerGas, maxPriorityFeePerGas);
+      }
+      // The market is under the cap, and only the rule for a replacement is above it: say which fee, and the way out
+      if (replaces && maxFeePerGas > cap && fees.maxFeePerGas <= cap)
+        throw new Error(`a replacement must pay ${viem.formatGwei(maxFeePerGas)} gwei per gas, an eighth more than the transaction it replaces, above the cap of ${o.maxFeeGwei}: raise --max-fee-gwei to at least that, or wait for the earlier transaction`);
+      if (maxFeePerGas > cap) throw new Error(`fees are ${viem.formatGwei(maxFeePerGas)} gwei per gas, above the cap of ${o.maxFeeGwei}`);
+      // The count of the address's transactions in blocks is the first nonce that is free. The anchor has one
+      // transaction in flight at most, so this is the nonce of the one it replaces. A nonce that also counted the
+      // transactions that wait would put this one behind a transaction that never lands.
+      const nonce = await client.getTransactionCount({ address: account.address, blockTag: "latest" });
+      const txHash = await client.sendTransaction({ to: account.address, value: 0n, data: data as `0x${string}`, maxFeePerGas, maxPriorityFeePerGas, nonce });
+      return { txHash, fees: { maxFeePerGas: String(maxFeePerGas), maxPriorityFeePerGas: String(maxPriorityFeePerGas) } };
     },
     async included(txHash) {
       try {

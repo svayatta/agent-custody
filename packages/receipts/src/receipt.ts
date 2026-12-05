@@ -165,6 +165,18 @@ export interface TreeHead {
   log?: string;
 }
 
+/** True for a size and a root as a tree head carries them: a count of leaves, and 32 bytes of lowercase hex. */
+export const isSizeAndRoot = (treeSize: unknown, rootHash: unknown): boolean => Number.isSafeInteger(treeSize) && (treeSize as number) >= 0 && typeof rootHash === "string" && /^[0-9a-f]{64}$/.test(rootHash);
+
+/**
+ * A signed payload as a tree head, or null when it does not have the shape of one. A signature shows who signed a
+ * payload, not what the payload holds: a size goes into file names and proofs, so it must be a count before it is used.
+ */
+export function treeHeadOf(payload: unknown): TreeHead | null {
+  const h = payload as Partial<TreeHead> | null;
+  return !!h && typeof h === "object" && isSizeAndRoot(h.treeSize, h.rootHash) && typeof h.timestamp === "string" && (h.log === undefined || typeof h.log === "string") ? (h as TreeHead) : null;
+}
+
 /** What gets written to disk and handed to a verifier. Self-contained apart from public keys. */
 export interface ReceiptBundle {
   envelope: Envelope; // signed ReceiptStatement
