@@ -21,7 +21,7 @@ import { openExporter, type ReceiptExporter } from "./otel.ts";
 import { upstreamEvidenceOf } from "./upstream.ts";
 import { RestRequestRefused, restUpstream, type UpstreamClient } from "./rest.ts";
 import { a2aUpstream } from "./a2a.ts";
-import { captureKeyFrom, effectiveRule } from "./capture.ts";
+import { captureKeyFrom, effectiveRule, type CaptureContext } from "./capture.ts";
 import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
@@ -368,6 +368,18 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     return { tool: rule.reconcile.tool, args: Object.fromEntries(Object.entries(rule.reconcile.args).map(([key, value]) => [key, value === "$operation.idempotencyKey" ? op.idempotencyKey : value])), statusPath: rule.reconcile.statusPath, identityPath: rule.reconcile.identityPath, confirmed: rule.reconcile.confirmed, failed: rule.reconcile.failed };
   };
   const operationEvidence = (op: OperationRecord, status = op.status): OperationEvidence => ({ id: op.id, idempotencyKey: op.idempotencyKey, status, originalReceiptId: op.originalReceiptId, budget: { id: op.budget, currency: op.currency, period: op.period }, lookupDigest: digestOf(lookupFor(op)), provenance: "observed" });
+  /**
+   * Append an operation's closing receipt, then set its terminal status. The receipt is the persisted intent, signed
+   * once (`prepareReconciliation`), so a crash or a log outage retains the amount, and the next attempt appends the
+   * same bytes. A receipt for an unsent call holds the call's own values, so the issuer applies the capture rule of its tool.
+   */
+  const closeOperation = async (id: string, intent: OperationClosing): Promise<ReceiptBundle> => {
+    const ctx = intent.ctx ?? (intent.predicate.reconciliation ? undefined : { unknownTool: !owner.has(intent.predicate.tool.name) });
+    const bundle = intent.bundle ?? await issuer.issue(intent.predicate, ctx, (prepared) => operations!.prepareReconciliation(id, prepared) as PreparedReceipt);
+    const retained = operations!.get(id)!.reconciliation as object;
+    operations!.update(id, { status: intent.predicate.operation!.status, reconciliation: { ...retained, bundle }, result: (intent.predicate.execution as { result?: unknown }).result, unsent: undefined });
+    return bundle;
+  };
   const outcome = (op: OperationRecord, result: CallToolResult): OperationStatus => {
     if (result.isError) return "unknown";
     const rule = operationRule(op.tool)!;
@@ -698,16 +710,17 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         execution = { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" };
       }
 
-      // Only a call known never to have been forwarded may release a reservation without a provider record.
-      if (operation && createdOperation && !attemptedOperation) operation = operations!.update(operation.id, { status: "failed", unsent: undefined });
-      if (operation) head.operation = operationEvidence(operation, operation.status === "submitted" && !createdOperation ? "unknown" : operation.status);
+      // Only a call known never to have been forwarded may release a reservation without a provider record, and only
+      // after its receipt is in the log. That receipt is kept as the operation's closing intent first, so that
+      // `reconcile` appends the same receipt when this append fails.
+      const unsent = operation && createdOperation && !attemptedOperation ? operation : undefined;
+      if (operation) head.operation = operationEvidence(operation, unsent ? "failed" : operation.status === "submitted" && !createdOperation ? "unknown" : operation.status);
       // The call is done, so a log outage now must not tell the agent it failed: the receipt waits in the outbox. An
       // operation keeps the old order, because its record holds the bundle and its retry is idempotent. Strict mode
       // keeps no outbox: the authorization is in the log, and a receipt the log refuses leaves the call incomplete.
       let issued: ReceiptBundle | undefined;
       let logPending = false;
-      try {
-        issued = await issuer.issue({
+      const predicate: ReceiptPredicate = {
         ...head,
         ...(approval ? { approval } : {}),
         session: { id: null, toolUseId: null, provenance: "claimed" },
@@ -715,7 +728,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy: { ...policy, provenance: "observed" },
         ...(authorization ? { authorization } : {}),
         execution,
-      }, captureCtx, undefined, { deferLog: !operation && !cfg.strict });
+      };
+      try {
+        if (unsent) issued = await closeOperation(unsent.id, operations!.claimReconciliation(unsent.id, { predicate, ctx: captureCtx }) as OperationClosing);
+        else issued = await issuer.issue(predicate, captureCtx, undefined, { deferLog: !operation && !cfg.strict });
       } catch (e) {
         if (!(e instanceof ReceiptPending)) throw e;
         console.error(`agent-custody gateway: ${e.message}`);
@@ -782,7 +798,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const op = operations.get(operationId);
       if (!op) throw new Error("operation not found");
       if (op.issuerKeyid !== issuer.keyid || op.providerDigest !== providerDigest(op.tool)) throw new Error("operation provider or gateway identity changed; use the original configuration");
-      let intent = op.reconciliation as { predicate: ReceiptPredicate; bundle?: ReceiptBundle } | undefined;
+      let intent = op.reconciliation as OperationClosing | undefined;
       if (intent?.bundle) return intent.bundle;
       if (!intent) {
         if (op.status === "failed") throw new Error("operation was never forwarded and needs no provider reconciliation");
@@ -802,7 +818,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             operation: operationEvidence(op, "failed"),
             execution: { status: "withheld", reason: "the gateway stopped before it forwarded the call; the call was not forwarded", provenance: "observed" },
           };
-          intent = operations.claimReconciliation(op.id, { predicate }, true) as { predicate: ReceiptPredicate; bundle?: ReceiptBundle };
+          intent = operations.claimReconciliation(op.id, { predicate }, true) as OperationClosing;
         }
       }
       if (!intent) {
@@ -827,16 +843,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           operation: operationEvidence(op, status), reconciliation: { original, lookup },
           execution: { status: "executed", result, resultDigest: digestOf(result), provenance: "observed" },
         };
-        intent = operations.claimReconciliation(op.id, { predicate }) as { predicate: ReceiptPredicate; bundle?: ReceiptBundle };
+        intent = operations.claimReconciliation(op.id, { predicate }) as OperationClosing;
       }
-      // Commit the receipt before releasing a failed reservation. A crash before this update retains the amount;
-      // the persisted intent allows another operator/process to finish precisely the same resolution.
-      // A receipt for an unsent call holds the call's own values, so the issuer applies the capture rule of its tool.
-      const ctx = intent.predicate.reconciliation ? undefined : { unknownTool: !owner.has(intent.predicate.tool.name) };
-      const bundle = intent.bundle ?? await issuer.issue(intent.predicate, ctx, (prepared) => operations.prepareReconciliation(op.id, prepared) as PreparedReceipt);
-      const retained = operations.get(op.id)!.reconciliation as object;
-      operations.update(op.id, { status: intent.predicate.operation!.status, reconciliation: { ...retained, bundle }, result: (intent.predicate.execution as { result?: unknown }).result, unsent: undefined });
-      return bundle;
+      return closeOperation(op.id, intent);
     },
     flushOutbox,
     pendingReceipts: () => issuer.pending(),
@@ -848,6 +857,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     },
   };
 }
+
+/** The receipt that closes an operation, kept in its record before the log append; `ctx` is the capture context of the gateway's own call. */
+type OperationClosing = { predicate: ReceiptPredicate; ctx?: CaptureContext; bundle?: ReceiptBundle };
 
 /** One gateway for the grant the config names: what `agent-custody gateway` serves over stdio. Closing it closes the host. */
 export async function createGateway(cfg: GatewayConfig, options: GatewayOptions = {}): Promise<Gateway> {

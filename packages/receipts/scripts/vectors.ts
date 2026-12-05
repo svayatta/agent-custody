@@ -15,7 +15,7 @@ import { createGateway, RECEIPT_META_KEY, createGatewayHost } from "../src/gatew
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { consistencyProof, inclusionProof, leafHash, rootOf } from "../src/log.ts";
 import { fileLog, serveLog, type LogSink } from "../src/log-sink.ts";
-import { RECEIPT_TYPE, TREEHEAD_TYPE, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
+import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { stripeSignature } from "../src/upstream.ts";
@@ -592,11 +592,16 @@ try {
   ] as const) addCase({ name, description, bundle: resigned(reconciled, fkey, edit), ...F, log: logLines(ffx.logFile) });
 
   /** The reconciliation in a log whose tree heads `signer` signs. The original is the first receipt, with its authorization at leaf 0 under its own tree head, or that authorization alone, as after a crash. The log copy starts with `first`, or with the authorization. */
-  const ownLog = (o: { signer?: KeyPair; log?: string; authLog?: string; authSize?: unknown; crash?: boolean; first?: string; strict?: boolean }) => {
+  const ownLog = (o: { signer?: KeyPair; log?: string; authLog?: string; authSize?: unknown; crash?: boolean; first?: string; strict?: boolean; auth?: (st: AuthorizationStatement) => void }) => {
     const head = (hashes: Buffer[], log?: string, size: unknown = hashes.length) => dsseSign(TREEHEAD_TYPE, { treeSize: size, rootHash: rootOf(hashes), timestamp: new Date().toISOString(), ...(log ? { log } : {}) }, o.signer ?? fkey);
     const st = decode(reconciled);
     const ost = decode(st.predicate.reconciliation!.original as ReceiptBundle);
-    const authorization = ost.predicate.authorization!.envelope;
+    let authorization = ost.predicate.authorization!.envelope;
+    if (o.auth) {
+      const ast = JSON.parse(Buffer.from(authorization.payload, "base64").toString()) as AuthorizationStatement;
+      o.auth(ast);
+      authorization = dsseSign(RECEIPT_TYPE, ast, fkey);
+    }
     const one = [leafHash(canonicalize(authorization))];
     const committed = { envelope: authorization, treeHead: head(one, o.authLog, o.authSize), inclusion: inclusionProof(one, 0) };
     const lines = [o.first ?? canonicalize(authorization)];
@@ -621,6 +626,20 @@ try {
   const fraction = ownLog({ crash: true, authSize: 1.5 });
   addCase({ name: "resigned-reconciliation-over-authorization-tree-head-size-a-fraction", description: "A reconciliation whose original is an authorization alone, with a tree head whose treeSize is 1.5. A tree size is a count: the original's tree head does not verify, and no tree computation reads it. `reconciliation original tree head signature` fails.", bundle: fraction.bundle, ...F, log: fraction.log });
   const strictLater = ownLog({ signer: logKp, strict: true });
+  const strictCrash = ownLog({ signer: logKp, strict: true, crash: true });
+  addCase({ name: "resigned-reconciliation-over-authorization-strict-not-strict", description: "A reconciliation whose issuer says `strict: true`, over an original that is an authorization alone, as after a crash, whose issuer does not. The log's key signed the tree heads. Verified with strict required: the original authorization is held to strict mode too, and `reconciliation original strict mode in force` fails.", bundle: strictCrash.bundle, ...F, logKeys: ["log"], requireStrict: true, log: strictCrash.log });
+  /** An approval record for the authorization's own call, signed by `human`; `args` changes the call that the statement names. */
+  const approve = (args?: Record<string, unknown>) => (ast: AuthorizationStatement) => {
+    const ap = ast.predicate;
+    const envelope = createApproval(human, { principal: ap.principal.id!, agent: ap.agent.id, tool: ap.tool.name, args: args ?? ap.request.args, issuedAt: ap.timestamp, expiresAt: new Date(Date.parse(ap.timestamp) + 3600_000).toISOString() });
+    ap.approval = { envelope, status: "approved", requiredApprovers: 1, checkedAt: ap.timestamp, approverKeyids: [keys.human!.keyid], provenance: "observed" };
+  };
+  const untrusted = ownLog({ crash: true, auth: approve() });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-untrusted", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization carries an approval that no trusted human key signed. The original is held to the approval check of an ordinary authorization: `reconciliation original authorization approval was valid` fails.", bundle: untrusted.bundle, ...F, approvalKeys: [], log: untrusted.log });
+  const otherCall = ownLog({ crash: true, auth: approve({ amount: 61, currency: "GBP" }) });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-other-call", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization carries an approval that a trusted human signed for another amount. The approval is valid, but it does not bind this call: `reconciliation original approval payload binding` fails.", bundle: otherCall.bundle, ...F, approvalKeys: ["human"], log: otherCall.log });
+  const unsignedFact = ownLog({ crash: true, auth: (ast) => { ast.predicate.facts = { partner: { tool: "partner.verdict", args: {}, value: "allow", resultDigest: digestOf("allow"), provenance: "attested" } }; } });
+  addCase({ name: "resigned-reconciliation-over-authorization-attested-fact-unsigned", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization has a fact marked attested that carries no signature. The original is held to the fact checks of an ordinary receipt: `reconciliation original fact partner signature (upstream key)` fails.", bundle: unsignedFact.bundle, ...F, log: unsignedFact.log });
   addCase({ name: "resigned-reconciliation-strict-original-not-strict", description: "A reconciliation whose issuer says `strict: true`, over an original whose issuer does not. The log's key signed the tree heads. Verified with strict required: the original is held to strict mode too, and `reconciliation original strict mode in force` fails.", bundle: strictLater.bundle, ...F, logKeys: ["log"], requireStrict: true, log: strictLater.log });
 } finally { await fhost.close(); await ffx.close(); }
 

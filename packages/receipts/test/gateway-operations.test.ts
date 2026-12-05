@@ -321,6 +321,39 @@ describe("financial operations through the gateway", () => {
     } finally { await host.close(); await fx.close(); }
   });
 
+  it("a call withheld after its authorization keeps its reservation until its receipt is in the log, and reconcile closes it", async () => {
+    const fx = await fixture();
+    fx.config.upstream.rest.tools[0].path = "/{resource}";
+    writeFileSync(fx.configFile, JSON.stringify(fx.config));
+    const inner = fileLog(fx.logFile, loadPrivateKey(join(fx.dir, "keys/gateway.key")));
+    let refusing = true;
+    let refusedEnvelope: unknown;
+    const log: LogSink = { ...inner, async append(leaf) {
+      if (refusing && !JSON.parse(Buffer.from(JSON.parse(leaf).payload, "base64").toString()).predicateType.includes("authorization")) { refusedEnvelope = JSON.parse(leaf); throw new Error("log unavailable"); }
+      return inner.append(leaf);
+    } };
+    const host = await createGatewayHost(loadConfig(fx.configFile), { log });
+    try {
+      const params = call(randomUUID(), 60, { resource: ".." });
+      const id = params._meta[OPERATION_META_KEY];
+      // the authorization is in the log, the connector refuses the call, and the log refuses the receipt
+      await expect(host.open(grant(fx)).handleCall(params)).rejects.toThrow(/log unavailable/);
+      expect(readRecord(fx, id).status).toBe("submitted");
+      expect(readRecord(fx, id).original).toBeDefined();
+      refusing = false;
+      // the limit is 100: the unclosed 60 still holds its amount
+      expect((await host.open(grant(fx)).handleCall(call(randomUUID(), 60, { resource: "refunds" }))).isError).toBe(true);
+      const closed = await host.reconcile(id);
+      expect(closed.envelope).toEqual(refusedEnvelope);
+      check(fx, closed);
+      expect(decode(closed).predicate).toMatchObject({ receiptId: readRecord(fx, id).originalReceiptId, execution: { status: "withheld" }, operation: { status: "failed" } });
+      expect(readRecord(fx, id).status).toBe("failed");
+      expect(await host.reconcile(id)).toEqual(closed);
+      expect((await host.open(grant(fx)).handleCall(call(randomUUID(), 60, { resource: "refunds" }))).isError).toBeFalsy();
+      expect(fx.api.posts).toBe(1);
+    } finally { await host.close(); await fx.close(); }
+  });
+
   it("exports a reconciliation as a provider read, never as a second allowed call of the payment tool", async () => {
     const fx = await fixture();
     const seen: { p: ReceiptPredicate; b: ReceiptBundle }[] = [];
@@ -557,7 +590,7 @@ describe("financial operations through the gateway", () => {
       expect(decode(bundleFor(fx, result)).predicate).toMatchObject({ execution: { status: "withheld" }, operation: { status: "failed" } });
       check(fx, bundleFor(fx, result));
       expect(fx.api.posts).toBe(0);
-      await expect(host.reconcile(params._meta[OPERATION_META_KEY])).rejects.toThrow(/never forwarded and needs no provider reconciliation/);
+      expect(await host.reconcile(params._meta[OPERATION_META_KEY])).toEqual(bundleFor(fx, result));
       expect((await session.handleCall(call())).isError).toBeFalsy();
       expect(fx.api.posts).toBe(1);
     } finally { restore(); await host.close(); await fx.close(); }
