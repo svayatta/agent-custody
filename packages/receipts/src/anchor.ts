@@ -5,12 +5,13 @@
 // tree is then caught from the chain alone, without trusting the log's operator, its checkpoints host, or the anchor's
 // own host. What a chain proves is that a checkpoint existed by a block's time; it says nothing about whether the
 // receipts under it are true.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalize, dsseVerify, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { inclusionProof, leafHash, rootOf, verifyConsistency, verifyInclusion, type InclusionProof } from "./log.ts";
 import { TREEHEAD_TYPE, treeHeadOf } from "./receipt.ts";
 import { fetchLogKeys } from "./signer.ts";
+import { replaceFile, tenantFolder } from "./witness.ts";
 
 /**
  * EVM chains known by name, with the chain id and a default fee cap in gwei per gas, sized to what one anchor costs
@@ -34,18 +35,28 @@ export function resolveAnchorChain(chain: string): { name: string | undefined; c
   return named ? { name: named[0], ...named[1] } : { name: undefined, chainId, maxFeeGwei: undefined };
 }
 
+/**
+ * A transaction that a chain sent. `fees` is what the chain needs to send another transaction in the place of this
+ * one: on an EVM chain, the fees that this one pays, in wei as decimal text. The anchor keeps it in its state, so a
+ * resend after a restart still knows it.
+ */
+export interface AnchorSent {
+  txHash: string;
+  fees?: Record<string, string>;
+}
+
 /** The chain the anchor writes to. `evmChain` in `anchor-evm.ts` is the one this package ships. */
 export interface AnchorChain {
   chainId: number;
   /** the anchor's address, lowercase hex; every anchor is a zero-value transaction from it to itself */
   address: string;
   /**
-   * Sends `data` as calldata and resolves to the transaction hash; throws when fees are above the cap. The transaction
-   * takes the address's first nonce that is not in a block. `replaces` is the hash of an earlier send of the same data
-   * that is in no block: the new transaction takes its place, so the two cannot both land, and the new one cannot wait
-   * behind it.
+   * Sends `data` as calldata; throws when fees are above the cap. The transaction takes the address's first nonce that
+   * is not in a block. `replaces` is an earlier send of the same data that is in no block: the new transaction takes
+   * its place, so the two cannot both land, and the new one cannot wait behind it. Resolves to the transaction hash, or
+   * to the hash with what the chain needs for a later replacement (`AnchorSent`).
    */
-  send(data: string, replaces?: string): Promise<string>;
+  send(data: string, replaces?: AnchorSent): Promise<string | AnchorSent>;
   /** null while the transaction is not in a block; `finalized` once that block is finalized */
   included(txHash: string): Promise<{ blockNumber: number; ok: boolean; finalized: boolean } | null>;
 }
@@ -63,7 +74,10 @@ export interface AnchorOptions {
   /** how long a run waits for its transaction to be finalized before leaving it to later runs; default ten minutes */
   waitMs?: number;
   pollMs?: number;
-  /** how long a transaction a reorg removed may stay out of every block before it is sent again; default thirty minutes */
+  /**
+   * how long a transaction may stay out of every block before the same root is sent again in its place, counted from
+   * the reorg that took it out of a block, or from its send when no block took it; default thirty minutes, one minute at least
+   */
   resendAfterMs?: number;
   fetch?: typeof fetch;
   warn?: (message: string) => void;
@@ -109,12 +123,12 @@ interface State {
   /** the last checkpoint anchored in a finalized block, for each log */
   anchored: Record<string, Entry>;
   /** sent and not yet finalized; `blockNumber` once it is in a block, `lostAt` once a reorg took it out again */
-  pending?: { txHash: string; root: string; sentAt: string; entries: Entry[]; blockNumber?: number; lostAt?: string };
+  pending?: { txHash: string; root: string; sentAt: string; entries: Entry[]; blockNumber?: number; lostAt?: string; fees?: Record<string, string> };
   /** logs anchored before that the address's newest transaction does not cover: the next run that verifies one sends for it */
   behind?: string[];
 }
 
-const safe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
+const sentOf = (sent: string | AnchorSent): AnchorSent => (typeof sent === "string" ? { txHash: sent } : sent);
 const slash = (u: string) => (u.endsWith("/") ? u : `${u}/`);
 const TAG = Buffer.from("agent-custody/anchor/1:").toString("hex");
 
@@ -136,7 +150,17 @@ export class Anchor {
   constructor(opts: AnchorOptions) {
     this.o = opts;
     this.f = opts.fetch ?? fetch;
-    this.warn = opts.warn ?? ((m) => console.error(m));
+    const warn = opts.warn ?? ((m) => console.error(m));
+    // a warning that cannot be written must not end a run
+    this.warn = (m) => {
+      try {
+        warn(m);
+      } catch {
+        /* the outcome of the run still says what went wrong */
+      }
+    };
+    if (opts.resendAfterMs !== undefined && !(opts.resendAfterMs >= 60_000)) throw new Error("resendAfterMs must be 60000 or more: each resend pays a higher fee");
+    for (const tenant of opts.tenants) tenantFolder(tenant);
     mkdirSync(join(opts.outDir, ".well-known"), { recursive: true });
     // for discovery only: a verifier pins the address it was given, never this file's
     writeFileSync(join(opts.outDir, ".well-known", "agent-custody-anchor.json"), JSON.stringify({ chainId: opts.chain.chainId, address: opts.chain.address }, null, 2));
@@ -171,9 +195,8 @@ export class Anchor {
   }
 
   private save(s: State): void {
-    const file = join(this.o.outDir, "state.json");
-    writeFileSync(`${file}.tmp`, JSON.stringify(s, null, 2));
-    renameSync(`${file}.tmp`, file);
+    // whole and on the disk: a state file that a power loss left empty would stop the anchor
+    replaceFile(join(this.o.outDir, "state.json"), JSON.stringify(s, null, 2));
   }
 
   private async get(url: URL): Promise<Response> {
@@ -181,7 +204,7 @@ export class Anchor {
   }
 
   private async latest(tenant: string): Promise<{ envelope: Envelope } | null> {
-    const res = await this.get(new URL(`${safe(tenant)}/latest.json`, slash(this.o.checkpointsUrl)));
+    const res = await this.get(new URL(`${tenantFolder(tenant)}/latest.json`, slash(this.o.checkpointsUrl)));
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`checkpoint for ${tenant}: ${res.status}`);
     return (await res.json()) as { envelope: Envelope };
@@ -199,11 +222,18 @@ export class Anchor {
     return this.load().pending !== undefined;
   }
 
-  /** One pass. Never throws; runs that overlap share one pass, so two transactions are never in flight at once. */
+  /** One pass. Never rejects; runs that overlap share one pass, so two transactions are never in flight at once. */
   runOnce(): Promise<AnchorRun> {
-    this.running ??= this.pass().finally(() => {
-      this.running = null;
-    });
+    this.running ??= this.pass()
+      .catch((e: unknown): AnchorRun => {
+        // what no step below catches, a state that cannot be written for example
+        const reason = e instanceof Error ? e.message : String(e);
+        this.warn(`agent-custody anchor: ${reason}`);
+        return { tenants: this.o.tenants.map((tenant) => ({ tenant, outcome: "unavailable", reason })), tx: { outcome: "failed", reason } };
+      })
+      .finally(() => {
+        this.running = null;
+      });
     return this.running;
   }
 
@@ -250,15 +280,15 @@ export class Anchor {
     const due = (t: AnchorTenantOutcome) => t.outcome === "moved" || (t.outcome === "unchanged" && (state.behind ?? []).includes(t.tenant));
     if (!tenants.some(due)) return { tenants, tx: { outcome: "none" } };
     const root = rootOf(entries.map((e) => anchorLeaf(e.checkpoint)));
-    let txHash: string;
+    let sent: AnchorSent;
     try {
-      txHash = await this.o.chain.send(anchorCalldata(root));
+      sent = sentOf(await this.o.chain.send(anchorCalldata(root)));
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       this.warn(`agent-custody anchor: not sent: ${reason}`);
       return { tenants, tx: { outcome: "failed", reason } };
     }
-    state.pending = { txHash, root, sentAt: new Date().toISOString(), entries };
+    state.pending = { txHash: sent.txHash, root, sentAt: new Date().toISOString(), entries, ...(sent.fees ? { fees: sent.fees } : {}) };
     state.behind = Object.keys(state.anchored).filter((tenant) => !entries.some((e) => e.tenant === tenant));
     this.save(state);
     const deadline = Date.now() + (this.o.waitMs ?? 600_000);
@@ -315,7 +345,10 @@ export class Anchor {
         // a transaction that never lands holds the address, and nothing is anchored again.
         const lost = p.txHash;
         try {
-          p.txHash = await this.o.chain.send(anchorCalldata(p.root), lost);
+          const sent = sentOf(await this.o.chain.send(anchorCalldata(p.root), { txHash: lost, ...(p.fees ? { fees: p.fees } : {}) }));
+          p.txHash = sent.txHash;
+          // the fees of the earlier send stay when the chain gives none, so the next resend still pays more than both
+          if (sent.fees) p.fees = sent.fees;
           p.sentAt = new Date().toISOString();
           delete p.lostAt;
           this.save(state);
@@ -352,24 +385,24 @@ export class Anchor {
     const leaves = p.entries.map((e) => anchorLeaf(e.checkpoint));
     p.entries.forEach((e, i) => {
       const record: AnchorRecord = { tenant: e.tenant, logId: e.logId, treeSize: e.treeSize, rootHash: e.rootHash, checkpoint: e.checkpoint, anchor: { chainId: this.o.chain.chainId, address: this.o.chain.address, txHash: p.txHash, blockNumber, root: p.root, proof: inclusionProof(leaves, i), sentAt: p.sentAt } };
-      const dir = join(this.o.outDir, safe(e.tenant));
+      const dir = join(this.o.outDir, tenantFolder(e.tenant));
       mkdirSync(dir, { recursive: true });
       const text = JSON.stringify(record, null, 2);
-      writeFileSync(join(dir, `${e.treeSize}.json`), text);
-      writeFileSync(join(dir, "latest.json"), text);
+      replaceFile(join(dir, `${e.treeSize}.json`), text);
+      replaceFile(join(dir, "latest.json"), text);
     });
   }
 
   /** An alarm is written where the records would have gone, so whoever reads the anchor's host sees it. */
   private refuse(tenant: string, reason: string, envelope: Envelope): AnchorTenantOutcome {
-    const dir = join(this.o.outDir, safe(tenant));
+    const dir = join(this.o.outDir, tenantFolder(tenant));
     mkdirSync(dir, { recursive: true });
     const at = new Date().toISOString();
     const stamp = at.replace(/[:.]/g, "-");
     let file = join(dir, `ALARM-${stamp}.json`);
     for (let n = 2; existsSync(file); n++) file = join(dir, `ALARM-${stamp}-${n}.json`);
-    writeFileSync(file, JSON.stringify({ tenant, at, reason, checkpoint: envelope }, null, 2));
-    writeFileSync(join(dir, "ALARM.json"), JSON.stringify({ tenant, at, reason }, null, 2));
+    replaceFile(file, JSON.stringify({ tenant, at, reason, checkpoint: envelope }, null, 2));
+    replaceFile(join(dir, "ALARM.json"), JSON.stringify({ tenant, at, reason }, null, 2));
     this.warn(`agent-custody anchor: REFUSED ${tenant}: ${reason}`);
     return { tenant, outcome: "refused", reason };
   }

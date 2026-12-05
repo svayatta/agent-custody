@@ -65,6 +65,8 @@ function devnet(chainId = 1) {
     baseFeeGwei: 2n,
     finalizedLag: 0,
     revertNext: false,
+    /** an endpoint that does not show a transaction until it is in a block, as some providers do */
+    hideWaiting: false,
     sent: [] as Tx[],
     mine(include = true) {
       const prev = blocks[blocks.length - 1]!;
@@ -146,7 +148,7 @@ function devnet(chainId = 1) {
         }
         case "eth_getTransactionByHash": {
           const t = txs.get(String(p[0]));
-          return t ? txJson(t) : null;
+          return t && !(net.hideWaiting && t.blockNumber === null) ? txJson(t) : null;
         }
         case "eth_getTransactionReceipt": {
           const t = txs.get(String(p[0]));
@@ -443,7 +445,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
       vi.useRealTimers();
     }
     expect(net.sent.length).toBe(before + 1);
-    // the same root at the same nonce: with the dropped transaction's nonce free, it may even be the same signed transaction
+    // the same root at the same nonce, which the dropped transaction left free
     const resent = net.sent[net.sent.length - 1]!;
     expect(resent.input).toBe(lost.input);
     expect(resent.nonce).toBe(lost.nonce);
@@ -712,6 +714,7 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     warnings.length = 0;
     net.baseFeeGwei = 2n;
     net.finalizedLag = 0;
+    net.hideWaiting = false;
     vi.useRealTimers();
   });
   afterAll(async () => {
@@ -872,8 +875,55 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     const done = await a.runOnce();
     expect(done.tx.outcome).toBe("anchored");
     const sent = net.sent.length;
-    expect(await chain.send(forgotten.input, (done.tx as { txHash: string }).txHash)).toBe((done.tx as { txHash: string }).txHash);
+    const landed = { txHash: (done.tx as { txHash: string }).txHash };
+    expect(await chain.send(forgotten.input, landed)).toBe(landed);
     expect(net.sent.length).toBe(sent);
+  });
+
+  it("pays more than the transaction it replaces from its own record of the fees, also after a restart and when the endpoint does not show that transaction", async () => {
+    const a = make("hidden", { resendAfterMs: 1_800_000 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    const first = net.sent[net.sent.length - 1]!;
+    // the nodes hold the transaction, and the endpoint says that it knows no such transaction
+    net.hideWaiting = true;
+    net.mine(false);
+    vi.setSystemTime(Date.now() + 1_800_000);
+    // a new process: what it knows of the first send is what the state holds
+    const restarted = make("hidden", { resendAfterMs: 1_800_000 });
+    expect((await restarted.runOnce()).tx.outcome).toBe("pending");
+    expect(warnings.filter((w) => /underpriced/.test(w))).toEqual([]);
+    const second = net.sent[net.sent.length - 1]!;
+    expect(second.hash).not.toBe(first.hash);
+    expect(second.nonce).toBe(first.nonce);
+    expect(second.maxFeePerGas * 10n).toBeGreaterThanOrEqual(first.maxFeePerGas * 11n);
+    expect(second.maxPriorityFeePerGas * 10n).toBeGreaterThanOrEqual(first.maxPriorityFeePerGas * 11n);
+    // and a third send pays more than the second
+    net.mine(false);
+    vi.setSystemTime(Date.now() + 1_800_000);
+    expect((await restarted.runOnce()).tx.outcome).toBe("pending");
+    const third = net.sent[net.sent.length - 1]!;
+    expect(third.maxFeePerGas * 10n).toBeGreaterThanOrEqual(second.maxFeePerGas * 11n);
+    net.mine();
+    expect((await restarted.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: third.hash });
+  });
+
+  it("takes no resend time under a minute and no log name that is a directory, and a run does not reject when a warning or the state cannot be written", async () => {
+    expect(() => make("bounds", { resendAfterMs: 0 })).toThrow(/resendAfterMs must be 60000 or more/);
+    for (const tenant of ["..", ".", ""]) expect(() => make("bounds", { tenants: [tenant] })).toThrow(/is not the name of a log/);
+    const closed = () => {
+      throw new Error("stderr is closed");
+    };
+    const a = make("no-warn", { warn: closed });
+    failing.set("agent-custody-log.json", 503);
+    expect((await a.runOnce()).tenants).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/serves no key document: 503/) }]);
+    failing.clear();
+    // the state cannot be written after the send: the run says so, and does not reject
+    const b = make("no-state");
+    mkdirSync(join(dir, "no-state", `state.json.${process.pid}.tmp`), { recursive: true });
+    expect((await b.runOnce()).tx).toMatchObject({ outcome: "failed", reason: expect.stringMatching(/EISDIR|EACCES|EPERM/) });
+    // that transaction is in no state, so it must land before the next test sends from this address
+    net.mine();
   });
 
   it("leaves a log that it refused or could not read out of the transaction, so that log's record keeps its older block", async () => {

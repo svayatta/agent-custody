@@ -150,7 +150,9 @@ One replica, `Recreate` strategy, a `ReadWriteOnce` volume: a log has one writer
 
 The line prints only when a check fails. The witness never deletes `ALARM.json`, so the line keeps failing until the witness operator removes the file after the cause is understood.
 
-**The witness's state.** The witness writes the head that it signs to `state.json` before it publishes the signature. Only a missing `state.json` means that the witness has signed nothing for that log. If the file is there and the witness cannot read a head from it, the witness signs nothing for that log, and each run reports the log as `unavailable`, until the file is restored. Do not delete the file to start the witness again: a witness without its last head signs whatever history the log shows it.
+**The witness's state.** The witness writes the head that it signs to `state.json` before it publishes the signature. Only a missing `state.json`, in a folder with no `latest.json`, means that the witness has signed nothing for that log. The witness signs nothing for a log, and each run reports the log as `unavailable`, while one of these is true: it cannot read a head from `state.json`; `state.json` is absent and `latest.json` is there; or `state.json` is behind `latest.json`. Restore `state.json` with the head that `latest.json` holds (`treeSize`, `rootHash`, `logId`). Do not delete the file to start the witness again: a witness without its last head signs whatever history the log shows it.
+
+Run one witness on a directory. A second run on the same directory (`witness --once` from cron beside the service, for example) signs nothing for a log while the first run holds that log's `.state.lock`, and reports the log as `unavailable`. `witness --once` exits 1 when a log is refused or `unavailable`.
 
 **Rotating the witness key.** Run these steps in `deploy/witness/` on the witness host. Keep the `witnessed` volume: it holds `state.json`, the last head the witness signed.
 

@@ -726,7 +726,8 @@ async function main(argv: string[]): Promise<number> {
       if (values.once) {
         const outcomes = await w.runOnce();
         for (const o of outcomes) console.log(`${o.tenant.padEnd(20)} ${o.outcome}${"treeSize" in o ? ` at ${o.treeSize}` : ""}${"reason" in o ? `: ${o.reason}` : ""}`);
-        return outcomes.some((o) => o.outcome === "refused") ? 1 : 0;
+        // a log that was not checked is not a log that is in order: only "countersigned" and "unchanged" exit 0
+        return outcomes.some((o) => o.outcome === "refused" || o.outcome === "unavailable") ? 1 : 0;
       }
       console.error(`agent-custody witness: keyid=${w.keyid} watching ${values["log-url"]} via ${values["checkpoints-url"]} every ${values.every}s, writing to ${values.out}`);
       w.start(everyMs);

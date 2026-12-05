@@ -45,22 +45,27 @@ export async function evmChain(o: EvmChainOptions): Promise<AnchorChain> {
       const fees = await client.estimateFeesPerGas();
       let { maxFeePerGas, maxPriorityFeePerGas } = fees;
       if (replaces) {
-        const earlier = await client.getTransaction({ hash: replaces as `0x${string}` }).catch((e: unknown) => {
+        const earlier = await client.getTransaction({ hash: replaces.txHash as `0x${string}` }).catch((e: unknown) => {
           if (e instanceof viem.TransactionNotFoundError) return null;
           throw e;
         });
         // it landed after all: it is the transaction that carries the data
         if (earlier && earlier.blockNumber !== null) return replaces;
-        // a node that still holds the earlier transaction takes another at its nonce only for a higher fee, a tenth more as a rule
+        // A node that holds the earlier transaction takes another at its nonce only for a higher fee, a tenth more as a
+        // rule, so the new one pays an eighth more. The fees come from the record of the earlier send: an endpoint
+        // that does not show a waiting transaction is no sign that no node holds it.
+        const wei = (text: string | undefined) => (text !== undefined && /^[0-9]+$/.test(text) ? BigInt(text) : undefined);
         const raised = (fee: bigint | undefined, now: bigint) => (fee === undefined || now > fee + fee / 8n ? now : fee + fee / 8n + 1n);
-        if (earlier) [maxFeePerGas, maxPriorityFeePerGas] = [raised(earlier.maxFeePerGas, maxFeePerGas), raised(earlier.maxPriorityFeePerGas, maxPriorityFeePerGas)];
+        maxFeePerGas = raised(wei(replaces.fees?.maxFeePerGas) ?? earlier?.maxFeePerGas, maxFeePerGas);
+        maxPriorityFeePerGas = raised(wei(replaces.fees?.maxPriorityFeePerGas) ?? earlier?.maxPriorityFeePerGas, maxPriorityFeePerGas);
       }
       if (maxFeePerGas > cap) throw new Error(`fees are ${viem.formatGwei(maxFeePerGas)} gwei per gas, above the cap of ${o.maxFeeGwei}`);
       // The count of the address's transactions in blocks is the first nonce that is free. The anchor has one
       // transaction in flight at most, so this is the nonce of the one it replaces. A nonce that also counted the
       // transactions that wait would put this one behind a transaction that never lands.
       const nonce = await client.getTransactionCount({ address: account.address, blockTag: "latest" });
-      return client.sendTransaction({ to: account.address, value: 0n, data: data as `0x${string}`, maxFeePerGas, maxPriorityFeePerGas, nonce });
+      const txHash = await client.sendTransaction({ to: account.address, value: 0n, data: data as `0x${string}`, maxFeePerGas, maxPriorityFeePerGas, nonce });
+      return { txHash, fees: { maxFeePerGas: String(maxFeePerGas), maxPriorityFeePerGas: String(maxPriorityFeePerGas) } };
     },
     async included(txHash) {
       try {

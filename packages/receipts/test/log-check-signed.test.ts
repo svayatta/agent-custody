@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { dirCheckpoints, type CheckpointStore } from "../src/checkpoints.ts";
-import { dsseSign, generateKeyPair } from "../src/crypto.ts";
+import { dsseCountersign, dsseSign, generateKeyPair } from "../src/crypto.ts";
 import { checkLog, type LogCheckResult } from "../src/log-check.ts";
 import { CheckpointPublisher, fileResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { TREEHEAD_TYPE } from "../src/receipt.ts";
@@ -32,6 +32,7 @@ const detail = (r: LogCheckResult, name: string) => r.checks.find((c) => c.name 
 
 describe("log-check reads what the log signed", () => {
   const logKey = generateKeyPair();
+  const witnessKey = generateKeyPair();
   let dir: string;
   let log: RunningLog;
   let store: CheckpointStore;
@@ -61,7 +62,7 @@ describe("log-check reads what the log signed", () => {
     log = await serveLog(resolver, signer, { port: 0, checkpoints: store });
     publisher = new CheckpointPublisher(resolver, signer, store, 60_000);
     cpHost = await staticHost(join(dir, "checkpoints"));
-    witness = new Witness({ logUrl: log.url, checkpointsUrl: cpHost.url, tenants: ["default"], key: generateKeyPair(), outDir: join(dir, "witnessed"), warn: () => {} });
+    witness = new Witness({ logUrl: log.url, checkpointsUrl: cpHost.url, tenants: ["default"], key: witnessKey, outDir: join(dir, "witnessed"), warn: () => {} });
     wHost = await staticHost(join(dir, "witnessed"));
     await post("a");
     await publisher.publishOnce();
@@ -124,5 +125,58 @@ describe("log-check reads what the log signed", () => {
     } finally {
       forged();
     }
+  });
+
+  it("does not measure a lag from a signed time that is in the future", async () => {
+    // the checkpoint is at the head, the witness is behind it, and the checkpoint is dated far ahead
+    await signedAt("2099-01-01T00:00:00.000Z");
+    const idle = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, witnessUrl: wHost.url });
+    expect(failing(idle)).toEqual(["checkpoint keeps up with the head", "witness keeps up with the checkpoints"]);
+    expect(detail(idle, "checkpoint keeps up with the head")).toMatch(/the signed time 2099-01-01T00:00:00.000Z is in the future$/);
+    // the head moves on: the checkpoint that is dated ahead does not keep up for ever
+    await post("c");
+    const ahead = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url });
+    expect(failing(ahead)).toEqual(["checkpoint keeps up with the head"]);
+    expect(detail(ahead, "checkpoint keeps up with the head")).toMatch(/^checkpoint at 2 signed -\d+s ago, head at 3; the signed time .* is in the future$/);
+    // a clock that is a minute ahead of this one is no failure
+    await signedAt(new Date(Date.now() + 60_000).toISOString());
+    expect(failing(await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url }))).toEqual([]);
+  });
+
+  it("does not take the head of another log, a head beyond the log's own, or another root, for this log's countersigned checkpoint", async () => {
+    await publisher.publishOnce();
+    await witness.runOnce();
+    const probe = () => checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, witnessUrl: wHost.url });
+    expect(failing(await probe())).toEqual([]);
+    const cp = (await store.latest("default"))!;
+    const at = new Date().toISOString();
+    // each head is signed by the log's key and countersigned by the witness: only what it says is wrong
+    const cases: [head: { treeSize: number; rootHash: string; log: string }, wrong: RegExp][] = [
+      [{ treeSize: 9, rootHash: "cd".repeat(32), log: "another-log" }, /names log another-log, the head names probed/],
+      [{ treeSize: 9, rootHash: "cd".repeat(32), log: "probed" }, /at 9 is AHEAD of the head at 3/],
+      [{ treeSize: cp.treeSize, rootHash: "cd".repeat(32), log: "probed" }, /different roots at size 3/],
+    ];
+    for (const [head, wrong] of cases) {
+      const restore = relabel(join(dir, "witnessed", "default", "latest.json"), { envelope: dsseCountersign(dsseSign(TREEHEAD_TYPE, { ...head, timestamp: at }, logKey), witnessKey) });
+      try {
+        const r = await probe();
+        expect(failing(r)).toEqual(["witness has countersigned", "witness keeps up with the checkpoints"]);
+        expect(detail(r, "witness has countersigned")).toMatch(wrong);
+      } finally {
+        restore();
+      }
+    }
+    // the checkpoints host serves the checkpoint of another log under the same key
+    const restore = relabel(join(dir, "checkpoints", "default", "latest.json"), { envelope: dsseSign(TREEHEAD_TYPE, { treeSize: cp.treeSize, rootHash: cp.rootHash, timestamp: at, log: "another-log" }, logKey) });
+    try {
+      const r = await probe();
+      expect(failing(r)).toEqual(["latest checkpoint verifies"]);
+      expect(detail(r, "latest checkpoint verifies")).toBe("the checkpoint names log another-log, the head names probed");
+    } finally {
+      restore();
+    }
+    // a log name that is a directory is never a path on a host
+    const named = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, tenants: [".."] });
+    expect(named.ok).toBe(false);
   });
 });
