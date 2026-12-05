@@ -1,6 +1,6 @@
 // One lock file design for the files that many processes write: the outbox and the local receipt log.
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { ownerAlive, ownProcessStamp } from "./operations.ts";
 
@@ -8,7 +8,40 @@ import { ownerAlive, ownProcessStamp } from "./operations.ts";
 const UNREADABLE_STALE_MS = 60_000;
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-interface LockOwner { token: string; pid: number; start?: string; host: string }
+interface LockOwner { token: string; pid: number; start?: string; host: string; boot?: string; pidns?: string }
+
+interface ProcessSpace { boot?: string; pidns?: string }
+let space: ProcessSpace | undefined;
+
+/**
+ * Where a pid names this process: the kernel (its boot id) and the PID namespace. Containers that share a hostname can
+ * each have a PID namespace of their own. Read once, since neither changes while the process runs. A field is absent
+ * where /proc does not have it.
+ */
+export function ownProcessSpace(): ProcessSpace {
+  if (!space) {
+    const found: ProcessSpace = {};
+    try {
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      if (boot) found.boot = boot;
+    } catch {
+      // no /proc
+    }
+    try {
+      found.pidns = readlinkSync("/proc/self/ns/pid");
+    } catch {
+      // no /proc
+    }
+    space = found;
+  }
+  return space;
+}
+
+/** Whether the owner's pid names a process here. Where /proc has neither field, an equal hostname decides, as before. */
+function sameSpace(owner: LockOwner): boolean {
+  const own = ownProcessSpace();
+  return owner.boot === own.boot && owner.pidns === own.pidns;
+}
 
 function readOwner(lockFile: string): LockOwner | undefined {
   try {
@@ -22,8 +55,11 @@ function readOwner(lockFile: string): LockOwner | undefined {
 type Judgment = "held" | "gone" | { token: string | undefined; ino: number };
 
 /**
- * A lock is stale when its owner on this host is gone. A live owner on this host keeps its lock, so a laptop that
- * sleeps while it holds the lock keeps it. The owner on another host, and a file with no readable owner, are judged by age.
+ * A lock is stale when its owner is gone. The owner's pid tells that only on this host, on this kernel, and in this PID
+ * namespace: a live owner there keeps its lock, so a laptop that sleeps while it holds the lock keeps it. In a container
+ * that shares the hostname and has a PID namespace of its own, the owner's pid names no process or another one. So the
+ * owner in another namespace, the owner on another host, an owner that an earlier version recorded without a
+ * namespace, and a file with no readable owner are judged by age.
  */
 function judge(lockFile: string, staleMs: number): Judgment {
   try {
@@ -32,7 +68,7 @@ function judge(lockFile: string, staleMs: number): Judgment {
     const owner = readOwner(lockFile);
     const stale = { token: owner?.token, ino: st.ino };
     if (!owner) return age > UNREADABLE_STALE_MS ? stale : "held";
-    if (owner.host === hostname()) return ownerAlive({ ownerPid: owner.pid, ...(owner.start ? { ownerStart: owner.start } : {}) }) ? "held" : stale;
+    if (owner.host === hostname() && sameSpace(owner)) return ownerAlive({ ownerPid: owner.pid, ...(owner.start ? { ownerStart: owner.start } : {}) }) ? "held" : stale;
     return age > staleMs ? stale : "held";
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return "gone";
@@ -73,7 +109,7 @@ export function breakLock(lockFile: string, judged: { token: string | undefined;
  */
 export function takeLock(lockFile: string, staleMs: number): (() => void) | undefined {
   const token = randomUUID();
-  const body = JSON.stringify({ token, pid: process.pid, start: ownProcessStamp(), host: hostname() });
+  const body = JSON.stringify({ token, pid: process.pid, start: ownProcessStamp(), host: hostname(), ...ownProcessSpace() });
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const fd = openSync(lockFile, "wx", 0o600);

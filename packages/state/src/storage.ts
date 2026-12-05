@@ -138,6 +138,8 @@ export class JsonlStore implements EventStore {
   private readonly seen: Seen = { fd: null, dev: 0n, ino: 0n };
   /** how much of the file `cache` holds */
   private bytes = 0;
+  /** whether those bytes end in a whole event with no newline after it, which the next append must not join */
+  private unterminated = false;
   private readonly inTurn = queue();
   constructor(file: string) {
     this.location = file;
@@ -185,6 +187,7 @@ export class JsonlStore implements EventStore {
     }
     for (const e of events) this.cache.push(e);
     this.bytes += read;
+    if (read > 0) this.unterminated = buf[read - 1] !== 0x0a;
     return this.cache;
   }
   private reset(): void {
@@ -192,6 +195,7 @@ export class JsonlStore implements EventStore {
     this.seen.fd = null;
     this.cache = [];
     this.bytes = 0;
+    this.unterminated = false;
   }
   /** Opens the file as it is now and returns its size. A replace can fall between a stat and this open, so the size is the opened file's. */
   private open(): number {
@@ -218,7 +222,7 @@ export class JsonlStore implements EventStore {
   }
   async append(event: LedgerEvent): Promise<void> {
     this.all(true);
-    appendFileSync(this.location, JSON.stringify(event) + "\n");
+    appendFileSync(this.location, `${this.unterminated ? "\n" : ""}${JSON.stringify(event)}\n`);
   }
   async replaceAssert(event: AssertEvent): Promise<void> {
     const all = this.all(true).map((e) => (e.kind === "assert" && e.eventId === event.eventId ? event : e));

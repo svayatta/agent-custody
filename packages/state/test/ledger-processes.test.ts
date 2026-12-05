@@ -8,7 +8,7 @@
 // session, with two Ledger objects on one store; and a server in Docker with a process of its own, when a Docker
 // daemon is there. Without one that form says so and skips.
 import { execSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, statSync, truncateSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -230,7 +230,7 @@ describe.each(backends)("two writers on one ledger: %s", (_name, open) => {
   });
 });
 
-describe("a JSONL ledger that another process is writing", () => {
+describe("the last line of a JSONL ledger", () => {
   // A reader takes no lock, so it can read while another process is in the middle of its line. That line is not an
   // event yet, and the reader must not fail on it. A writer holds the lock, so such a line is one that a writer left
   // cut: an event appended after it would join it on one line, and neither would read again.
@@ -242,6 +242,17 @@ describe("a JSONL ledger that another process is writing", () => {
     expect((await keep(new Ledger(location)).asOf()).map((f) => f.value)).toEqual([5000]);
     await expect(ledger.assert({ subject: "acct:42", predicate: "note", space: "org", actor: "agent:billing", value: "x" })).rejects.toThrow(/cut short/);
     expect(readFileSync(location, "utf8").endsWith('"txTime":"2026-')).toBe(true);
+  });
+
+  // A line cut just before its newline, or completed by hand, is a whole event with no newline after it. The next
+  // event appended straight after it joins it on one line, and from then on no reader opens the file.
+  it("puts the next event on a line of its own after a last event with no newline", async () => {
+    const location = file("ledger.jsonl");
+    await keep(new Ledger(location)).assert({ subject: "acct:42", predicate: "credit_limit", space: "org", actor: "agent:billing", value: 5000 });
+    truncateSync(location, statSync(location).size - 1);
+    await keep(new Ledger(location)).assert({ subject: "acct:42", predicate: "note", space: "org", actor: "agent:billing", value: "called on Monday" });
+    expect((await keep(new Ledger(location)).asOf()).map((f) => f.value)).toEqual([5000, "called on Monday"]);
+    expect(readFileSync(location, "utf8").split("\n")).toHaveLength(3);
   });
 });
 
