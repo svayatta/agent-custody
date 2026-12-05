@@ -385,6 +385,19 @@ await clrGw.close();
 addCase({ name: "gateway-private-clear-result-upstream-attested", description: "A refund whose arguments are withheld (digest) and whose result the rule leaves in clear. The result's _meta is withheld, as it always is under a private rule, and the upstream's plain attestation stays in clear beside the result. With the upstream key given, `upstream signature (upstream key)` runs and passes in both verifiers: the signature covers the content and isError, never _meta. The expected outcome alone cannot tell a pass from a skip; the wrong-key case beside it shows the check runs.", bundle: bundleFile(clrFx.receiptsDir, String(clrCall._meta?.[RECEIPT_META_KEY])), issuerKeys: ["clear-result-gateway"], principalKeys: ["clear-result-principal"], logKeys: [], upstreamKeys: ["clear-result-upstream"], log: logLines(clrFx.logFile) });
 addCase({ name: "gateway-private-clear-result-upstream-wrong-key", description: "The same receipt with the principal's key offered as the upstream key. The check runs rather than being skipped for the withheld _meta, so `upstream signature (upstream key)` fails in both verifiers; everything else passes.", bundle: bundleFile(clrFx.receiptsDir, String(clrCall._meta?.[RECEIPT_META_KEY])), issuerKeys: ["clear-result-gateway"], principalKeys: ["clear-result-principal"], logKeys: [], upstreamKeys: ["clear-result-principal"], log: logLines(clrFx.logFile) });
 addCase({ name: "gateway-executed-private", description: "A refund whose capture rule withholds the note (encrypted), the provider's answer (digest), and the customer record (encrypted): the receipt carries commitments, the digests are over the whole call, and without the key or a disclosure the verifier passes them as committed, not recomputed, and does not check the upstream's signature.", bundle: privateBundle, ...CAP, upstreamKeys: ["capture-upstream"], log: logLines(capFx.logFile) });
+// a Rego deny message can quote the arguments (needs the opa binary, as the Rego tests do)
+const regoFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-rego-private-")));
+{
+  writeFileSync(join(regoFx.dir, "policy.rego"), 'package agentcustody\n\ndeny contains concat("", ["customer ", input.context.args.customer_id, " is flagged"]) if input.action == "stripe.refund"\n');
+  const cfg = JSON.parse(readFileSync(regoFx.configFile, "utf8"));
+  writeFileSync(regoFx.configFile, JSON.stringify({ ...cfg, policyFile: "policy.rego", capture: { "*": { args: { mode: "digest" } } } }));
+}
+key("rego-private-gateway", regoFx.gatewayPub);
+key("rego-private-principal", regoFx.principalPub);
+const regoGw = await createGateway(loadConfig(regoFx.configFile));
+const regoDenied = await regoGw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } });
+await regoGw.close();
+addCase({ name: "gateway-rego-denied-private", description: "A refund that a Rego `deny` rule refuses, with a message that quotes the customer id, under a rule that withholds the arguments (digest). The reasons name only the rule (`data.agentcustody.deny`). The message is in `policy.errors`, which the rule withholds, so the customer id is not in clear anywhere in the receipt. Every verifier passes `withheld policy.errors` as committed.", bundle: bundleFile(regoFx.receiptsDir, String(regoDenied._meta?.[RECEIPT_META_KEY])), issuerKeys: ["rego-private-gateway"], principalKeys: ["rego-private-principal"], logKeys: [], log: logLines(regoFx.logFile) });
 // commitment-shaped data without a capture note is ordinary data: the digest covers it and a verifier must not take it for a withheld field
 const shapedFx = buildSdkFixture(mkdtempSync(join(tmpdir(), "vectors-shaped-")));
 key("shaped-app", shapedFx.appPub);
@@ -495,6 +508,17 @@ const olog = logLines(ofx.logFile);
 const O = { issuerKeys: ["gateway-observe"], principalKeys: ["principal-observe"], logKeys: [] as string[] };
 addCase({ name: "gateway-observe-denied", description: "The over-limit refund through a gateway in observe mode: the policy says deny, the call was forwarded anyway, and the receipt carries enforced: false. Every check passes; the consistency check names the mode.", bundle: observedBundle, ...O, log: olog });
 addCase({ name: "resigned-observe-flag-stripped", description: "The same receipt with enforced: false removed and re-signed with the gateway key: a deny now claims to have been enforced beside an executed call, and the consistency check fails.", bundle: resigned(observedBundle, ogatewayKey, (st) => { delete st.predicate.policy!.enforced; }), ...O, log: olog });
+const opFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-observe-precommit-")));
+{
+  const cfg = JSON.parse(readFileSync(opFx.configFile, "utf8"));
+  writeFileSync(opFx.configFile, JSON.stringify({ ...cfg, mode: "observe", precommit: ["stripe.refund"] }));
+}
+key("gateway-observe-precommit", opFx.gatewayPub);
+key("principal-observe-precommit", opFx.principalPub);
+const opGw = await createGateway(loadConfig(opFx.configFile));
+const observedPrecommit = await opGw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000000 } });
+await opGw.close();
+addCase({ name: "gateway-observe-denied-precommitted", description: "The over-limit refund through a gateway in observe mode, where the refund tool is consequential. The policy says deny and the gateway forwarded the call, so it committed the authorization to the log first, with `decision: \"deny\"` and `enforced: false`. Every verifier accepts that authorization as one that names this call.", bundle: bundleFile(opFx.receiptsDir, String(observedPrecommit._meta?.[RECEIPT_META_KEY])), issuerKeys: ["gateway-observe-precommit"], principalKeys: ["principal-observe-precommit"], logKeys: [], log: logLines(opFx.logFile) });
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----
 const cfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-precommit-")));

@@ -36,7 +36,7 @@ The configured policy's decision for a call, without recording anything. `null` 
 { "decision": "deny", "reasons": [], "errors": ["no permit policy matched"], "policyDigest": "0e568d6e63ba…" }
 ```
 
-`reasons` are the ids of the policies that decided; `errors` are evaluation errors, and any error is a deny.
+`reasons` are the ids of the policies that decided; `errors` are evaluation errors and the messages of a Rego `deny` rule, and any error is a deny.
 
 ## `POST /record`
 

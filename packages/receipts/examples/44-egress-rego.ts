@@ -48,7 +48,7 @@ const receiptOf = async (id: string) => {
 const decode = (b: ReceiptBundle) => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
 const auth = proxyAuth(EGRESS_AGENT, EGRESS_SECRET);
 
-step(2, "the agent tries the payment provider directly; the Rego deny rule refuses it, and its string is the reason");
+step(2, "the agent tries the payment provider directly; the Rego deny rule refuses it, and its string is in the reason");
 const refused = await connectThrough(port, "api.stripe.com:443", auth);
 refused.socket.destroy();
 const refusedBundle = await receiptOf(refused.headers[RECEIPT_HEADER]!);

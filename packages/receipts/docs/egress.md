@@ -103,7 +103,7 @@ allow if {
 }
 ```
 
-`endswith(d.host, ".example.com")` is Cedar's `like "*.example.com"`. A `deny` entry wins over `allow`, as a `forbid` wins over a `permit`, and its strings are the reason in the 403 and in the receipt. The receipt's `policyDigest` is the sha256 of the file's text, as for Cedar.
+`endswith(d.host, ".example.com")` is Cedar's `like "*.example.com"`. A `deny` entry wins over `allow`, as a `forbid` wins over a `permit`, and the 403 reason gives the rule and its strings. The receipt's `reasons` name the rule, `data.agentcustody.deny`, and its `errors` keep the strings. The receipt's `policyDigest` is the sha256 of the file's text, as for Cedar.
 
 An OPA server (`opa: { url }`) is not supported here yet. The gateway can ask one, but the witness decides each connection synchronously, before it relays a byte. An HTTP query per connection would need that decision to wait, and fail closed, on a server outside the witness. Use a `.rego` file.
 

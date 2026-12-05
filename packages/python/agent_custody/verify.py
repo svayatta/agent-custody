@@ -1285,7 +1285,8 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
         and _at(q, ("request", "argsDigest")) == p["request"]["argsDigest"]
         and _at(q, ("agent", "id")) == p["agent"]["id"]
         and _at(q, ("principal", "id")) == p["principal"].get("id")
-        and _at(q, ("policy", "decision")) == "allow"
+        # an observe-mode deny is forwarded, so it is precommitted too
+        and (_at(q, ("policy", "decision")) == "allow" or (_at(q, ("policy", "decision")) == "deny" and _at(q, ("policy", "enforced")) is False))
     )
     add("authorization names this call", names)
     if not isinstance(q, dict):

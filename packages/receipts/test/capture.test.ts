@@ -2,7 +2,7 @@
 // (the issuer's view of the whole statement), the digests and signatures are over the whole call, salted, and the
 // verifier recomputes them when the values are in clear, disclosed, or revealed with the customer's key, and says
 // "committed, not recomputed" when they are not.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -16,6 +16,7 @@ import { pruneLog, SALTS_DIR } from "../src/retention.ts";
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { digestOf, loadPublicKey } from "../src/crypto.ts";
 import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
+import { createIssuer } from "../src/issue.ts";
 import { RECEIPT_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
@@ -36,6 +37,7 @@ const text = (r: { content: { type: string; text?: string }[] }) => (r.content[0
 const withheldPaths = (p: ReceiptPredicate) => (p.capture?.withheld ?? []).map((w) => w.join("."));
 /** the salts the issuer kept beside a receipt, never in it: those of digest-only commitments; an encrypted one's salt comes back with the key */
 const saltsOf = (receiptsDir: string, id: string) => (existsSync(join(receiptsDir, SALTS_DIR, `${id}.json`)) ? (JSON.parse(readFileSync(join(receiptsDir, SALTS_DIR, `${id}.json`), "utf8")) as { salts: Record<string, string> }).salts : {});
+const authorizationSaltsOf = (receiptsDir: string, id: string) => saltsOf(receiptsDir, `${id}.authorization`);
 const allSalts = (receiptsDir: string, p: ReceiptPredicate, k?: Buffer) => ({ ...saltsOf(receiptsDir, p.receiptId), ...Object.fromEntries(restorePaths(p, p.capture, undefined, k).salts) });
 /** the salt a digest over `prefix` was made with, from the kept salts */
 const saltFor = (note: CaptureNote | undefined, salts: Record<string, string>, prefix: Path) => digestSalt((note?.withheld ?? []).filter((w) => prefix.every((s, i) => w[i] === s)).map((w) => salts[pathKey(w)]!));
@@ -936,13 +938,51 @@ describe("private evidence through the gateway", () => {
       // pruned, the call leaves nothing behind: not the bundle, not the salts, not the authorization that was committed before it
       const authorizationFile = join(fx8.receiptsDir, `${p.receiptId}.authorization.json`);
       expect(existsSync(authorizationFile)).toBe(true);
+      expect(authorizationSaltsOf(fx8.receiptsDir, p.receiptId)).toEqual(Object.fromEntries(ap.capture!.withheld.map((w: Path) => [pathKey(w), salts[pathKey(w)]])));
       pruneLog(fx8.logFile, new Date(Date.now() + 60_000).toISOString(), fx8.receiptsDir);
       expect(existsSync(join(fx8.receiptsDir, `${p.receiptId}.json`))).toBe(false);
       expect(existsSync(join(fx8.receiptsDir, SALTS_DIR, `${p.receiptId}.json`))).toBe(false);
       expect(existsSync(authorizationFile)).toBe(false);
+      expect(existsSync(join(fx8.receiptsDir, SALTS_DIR, `${p.receiptId}.authorization.json`))).toBe(false);
     } finally {
       await gw8.close();
     }
+  });
+
+  it("a receipt issued after the issuer let go of its authorization's view (a long call, a restart) carries the same commitments, and a kept salt never changes", async () => {
+    const fx9 = buildFixture(mkdtempSync(join(tmpdir(), "capture-precommit-reload-")));
+    const gatewayKey = loadPrivateKey(join(fx9.dir, "keys", "gateway.key"));
+    const rules = { "*": { args: { mode: "digest" as const } } };
+    const p = predicate({ receiptId: "b1f6c7d2-6a1e-4c1b-9f43-2d8e5a7c9b10" });
+    const { execution, session, model, ...head } = p;
+    const authorization = await createIssuer(gatewayKey, fx9.receiptsDir, fx9.logFile, { capture: { rules } }).authorize(head);
+    const kept = authorizationSaltsOf(fx9.receiptsDir, p.receiptId);
+    expect(Object.keys(kept)).toEqual([pathKey(["request", "args", REST])]);
+    // another issuer holds nothing in memory for this call
+    const later = createIssuer(gatewayKey, fx9.receiptsDir, fx9.logFile, { capture: { rules } });
+    const v = verifyBundle(await later.issue({ ...p, authorization }), { issuerKeys: [gatewayKey], principalKeys: [], logFile: fx9.logFile });
+    expect(check("authorization names this call", v).ok).toBe(true);
+    expect(saltsOf(fx9.receiptsDir, p.receiptId)).toMatchObject(kept);
+    // a second authorization under this receipt id would replace the kept salts: refused before the log takes it
+    const leaves = readFileSync(fx9.logFile, "utf8").trim().split("\n").length;
+    await expect(later.authorize(head)).rejects.toThrow(/a salts file is never replaced/);
+    expect(readFileSync(fx9.logFile, "utf8").trim().split("\n").length).toBe(leaves);
+    expect(authorizationSaltsOf(fx9.receiptsDir, p.receiptId)).toEqual(kept);
+  });
+
+  it("a receipt after an upgrade reads the salts that an earlier issuer kept for its authorization under the receipt's name", async () => {
+    const fx10 = buildFixture(mkdtempSync(join(tmpdir(), "capture-precommit-upgrade-")));
+    const gatewayKey = loadPrivateKey(join(fx10.dir, "keys", "gateway.key"));
+    const rules = { "*": { args: { mode: "digest" as const } } };
+    const p = predicate({ receiptId: "0c6a1f3e-2b7d-4e8a-9c15-7f3b2d6e8a40" });
+    const { execution, session, model, ...head } = p;
+    const authorization = await createIssuer(gatewayKey, fx10.receiptsDir, fx10.logFile, { capture: { rules } }).authorize(head);
+    const kept = authorizationSaltsOf(fx10.receiptsDir, p.receiptId);
+    renameSync(join(fx10.receiptsDir, SALTS_DIR, `${p.receiptId}.authorization.json`), join(fx10.receiptsDir, SALTS_DIR, `${p.receiptId}.json`));
+    const v = verifyBundle(await createIssuer(gatewayKey, fx10.receiptsDir, fx10.logFile, { capture: { rules } }).issue({ ...p, authorization }), { issuerKeys: [gatewayKey], principalKeys: [], logFile: fx10.logFile });
+    expect(check("authorization names this call", v).ok).toBe(true);
+    expect(authorizationSaltsOf(fx10.receiptsDir, p.receiptId)).toEqual(kept);
+    expect(saltsOf(fx10.receiptsDir, p.receiptId)).toMatchObject(kept);
   });
 
   it("reveal writes the salts of values it cannot reveal only when asked, a file carrying a salt without its value does not verify, and a bundle not the issuer's reveals nothing", async () => {

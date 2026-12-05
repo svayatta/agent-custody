@@ -75,11 +75,11 @@ const writeRego = (fx: Fixture, text: string) => {
 };
 
 describe("the Rego decision contract", () => {
-  it("is default deny: only allow exactly true permits, and any deny entry wins with its strings as the reasons", () => {
+  it("is default deny: only allow exactly true permits, and any deny entry wins: the reason names the rule, and its strings are in errors", () => {
     expect(regoDecision({ allow: true }, "d")).toEqual({ decision: "allow", reasons: ["data.agentcustody.allow"], errors: [], policyDigest: "d" });
     expect(regoDecision({}, "d")).toMatchObject({ decision: "deny", reasons: [], errors: [] });
     expect(regoDecision({ allow: false }, "d").decision).toBe("deny");
-    expect(regoDecision({ allow: true, deny: ["customer flagged"] }, "d")).toMatchObject({ decision: "deny", reasons: ["customer flagged"], errors: [] });
+    expect(regoDecision({ allow: true, deny: ["customer flagged"] }, "d")).toMatchObject({ decision: "deny", reasons: ["data.agentcustody.deny"], errors: ["customer flagged"] });
     expect(regoDecision({ allow: true, deny: [] }, "d").decision).toBe("allow");
   });
 
@@ -136,15 +136,32 @@ describe("a gateway with a Rego policy file", () => {
     }
   });
 
-  it("a deny rule overrides allow, as a Cedar forbid overrides a permit, and its message is the recorded reason", async () => {
+  it("a deny rule overrides allow, as a Cedar forbid overrides a permit: the receipt names the rule, and the agent gets its message", async () => {
     const fx = fixture({ rego: `${REGO}\ndeny contains "refunds over £500 need a human" if {\n  input.action == "stripe.refund"\n  input.context.args.amount > 50000\n}\n` });
     const gw = await createGateway(loadConfig(fx.configFile));
     try {
       expect((await receiptOf(fx, await gw.handleCall(refund(5000)))).policy!.decision).toBe("allow");
       const denied = await quietly(() => gw.handleCall(refund(60000)));
       const p = await receiptOf(fx, denied);
-      expect(p.policy).toMatchObject({ decision: "deny", reasons: ["refunds over £500 need a human"] });
-      expect(p.execution).toMatchObject({ status: "denied", reason: "refunds over £500 need a human" });
+      expect(p.policy).toMatchObject({ decision: "deny", reasons: ["data.agentcustody.deny"], errors: ["refunds over £500 need a human"] });
+      expect(p.execution).toMatchObject({ status: "denied", reason: "data.agentcustody.deny; refunds over £500 need a human" });
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("a deny message can quote the arguments: a private capture rule withholds it, so the value is not in clear in the receipt", async () => {
+    const fx = fixture({ rego: `${REGO}\ndeny contains concat("", ["customer ", input.context.args.customer_id, " is flagged"]) if {\n  input.action == "stripe.refund"\n  input.context.args.amount > 50000\n}\n` });
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8")) as Record<string, unknown>;
+    cfg.capture = { "*": { args: { mode: "digest" } } };
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    const gw = await createGateway(loadConfig(fx.configFile));
+    try {
+      const denied = await quietly(() => gw.handleCall(refund(60000)));
+      expect(JSON.stringify(denied.content)).toContain("customer cust_123 is flagged");
+      const p = await receiptOf(fx, denied);
+      expect(p.policy).toMatchObject({ decision: "deny", reasons: ["data.agentcustody.deny"], errors: { $custody: "withheld" } });
+      expect(JSON.stringify(p)).not.toContain("cust_123");
     } finally {
       await gw.close();
     }
