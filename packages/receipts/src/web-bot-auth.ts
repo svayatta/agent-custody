@@ -266,9 +266,10 @@ export function signatureBase(req: SignedRequest, input: SfInnerList): string {
 
 /**
  * True when a `Content-Digest` field (RFC 9530) holds a sha-256 or sha-512 digest of `body`, and every such digest it
- * holds matches. A field with neither, or one that does not parse, is false.
+ * holds matches. A field with neither, or one that does not parse, is false. `covered` names the members that a
+ * signature covers one by one: each must be a digest that this function checked, so a member of another algorithm is false.
  */
-export function contentDigestMatches(field: string | undefined, body: Uint8Array): boolean {
+export function contentDigestMatches(field: string | undefined, body: Uint8Array, covered: readonly string[] = []): boolean {
   if (!field) return false;
   let members: Map<string, SfMember>;
   try {
@@ -276,15 +277,15 @@ export function contentDigestMatches(field: string | undefined, body: Uint8Array
   } catch {
     return false;
   }
-  let checked = 0;
+  const checked = new Set<string>();
   for (const alg of ["sha-256", "sha-512"] as const) {
     const m = members.get(alg);
     if (!m) continue;
     if ("list" in m || m.item.t !== "bytes") return false;
     if (!createHash(alg.replace("-", "")).update(body).digest().equals(m.item.v)) return false;
-    checked++;
+    checked.add(alg);
   }
-  return checked > 0;
+  return checked.size > 0 && covered.every((k) => checked.has(k));
 }
 
 /** The RFC 7638 thumbprint of an Ed25519 JWK (RFC 8037 appendix A.3): the base64url SHA-256 of `{"crv","kty","x"}`. */
@@ -314,7 +315,7 @@ export interface WebBotAuthOptions {
  * arrived and the door has no `webBotAuth` config. `absent`: no `Signature-Input`.
  */
 export type SignatureCheck =
-  | { outcome: "verified"; agent: string; keyid: string; label: string; /** the signature carried a nonce, so a replay of it was refused */ nonce?: boolean; /** the components the signature covered whole (no parameters), as named in Signature-Input */ covered?: string[] }
+  | { outcome: "verified"; agent: string; keyid: string; label: string; /** the signature carried a nonce, so a replay of it was refused */ nonce?: boolean; /** the components the signature covered whole (no parameters), as named in Signature-Input */ covered?: string[]; /** set when the signature covered `content-digest`: the members it covered one by one (`;key`), none when it covered only the whole field */ digestCovered?: string[] }
   | { outcome: "invalid" | "unavailable"; error: string; agent?: string; keyid?: string }
   | { outcome: "unchecked" | "absent" };
 
@@ -327,6 +328,13 @@ export interface WebBotAuthVerifier {
   /** nonces held now, or undefined when the nonce store does not count them */
   nonces(): number | undefined;
 }
+
+/**
+ * What a nonce may be: letters, digits, and `+ / = _ - . ~`, which holds base64 and base64url text (the draft's nonce
+ * is base64) and a UUID. A nonce has no space, and neither has an agent, so no nonce can move its store key to another
+ * agent's share.
+ */
+const NONCE = /^[A-Za-z0-9+/=_.~-]{1,256}$/;
 
 /** `free`: not held, and there is room to record it. `replayed`: held, unexpired. `full`: no room to record another. */
 export type NonceState = "free" | "replayed" | "full";
@@ -346,14 +354,14 @@ export interface NonceStore {
 
 /**
  * The default nonce store: one process's (or one isolate's) memory, at most `maxNonces` keys, an expired key dropped
- * when room is needed. One agent and key may hold at most a hundredth of them, so one signer cannot fill the store
- * and lock every other agent out.
+ * when room is needed. One agent may hold at most a hundredth of them, whatever number of keys it signs with, so one
+ * agent cannot fill the store and lock every other agent out.
  */
 export function createMemoryNonceStore(maxNonces: number, now: () => number = () => Date.now()): NonceStore {
   const nonces = new Map<string, number>();
   const perSigner = Math.max(1, Math.floor(maxNonces / 100));
   const counts = new Map<string, number>();
-  const signerOf = (key: string) => key.slice(0, key.lastIndexOf(" "));
+  const signerOf = (key: string) => key.split(" ", 1)[0]!;
   const held = (key: string) => {
     const until = nonces.get(key);
     return until !== undefined && until > now();
@@ -408,6 +416,7 @@ export async function readCapped(res: Response, max: number): Promise<Buffer | n
 function parseDirectory(body: Buffer): Map<string, DirectoryKey> {
   const doc = JSON.parse(body.toString("utf8")) as { keys?: unknown };
   if (!doc || !Array.isArray(doc.keys)) throw new Error("the directory is not a JWKS: no keys array");
+  if (doc.keys.length > 32) throw new Error("the directory has more than 32 keys");
   const keys = new Map<string, DirectoryKey>();
   for (const k of doc.keys as Record<string, unknown>[]) {
     if (!k || k.kty !== "OKP" || k.crv !== "Ed25519" || typeof k.x !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(k.x) || weakEd25519Fault(Buffer.from(k.x, "base64url"))) continue;
@@ -523,6 +532,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
     if (createdP?.t !== "integer" || expiresP?.t !== "integer") return invalid(`${label} needs both created and expires`, { keyid });
     if (algP && !(algP.t === "string" && algP.v === "ed25519")) return invalid(`${label} uses alg ${serializeBare(algP)}; this door checks ed25519 only`, { keyid });
     if (nonceP && nonceP.t !== "string") return invalid(`${label} has a nonce that is not a string`, { keyid });
+    if (nonceP && !NONCE.test(nonceP.v)) return invalid(`${label} has a nonce that is not 1 to 256 characters of letters, digits, and + / = _ - . ~`, { keyid });
 
     // the covered components: @authority, and the Signature-Agent member that names the directory (none for a did:key)
     const covered = input.list;
@@ -575,11 +585,15 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
     } catch (e) {
       return invalid(e instanceof Error ? e.message : String(e), { agent, keyid });
     }
+    // the members of Content-Digest that the signature covers one by one; the door checks a digest of these two algorithms only
+    const digestKeys = covered.filter((c) => c.item.v === "content-digest").map((c) => param(c.params, "key")?.v as string | undefined).filter((k) => k !== undefined);
+    const other = digestKeys.find((k) => k !== "sha-256" && k !== "sha-512");
+    if (other !== undefined) return invalid(`${label} covers the Content-Digest member ${other}, and this door checks only a sha-256 or sha-512 member`, { agent, keyid });
     if (opts.requireNonce && !nonceP) return invalid(`${label} has no nonce, and this door requires one`, { agent, keyid });
     // Anyone can make a did:key, so a stranger's signatures must not fill the nonce store. A did:key signature that no
     // trusted grant or passport names is never accepted by the door, and its nonce is not kept.
     const nonceKey = nonceP && (!didKey || (typeof keyAgents === "string" ? keyAgents === keyid : keyAgents.includes(keyid))) ? `${agent} ${keyid} ${nonceP.v}` : undefined;
-    const full: SignatureCheck = { outcome: "unavailable", error: nonceStore ? "the door's nonce store is full and cannot record another" : `the door holds as many nonces as it keeps (${opts.maxNonces} in all, a hundredth of them for one signer) and cannot record another`, agent, keyid };
+    const full: SignatureCheck = { outcome: "unavailable", error: nonceStore ? "the door's nonce store is full and cannot record another" : `the door holds as many nonces as it keeps (${opts.maxNonces} in all, a hundredth of them for one agent) and cannot record another`, agent, keyid };
     if (nonceKey && nonces.check) {
       let state: NonceState;
       try {
@@ -613,7 +627,7 @@ export function createWebBotAuthVerifier(opts: WebBotAuthOptions, f: typeof fetc
       if (claim === "replayed") return invalid(`${label} repeats a nonce already used`, { agent, keyid });
       if (claim === "full") return full;
     }
-    return { outcome: "verified", agent, keyid, label, nonce: !!nonceP, covered: covered.filter((c) => c.params.length === 0 && c.item.t === "string").map((c) => c.item.v as string) };
+    return { outcome: "verified", agent, keyid, label, nonce: !!nonceP, covered: covered.filter((c) => c.params.length === 0 && c.item.t === "string").map((c) => c.item.v as string), ...(covered.some((c) => c.item.v === "content-digest") ? { digestCovered: digestKeys } : {}) };
   }
 
   return { verify, nonces: () => nonces.size?.() };
