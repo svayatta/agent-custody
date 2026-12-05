@@ -165,7 +165,7 @@ For whoever runs a log: `agent-custody log-admin --db-env DATABASE_URL tenant ad
 agent-custody log-admin --db-env DATABASE_URL heads check --log-url https://log.agent-custody.dev/ --checkpoint-dir /checkpoints --checkpoint-dir ./witnessed
 ```
 
-Each `--checkpoint-dir` adds a directory in the layout the log publishes (`<dir>/<tenant>/<tree size>.json`): the published checkpoints, or a copy of a witness's directory, whose countersigned checkpoints are in the same layout. A head is judged by its signed payload, not by the fields stored beside it. A directory that is not there, or a `<tree size>.json` in it that does not read, stops the command with an error: neither is a directory of no heads.
+Each `--checkpoint-dir` adds a directory in the layout the log publishes (`<dir>/<tenant>/<tree size>.json`): the published checkpoints, or a copy of a witness's directory, whose countersigned checkpoints are in the same layout. A head is judged by its signed payload, not by the fields stored beside it. A directory that is not there, or a tenant's folder or a `<tree size>.json` in it that does not read, stops the command with an error: none of them is a directory of no heads.
 
 Single sign-on for a tenant, set by the operator only:
 

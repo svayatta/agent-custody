@@ -181,7 +181,7 @@ describe("the operator's check of stored heads", () => {
     }
   });
 
-  it("counts a head file that does not read, and a directory that is not there, as errors with a strict store, not as no heads", async () => {
+  it("counts a head file or a tenant folder that does not read, and a directory that is not there, as errors with a strict store, not as no heads", async () => {
     const dir = mkdtempSync(join(tmpdir(), "stored-heads-strict-"));
     const backend = fileBackend(join(dir, "log.jsonl"));
     const key = generateKeyPair();
@@ -193,6 +193,9 @@ describe("the operator's check of stored heads", () => {
     await expect(check({ published: dirCheckpoints(join(dir, "checkpoints"), { strict: true }) })).rejects.toThrow(`${join(dir, "checkpoints", "default", "4.json")} does not read as a checkpoint`);
     // a mistyped directory holds no heads because it is not there
     await expect(check({ typo: dirCheckpoints(join(dir, "checkpoint"), { strict: true }) })).rejects.toThrow(`${join(dir, "checkpoint")} is not a directory`);
+    // a tenant folder that cannot be read may hold heads; a file in its place stands for one, since root reads past permissions
+    writeFileSync(join(dir, "checkpoints", "blocked"), "");
+    await expect(check({ published: dirCheckpoints(join(dir, "checkpoints"), { strict: true }) }, "blocked")).rejects.toMatchObject({ code: "ENOTDIR" });
     // a tenant that has no folder in a directory that is there has no heads in it
     expect(await check({ published: dirCheckpoints(join(dir, "checkpoints"), { strict: true }) }, "other")).toEqual({ ok: true, checks: [{ tenant: "other", name: "published: 0 of 0 stored heads name the log's root at their size", ok: true }] });
   });

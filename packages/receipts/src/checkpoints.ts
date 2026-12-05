@@ -27,8 +27,9 @@ const safe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
 
 /**
  * Files: <dir>/<tenant>/<treeSize>.json and <dir>/<tenant>/latest.json. Serve the directory read-only from the checkpoints host.
- * `list` leaves out a `<treeSize>.json` that does not read, and finds nothing in a directory that is not there. With
- * `strict` it throws for both, for a check that must not count a head it could not read as no head.
+ * `list` leaves out a `<treeSize>.json` that does not read, and finds nothing in a directory that is not there or in a
+ * tenant folder that does not read. With `strict` it throws for each, for a check that must not count a head it could not
+ * read as no head: a tenant has no heads only when the directory is there and the tenant's folder is not.
  */
 export function dirCheckpoints(dir: string, options: { strict?: boolean } = {}): CheckpointStore {
   const folder = (tenant: string) => join(dir, safe(tenant));
@@ -54,9 +55,10 @@ export function dirCheckpoints(dir: string, options: { strict?: boolean } = {}):
       let names: string[];
       try {
         names = readdirSync(folder(tenant));
-      } catch {
+      } catch (e) {
         // a tenant with no heads here has no folder
         if (options.strict && !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${dir} is not a directory`);
+        if (options.strict && (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
         return [];
       }
       return names
