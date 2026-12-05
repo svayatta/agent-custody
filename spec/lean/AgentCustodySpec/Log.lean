@@ -2,9 +2,10 @@
 The Merkle model of `Merkle.lean` with the log's real hashes: SHA-256 with the RFC 9162 domain separation, over 32-byte
 digests, behind the hex checks that `log.ts` runs before its loops.
 
-The generic theorems assume an injective `node`. On byte arrays of any width `sha256(0x01 || left || right)` is not:
-moving the boundary between `left` and `right` keeps the preimage. On 32-byte children it is, unless SHA-256 has a
-collision. So the model runs on `Digest`, and the hex layer refuses any hash that is not 32 bytes, as `log.ts` does.
+On byte arrays of any width, two different pairs of children can give the same input `0x01 || left || right`: moving
+the boundary between `left` and `right` keeps the bytes. On 32-byte children the input keeps both children
+(`nodeInput_inj` in `LogProofs.lean`). So the model runs on `Digest`, and the hex layer refuses any hash that is not
+32 bytes, as `log.ts` does.
 -/
 import AgentCustodySpec.Sha256
 import AgentCustodySpec.Hex
@@ -18,17 +19,20 @@ instance : DecidableEq ByteArray := fun a b =>
 /-- A SHA-256 digest: 32 bytes. Every hash that a proof check reads has this width. -/
 abbrev Digest := { b : ByteArray // b.size = 32 }
 
-/-- The 32 bytes of a SHA-256 output. `Sha256.hash` always returns 32 bytes (`lake exe vectors` checks it); the other
-branch only makes the function total. -/
-def toDigest (b : ByteArray) : Digest :=
-  if h : b.size = 32 then ⟨b, h⟩ else ⟨ByteArray.mk (Array.replicate 32 0), by simp [ByteArray.size]⟩
+/-- The SHA-256 digest of `m` as a `Digest`. `Sha256.hash_size` proves the width for every input. -/
+def sha256 (m : ByteArray) : Digest := ⟨Sha256.hash m, Sha256.hash_size m⟩
+
+/-- The input of a leaf hash: 0x00 || data. -/
+def leafInput (data : ByteArray) : ByteArray := ByteArray.mk #[0x00] ++ data
+/-- The input of a node hash: 0x01 || left || right, 65 bytes. -/
+def nodeInput (l r : Digest) : ByteArray := ByteArray.mk #[0x01] ++ l.1 ++ r.1
 
 /-- `leafHash` of `log.ts`: sha256(0x00 || data). -/
-def leafHash (data : ByteArray) : Digest := toDigest (Sha256.hash (ByteArray.mk #[0x00] ++ data))
+def leafHash (data : ByteArray) : Digest := sha256 (leafInput data)
 /-- `nodeHash` of `log.ts`: sha256(0x01 || left || right), on 32-byte children. -/
-def nodeHash (l r : Digest) : Digest := toDigest (Sha256.hash (ByteArray.mk #[0x01] ++ l.1 ++ r.1))
+def nodeHash (l r : Digest) : Digest := sha256 (nodeInput l r)
 /-- The root of the empty tree: sha256 of nothing. -/
-def emptyRoot : Digest := toDigest (Sha256.hash ByteArray.empty)
+def emptyRoot : Digest := sha256 ByteArray.empty
 
 def root (leafHashes : List Digest) : Digest := Merkle.mth nodeHash emptyRoot leafHashes
 def path (m : Nat) (leafHashes : List Digest) : List Digest := Merkle.path nodeHash emptyRoot m leafHashes
