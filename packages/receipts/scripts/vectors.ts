@@ -640,6 +640,27 @@ try {
   addCase({ name: "resigned-reconciliation-over-authorization-approval-other-call", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization carries an approval that a trusted human signed for another amount. The approval is valid, but it does not bind this call: `reconciliation original approval payload binding` fails.", bundle: otherCall.bundle, ...F, approvalKeys: ["human"], log: otherCall.log });
   const unsignedFact = ownLog({ crash: true, auth: (ast) => { ast.predicate.facts = { partner: { tool: "partner.verdict", args: {}, value: "allow", resultDigest: digestOf("allow"), provenance: "attested" } }; } });
   addCase({ name: "resigned-reconciliation-over-authorization-attested-fact-unsigned", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization has a fact marked attested that carries no signature. The original is held to the fact checks of an ordinary receipt: `reconciliation original fact partner signature (upstream key)` fails.", bundle: unsignedFact.bundle, ...F, log: unsignedFact.log });
+  /** The authorization with the value at `path` under its arguments replaced by a commitment that its capture note names. */
+  const withholdArg = (ast: AuthorizationStatement, path: string[]) => {
+    const parent = path.slice(0, -1).reduce<Record<string, unknown>>((v, k) => v[k] as Record<string, unknown>, ast.predicate as unknown as Record<string, unknown>);
+    parent[path.at(-1)!] = withhold(parent[path.at(-1)!]).commitment;
+    ast.predicate.capture = { mode: "digest", withheld: [path] };
+  };
+  const undeclared = ownLog({ crash: true, auth: (ast) => {
+    approve()(ast);
+    withholdArg(ast, ["request", "args"]);
+    ast.predicate.approval!.envelope = { $custody: "withheld", sha256: "9".repeat(64) } as unknown as Envelope;
+  } });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-envelope-not-declared", description: "A reconciliation over an original that is an authorization alone, as after a crash. The arguments are withheld and the capture note names them. The approval envelope is a commitment that the note does not name, and no human signature is there. Only an envelope that the note names counts as withheld: `reconciliation original authorization approval was valid` fails.", bundle: undeclared.bundle, ...F, approvalKeys: ["human"], log: undeclared.log });
+  const otherAction = ownLog({ crash: true, auth: (ast) => {
+    const envelope = createApproval(human, { principal: "mallory", agent: "other-agent", tool: "read_balance", args: {}, issuedAt: ast.predicate.timestamp, expiresAt: new Date(Date.parse(ast.predicate.timestamp) + 3600_000).toISOString() });
+    approve()(ast);
+    ast.predicate.approval!.envelope = envelope;
+    withholdArg(ast, ["request", "args", Object.keys(ast.predicate.request.args as object)[0]!]);
+  } });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-other-action-args-withheld", description: "A reconciliation over an original that is an authorization alone, as after a crash. One argument is withheld. The approval in clear carries a trusted human signature, but it names another principal, agent, and tool. With an argument withheld, the principal, agent, tool, and check time still bind: `reconciliation original approval payload binding` fails.", bundle: otherAction.bundle, ...F, approvalKeys: ["human"], log: otherAction.log });
+  const repeated = ownLog({ crash: true, auth: (ast) => { approve()(ast); ast.predicate.approval!.approverKeyids = [keys.human!.keyid, keys.human!.keyid]; } });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-repeated-signer", description: "A reconciliation over an original that is an authorization alone, as after a crash. The approval names the same trusted signer two times. Each signer counts once: `reconciliation original authorization approval was valid` fails.", bundle: repeated.bundle, ...F, approvalKeys: ["human"], log: repeated.log });
   addCase({ name: "resigned-reconciliation-strict-original-not-strict", description: "A reconciliation whose issuer says `strict: true`, over an original whose issuer does not. The log's key signed the tree heads. Verified with strict required: the original is held to strict mode too, and `reconciliation original strict mode in force` fails.", bundle: strictLater.bundle, ...F, logKeys: ["log"], requireStrict: true, log: strictLater.log });
 } finally { await fhost.close(); await ffx.close(); }
 

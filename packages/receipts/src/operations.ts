@@ -260,6 +260,23 @@ export class OperationStore {
     });
   }
 
+  /**
+   * Claim the closing receipt of a call that the gateway did not forward, and keep its signed bytes and salts, in one
+   * transaction. The record never holds a claim without `prepared`, so no later process signs the receipt again with
+   * new salts. An earlier claim wins: its prepared receipt is returned, or it takes this one.
+   */
+  claimPrepared(id: string, predicate: unknown, prepared: unknown): unknown {
+    return this.transaction(() => {
+      const operation = this.get(id);
+      if (!operation) throw new Error("operation not found");
+      const earlier = operation.reconciliation as Record<string, unknown> | undefined;
+      if (earlier?.prepared !== undefined) return earlier.prepared;
+      const reconciliation = earlier ? { ...earlier, prepared } : { predicate, prepared };
+      this.db.prepare("UPDATE operations SET json = ? WHERE id = ?").run(JSON.stringify({ ...operation, reconciliation, updatedAt: new Date().toISOString() }), id);
+      return prepared;
+    });
+  }
+
   /** Retain the first signed/captured receipt and its private salts, so every crash/concurrent retry uses identical bytes. */
   prepareReconciliation(id: string, prepared: unknown): unknown {
     return this.transaction(() => {

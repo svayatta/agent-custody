@@ -1535,10 +1535,8 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
         report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld))
         payload = None if envelope_withheld or _approval_record_fault(pre) else _signed_approval(pre, trust)
         if payload is not None:
-            if args_withheld:
-                report.add("approval payload binding", True, "committed arguments")
-            else:
-                report.add("approval payload binding", _approval_binds(payload, p, pre.get("fields", {}), False) and _within(parse_instant(pre["checkedAt"]), payload))
+            # with the arguments withheld, the principal, agent, tool, and check time still bind; the arguments stay committed
+            report.add("approval payload binding", _approval_binds(payload, p, pre.get("fields", {}), args_withheld) and _within(parse_instant(pre["checkedAt"]), payload))
     _fact_attestation_checks(p, paths, trust, report.add)
     head = _tree_head(bundle["treeHead"], trust, report)
     if head is not None:

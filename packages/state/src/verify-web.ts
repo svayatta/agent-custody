@@ -398,18 +398,20 @@ function providerValue(result: unknown, path: string): unknown {
 type Add = (name: string, ok: boolean, detail?: string) => unknown;
 const APPROVAL_VALID_DETAIL = "the precommit must record an approved statement with trusted signer observations and a check inside its validity window";
 const APPROVAL_SEALED_DETAIL = "the envelope is withheld, so only the recorded status, times, and signer count are checked; disclose it or give the capture key to check the signatures";
+const declaresEnvelope = (paths: string[][]) => paths.some((w) => w.length === 2 && w[0] === "approval" && w[1] === "envelope");
 const isCommitmentAt = (v: any) => isObj(v) && hex64(v.sha256) && (v.$custody === "withheld" || (v.$custody === "encrypted" && v.alg === "A256GCM" && hex64(v.keyid) && [v.iv, v.ciphertext, v.tag].every((f: unknown) => typeof f === "string" && f.length > 0 && /^[A-Za-z0-9+/]+=*$/.test(f)) && v.iv.length === 16 && v.tag.length === 24));
 
 /** Mirrors `precommitApproval` in src/verify.ts: `authorization approval was valid`, checked at or after `from` and at or before `until`. */
-async function precommitApproval(ac: any, argsWithheld: boolean, from: string, until: string, opts: Options) {
+async function precommitApproval(ac: any, envelopeWithheld: boolean, argsWithheld: boolean, from: string, until: string, opts: Options) {
   // Under a private rule the precommit carries a commitment to the envelope, which this verifier cannot open.
   // an envelope withheld beside arguments in clear is not a private receipt: see "approval signatures (human keys)"
-  const sealed = isCommitmentAt(ac?.envelope) && argsWithheld;
+  // a commitment counts as a withheld envelope only where the capture note declares it
+  const sealed = envelopeWithheld && isCommitmentAt(ac?.envelope) && argsWithheld;
   const signed = ac && !sealed && (ac.requiredApprovers === 1 || ac.requiredApprovers === 2) ? await verifyApprovalStatement(ac.envelope, opts.approvalKeys ?? [], ac.requiredApprovers) : null;
   const valid = !!ac && ac.status === "approved" && ac.provenance === "observed" && iso(ac.checkedAt) && (sealed || !!signed?.ok) &&
     (!signed?.ok || (Date.parse(ac.checkedAt) >= Date.parse(signed.approval.issuedAt) && Date.parse(ac.checkedAt) < Date.parse(signed.approval.expiresAt))) &&
     Date.parse(ac.checkedAt) >= Date.parse(from) && Date.parse(ac.checkedAt) <= Date.parse(until) &&
-    Array.isArray(ac.approverKeyids) && new Set(ac.approverKeyids).size >= ac.requiredApprovers && (!signed?.ok || ac.approverKeyids.every((id: unknown) => typeof id === "string" && signed.approverKeyids.includes(id)));
+    Array.isArray(ac.approverKeyids) && new Set(ac.approverKeyids).size === ac.approverKeyids.length && ac.approverKeyids.length >= ac.requiredApprovers && (!signed?.ok || ac.approverKeyids.every((id: unknown) => typeof id === "string" && signed.approverKeyids.includes(id)));
   return { valid, sealed, signed };
 }
 
@@ -491,11 +493,16 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
   add("request args digest", st.subject[0]?.digest.sha256 === p.request.argsDigest && (missingArgs || (await digestOf(p.request.args)) === p.request.argsDigest));
   // mirrors src/verify.ts: the precommit's approval must be valid and bind this authorization's own call
   if (p.approval) {
-    const { valid, sealed, signed } = await precommitApproval(p.approval, missingArgs, p.timestamp, p.approval.checkedAt, opts);
+    const { valid, sealed, signed } = await precommitApproval(p.approval, declaresEnvelope(paths), missingArgs, p.timestamp, p.approval.checkedAt, opts);
     add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
     if (signed?.ok) {
-      if (missingArgs) add("approval payload binding", true, "committed, not recomputed: the arguments are withheld; disclose them with the command-line verifier to recompute");
-      else {
+      if (missingArgs) {
+        // the arguments stay committed, but the approval must still name this principal, agent, and tool, and be valid at the check
+        const a = signed.approval;
+        const at = Date.parse(p.approval.checkedAt);
+        const binds = a.principal === p.principal.id && a.agent === p.agent.id && a.tool === p.tool.name && at >= Date.parse(a.issuedAt) && at < Date.parse(a.expiresAt);
+        add("approval payload binding", binds, binds ? "principal, agent, and tool match; the arguments are withheld, so disclose them with the command-line verifier to recompute the rest" : "the approval names another principal, agent, or tool, or is not valid at the check time");
+      } else {
         const mismatch = await approvalMismatch(signed.approval, p, p.approval.fields);
         const at = Date.parse(p.approval.checkedAt);
         const atValid = at >= Date.parse(signed.approval.issuedAt) && at < Date.parse(signed.approval.expiresAt);
@@ -890,7 +897,7 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
         // A refusal needs no human keys, so the precommit's approval is checked for a forwarded call only.
         if (forwarded) {
           const ac = ap.approval;
-          const { valid, sealed } = await precommitApproval(ac, args.paths.length > 0, p.timestamp, p.approval?.checkedAt ?? "", opts);
+          const { valid, sealed } = await precommitApproval(ac, declaresEnvelope(ap.capture?.withheld ?? []), args.paths.length > 0, p.timestamp, p.approval?.checkedAt ?? "", opts);
           add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
         }
       }

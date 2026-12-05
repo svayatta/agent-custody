@@ -89,13 +89,14 @@ const APPROVAL_SEALED_DETAIL = "the envelope is withheld, so only the recorded s
  * before `until`, inside the statement's validity window, by the trusted signers it names. An envelope withheld beside
  * arguments in clear is not a private receipt (see "approval signatures (human keys)").
  */
-function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, argsWithheld: boolean, from: string, until: string, opts: VerifyOptions) {
-  const sealed = isCommitment(envelope) && argsWithheld;
+function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, envelopeWithheld: boolean, argsWithheld: boolean, from: string, until: string, opts: VerifyOptions) {
+  // a commitment counts as a withheld envelope only where the capture note declares it and nothing restored it
+  const sealed = envelopeWithheld && isCommitment(envelope) && argsWithheld;
   const signed = ac && !sealed ? verifyApprovalStatement(envelope, opts.approvalKeys ?? [], ac.requiredApprovers) : null;
   const valid = !!ac && ac.status === "approved" && ac.provenance === "observed" && isApprovalTime(ac.checkedAt) && (sealed || !!signed?.ok) &&
     (!signed?.ok || (Date.parse(ac.checkedAt) >= Date.parse(signed.approval.issuedAt) && Date.parse(ac.checkedAt) < Date.parse(signed.approval.expiresAt))) &&
     Date.parse(ac.checkedAt) >= Date.parse(from) && Date.parse(ac.checkedAt) <= Date.parse(until) &&
-    Array.isArray(ac.approverKeyids) && new Set(ac.approverKeyids).size >= ac.requiredApprovers && (!signed?.ok || ac.approverKeyids.every((id) => signed.approverKeyids.includes(id)));
+    Array.isArray(ac.approverKeyids) && new Set(ac.approverKeyids).size === ac.approverKeyids.length && ac.approverKeyids.length >= ac.requiredApprovers && (!signed?.ok || ac.approverKeyids.every((id) => signed.approverKeyids.includes(id)));
   return { valid, sealed, signed };
 }
 
@@ -168,11 +169,17 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
   if (p.approval) {
     const argsWithheld = (p.capture?.withheld ?? []).some((w) => under(w, ["request", "args"]));
     const envelope = (back.predicate.approval as { envelope?: unknown } | undefined)?.envelope;
-    const { valid, sealed, signed } = precommitApproval(p.approval, envelope, argsWithheld, p.timestamp, p.approval.checkedAt, opts);
+    const envelopeWithheld = back.missing.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
+    const { valid, sealed, signed } = precommitApproval(p.approval, envelope, envelopeWithheld, argsWithheld, p.timestamp, p.approval.checkedAt, opts);
     add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
     if (signed?.ok) {
-      if (missingArgs) add("approval payload binding", true, "committed, not recomputed: the arguments are withheld; disclose them or give the capture key to recompute");
-      else {
+      if (missingArgs) {
+        // the arguments stay committed, but the approval must still name this principal, agent, and tool, and be valid at the check
+        const a = signed.approval;
+        const at = Date.parse(p.approval.checkedAt);
+        const binds = a.principal === p.principal.id && a.agent === p.agent.id && a.tool === p.tool.name && at >= Date.parse(a.issuedAt) && at < Date.parse(a.expiresAt);
+        add("approval payload binding", binds, binds ? "principal, agent, and tool match; the arguments are withheld, so disclose them or give the capture key to recompute the rest" : "the approval names another principal, agent, or tool, or is not valid at the check time");
+      } else {
         const binding = verifyApproval(envelope, opts.approvalKeys ?? [], { principal: p.principal.id ?? "", agent: p.agent.id, tool: p.tool.name, args: back.predicate.request.args, ...(p.approval.fields ? { fields: p.approval.fields } : {}) }, { at: p.approval.checkedAt, minApprovers: p.approval.requiredApprovers });
         add("approval payload binding", binding.ok, binding.ok ? "principal, agent, tool, full arguments, amount, currency, and beneficiary match" : binding.error);
       }
@@ -558,7 +565,8 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
           const ac = ap.approval;
           // Under a private rule the precommit carries the receipt's commitment to the envelope: it is checked once restored.
           const envelope = ac && isCommitment(ac.envelope) && carries ? (full.approval as { envelope?: unknown } | undefined)?.envelope : ac?.envelope;
-          const { valid, sealed } = precommitApproval(ac, envelope, args.paths.length > 0, p.timestamp, p.approval?.checkedAt ?? "", opts);
+          const envelopeWithheld = (ap.capture?.withheld ?? []).some((w) => pathKey(w) === pathKey(["approval", "envelope"])) && back.missing.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
+          const { valid, sealed } = precommitApproval(ac, envelope, envelopeWithheld, args.paths.length > 0, p.timestamp, p.approval?.checkedAt ?? "", opts);
           add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
         }
       }
