@@ -159,7 +159,7 @@ Writes `log.jsonl` (every leaf hash, in the format `verify --log` and `audit --l
 
 For whoever runs a log: `agent-custody log-admin --db-env DATABASE_URL tenant add|list|disable|enable|plan`, `token add|list|revoke`, `operator add|list|revoke`, `audit`, `import`, `heads check`, `user mfa-reset <email>`, `sso set|show|remove`; the admin page on a host of its own (`--admin-host`, `ADMIN_HOST` in the deployment), where each operator signs in with a token of their own (`operator add`), with the same operations on tenants and tokens, the registrations list (who signed up through the portal, plan, billing state, appends this month, leaves in total, with totals and a CSV), usage per tenant per month, a CSV for invoicing, and the activity list. The [runbook](https://github.com/svayatta/agent-custody/blob/main/deploy/RUNBOOK.md) is the operating manual.
 
-`heads check` is the operator's check of the past. A checkpoint is a head the log signed and gave away, so it must stay a head of the history the log holds. The command compares every checkpoint in the database with the root the leaves have at that size, for every tenant or for the ones named, and exits 1 when one differs or lies beyond the last leaf:
+`heads check` is the operator's check of the past. A checkpoint is a head the log signed and gave away, so it must stay a head of the history the log holds. The command compares every checkpoint in the database with the root the leaves have at that size, for every tenant or for the ones named, and exits 1 when one differs, lies beyond the last leaf, or has a signed payload that is not a tree head:
 
 ```sh
 agent-custody log-admin --db-env DATABASE_URL heads check --checkpoint-dir /checkpoints --checkpoint-dir ./witnessed

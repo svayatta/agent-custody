@@ -149,6 +149,14 @@ describe("the operator's check of stored heads", () => {
       await relabelled.save({ ...first!, treeSize: 2, rootHash: rootOf([leafHash("a"), leafHash("b")]) });
       const r = await checkStoredHeads(async () => backend, ["default"], { relabelled });
       expect(r.checks.map((c) => [c.ok, c.detail?.replace(/root \w+/g, "root …")])).toEqual([[false, "it is signed as size 1 with root …, and stored as size 2 with root …"], [false, undefined]]);
+
+      // a signature shows who signed a payload, not that it is a tree head: a size that is not a count is not looked up in the log
+      const shapeless = dirCheckpoints(join(dir, "shapeless"));
+      const rootHash = rootOf([leafHash("a"), leafHash("b")]);
+      const signedAt = new Date().toISOString();
+      await shapeless.save({ tenant: "default", logId: "kept", treeSize: "2" as unknown as number, rootHash, signedAt, envelope: await signer.sign(TREEHEAD_TYPE, { treeSize: "2", rootHash, timestamp: signedAt, log: "kept" }) });
+      const s = await checkStoredHeads(async () => backend, ["default"], { shapeless });
+      expect(s.checks.map((c) => [c.ok, c.detail])).toEqual([[false, "what is signed is not a tree head"], [false, undefined]]);
     } finally {
       await log.close();
       cpHost.server.close();

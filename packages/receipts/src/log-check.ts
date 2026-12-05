@@ -253,8 +253,9 @@ export async function checkStoredHeads(logOf: (tenant: string) => Promise<Pick<L
         let problem: string | null;
         try {
           // what was signed is what a holder has: the fields stored beside the envelope only index it
-          const signed = JSON.parse(Buffer.from(c.envelope.payload, "base64").toString("utf8")) as Partial<TreeHead>;
-          if (signed.treeSize !== c.treeSize || signed.rootHash !== c.rootHash) problem = `it is signed as size ${signed.treeSize} with root ${short(String(signed.rootHash))}, and stored as size ${c.treeSize} with root ${short(String(c.rootHash))}`;
+          const signed = treeHeadOf(JSON.parse(Buffer.from(c.envelope.payload, "base64").toString("utf8")));
+          if (!signed) problem = "what is signed is not a tree head";
+          else if (signed.treeSize !== c.treeSize || signed.rootHash !== c.rootHash) problem = `it is signed as size ${signed.treeSize} with root ${short(String(signed.rootHash))}, and stored as size ${c.treeSize} with root ${short(String(c.rootHash))}`;
           else if (c.treeSize > size) problem = `the log holds ${size} leaves`;
           else {
             const root = await log.root(c.treeSize);
