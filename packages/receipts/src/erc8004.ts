@@ -13,6 +13,7 @@ import { publicOnlyLookup } from "./egress.ts";
 
 export { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, Erc8004LinkSchema, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
 import { ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, type Erc8004Check, type Erc8004Checked, type Erc8004Link } from "./erc8004-link.ts";
+import { readCapped } from "./web-bot-auth.ts";
 
 export interface Erc8004ResolverOptions {
   /** a JSON-RPC URL for each chain id the registry reads; from the environment, since a provider's URL often carries its key */
@@ -93,6 +94,8 @@ const RegistrationSchema = z.object({
 export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolver {
   const timeoutMs = o.timeoutMs ?? 5_000;
   const maxFileBytes = o.maxFileBytes ?? 64 * 1024;
+  // the largest answer the registry reads is a token URI, an inline file in base64, as ABI hex in a JSON envelope
+  const maxRpcBytes = maxFileBytes * 3 + 2048;
   const f = o.fetch ?? fetch;
   const fetchFile = o.fetchFile ?? httpsFile;
   // `timeout` on node:https is the socket's idle time, so a host that sends a byte now and then would never trip it;
@@ -120,7 +123,7 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
   const rpc = async (url: string, method: string, params: unknown[]): Promise<string> => {
     let res: Response;
     try {
-      res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
+      res = await f(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
     } catch (e) {
       // the detail may name the URL, whose path often holds the provider's key: the log gets it with the URL cut to its origin
       const origin = new URL(url).origin;
@@ -128,8 +131,15 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
       log(`agent-custody ERC-8004: the RPC at ${origin} could not be reached: ${detail.split(url).join(origin)}`);
       throw new ChainError("the chain's RPC could not be reached");
     }
-    if (!res.ok) throw new ChainError(`the chain's RPC answered ${res.status}`);
-    const body = (await res.json().catch(() => null)) as { result?: unknown; error?: { message?: unknown } } | null;
+    // the RPC URL often carries the provider's key, so the request goes to that URL and to no Location
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new ChainError(res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) ? `the chain's RPC answered a redirect (${res.status}), which the registry does not follow` : `the chain's RPC answered ${res.status}`);
+    }
+    const bytes = await readCapped(res, maxRpcBytes).catch(() => Buffer.alloc(0));
+    if (!bytes) throw new ChainError(`the chain's answer to ${method} is larger than ${maxRpcBytes} bytes`);
+    // an answer that is not JSON is refused below, as an answer that is not a hex string
+    const body = (() => { try { return JSON.parse(bytes.toString("utf8")) as unknown; } catch { return null; } })() as { result?: unknown; error?: { message?: unknown } } | null;
     if (body?.error) throw new ChainError(`the chain refused ${method}: ${String(body.error.message ?? "no message").slice(0, 200)}`);
     if (typeof body?.result !== "string") throw new ChainError(`the chain's answer to ${method} is not a hex string`);
     return body.result;

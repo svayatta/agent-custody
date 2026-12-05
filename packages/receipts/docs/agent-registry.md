@@ -86,7 +86,7 @@ export BASE_RPC="https://…"   # a provider's URL often carries its key
 agent-custody portal … --registry-key-env REGISTRY_KEY --erc8004-rpc-env 8453=BASE_RPC [--ipfs-gateway https://ipfs.io]
 ```
 
-The portal refuses to start on an RPC URL with a user name or password (`https://:secret@…`), because a failed request names such a URL whole. Put the provider's key in the path, as most providers' URLs do. When the RPC cannot be reached, the owner is told only "the chain's RPC could not be reached"; the detail goes to the portal's log, with the URL cut to its origin.
+The portal refuses to start on an RPC URL with a user name or password (`https://:secret@…`), because a failed request names such a URL whole. Put the provider's key in the path, as most providers' URLs do. When the RPC cannot be reached, the owner is told only "the chain's RPC could not be reached"; the detail goes to the portal's log, with the URL cut to its origin. The portal follows no redirect of the RPC, and reads an answer only up to a size cap (three times the file limit, about 194 KiB by default).
 
 The owner adds `"erc8004": { "agentRegistry": "eip155:8453:0x…", "agentId": "7" }` to `POST /api/agents` or `POST /api/agents/<id>`. `agentId` is the token id in decimal. Before it stores the link, the registry reads, at one block:
 

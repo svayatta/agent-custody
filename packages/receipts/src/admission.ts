@@ -15,25 +15,37 @@ export const LIST_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const MAX_LISTS = 64;
 export const MAX_LIST_ENTRIES = 10_000;
 
+/** The URL with no final dot on its host: `bot.example.` and `bot.example` are one DNS name. */
+function parsed(v: string): URL {
+  const u = new URL(v);
+  if (u.hostname.endsWith(".")) u.hostname = u.hostname.slice(0, -1);
+  return u;
+}
+
 /**
- * One spelling for a URL, so that a list entry matches whatever case, default port, or trailing slash it was written
- * with: a bare origin becomes `URL.origin` (how the door names a Web Bot Auth agent), any other URL its `href`. A value
- * that is not an http(s) URL, such as a did:key, is left as it is.
+ * One spelling for a URL, so that a list entry matches whatever case, default port, final dot of the host, or trailing
+ * slash it was written with: a bare origin becomes `URL.origin` (how the door names a Web Bot Auth agent), any other
+ * URL its `href`. A value that is not an http(s) URL, such as a did:key, is left as it is.
  */
 export function canonicalAgent(v: string): string {
   if (!/^https?:\/\//i.test(v)) return v;
   try {
-    const u = new URL(v);
+    const u = parsed(v);
     return u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password ? u.origin : u.href;
   } catch {
     return v;
   }
 }
 
-/** A registry's URL as its passports name it: `URL.href`, so `https://APP.example:443` is `https://app.example/`. */
+/**
+ * A registry's URL as its passports name it: `URL.href`, so `https://APP.example:443` is `https://app.example/`, with
+ * no final dot on the host and no final slash on a path, so `/registry/` is `/registry`.
+ */
 export const canonicalRegistry = (v: string): string => {
   try {
-    return new URL(v).href;
+    const u = parsed(v);
+    u.pathname = u.pathname.replace(/\/+$/, "");
+    return u.href;
   } catch {
     return v;
   }
