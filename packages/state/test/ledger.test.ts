@@ -413,7 +413,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     expect(await l.asOf({ include: "attested" })).toHaveLength(1);
   });
 
-  it("runs a forget, a hold, a retraction, and a confirmation of one fact one at a time", async () => {
+  it("runs a forget, a hold, a release, a retraction, and a confirmation of one fact one at a time", async () => {
     const l = new Ledger(file(), clock());
     const fact = { subject: "s", predicate: "p", space: "org", actor: "x" };
     const kinds = async (factId: string) => (await l.history(factId)).map((e) => e.kind);
@@ -426,6 +426,25 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     const third = (await l.assert({ ...fact, subject: "u", value: 1 })).fact.factId;
     expect(outcomes(await Promise.allSettled([1, 2].map(() => l.retract({ factId: third, actor: "x", reason: "r" }))))).toEqual(["fulfilled", "rejected"]);
     expect(await kinds(third)).toEqual(["assert", "retract"]);
+    const fourth = (await l.assert({ ...fact, subject: "w", value: 1 })).fact.factId;
+    await l.hold({ factId: fourth, actor: "legal", reason: "r" });
+    expect(outcomes(await Promise.allSettled([1, 2].map(() => l.release({ factId: fourth, actor: "legal", reason: "r" }))))).toEqual(["fulfilled", "rejected"]);
+  });
+
+  it("a sweep that fails on a later fact still reclaims for the facts that it forgot, and throws the first error", async () => {
+    const events = store();
+    const state = { failFor: "", compacts: 0 };
+    const compact = async () => {
+      state.compacts++;
+      throw new Error("the store cannot reclaim");
+    };
+    const replaceAssert = async (e: AssertEvent) => (e.fact.factId === state.failFor ? Promise.reject(new Error("disk full")) : events.replaceAssert(e));
+    const l = new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : k === "replaceAssert" ? replaceAssert : typeof Reflect.get(t, k) === "function" ? Reflect.get(t, k).bind(t) : Reflect.get(t, k)) }), clock());
+    const first = (await l.assert({ subject: "s", predicate: "p", value: 1, space: "org", actor: "x" })).fact.factId;
+    state.failFor = (await l.assert({ subject: "t", predicate: "p", value: 1, space: "org", actor: "x" })).fact.factId;
+    await expect(l.sweep({ before: "2100-01-01T00:00:00Z", actor: "x", reason: "retention" })).rejects.toThrow(/disk full/);
+    expect((await l.get(first))?.forgotten).toBeDefined();
+    expect(state.compacts).toBe(1);
   });
 
   it("a replacement ends only the fact that it names, and not the target of a replacement that never applied", async () => {

@@ -13,7 +13,8 @@ import { createDelegation, createGateway, formatReport, generateKeyPair, loadCon
 import { Ledger } from "../src/ledger.ts";
 import { createMemoryServer, durationMs, retentionCutoff } from "../src/server.ts";
 import { blastRadius, loadReceipts } from "../src/blast.ts";
-import { openStore } from "../src/storage.ts";
+import { PGlite } from "@electric-sql/pglite";
+import { openStore, PostgresStore } from "../src/storage.ts";
 import type { Store, StoreEntry } from "../src/stores.ts";
 
 const value = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
@@ -965,6 +966,49 @@ describe("repair: store entries whose ledger append failed", () => {
     // With nothing to reclaim, a sweep that forgets nothing does not run the compact.
     await sweep();
     expect(blocked.compacts).toBe(2);
+    await client.close();
+  });
+
+  it("after a start, the first forget or sweep completes an erasure that an earlier process did not reclaim", async () => {
+    const state = { blocked: true, compacts: 0 };
+    const compact = async () => {
+      state.compacts++;
+      if (state.blocked) throw new Error("the checkpoint did not complete");
+    };
+    const events = new Proxy(openStore(join(mkdtempSync(join(tmpdir(), "memory-restart-")), "ledger.jsonl")), { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) });
+    const before = await connect(new Ledger(events), []);
+    const factId = value((await before.callTool(write("acct:32"))) as CallToolResult).fact.factId;
+    expect(((await before.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } })) as CallToolResult).isError).toBe(true);
+    await before.close();
+    state.blocked = false;
+    // A new Ledger on the same store is the state after a restart.
+    const sweeper = await connect(new Ledger(events), []);
+    expect(value((await sweeper.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: "2000-01-01T00:00:00Z" } })) as CallToolResult)).toMatchObject({ erasedFromLedger: true, forgotten: [] });
+    expect(state.compacts).toBe(2);
+    // The store has reclaimed in this process, so a second sweep that forgets nothing runs no compact.
+    await sweeper.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: "2000-01-01T00:00:00Z" } });
+    expect(state.compacts).toBe(2);
+    await sweeper.close();
+    const forgetter = await connect(new Ledger(events), []);
+    const again = (await forgetter.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } })) as CallToolResult;
+    expect(again.isError).toBeFalsy();
+    expect(value(again)).toMatchObject({ factId, erasedFromLedger: true });
+    expect(state.compacts).toBe(3);
+    // The store has reclaimed in this process, so a further forget of the fact is refused again.
+    expect(((await forgetter.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } })) as CallToolResult).isError).toBe(true);
+    expect(state.compacts).toBe(3);
+    await forgetter.close();
+  });
+
+  it("the first sweep after a start completes on a Postgres store that has no table yet", async () => {
+    const [x, y] = InMemoryTransport.createLinkedPair();
+    // No retention window matches the space, so the sweep reads no event before it tells the store to reclaim.
+    await createMemoryServer(new Ledger(new PostgresStore(new PGlite())), { requireGateway: false, retention: { "team:*": "P90D" } }).connect(x);
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(y);
+    const r = (await client.callTool({ name: "memory.sweep", arguments: { reason: "retention", space: "org" } })) as CallToolResult;
+    expect(r.isError).toBeFalsy();
+    expect(value(r)).toMatchObject({ erasedFromLedger: true, forgotten: [] });
     await client.close();
   });
 
