@@ -434,47 +434,31 @@ def _under(path: list[str], prefix: tuple[str, ...]) -> bool:
     return tuple(path[: len(prefix)]) == prefix
 
 
-def _related(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
-    n = min(len(a), len(b))
-    return a[:n] == b[:n]
+# What every check reads. A capture note may not name these, the object above them, or anything inside them.
+# The same rule as `noteProblem` in the TypeScript verifiers.
+STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"}
+STRUCTURAL_IN = {
+    "approval": {"status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"},
+    "request": {"argsDigest", "provenance"},
+    "execution": {"status", "resultDigest", "provenance"},
+    "policy": {"decision", "reasons", "policyDigest", "enforced", "provenance"},
+    "consumed": {"provenance"},
+    "session": {"provenance"},
+    "model": {"provenance"},
+    "operation": {"idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"},
+    "reconciliation": {"original", "lookup"},
+}
 
 
-# What every check reads. A capture note may not name these, or anything above or below them.
-STRUCTURAL = [
-    ("receiptId",),
-    ("issuer", "kind"),
-    ("issuer", "keyid"),
-    ("issuer", "strict"),
-    ("principal", "id"),
-    ("principal", "keyid"),
-    ("principal", "provenance"),
-    ("agent", "id"),
-    ("tool", "name"),
-    ("delegation", "envelope"),
-    ("request", "argsDigest"),
-    ("execution", "status"),
-    ("execution", "resultDigest"),
-    ("policy", "decision"),
-    ("policy", "policyDigest"),
-    ("policy", "enforced"),
-    ("authorization", "envelope"),
-    ("authorization", "treeHead"),
-    ("authorization", "inclusion"),
-    ("approval", "status"),
-    ("approval", "requiredApprovers"),
-    ("approval", "checkedAt"),
-    ("approval", "consumedAt"),
-    ("approval", "approverKeyids"),
-    ("approval", "fields"),
-    ("approval", "provenance"),
-    ("operation", "idempotencyKey"),
-    ("operation", "lookupDigest"),
-    ("operation", "status"),
-    ("operation", "budget"),
-    ("operation", "originalReceiptId"),
-    ("reconciliation", "original"),
-    ("reconciliation", "lookup"),
-]
+def _structural_path(path: list[str]) -> bool:
+    head = path[0]
+    return (
+        head in STRUCTURAL_TOP
+        or (head in STRUCTURAL_IN and (len(path) == 1 or path[1] in STRUCTURAL_IN[head]))
+        or (head == "facts" and (len(path) <= 2 or path[2] in ("tool", "provenance")))
+        or (head == "execution" and len(path) >= 2 and path[1] == "upstream" and (len(path) == 2 or path[2] == "provider"))
+        or (head == "execution" and len(path) >= 3 and path[1] == "result" and path[2] == "isError")
+    )
 
 
 def _note_paths(predicate: dict) -> tuple[Optional[list[list[str]]], str]:
@@ -496,9 +480,8 @@ def _note_paths(predicate: dict) -> tuple[Optional[list[list[str]]], str]:
         seen.add(tuple(path))
         if any(isinstance(other, list) and len(other) > len(path) and other[: len(path)] == path for other in paths):
             return None, f"capture path {'.'.join(path)} has another withheld path inside it"
-        for part in STRUCTURAL:
-            if _related(tuple(path), part):
-                return None, f"capture note names structural part {'.'.join(path)}"
+        if _structural_path(path):
+            return None, f"capture note names structural part {'.'.join(path)}"
     return paths, ""
 
 
@@ -921,11 +904,7 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         _reconciliation_checks(p, bundle, trust, report, add, prefix, log, log_id, require_strict)
 
     if require_strict:
-        add("strict mode in force", kind == "gateway" and p["issuer"].get("strict") is True)
-        # strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
-        # a tree head whose payload does not parse is no tree head, whoever signed it
-        by_log_key = bool(dsse_signers(bundle["treeHead"], trust.log)) and dsse_payload(bundle["treeHead"]) is not None
-        add("strict: tree head signed by a log key", by_log_key, "" if by_log_key else "none of the given log keys signed the tree head" if trust.log else "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote")
+        _strict_checks(p["issuer"], bundle["treeHead"], trust, add)
         add("strict: call precommitted before forwarding", not forwarded or reconciliation or "authorization" in p, status)
 
     head = _tree_head(bundle["treeHead"], trust, report, prefix)
@@ -991,6 +970,36 @@ def _delegation_checks(p: dict, trust: Trust, add, must_be_in_window: bool) -> N
         add("executed tool within delegated scope", p["tool"]["name"] in leaf["scopes"], p["tool"]["name"])
 
 
+def _strict_checks(issuer: dict, tree_head: Any, trust: Trust, add) -> None:
+    add("strict mode in force", issuer.get("kind") == "gateway" and issuer.get("strict") is True)
+    # strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
+    # a tree head whose payload does not parse is no tree head, whoever signed it
+    by_log_key = bool(dsse_signers(tree_head, trust.log)) and dsse_payload(tree_head) is not None
+    add("strict: tree head signed by a log key", by_log_key, "" if by_log_key else "none of the given log keys signed the tree head" if trust.log else "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote")
+
+
+def _approval_binds(payload: dict, p: dict, fields: dict, args_withheld: bool) -> bool:
+    """The principal, agent, and tool, and with the arguments in clear, their digest and the action fields, as the approval names them."""
+    args = p["request"]["args"]
+    binds = payload["principal"] == p["principal"].get("id") and payload["agent"] == p["agent"]["id"] and payload["tool"] == p["tool"]["name"]
+    if not args_withheld:
+        binds = binds and payload["argsDigest"] == digest(args) and isinstance(args, dict)
+        for name in ACTION_FIELDS:
+            source = fields.get(name, name)
+            if name in payload or (isinstance(args, dict) and source in args):
+                binds = binds and isinstance(args, dict) and args.get(source, _MISSING) == payload.get(name, _MISSING)
+    return binds
+
+
+def _signed_approval(a: dict, trust: Trust) -> Optional[dict]:
+    """The approval statement, when its envelope carries enough trusted signatures; otherwise None."""
+    env = a.get("envelope")
+    payload = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == APPROVAL else None
+    if payload is None or _approval_payload_fault(payload):
+        return None
+    return payload if len(dsse_signers(env, trust.approval)) >= a["requiredApprovers"] else None
+
+
 def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withheld: bool, args_withheld: bool) -> None:
     a = p["approval"]
     signer_ids = set(a["approverKeyids"])
@@ -1016,16 +1025,7 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
     consumed = parse_instant(a.get("consumedAt"))
     checked = parse_instant(a["checkedAt"])
     if payload is not None:
-        args = p["request"]["args"]
-        fields = a.get("fields", {})
-        binds = payload["principal"] == p["principal"].get("id") and payload["agent"] == p["agent"]["id"] and payload["tool"] == p["tool"]["name"]
-        if not args_withheld:
-            binds = binds and payload["argsDigest"] == digest(args) and isinstance(args, dict)
-            for name in ACTION_FIELDS:
-                source = fields.get(name, name)
-                if name in payload or (isinstance(args, dict) and source in args):
-                    binds = binds and isinstance(args, dict) and args.get(source, _MISSING) == payload.get(name, _MISSING)
-        binds = binds and (consumed is None or _within(consumed, payload))
+        binds = _approval_binds(payload, p, a.get("fields", {}), args_withheld) and (consumed is None or _within(consumed, payload))
         add("approval payload binding", binds, "committed arguments" if args_withheld else "")
         times = [t for t in (checked, consumed) if t is not None]
         add("approval valid at forward time", all(_within(t, payload) for t in times))
@@ -1329,9 +1329,10 @@ def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float
     checked = parse_instant(pre["checkedAt"])
     if receipt_time is None or not receipt_time <= checked <= parse_instant(final["checkedAt"]):
         return False
-    if envelope_withheld:
-        return args_withheld
     env = pre.get("envelope")
+    # a declared envelope counts as withheld only while a commitment stands there; one in clear is checked
+    if envelope_withheld and is_commitment(env):
+        return args_withheld
     payload = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == APPROVAL else None
     if payload is None or _approval_payload_fault(payload):
         return False
@@ -1407,7 +1408,7 @@ def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, 
             # the original is held to what the reader asks of the receipt: the log, its id, and strict mode
             _verify(original, trust, sub, log=log, log_id=log_id, require_strict=require_strict, prefix="", nested=True)
         else:
-            _verify_authorization_bundle(original, trust, sub, log, log_id)
+            _verify_authorization_bundle(original, trust, sub, log, log_id, require_strict)
         original_ok = sub.ok
         for c in sub.checks:
             report.add(prefix + "reconciliation original " + c.name, c.ok, c.detail)
@@ -1477,7 +1478,7 @@ def _provider_status(p: dict, lookup: dict, terminal: bool) -> tuple[bool, str]:
     return ok, f"provider state {state if state is not _MISSING else 'missing'} maps to {mapped}; the gateway observed the read, no provider signature is implied"
 
 
-def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log: Optional[list], log_id: Optional[str]) -> None:
+def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log: Optional[list], log_id: Optional[str], require_strict: bool) -> None:
     env = bundle.get("envelope")
     signers = dsse_signers(env, trust.issuer)
     st = dsse_payload(env) if signers else None
@@ -1500,6 +1501,9 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
         or (policy["decision"] == "deny" and policy.get("enforced") is False)
     )
     report.add("authorization permits the original call", permits)
+    # the original is held to what the reader asks of the receipt, as an original receipt is
+    if require_strict:
+        _strict_checks(p["issuer"], bundle["treeHead"], trust, report.add)
     links, fault, root_signers = _delegation_chain(_at(p, ("delegation", "envelope")), trust.principal) if "delegation" in p else (None, "no delegation", [])
     report.add("delegation signature (principal key)", links is not None, fault)
     if links is not None:
@@ -1513,6 +1517,16 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
     report.add("captured commitments are well formed", all(is_commitment(_at(p, path)) for path in paths))
     args_withheld = any(_under(path, ("request", "args")) for path in paths)
     report.add("request args digest", st["subject"][0]["digest"]["sha256"] == p["request"]["argsDigest"] and (args_withheld or digest(p["request"]["args"]) == p["request"]["argsDigest"]))
+    # the call was forwarded, or may have been: the precommit's approval must be valid and bind this authorization's own call
+    if "approval" in p:
+        pre = p["approval"]
+        envelope_withheld = ["approval", "envelope"] in paths and is_commitment(pre.get("envelope"))
+        report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld))
+        payload = None if envelope_withheld or _approval_record_fault(pre) else _signed_approval(pre, trust)
+        if payload is not None:
+            # with the arguments withheld, the principal, agent, tool, and check time still bind; the arguments stay committed
+            report.add("approval payload binding", _approval_binds(payload, p, pre.get("fields", {}), args_withheld) and _within(parse_instant(pre["checkedAt"]), payload))
+    _fact_attestation_checks(p, paths, trust, report.add)
     head = _tree_head(bundle["treeHead"], trust, report)
     if head is not None:
         if log_id is not None:

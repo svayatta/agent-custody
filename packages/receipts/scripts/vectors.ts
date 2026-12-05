@@ -15,7 +15,7 @@ import { createGateway, RECEIPT_META_KEY, createGatewayHost } from "../src/gatew
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { consistencyProof, inclusionProof, leafHash, rootOf } from "../src/log.ts";
 import { fileLog, serveLog, type LogSink } from "../src/log-sink.ts";
-import { RECEIPT_TYPE, TREEHEAD_TYPE, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
+import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { stripeSignature } from "../src/upstream.ts";
@@ -70,6 +70,16 @@ function resigned(bundle: ReceiptBundle, issuer: KeyPair, edit: (st: ReceiptStat
   const st = decode(bundle);
   edit(st);
   return { ...bundle, envelope: dsseSign(RECEIPT_TYPE, st, issuer) };
+}
+
+/** Re-sign a receipt after `edit` changed the predicate of its precommit, which is re-signed too, with the issuer's key. */
+function resignedPrecommit(bundle: ReceiptBundle, issuer: KeyPair, edit: (ap: AuthorizationStatement["predicate"]) => void): ReceiptBundle {
+  return resigned(bundle, issuer, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString()) as AuthorizationStatement;
+    edit(original.predicate);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, issuer);
+  });
 }
 
 const cases: Case[] = [];
@@ -165,6 +175,10 @@ const approvalIssuer = loadPrivateKey(join(afx.dir, "keys", "gateway.key"));
 const alog = logLines(afx.logFile);
 const A = { issuerKeys: ["approval-gateway"], principalKeys: ["approval-principal"], logKeys: [] as string[], approvalKeys: ["human", "second-human"] };
 addCase({ name: "gateway-approved-two-humans", description: "Two distinct trusted humans signed the exact refund payload; the gateway precommitted the approval, atomically consumed it, and forwarded once.", bundle: approvedBundle, ...A, log: alog });
+addCase({ name: "resigned-precommit-envelope-declared-withheld-in-clear", description: "The precommit's note names the arguments and the approval envelope as withheld, but its envelope is in clear, and its approval names two signers that did not sign it. A declared envelope counts as withheld only while a commitment stands there, so the clear envelope is checked: `authorization approval was valid` fails in all three verifiers.", bundle: resignedPrecommit(approvedBundle, approvalIssuer, (ap) => {
+  ap.approval!.approverKeyids = ["0".repeat(64), "1".repeat(64)];
+  ap.capture = { mode: "digest", withheld: [["request", "args"], ["approval", "envelope"]] };
+}), ...A, log: alog });
 addCase({ name: "gateway-approval-used", description: "The same approval was presented again. The gateway withheld the call; the refusal is an authentic receipt.", bundle: bundleFile(afx.receiptsDir, String(reused._meta?.[RECEIPT_META_KEY])), ...A, log: alog });
 addCase({ name: "gateway-approval-payload-changed", description: "One penny changed after approval. The gateway denied the action with the binding failure in the receipt.", bundle: bundleFile(afx.receiptsDir, String(changed._meta?.[RECEIPT_META_KEY])), ...A, log: alog });
 addCase({ name: "gateway-approval-expired", description: "An expired approval was refused; the denied receipt still verifies.", bundle: bundleFile(afx.receiptsDir, String(aexpired._meta?.[RECEIPT_META_KEY])), ...A, log: alog });
@@ -222,6 +236,16 @@ for (const variant of ["clear", "private"] as const) {
   const vlog = logLines(vfx.logFile);
   addCase({ name: `gateway-approval-cedar-denied${variant === "private" ? "-private-args" : ""}`, description: `A valid single-human approval was presented and the Cedar policy then denied the call${variant === "private" ? ", with the arguments withheld (digest)" : ""}. The gateway records the approval as approved and the call as denied. The call was never forwarded, so the receipt verifies without any human key.`, bundle: bundleFile(vfx.receiptsDir, String(cedarDenied._meta?.[RECEIPT_META_KEY])), ...V, log: vlog });
   if (variant === "private") addCase({ name: "gateway-approved-private-args", description: "A forwarded call with an approval under a private args rule (digest). The receipt withholds the approval envelope, which carries the action fields and an unsalted digest of the arguments. The signature, window, and binding checks pass as committed; the status, the times, and the signer ids stay in clear.", bundle: bundleFile(vfx.receiptsDir, String(forwardedCall._meta?.[RECEIPT_META_KEY])), ...V, approvalKeys: ["human"], log: vlog });
+  if (variant === "private") {
+    const privateBundle = bundleFile(vfx.receiptsDir, String(forwardedCall._meta?.[RECEIPT_META_KEY]));
+    const privateKey = loadPrivateKey(join(vfx.dir, "keys", "gateway.key"));
+    addCase({ name: "resigned-precommit-envelope-commitment-extra-field", description: "The precommit's approval envelope is a commitment with one more field than its variant has. It is not a commitment, so no verifier counts the envelope as withheld: `authorization carries this approval` and `authorization approval was valid` fail.", bundle: resignedPrecommit(privateBundle, privateKey, (ap) => { ap.approval!.envelope = { ...(ap.approval!.envelope as object), note: "clear" } as unknown as Envelope; }), ...V, approvalKeys: ["human"], log: vlog });
+    for (const [name, path, why] of [
+      ["resigned-precommit-note-empty-segment", ["request", "args", ""], "a path with an empty segment"],
+      ["resigned-precommit-note-result-digest", ["execution", "resultDigest"], "the structural part `execution.resultDigest`"],
+      ["resigned-precommit-note-inside-structural", ["operation", "budget", "currency"], "a path inside the structural part `operation.budget`"],
+    ] as const) addCase({ name, description: `The precommit's note names ${why} beside its withheld arguments and approval envelope. Such a note is malformed and names nothing, in all three verifiers, so the envelope commitment is not counted as withheld: \`authorization approval was valid\` fails.`, bundle: resignedPrecommit(privateBundle, privateKey, (ap) => { ap.capture = { mode: "digest", withheld: [...ap.capture!.withheld, [...path]] }; }), ...V, approvalKeys: ["human"], log: vlog });
+  }
 }
 // A grant revoked right after the approval was consumed: the call is withheld, the approval stays recorded as approved
 // with its consumption time, and the precommit exists. Verifies without human keys. The revocation is written from the
@@ -276,6 +300,27 @@ for (const variant of ["clear", "private"] as const) {
     hideEnvelope(original, commitment);
     authorization.envelope = dsseSign(RECEIPT_TYPE, original, clearGatewayKey);
     hideEnvelope(st, commitment);
+  }), ...C });
+  /** The receipt re-signed after `edit` changes the predicate of its precommit, which is re-signed too. */
+  const editPrecommit = (edit: (ap: Parameters<typeof hideEnvelope>[0]["predicate"] & { request: { args: unknown } }, st: Parameters<typeof hideEnvelope>[0] & { predicate: { request: { args: unknown } } }) => void) => resigned(clearBundle, clearGatewayKey, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString());
+    edit(original.predicate, st as never);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, clearGatewayKey);
+  });
+  for (const [name, withheld] of [["resigned-precommit-capture-note-not-a-list", "not-an-array"], ["resigned-precommit-capture-note-null-path", [null]]] as const) {
+    addCase({ name, description: `The precommit's capture note is malformed (\`withheld\` is ${JSON.stringify(withheld)}), and its approval envelope is a commitment. A malformed note names nothing, so no verifier counts the envelope as withheld, and none throws: \`authorization carries this approval\` and \`authorization approval was valid\` fail.`, bundle: editPrecommit((ap) => {
+      ap.approval!.envelope = withhold(ap.approval!.envelope).commitment;
+      (ap as { capture?: unknown }).capture = { mode: "digest", withheld };
+    }), ...C });
+  }
+  addCase({ name: "resigned-approval-repeated-signer", description: "The receipt's approval record names the same trusted signer two times for a 1-of-1 approval. Each approver key id counts once: `approval consistent with execution` fails.", bundle: resigned(clearBundle, clearGatewayKey, (st) => { st.predicate.approval!.approverKeyids = [st.predicate.approval!.approverKeyids[0]!, st.predicate.approval!.approverKeyids[0]!]; }), ...C });
+  addCase({ name: "resigned-precommit-args-clear-receipt-args-withheld", description: "The receipt withholds the arguments and the approval envelope. Its precommit carries the same envelope commitment, and its note names only the envelope, with the arguments in clear. Both withheld paths are read from the precommit's own note, so the precommit's envelope is withheld beside clear arguments: `authorization approval was valid` fails.", bundle: editPrecommit((ap, st) => {
+    const commitment = withhold(st.predicate.approval!.envelope).commitment;
+    hideEnvelope({ predicate: ap }, commitment);
+    hideEnvelope(st, commitment);
+    st.predicate.request.args = withhold(st.predicate.request.args).commitment;
+    st.predicate.capture = { mode: "digest", withheld: [["request", "args"], ...st.predicate.capture!.withheld.filter((w) => w[0] !== "request")] };
   }), ...C });
 }
 // a private args rule whose clear list covers every argument of the call: nothing is withheld under request.args, so the
@@ -597,11 +642,16 @@ try {
   ] as const) addCase({ name, description, bundle: resigned(reconciled, fkey, edit), ...F, log: logLines(ffx.logFile) });
 
   /** The reconciliation in a log whose tree heads `signer` signs. The original is the first receipt, with its authorization at leaf 0 under its own tree head, or that authorization alone, as after a crash. The log copy starts with `first`, or with the authorization. */
-  const ownLog = (o: { signer?: KeyPair; log?: string; authLog?: string; authSize?: unknown; crash?: boolean; first?: string; strict?: boolean }) => {
+  const ownLog = (o: { signer?: KeyPair; log?: string; authLog?: string; authSize?: unknown; crash?: boolean; first?: string; strict?: boolean; auth?: (st: AuthorizationStatement) => void }) => {
     const head = (hashes: Buffer[], log?: string, size: unknown = hashes.length) => dsseSign(TREEHEAD_TYPE, { treeSize: size, rootHash: rootOf(hashes), timestamp: new Date().toISOString(), ...(log ? { log } : {}) }, o.signer ?? fkey);
     const st = decode(reconciled);
     const ost = decode(st.predicate.reconciliation!.original as ReceiptBundle);
-    const authorization = ost.predicate.authorization!.envelope;
+    let authorization = ost.predicate.authorization!.envelope;
+    if (o.auth) {
+      const ast = JSON.parse(Buffer.from(authorization.payload, "base64").toString()) as AuthorizationStatement;
+      o.auth(ast);
+      authorization = dsseSign(RECEIPT_TYPE, ast, fkey);
+    }
     const one = [leafHash(canonicalize(authorization))];
     const committed = { envelope: authorization, treeHead: head(one, o.authLog, o.authSize), inclusion: inclusionProof(one, 0) };
     const lines = [o.first ?? canonicalize(authorization)];
@@ -626,6 +676,41 @@ try {
   const fraction = ownLog({ crash: true, authSize: 1.5 });
   addCase({ name: "resigned-reconciliation-over-authorization-tree-head-size-a-fraction", description: "A reconciliation whose original is an authorization alone, with a tree head whose treeSize is 1.5. A tree size is a count: the original's tree head does not verify, and no tree computation reads it. `reconciliation original tree head signature` fails.", bundle: fraction.bundle, ...F, log: fraction.log });
   const strictLater = ownLog({ signer: logKp, strict: true });
+  const strictCrash = ownLog({ signer: logKp, strict: true, crash: true });
+  addCase({ name: "resigned-reconciliation-over-authorization-strict-not-strict", description: "A reconciliation whose issuer says `strict: true`, over an original that is an authorization alone, as after a crash, whose issuer does not. The log's key signed the tree heads. Verified with strict required: the original authorization is held to strict mode too, and `reconciliation original strict mode in force` fails.", bundle: strictCrash.bundle, ...F, logKeys: ["log"], requireStrict: true, log: strictCrash.log });
+  /** An approval record for the authorization's own call, signed by `human`; `args` changes the call that the statement names. */
+  const approve = (args?: Record<string, unknown>) => (ast: AuthorizationStatement) => {
+    const ap = ast.predicate;
+    const envelope = createApproval(human, { principal: ap.principal.id!, agent: ap.agent.id, tool: ap.tool.name, args: args ?? ap.request.args, issuedAt: ap.timestamp, expiresAt: new Date(Date.parse(ap.timestamp) + 3600_000).toISOString() });
+    ap.approval = { envelope, status: "approved", requiredApprovers: 1, checkedAt: ap.timestamp, approverKeyids: [keys.human!.keyid], provenance: "observed" };
+  };
+  const untrusted = ownLog({ crash: true, auth: approve() });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-untrusted", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization carries an approval that no trusted human key signed. The original is held to the approval check of an ordinary authorization: `reconciliation original authorization approval was valid` fails.", bundle: untrusted.bundle, ...F, approvalKeys: [], log: untrusted.log });
+  const otherCall = ownLog({ crash: true, auth: approve({ amount: 61, currency: "GBP" }) });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-other-call", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization carries an approval that a trusted human signed for another amount. The approval is valid, but it does not bind this call: `reconciliation original approval payload binding` fails.", bundle: otherCall.bundle, ...F, approvalKeys: ["human"], log: otherCall.log });
+  const unsignedFact = ownLog({ crash: true, auth: (ast) => { ast.predicate.facts = { partner: { tool: "partner.verdict", args: {}, value: "allow", resultDigest: digestOf("allow"), provenance: "attested" } }; } });
+  addCase({ name: "resigned-reconciliation-over-authorization-attested-fact-unsigned", description: "A reconciliation over an original that is an authorization alone, as after a crash. The authorization has a fact marked attested that carries no signature. The original is held to the fact checks of an ordinary receipt: `reconciliation original fact partner signature (upstream key)` fails.", bundle: unsignedFact.bundle, ...F, log: unsignedFact.log });
+  /** The authorization with the value at `path` under its arguments replaced by a commitment that its capture note names. */
+  const withholdArg = (ast: AuthorizationStatement, path: string[]) => {
+    const parent = path.slice(0, -1).reduce<Record<string, unknown>>((v, k) => v[k] as Record<string, unknown>, ast.predicate as unknown as Record<string, unknown>);
+    parent[path.at(-1)!] = withhold(parent[path.at(-1)!]).commitment;
+    ast.predicate.capture = { mode: "digest", withheld: [path] };
+  };
+  const undeclared = ownLog({ crash: true, auth: (ast) => {
+    approve()(ast);
+    withholdArg(ast, ["request", "args"]);
+    ast.predicate.approval!.envelope = { $custody: "withheld", sha256: "9".repeat(64) } as unknown as Envelope;
+  } });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-envelope-not-declared", description: "A reconciliation over an original that is an authorization alone, as after a crash. The arguments are withheld and the capture note names them. The approval envelope is a commitment that the note does not name, and no human signature is there. Only an envelope that the note names counts as withheld: `reconciliation original authorization approval was valid` fails.", bundle: undeclared.bundle, ...F, approvalKeys: ["human"], log: undeclared.log });
+  const otherAction = ownLog({ crash: true, auth: (ast) => {
+    const envelope = createApproval(human, { principal: "mallory", agent: "other-agent", tool: "read_balance", args: {}, issuedAt: ast.predicate.timestamp, expiresAt: new Date(Date.parse(ast.predicate.timestamp) + 3600_000).toISOString() });
+    approve()(ast);
+    ast.predicate.approval!.envelope = envelope;
+    withholdArg(ast, ["request", "args", Object.keys(ast.predicate.request.args as object)[0]!]);
+  } });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-other-action-args-withheld", description: "A reconciliation over an original that is an authorization alone, as after a crash. One argument is withheld. The approval in clear carries a trusted human signature, but it names another principal, agent, and tool. With an argument withheld, the principal, agent, tool, and check time still bind: `reconciliation original approval payload binding` fails.", bundle: otherAction.bundle, ...F, approvalKeys: ["human"], log: otherAction.log });
+  const repeated = ownLog({ crash: true, auth: (ast) => { approve()(ast); ast.predicate.approval!.approverKeyids = [keys.human!.keyid, keys.human!.keyid]; } });
+  addCase({ name: "resigned-reconciliation-over-authorization-approval-repeated-signer", description: "A reconciliation over an original that is an authorization alone, as after a crash. The approval names the same trusted signer two times. Each signer counts once: `reconciliation original authorization approval was valid` fails.", bundle: repeated.bundle, ...F, approvalKeys: ["human"], log: repeated.log });
   addCase({ name: "resigned-reconciliation-strict-original-not-strict", description: "A reconciliation whose issuer says `strict: true`, over an original whose issuer does not. The log's key signed the tree heads. Verified with strict required: the original is held to strict mode too, and `reconciliation original strict mode in force` fails.", bundle: strictLater.bundle, ...F, logKeys: ["log"], requireStrict: true, log: strictLater.log });
 } finally { await fhost.close(); await ffx.close(); }
 

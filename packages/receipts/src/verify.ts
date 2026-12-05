@@ -2,11 +2,11 @@
 import { internalAddress, isAddressLiteral, sameAddress } from "./addresses.ts";
 import { canonicalize, digestOf, dsseVerifiers, dsseVerify, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { isApprovalTime, verifyApproval, verifyApprovalStatement } from "./approval.ts";
-import { digestSaltFor, getAt, isCommitment, pathKey, pathText, restorePaths, under, type How } from "./capture.ts";
+import { digestSaltFor, getAt, isCommitment, pathKey, pathText, restorePaths, under, type How, type Restoration } from "./capture.ts";
 import { delegationHasParent, delegationValidAt, describeChain, verifyDelegation } from "./delegation.ts";
 import { leafHash, MerkleLog, verifyConsistency, verifyInclusion } from "./log.ts";
 import { checkProvider, checkUpstream, contentDigest, isProviderAttestation, type ProviderSecrets } from "./upstream.ts";
-import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationPredicate, type AuthorizationStatement, type ReceiptBundle, type ReceiptStatement, type TreeHead } from "./receipt.ts";
+import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationPredicate, type AuthorizationStatement, type ApprovalRecord, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement, type TreeHead } from "./receipt.ts";
 
 export interface Check {
   name: string;
@@ -80,6 +80,59 @@ function providerValue(result: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((v, k) => isObject(v) && Object.hasOwn(v, k) ? v[k] : undefined, record);
 }
 
+type Add = (name: string, ok: boolean, detail?: string) => unknown;
+const APPROVAL_VALID_DETAIL = "the precommit must record an approved statement with trusted signer observations and a check inside its validity window";
+const APPROVAL_SEALED_DETAIL = "the envelope is withheld, so only the recorded status, times, and signer count are checked; disclose it or give the capture key to check the signatures";
+
+/**
+ * `authorization approval was valid`: the precommit records an approved statement, checked at or after `from` and at or
+ * before `until`, inside the statement's validity window, by the trusted signers it names. An envelope withheld beside
+ * arguments in clear is not a private receipt (see "approval signatures (human keys)").
+ */
+function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, envelopeWithheld: boolean, argsWithheld: boolean, from: string, until: string, opts: VerifyOptions) {
+  // a commitment counts as a withheld envelope only where the capture note declares it and nothing restored it
+  const sealed = envelopeWithheld && isCommitment(envelope) && argsWithheld;
+  const signed = ac && !sealed ? verifyApprovalStatement(envelope, opts.approvalKeys ?? [], ac.requiredApprovers) : null;
+  const valid = !!ac && ac.status === "approved" && ac.provenance === "observed" && isApprovalTime(ac.checkedAt) && (sealed || !!signed?.ok) &&
+    (!signed?.ok || (Date.parse(ac.checkedAt) >= Date.parse(signed.approval.issuedAt) && Date.parse(ac.checkedAt) < Date.parse(signed.approval.expiresAt))) &&
+    Date.parse(ac.checkedAt) >= Date.parse(from) && Date.parse(ac.checkedAt) <= Date.parse(until) &&
+    Array.isArray(ac.approverKeyids) && new Set(ac.approverKeyids).size === ac.approverKeyids.length && ac.approverKeyids.length >= ac.requiredApprovers && (!signed?.ok || ac.approverKeyids.every((id) => signed.approverKeyids.includes(id)));
+  return { valid, sealed, signed };
+}
+
+/** `fact <name> signature (upstream key)` for each fact its source signed, read from the statement as restored. */
+function attestedFactChecks(p: AuthorizationPredicate | ReceiptPredicate, back: Restoration<AuthorizationPredicate | ReceiptPredicate>, opts: VerifyOptions, add: Add): void {
+  const note = p.capture;
+  const full = back.predicate;
+  for (const [name, f] of Object.entries(p.facts)) {
+    if (f.provenance !== "attested") continue;
+    const label = `fact ${name} signature (upstream key)`;
+    const valuePath = ["facts", name, "value"];
+    const envPath = ["facts", name, "attestation"];
+    const valueHidden = back.problems.some((x) => under(x.path, valuePath)) || back.missing.some((w) => under(w, valuePath));
+    const stillWithheld = (note?.withheld ?? []).some((w) => pathKey(w) === pathKey(envPath)) && back.missing.some((w) => pathKey(w) === pathKey(envPath));
+    const restored = (full.facts as Record<string, { value?: unknown; attestation?: unknown }>)[name];
+    const env = restored?.attestation as Envelope | undefined;
+    const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
+    if (valueHidden) add(`fact ${name} signature not checked`, true, "the value is withheld; disclose it or give the capture key to check its signature");
+    else if (stillWithheld) add(label, false, "the value is in clear but its signature is withheld; disclose it or give the capture key to check it");
+    else if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld");
+    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
+    else {
+      const u = checkUpstream(env, opts.upstreamKeys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(restored!.value) });
+      add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
+    }
+  }
+}
+
+/** The checks `requireStrict` adds for any statement: the issuer says strict, and a log key signed the tree head. */
+function strictChecks(issuer: { kind: string; strict?: boolean }, treeHead: Envelope, opts: VerifyOptions, add: Add): void {
+  add("strict mode in force", issuer.kind === "gateway" && issuer.strict === true, issuer.strict === true ? undefined : "the issuer does not say it ran in strict mode");
+  // strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
+  const byLogKey = dsseVerify(treeHead, opts.logKeys ?? []).ok;
+  add("strict: tree head signed by a log key", byLogKey, byLogKey ? undefined : opts.logKeys?.length ? "none of the given log keys signed the tree head" : "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote");
+}
+
 /** Verify a pre-forward authorization on its own when a crash prevented an outcome receipt being written. */
 function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOptions): { ok: boolean; predicate: AuthorizationPredicate | null; checks: Check[] } {
   const checks: Check[] = [];
@@ -97,6 +150,8 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
   add("authorization issued by the gateway", (p.issuer.kind === "gateway" || p.issuer.kind === "door") && p.issuer.keyid === sig.keyid, p.issuer.kind === "door" ? "a door commits a request before relaying it, as a gateway commits a call" : undefined);
   add("authorization operation is submitted", p.issuer.kind === "door" || p.operation?.status === "submitted", p.issuer.kind === "door" ? "a door has no operations" : undefined);
   add("authorization permits the original call", p.policy?.decision === "allow" ? Array.isArray(p.policy.errors) && p.policy.errors.length === 0 : p.policy?.decision === "deny" && p.policy.enforced === false);
+  // the original is held to what the reader asks of the receipt, as an original receipt is
+  if (opts.requireStrict) strictChecks(p.issuer, bundle.treeHead, opts, add);
   const del = p.delegation && verifyDelegation(p.delegation.envelope, opts.principalKeys);
   add("delegation signature (principal key)", !!del?.ok);
   if (del?.ok) {
@@ -109,6 +164,28 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
   add("captured commitments are well formed", back.problems.length === 0, back.problems[0]?.error);
   const missingArgs = back.missing.some((w) => under(w, ["request", "args"]));
   add("request args digest", st.subject[0]?.digest.sha256 === p.request.argsDigest && (missingArgs || digestOf(back.predicate.request.args, digestSaltFor(back, p.capture, ["request", "args"])) === p.request.argsDigest));
+  // The call was forwarded, or may have been, so the precommit's approval must be valid, as for an ordinary receipt.
+  // No receipt carries the approval here, so the approval must also bind this authorization's own call.
+  if (p.approval) {
+    const argsWithheld = (p.capture?.withheld ?? []).some((w) => under(w, ["request", "args"]));
+    const envelope = (back.predicate.approval as { envelope?: unknown } | undefined)?.envelope;
+    const envelopeWithheld = back.missing.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
+    const { valid, sealed, signed } = precommitApproval(p.approval, envelope, envelopeWithheld, argsWithheld, p.timestamp, p.approval.checkedAt, opts);
+    add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
+    if (signed?.ok) {
+      if (missingArgs) {
+        // the arguments stay committed, but the approval must still name this principal, agent, and tool, and be valid at the check
+        const a = signed.approval;
+        const at = Date.parse(p.approval.checkedAt);
+        const binds = a.principal === p.principal.id && a.agent === p.agent.id && a.tool === p.tool.name && at >= Date.parse(a.issuedAt) && at < Date.parse(a.expiresAt);
+        add("approval payload binding", binds, binds ? "principal, agent, and tool match; the arguments are withheld, so disclose them or give the capture key to recompute the rest" : "the approval names another principal, agent, or tool, or is not valid at the check time");
+      } else {
+        const binding = verifyApproval(envelope, opts.approvalKeys ?? [], { principal: p.principal.id ?? "", agent: p.agent.id, tool: p.tool.name, args: back.predicate.request.args, ...(p.approval.fields ? { fields: p.approval.fields } : {}) }, { at: p.approval.checkedAt, minApprovers: p.approval.requiredApprovers });
+        add("approval payload binding", binding.ok, binding.ok ? "principal, agent, tool, full arguments, amount, currency, and beneficiary match" : binding.error);
+      }
+    }
+  }
+  attestedFactChecks(p, back, opts, add);
   const th = dsseVerify(bundle.treeHead, headKeys(opts));
   const sized = th.ok && isSize((th.payload as TreeHead | null)?.treeSize);
   add("tree head signature", sized && bundle.treeHead.payloadType === TREEHEAD_TYPE);
@@ -126,7 +203,27 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
 /** The parts of a statement a capture note may never name: what a verifier reads to run its checks. A note naming one, or a commitment sitting there, is not a private receipt but a broken one. */
 const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"]);
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
-const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]) };
+const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]) };
+/** Why a capture note is malformed or names a structural part, or null. */
+function noteProblem(note: unknown): string | null {
+  if (!isObject(note) || (note.mode !== "digest" && note.mode !== "encrypted") || !Array.isArray(note.withheld)) return "the capture note is malformed";
+  if (new Set(note.withheld.map((w) => JSON.stringify(w))).size !== note.withheld.length) return "the capture note names a path twice";
+  for (const w of note.withheld) {
+    if (!Array.isArray(w) || w.length === 0 || !w.every((s) => typeof s === "string" && s.length > 0)) return "the capture note names a malformed path";
+    const path = w as string[];
+    if (note.withheld.some((o) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
+    const head = path[0]!;
+    // a structural part, the object above it, or a path inside it; the Python verifier applies the same rule
+    const named = STRUCTURAL_TOP.has(head) || (Object.hasOwn(STRUCTURAL_IN, head) && (path.length === 1 || STRUCTURAL_IN[head]!.has(path[1]!))) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path[1] === "upstream" && (path.length === 2 || path[2] === "provider")) || (head === "execution" && path[1] === "result" && path[2] === "isError");
+    if (named) return `the capture note names a structural part: ${pathText(path)}`;
+  }
+  return null;
+}
+/** The paths a well-formed capture note names; a malformed note names none, as in the Python verifier. */
+function notePaths(p: { capture?: unknown } | undefined): string[][] {
+  const note = p?.capture;
+  return note === undefined || noteProblem(note) !== null ? [] : (note as { withheld: string[][] }).withheld;
+}
 /**
  * Why a statement cannot be verified at all, or null: the capture note is malformed, names a structural part, or a
  * structural part is not what every check assumes it to be. Checked once, before anything reads the statement, so that
@@ -134,18 +231,9 @@ const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status"
  */
 export function structuralProblem(p: unknown): string | null {
   if (!isObject(p)) return "the predicate is not an object";
-  const note = p.capture;
-  if (note !== undefined) {
-    if (!isObject(note) || (note.mode !== "digest" && note.mode !== "encrypted") || !Array.isArray(note.withheld)) return "the capture note is malformed";
-    if (new Set(note.withheld.map((w) => JSON.stringify(w))).size !== note.withheld.length) return "the capture note names a path twice";
-    for (const w of note.withheld) {
-      if (!Array.isArray(w) || w.length === 0 || !w.every((s) => typeof s === "string")) return "the capture note names a malformed path";
-      const path = w as string[];
-      if (note.withheld.some((o) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
-      const head = path[0]!;
-      const named = STRUCTURAL_TOP.has(head) || (path.length === 1 && Object.hasOwn(STRUCTURAL_IN, head)) || (path.length === 2 && Object.hasOwn(STRUCTURAL_IN, head) && STRUCTURAL_IN[head]!.has(path[1]!)) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path.length === 2 && path[1] === "upstream") || (head === "execution" && path.length === 3 && path[1] === "upstream" && path[2] === "provider") || (head === "execution" && path.length === 3 && path[1] === "result" && path[2] === "isError");
-      if (named) return `the capture note names a structural part: ${pathText(path)}`;
-    }
+  if (p.capture !== undefined) {
+    const problem = noteProblem(p.capture);
+    if (problem) return problem;
   }
   if (typeof p.receiptId !== "string" || typeof p.timestamp !== "string") return "receiptId or timestamp is not a string";
   if (!isObject(p.issuer) || !isObject(p.principal) || !isObject(p.agent) || !isObject(p.session) || !isObject(p.model)) return "issuer, principal, agent, session, or model is not an object";
@@ -203,10 +291,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   add("issuer kind is known", p.issuer.kind === "gateway" || p.issuer.kind === "sdk" || p.issuer.kind === "door" || p.issuer.kind === "egress" || p.issuer.kind === "guardian", `${p.issuer.kind}${p.issuer.framework ? ` / ${p.issuer.framework}` : ""}`);
   add("issuer keyid matches signer", p.issuer.keyid === sig.keyid);
   if (opts.requireStrict) {
-    add("strict mode in force", p.issuer.kind === "gateway" && p.issuer.strict === true, p.issuer.strict === true ? undefined : "the issuer does not say it ran in strict mode");
-    // strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
-    const byLogKey = dsseVerify(bundle.treeHead, opts.logKeys ?? []).ok;
-    add("strict: tree head signed by a log key", byLogKey, byLogKey ? undefined : opts.logKeys?.length ? "none of the given log keys signed the tree head" : "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote");
+    strictChecks(p.issuer, bundle.treeHead, opts, add);
     // under strict mode every call is precommitted; a provider read the operator ran is a lookup, not a call
     const forwarded = p.execution.status === "executed" || p.execution.status === "failed" || p.execution.status === "error";
     add("strict: call precommitted before forwarding", !forwarded || !!p.reconciliation || !!p.authorization, forwarded && !p.reconciliation && !p.authorization ? `the call was ${p.execution.status} with no authorization committed first` : undefined);
@@ -319,7 +404,9 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   if (p.approval) {
     const a = p.approval;
     const consumed = a.consumedAt !== undefined && Date.parse(a.consumedAt) >= Date.parse(a.checkedAt) && Date.parse(a.checkedAt) >= Date.parse(p.timestamp);
-    add("approval consistent with execution", !forwarded || (a.status === "approved" && consumed), a.status === "denied" ? `approval refused: ${typeof a.reason === "string" ? a.reason : "not approved"}` : "single use is enforced by the gateway's persistent store; one receipt cannot prove absence of reuse elsewhere");
+    // each approver key id counts once, as in the Python verifier
+    const distinct = Array.isArray(a.approverKeyids) && new Set(a.approverKeyids).size === a.approverKeyids.length && a.approverKeyids.length >= a.requiredApprovers;
+    add("approval consistent with execution", !forwarded || (a.status === "approved" && consumed && distinct), a.status === "denied" ? `approval refused: ${typeof a.reason === "string" ? a.reason : "not approved"}` : "single use is enforced by the gateway's persistent store; one receipt cannot prove absence of reuse elsewhere");
     // Only a forwarded call must rest on a valid approval. A refusal is an authentic record whatever its approval was:
     // missing, expired, forged, already used, or valid for a call that the policy or the grant then refused.
     if (forwarded && a.status === "approved") {
@@ -384,24 +471,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   // A fact its source signed (the door's partner verdict): the issuer marks it attested after checking the signature
   // under its configured key, and the reader checks it again under the key it trusts for that source. The signature
   // binds this receipt and route, so a verdict moved from another arrival fails here.
-  for (const [name, f] of Object.entries(p.facts)) {
-    if (f.provenance !== "attested") continue;
-    const label = `fact ${name} signature (upstream key)`;
-    const value = region(["facts", name, "value"]);
-    const envPath = ["facts", name, "attestation"];
-    const stillWithheld = (note?.withheld ?? []).some((w) => pathKey(w) === pathKey(envPath)) && back.missing.some((w) => pathKey(w) === pathKey(envPath));
-    const restored = (full.facts as Record<string, { value?: unknown; attestation?: unknown }>)[name];
-    const env = restored?.attestation as Envelope | undefined;
-    const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
-    if (value.problem || value.missing.length) add(`fact ${name} signature not checked`, true, "the value is withheld; disclose it or give the capture key to check its signature");
-    else if (stillWithheld) add(label, false, "the value is in clear but its signature is withheld; disclose it or give the capture key to check it");
-    else if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld");
-    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
-    else {
-      const u = checkUpstream(env, opts.upstreamKeys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(restored!.value) });
-      add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
-    }
-  }
+  attestedFactChecks(p, back, opts, add);
   const evidence = executedOrFailed && "upstream" in p.execution ? p.execution.upstream : undefined;
   if (executedOrFailed && evidence) {
     // The evidence as restored: the delivery body or the signed envelope may have been withheld with the result. A
@@ -509,14 +579,11 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
           const ac = ap.approval;
           // Under a private rule the precommit carries the receipt's commitment to the envelope: it is checked once restored.
           const envelope = ac && isCommitment(ac.envelope) && carries ? (full.approval as { envelope?: unknown } | undefined)?.envelope : ac?.envelope;
-          // an envelope withheld beside arguments in clear is not a private receipt: see "approval signatures (human keys)"
-          const sealed = isCommitment(envelope) && args.paths.length > 0;
-          const signed = ac && !sealed ? verifyApprovalStatement(envelope, opts.approvalKeys ?? [], ac.requiredApprovers) : null;
-          const valid = !!ac && ac.status === "approved" && ac.provenance === "observed" && isApprovalTime(ac.checkedAt) && (sealed || !!signed?.ok) &&
-            (!signed?.ok || (Date.parse(ac.checkedAt) >= Date.parse(signed.approval.issuedAt) && Date.parse(ac.checkedAt) < Date.parse(signed.approval.expiresAt))) &&
-            Date.parse(ac.checkedAt) >= Date.parse(p.timestamp) && Date.parse(ac.checkedAt) <= Date.parse(p.approval?.checkedAt ?? "") &&
-            Array.isArray(ac.approverKeyids) && new Set(ac.approverKeyids).size >= ac.requiredApprovers && (!signed?.ok || ac.approverKeyids.every((id) => signed.approverKeyids.includes(id)));
-          add("authorization approval was valid", valid, sealed ? "the envelope is withheld, so only the recorded status, times, and signer count are checked; disclose it or give the capture key to check the signatures" : "the precommit must record an approved statement with trusted signer observations and a check inside its validity window");
+          // both read from the authorization's own note, as the Python verifier does; a malformed note names nothing
+          const named = notePaths(ap);
+          const envelopeWithheld = named.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
+          const { valid, sealed } = precommitApproval(ac, envelope, envelopeWithheld, named.some((w) => under(w, ["request", "args"])), p.timestamp, p.approval?.checkedAt ?? "", opts);
+          add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
         }
       }
       if (p.operation || ap.operation) {

@@ -160,7 +160,7 @@ describe("financial operations through the gateway", () => {
     let refusedEnvelope: unknown;
     const rejectReconciliation: LogSink = { ...inner, async append(leaf) {
       const p = JSON.parse(Buffer.from(JSON.parse(leaf).payload, "base64").toString()).predicate;
-      if (p.reconciliation) { refusedEnvelope = JSON.parse(leaf); throw new Error("log unavailable"); }
+      if (p.reconciliation) { refusedEnvelope ??= JSON.parse(leaf); throw new Error("log unavailable"); }
       return inner.append(leaf);
     } };
     let host = await createGatewayHost(loadConfig(fx.configFile), { log: rejectReconciliation });
@@ -312,12 +312,128 @@ describe("financial operations through the gateway", () => {
       expect(p.execution.status).toBe("withheld");
       expect(p.operation?.status).toBe("failed");
       expect(readRecord(fx, id).status).toBe("failed");
+      expect(Object.keys(readRecord(fx, id).reconciliation as object).sort()).toEqual(["bundle", "receiptId"]);
       expect(fx.api.posts).toBe(0);
       check(fx, bundleFor(fx, refused));
       // the limit is 100: a second 60 goes out only when the first one holds nothing
       const sent = await host.open(grant(fx)).handleCall(call(randomUUID(), 60, { resource: "refunds" }));
       expect(sent.isError).toBeFalsy();
       expect(fx.api.posts).toBe(1);
+    } finally { await host.close(); await fx.close(); }
+  });
+
+  it("a call withheld after its authorization keeps its reservation until its receipt is in the log, and reconcile in another process closes it", async () => {
+    const fx = await fixture();
+    fx.config.upstream.rest.tools[0].path = "/{resource}";
+    // under a private rule the receipt shares salted commitments with its authorization, so a second signing would not match it
+    fx.config.capture = { "*": { args: { mode: "digest" }, result: { mode: "digest" } } };
+    writeFileSync(fx.configFile, JSON.stringify(fx.config));
+    const inner = fileLog(fx.logFile, loadPrivateKey(join(fx.dir, "keys/gateway.key")));
+    let refusedEnvelope: unknown;
+    const log: LogSink = { ...inner, async append(leaf) {
+      if (!JSON.parse(Buffer.from(JSON.parse(leaf).payload, "base64").toString()).predicateType.includes("authorization")) { refusedEnvelope ??= JSON.parse(leaf); throw new Error("log unavailable"); }
+      return inner.append(leaf);
+    } };
+    let host = await createGatewayHost(loadConfig(fx.configFile), { log });
+    try {
+      const params = call(randomUUID(), 60, { resource: "..", note: "a raw request value" });
+      const id = params._meta[OPERATION_META_KEY];
+      // the authorization is in the log, the connector refuses the call, and the log refuses the receipt
+      await expect(host.open(grant(fx)).handleCall(params)).rejects.toThrow(/log unavailable/);
+      const open = readRecord(fx, id);
+      expect(open.status).toBe("submitted");
+      expect(open.original).toBeDefined();
+      // the closing receipt is never claimed without its signed bytes
+      expect((open.reconciliation as { prepared?: unknown }).prepared).toBeDefined();
+      // the limit is 100: the unclosed 60 still holds its amount
+      expect((await host.open(grant(fx)).handleCall(call(randomUUID(), 60, { resource: "refunds" }))).isError).toBe(true);
+      await host.close();
+      // another process, without the authorization's view in memory, appends the same bytes
+      host = await createGatewayHost(loadConfig(fx.configFile));
+      const closed = await host.reconcile(id);
+      expect(closed.envelope).toEqual(refusedEnvelope);
+      check(fx, closed);
+      expect(decode(closed).predicate).toMatchObject({ receiptId: open.originalReceiptId, execution: { status: "withheld" }, operation: { status: "failed" } });
+      const done = readRecord(fx, id);
+      expect(done.status).toBe("failed");
+      // a closed operation keeps no request values, salts, or signed view
+      expect(Object.keys(done.reconciliation as object).sort()).toEqual(["bundle", "receiptId"]);
+      expect(done.unsent).toBeUndefined();
+      expect(JSON.stringify(done)).not.toContain("a raw request value");
+      expect(await host.reconcile(id)).toEqual(closed);
+      const retry = await host.open(grant(fx)).handleCall(params);
+      expect(retry._meta?.[RECEIPT_META_KEY]).toBe(open.originalReceiptId);
+      expect(JSON.stringify(retry.content)).toMatch(/not sent.*new operation id/);
+      expect((await host.open(grant(fx)).handleCall(call(randomUUID(), 60, { resource: "refunds" }))).isError).toBeFalsy();
+      expect(fx.api.posts).toBe(1);
+    } finally { await host.close(); await fx.close(); }
+  });
+
+  it("a reconcile that read the operation before another process closed it returns that receipt and appends nothing", async () => {
+    const fx = await fixture();
+    fx.config.upstream.rest.tools[0].path = "/{resource}";
+    fx.config.capture = { "*": { args: { mode: "digest" }, result: { mode: "digest" } } };
+    writeFileSync(fx.configFile, JSON.stringify(fx.config));
+    const inner = fileLog(fx.logFile, loadPrivateKey(join(fx.dir, "keys/gateway.key")));
+    const log: LogSink = { ...inner, async append(leaf) {
+      if (!JSON.parse(Buffer.from(JSON.parse(leaf).payload, "base64").toString()).predicateType.includes("authorization")) throw new Error("log unavailable");
+      return inner.append(leaf);
+    } };
+    let host = await createGatewayHost(loadConfig(fx.configFile), { log });
+    const original = OperationStore.prototype.prepareReconciliation;
+    const spy = vi.spyOn(OperationStore.prototype, "prepareReconciliation");
+    try {
+      const params = call(randomUUID(), 60, { resource: ".." });
+      const id = params._meta[OPERATION_META_KEY];
+      await expect(host.open(grant(fx)).handleCall(params)).rejects.toThrow(/log unavailable/);
+      await host.close();
+      const open = readRecord(fx, id);
+      // process A closes the operation
+      host = await createGatewayHost(loadConfig(fx.configFile));
+      const closed = await host.reconcile(id);
+      await host.close();
+      const done = readRecord(fx, id);
+      const leaves = readFileSync(fx.logFile, "utf8");
+      const salts = readFileSync(join(fx.receiptsDir, "salts", `${open.originalReceiptId}.json`), "utf8");
+      // process B read the open record; process A closes it before B prepares its receipt
+      patchRecord(fx, id, { status: open.status, reconciliation: open.reconciliation, result: open.result, unsent: open.unsent });
+      spy.mockImplementationOnce(function (this: OperationStore, opId: string, prepared: unknown) {
+        patchRecord(fx, opId, { status: done.status, reconciliation: done.reconciliation, result: done.result, unsent: undefined });
+        return original.call(this, opId, prepared);
+      });
+      host = await createGatewayHost(loadConfig(fx.configFile));
+      expect(await host.reconcile(id)).toEqual(closed);
+      expect(readFileSync(fx.logFile, "utf8")).toBe(leaves);
+      expect(readFileSync(join(fx.receiptsDir, "salts", `${open.originalReceiptId}.json`), "utf8")).toBe(salts);
+      expect(readRecord(fx, id)).toEqual(done);
+    } finally { spy.mockRestore(); await host.close(); await fx.close(); }
+  });
+
+  it("claims no closing receipt that it has not signed", async () => {
+    const fx = await fixture();
+    fx.config.upstream.rest.tools[0].path = "/{resource}";
+    fx.config.capture = { "*": { args: { mode: "digest" }, result: { mode: "digest" } } };
+    writeFileSync(fx.configFile, JSON.stringify(fx.config));
+    const salts = join(fx.receiptsDir, "salts");
+    const inner = fileLog(fx.logFile, loadPrivateKey(join(fx.dir, "keys/gateway.key")));
+    // after the authorization, a link at the salts directory makes the issuer stop before it signs the receipt
+    const log: LogSink = { ...inner, async append(leaf) {
+      const entry = await inner.append(leaf);
+      fs.renameSync(salts, `${salts}.real`);
+      fs.symlinkSync(`${salts}.real`, salts);
+      return entry;
+    } };
+    const host = await createGatewayHost(loadConfig(fx.configFile), { log });
+    try {
+      const params = call(randomUUID(), 60, { resource: ".." });
+      const id = params._meta[OPERATION_META_KEY];
+      await expect(host.open(grant(fx)).handleCall(params)).rejects.toThrow(/symbolic link/);
+      const record = readRecord(fx, id);
+      expect(record.status).toBe("submitted");
+      expect(record.original).toBeDefined();
+      expect(record.reconciliation).toBeUndefined();
+      // with no claim, reconcile waits for the live creator rather than sign the receipt again with new salts
+      await expect(host.reconcile(id)).rejects.toThrow(/live process/);
     } finally { await host.close(); await fx.close(); }
   });
 
@@ -557,7 +673,7 @@ describe("financial operations through the gateway", () => {
       expect(decode(bundleFor(fx, result)).predicate).toMatchObject({ execution: { status: "withheld" }, operation: { status: "failed" } });
       check(fx, bundleFor(fx, result));
       expect(fx.api.posts).toBe(0);
-      await expect(host.reconcile(params._meta[OPERATION_META_KEY])).rejects.toThrow(/never forwarded and needs no provider reconciliation/);
+      expect(await host.reconcile(params._meta[OPERATION_META_KEY])).toEqual(bundleFor(fx, result));
       expect((await session.handleCall(call())).isError).toBeFalsy();
       expect(fx.api.posts).toBe(1);
     } finally { restore(); await host.close(); await fx.close(); }
