@@ -210,6 +210,12 @@ def _b64(text: Any) -> Optional[bytes]:
         return None
 
 
+def _b64_exact(text: Any, size: Optional[int] = None) -> bool:
+    """non-empty base64 that encodes back to itself, of exactly `size` bytes when given"""
+    raw = _b64(text)
+    return raw is not None and text != "" and (size is None or len(raw) == size) and base64.b64encode(raw).decode("ascii") == text
+
+
 def _is_envelope(env: Any) -> bool:
     return (
         isinstance(env, dict)
@@ -402,16 +408,13 @@ def is_commitment(value: Any) -> bool:
     if kind == "encrypted":
         if set(value) != {"$custody", "alg", "keyid", "iv", "ciphertext", "tag", "sha256"}:
             return False
-        iv, tag, ciphertext = _b64(value["iv"]), _b64(value["tag"]), _b64(value["ciphertext"])
         return (
             value["alg"] == "A256GCM"
             and isinstance(value["keyid"], str)
             and bool(HEX64.fullmatch(value["keyid"]))
-            and iv is not None
-            and len(iv) == 12
-            and tag is not None
-            and len(tag) == 16
-            and ciphertext is not None
+            and _b64_exact(value["iv"], 12)
+            and _b64_exact(value["tag"], 16)
+            and _b64_exact(value["ciphertext"])
         )
     return False
 
@@ -491,6 +494,8 @@ def _note_paths(predicate: dict) -> tuple[Optional[list[list[str]]], str]:
         if tuple(path) in seen:
             return None, f"capture path {'.'.join(path)} named twice"
         seen.add(tuple(path))
+        if any(isinstance(other, list) and len(other) > len(path) and other[: len(path)] == path for other in paths):
+            return None, f"capture path {'.'.join(path)} has another withheld path inside it"
         for part in STRUCTURAL:
             if _related(tuple(path), part):
                 return None, f"capture note names structural part {'.'.join(path)}"

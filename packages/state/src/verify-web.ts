@@ -117,6 +117,8 @@ const subtle = () => globalThis.crypto.subtle;
 type Bytes = Uint8Array<ArrayBuffer>;
 const enc = new TextEncoder();
 const b64 = { decode: (s: string): Bytes => Uint8Array.from(atob(s), (c) => c.charCodeAt(0)) };
+/** non-empty base64 that encodes back to itself, so no padding or stray bit rides along; of exactly `n` bytes when given */
+const b64Exact = (v: unknown, n?: number) => { try { return typeof v === "string" && v.length > 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(v) && (n === undefined || atob(v).length === n) && btoa(atob(v)) === v; } catch { return false; } };
 const hex = (buf: ArrayBuffer | Uint8Array) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const unhex = (h: string): Bytes => Uint8Array.from(h.match(/.{2}/g) ?? [], (x) => parseInt(x, 16));
 const concat = (...parts: Bytes[]): Bytes => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
@@ -375,6 +377,9 @@ async function checkProvider(att: any, secrets: { stripe?: string; github?: stri
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const hex64 = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+/** mirrors isCommitment in src/capture.ts: exactly the fields of its variant, so no clear field rides beside a commitment */
+const ownKeys = (v: Record<string, unknown>, keys: string[]) => Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
+const isCommitment = (v: any) => isObj(v) && hex64(v.sha256) && ((v.$custody === "withheld" && ownKeys(v, ["$custody", "sha256"])) || (v.$custody === "encrypted" && ownKeys(v, ["$custody", "alg", "keyid", "iv", "ciphertext", "tag", "sha256"]) && v.alg === "A256GCM" && hex64(v.keyid) && b64Exact(v.ciphertext) && b64Exact(v.iv, 12) && b64Exact(v.tag, 16)));
 function operationProblem(o: unknown): string | null {
   if (!isObj(o) || (o.id !== undefined && (typeof o.id !== "string" || !UUID.test(o.id))) || typeof o.originalReceiptId !== "string" || !UUID.test(o.originalReceiptId)) return "operation ids are not UUIDs";
   if (!hex64(o.idempotencyKey) || !hex64(o.lookupDigest)) return "operation idempotencyKey or lookupDigest is not a sha256";
@@ -420,7 +425,6 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
     add("executed tool within delegated scope", d.scopes.includes(p.tool.name));
   }
   const getAt = (root: any, path: string[]) => path.reduce((v, k) => isObj(v) && Object.hasOwn(v, k) ? v[k] : undefined, root);
-  const isCommitment = (v: any) => isObj(v) && hex64(v.sha256) && (v.$custody === "withheld" || (v.$custody === "encrypted" && v.alg === "A256GCM" && hex64(v.keyid) && [v.iv, v.ciphertext, v.tag].every((f: unknown) => typeof f === "string" && f.length > 0 && /^[A-Za-z0-9+/]+=*$/.test(f)) && v.iv.length === 16 && v.tag.length === 24));
   const paths: string[][] = p.capture?.withheld ?? [];
   add("captured commitments are well formed", paths.every((w) => isCommitment(getAt(p, w))));
   const missingArgs = paths.some((w) => w[0] === "request" && w[1] === "args");
@@ -465,6 +469,7 @@ export function structuralProblem(p: unknown): string | null {
     for (const w of note.withheld) {
       if (!Array.isArray(w) || w.length === 0 || !w.every((s: unknown) => typeof s === "string")) return "the capture note names a malformed path";
       const path = w as string[];
+      if (note.withheld.some((o: unknown) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
       const head = path[0]!;
       const named = STRUCTURAL_TOP.has(head) || (path.length === 1 && Object.hasOwn(STRUCTURAL_IN, head)) || (path.length === 2 && Object.hasOwn(STRUCTURAL_IN, head) && STRUCTURAL_IN[head]!.has(path[1]!)) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path.length === 2 && path[1] === "upstream") || (head === "execution" && path.length === 3 && path[1] === "upstream" && path[2] === "provider") || (head === "execution" && path.length === 3 && path[1] === "result" && path[2] === "isError");
       if (named) return `the capture note names a structural part: ${pathTextOf(path)}`;
@@ -623,10 +628,6 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   // and says so; a digest over values the receipt carries in clear is recomputed, with the salt the statement carries.
   // The note decides, never the shape of the data: a path it names must hold a commitment (else the check fails), and
   // commitment-shaped data it does not name is ordinary data, inside the digest.
-  // a commitment is one only when it carries what a verifier checks: the sha256 (the salt is never in the receipt), and for an encrypted one the fields the key needs, a 12-byte iv and a 16-byte tag
-  // a string check before each pattern: RegExp.test coerces, and an array of one hex string is not a hash
-  const hex64 = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
-  const isCommitment = (v: any) => !!v && typeof v === "object" && !Array.isArray(v) && hex64(v.sha256) && (v.$custody === "withheld" || (v.$custody === "encrypted" && v.alg === "A256GCM" && hex64(v.keyid) && [v.iv, v.ciphertext, v.tag].every((f: unknown) => typeof f === "string" && f.length > 0 && /^[A-Za-z0-9+/]+=*$/.test(f)) && v.iv.length === 16 && v.tag.length === 24));
   type Path = string[];
   const note = p.capture as { mode: string; withheld: Path[] } | undefined;
   const under = (w: Path, prefix: Path) => prefix.length <= w.length && prefix.every((s, i) => w[i] === s);
