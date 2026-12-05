@@ -7,7 +7,7 @@
 import { sha256Hex } from "./crypto.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { leafHash, MerkleLog, SubtreeCache, type InclusionProof } from "./log.ts";
+import { leafHash, logLocked, MerkleLog, SubtreeCache, type InclusionProof } from "./log.ts";
 
 export interface AppendResult extends InclusionProof {
   rootHash: string;
@@ -33,7 +33,10 @@ export interface LogBackend {
    * outlives the process, and every process that serves the log reads the same one.
    */
   lastSigned(): Promise<LogHead | null>;
-  /** Records a head that is about to be signed. A head that is not larger than the recorded one changes nothing. */
+  /**
+   * Records a head that is about to be signed. A head that is not larger than the recorded one changes nothing, and
+   * of two processes that record at once the larger head stays.
+   */
   recordSigned(head: LogHead): Promise<void>;
 }
 
@@ -83,12 +86,15 @@ export function fileBackend(file: string): LogBackend {
       return readSignedHead(file);
     },
     async recordSigned(head) {
-      const last = readSignedHead(file);
-      if (last && last.treeSize >= head.treeSize) return;
-      // a whole file under the name, or the file that was there
-      const record = `${file}.signed-head`;
-      writeFileSync(`${record}.tmp`, JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash }));
-      renameSync(`${record}.tmp`, record);
+      // under the log's lock, so that of two processes that record at once the larger head stays
+      logLocked(file, () => {
+        const last = readSignedHead(file);
+        if (last && last.treeSize >= head.treeSize) return;
+        // a whole file under the name, or the file that was there
+        const record = `${file}.signed-head`;
+        writeFileSync(`${record}.tmp`, JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash }));
+        renameSync(`${record}.tmp`, record);
+      });
     },
   };
 }
@@ -436,6 +442,9 @@ export interface OperatorRecord {
 /** A policy version a tenant published: a name for the digest that receipts carry. Never read by the gateway. */
 export interface PolicyRecord { id: string; tenantId: string; name: string; digest: string; bytes: number; createdAt: string; createdBy: string }
 
+/** A tenant that the database does not have. `disableTenant` and `enableTenant` throw it after they asked the database, not the cache of `tenant`. */
+export class UnknownTenant extends Error {}
+
 /** Tenants and their tokens, in Postgres. Tokens are stored hashed; a lookup hashes what the caller presented. */
 export class PostgresTenancy {
   private readonly client: PostgresLike;
@@ -595,12 +604,12 @@ export class PostgresTenancy {
     if (c) c.used += 1;
   }
 
-  /** Refuses the tenant's appends from now on; its log stays readable. Throws for a tenant that does not exist. */
+  /** Refuses the tenant's appends from now on; its log stays readable. Throws `UnknownTenant` for a tenant that does not exist. */
   async disableTenant(id: string, by?: string): Promise<void> {
     await this.setDisabled(id, true, by);
   }
 
-  /** Lets a disabled tenant append again. Throws for a tenant that does not exist. */
+  /** Lets a disabled tenant append again. Throws `UnknownTenant` for a tenant that does not exist. */
   async enableTenant(id: string, by?: string): Promise<void> {
     await this.setDisabled(id, false, by);
   }
@@ -611,7 +620,7 @@ export class PostgresTenancy {
     const changed = (await this.client.query(`UPDATE ${this.prefix}tenants SET disabled_at = ${disabled ? "now()" : "NULL"} WHERE id = $1 AND disabled_at IS ${disabled ? "" : "NOT "}NULL RETURNING id`, [id])).rows.length > 0;
     this.tenantCache.delete(id);
     if (changed) return this.record(by, disabled ? "tenant.disable" : "tenant.enable", id, {});
-    if (!(await this.tenant(id))) throw new Error(`unknown tenant ${id}`);
+    if (!(await this.tenant(id))) throw new UnknownTenant(`unknown tenant ${id}`);
   }
 
   /**

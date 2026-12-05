@@ -7,7 +7,7 @@
 // attempts are throttled by address and written to the trail. A minted token is shown once, beside the welcome
 // sheet the tenant gets. Nothing here touches receipts; the log holds hashes and the panel holds names.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { RateLimiter, type PostgresTenancy, PLANS, type Plan } from "./log-store.ts";
+import { RateLimiter, type PostgresTenancy, PLANS, type Plan, UnknownTenant } from "./log-store.ts";
 import { APP_HEADER_CSS, DESIGN_CSS, THEME_SCRIPT, appHeader } from "./design.ts";
 import { clientAddress } from "./log-sink.ts";
 import type { PortalStore } from "./portal.ts";
@@ -195,9 +195,14 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
         if (typeof b.plan !== "string" || !(PLANS as readonly string[]).includes(b.plan)) return json(400, { error: `plan must be one of ${PLANS.join(", ")}` }), true;
         json(200, await t.setPlan(parts[2]!, b.plan as Plan, actor));
       } else if (req.method === "POST" && parts.length === 4 && parts[1] === "tenants" && (parts[3] === "disable" || parts[3] === "enable")) {
-        if (!(await t.tenant(parts[2]!))) return json(404, { error: "unknown tenant" }), true;
-        if (parts[3] === "disable") await t.disableTenant(parts[2]!, actor);
-        else await t.enableTenant(parts[2]!, actor);
+        // The method asks the database. `tenant` answers from a cache, and a miss in it can be older than the tenant.
+        try {
+          if (parts[3] === "disable") await t.disableTenant(parts[2]!, actor);
+          else await t.enableTenant(parts[2]!, actor);
+        } catch (e) {
+          if (!(e instanceof UnknownTenant)) throw e;
+          return json(404, { error: "unknown tenant" }), true;
+        }
         json(200, { [parts[3] === "disable" ? "disabled" : "enabled"]: parts[2] });
       } else if (req.method === "GET" && parts.length === 4 && parts[1] === "tenants" && parts[3] === "tokens") {
         json(200, await t.listTokens(parts[2]!));

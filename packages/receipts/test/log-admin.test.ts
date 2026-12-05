@@ -345,6 +345,26 @@ describe("the audit trail", () => {
 // Disabling a tenant refuses its appends. An operator who disabled the wrong one, or a tenant who paid, needs the way
 // back, and a disable aimed at a name that is no tenant must say so and leave no entry that reads as if it had worked.
 describe("disabling a tenant and enabling it again", () => {
+  it("disables a tenant that another instance made a moment ago: the answer comes from the database, not from this instance's cache of lookups", async () => {
+    const d = new PGlite();
+    await d.query("SELECT 1");
+    const [here, other] = [new PostgresTenancy(d), new PostgresTenancy(d)];
+    await here.addTenant("default", "x");
+    const { token } = await here.addOperator("ada", "test");
+    const srv = await serveLog(postgresResolver(here), generateKeyPair(), { port: 0, trustProxy: true, admin: { tenancy: here, host: ADMIN_HOST } });
+    try {
+      // this instance looks the name up before the tenant exists, and keeps the miss for ten seconds
+      expect(await here.tenant("late")).toBeNull();
+      await other.addTenant("late", "late", "test");
+      const r = await as(srv.url, token)("POST", "admin/tenants/late/disable");
+      expect([r.status, await r.json()]).toEqual([200, { disabled: "late" }]);
+      expect((await other.tenant("late"))!.disabledAt).not.toBeNull();
+    } finally {
+      await srv.close();
+      await d.close();
+    }
+  }, 30_000);
+
   it("a disabled tenant's appends are refused until it is enabled; each change is one entry; a tenant that does not exist answers 404 and leaves none", async () => {
     const f = await fresh();
     try {

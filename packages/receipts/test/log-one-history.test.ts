@@ -4,9 +4,11 @@
 // contradict: a customer's receipt carries those signatures. Each test here stops the server, changes what is under
 // it, starts a new server on the same storage, and tries a place where the server signs: an append, GET /head, and
 // the checkpoint publisher.
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { dirCheckpoints, type CheckpointStore } from "../src/checkpoints.ts";
@@ -157,6 +159,26 @@ describe("a file log that is restarted", () => {
     expect(alarms.mock.calls.flat().join("\n")).toContain(`${file}.signed-head does not hold a tree size and a root hash`);
     await server.stop();
   });
+
+  it("writes its record under the log's lock: a smaller head that another process is about to write does not replace a larger one", async () => {
+    const { file } = fresh();
+    const log = fileBackend(file);
+    const record = `${file}.signed-head`;
+    // Another process in the middle of recording: it holds the log's lock, has read the record, and writes its head after a pause.
+    const other = `import { renameSync, writeFileSync } from "node:fs"; import { logLocked } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "log.ts")).href)};
+      logLocked(${JSON.stringify(file)}, () => {
+        process.stdout.write("held");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+        writeFileSync(${JSON.stringify(`${record}.tmp`)}, JSON.stringify({ treeSize: 5, rootHash: "bb".repeat(32) }));
+        renameSync(${JSON.stringify(`${record}.tmp`)}, ${JSON.stringify(record)});
+      });`;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", other], { stdio: ["ignore", "pipe", "ignore"] });
+    const ended = new Promise<number | null>((done) => child.once("close", done));
+    await Promise.race([new Promise((held) => child.stdout.once("data", held)), ended.then((code) => Promise.reject(new Error(`the other process ended with code ${code} before it held the lock`)))]);
+    await log.recordSigned({ treeSize: 9, rootHash: "aa".repeat(32) });
+    expect(await ended).toBe(0);
+    expect(await log.lastSigned()).toEqual({ treeSize: 9, rootHash: "aa".repeat(32) });
+  }, 30_000);
 });
 
 describe("a Postgres log served by two processes", () => {
