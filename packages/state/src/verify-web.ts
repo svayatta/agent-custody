@@ -628,9 +628,6 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   // and says so; a digest over values the receipt carries in clear is recomputed, with the salt the statement carries.
   // The note decides, never the shape of the data: a path it names must hold a commitment (else the check fails), and
   // commitment-shaped data it does not name is ordinary data, inside the digest.
-  // a commitment is one only when it carries what a verifier checks: the sha256 (the salt is never in the receipt), and for an encrypted one the fields the key needs, a 12-byte iv and a 16-byte tag
-  // a string check before each pattern: RegExp.test coerces, and an array of one hex string is not a hash
-  const hex64 = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
   type Path = string[];
   const note = p.capture as { mode: string; withheld: Path[] } | undefined;
   const under = (w: Path, prefix: Path) => prefix.length <= w.length && prefix.every((s, i) => w[i] === s);

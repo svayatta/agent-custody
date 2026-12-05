@@ -233,6 +233,7 @@ function argOf(args: Record<string, unknown>, field: string): { value: unknown }
 
 /** A door receipt's arguments are the HTTP request: the call's own arguments are the JSON body, or withheld with it. */
 function doorArgs(args: Record<string, unknown>): Record<string, unknown> {
+  if (isCommitment(args)) return { [REST]: args };
   if (!Object.hasOwn(args, "body")) return isCommitment(args[REST]) ? { [REST]: args[REST] } : {};
   const body = args.body;
   if (isCommitment(body)) return { [REST]: body };
