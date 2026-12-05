@@ -4,8 +4,9 @@
 # login form show the challenge, a comment and a login without the challenge are refused (403), a comment and a login
 # with it are accepted, a login with an action that wp-login.php does not know is refused, a Contact Form 7 form on an
 # extra path is refused without the challenge by each way to it and accepted with it, a login in Watch goes on, a comment while the log is down is not accepted
-# (503) and its receipt goes to the log when the log is back, a refused comment while the queue is full gets no
-# receipt, and every receipt verifies with the door's public key and the log's public key.
+# (503) and its receipt goes to the log when the log is back, a refused submission while the queue is full gets no
+# receipt and its answer names none, XML-RPC neither makes a comment nor signs in, a REST batch with a comment in it is
+# refused, and every receipt verifies with the door's public key and the log's public key.
 # The challenge uses Cloudflare Turnstile's public test keys, so the site calls Cloudflare. Contact Form 7 comes from
 # wordpress.org.
 # Usage: ./smoke.sh <agent-custody gateway image>   needs docker with compose, curl, zip, and a free port 18080
@@ -32,6 +33,8 @@ post() { curl -s -o /dev/null -D "$work/answer" "$@"; }
 status() { sed -n '1s/^[^ ]* \([0-9]*\).*/\1/p' "$work/answer"; }
 receipt() { tr -d '\r' < "$work/answer" | sed -n 's/^[Xx]-[Aa]gent-[Cc]ustody-[Rr]eceipt: //p'; }
 comments() { wp comment list --post_id=1 --format=count; }
+# an XML-RPC call with the blog id, the owner's name, and the owner's password; the answer is on stdout
+xmlrpc() { curl -s -H 'Content-Type: text/xml' --data-binary "<?xml version=\"1.0\"?><methodCall><methodName>$1</methodName><params><param><value><int>1</int></value></param><param><value><string>owner</string></value></param><param><value><string>smoke-owner-pass</string></value></param></params></methodCall>" "$site/xmlrpc.php"; }
 token=XXXX.DUMMY.TOKEN.XXXX
 
 mkdir -p "$work/keys" "$work/log" "$work/receipts"
@@ -104,6 +107,14 @@ post -b "$jar" "$site/wp-login.php" -d log=owner -d pwd=wrong
 # The REST API also makes a comment. Without the door, WordPress answers 401 to a visitor here.
 post "$site/wp-json/wp/v2/comments" -d post=1 -d content="a comment through the REST API"
 [ "$(status)" = 403 ] || fail "a REST comment without the challenge got $(status), want 403"
+# The door decides one request at a time, so it refuses a REST batch with a comment in it.
+post "$site/wp-json/batch/v1" -H 'Content-Type: application/json' --data '{"requests":[{"path":"/wp/v2/comments","body":{"post":1,"content":"a comment in a batch"}}]}'
+[ "$(status)" = 403 ] || fail "a REST batch with a comment in it got $(status), want 403"
+# XML-RPC makes comments and signs in without the forms, so the door turns those methods off.
+xmlrpc wp.getProfile | grep -q 'XML-RPC services are disabled' || fail "XML-RPC signed in while the door protects the login"
+for method in wp.newComment pingback.ping; do
+  xmlrpc "$method" | grep -q "requested method $method does not exist" || fail "XML-RPC has $method while the door protects comments"
+done
 
 contact
 [ "$(status)" = 403 ] || fail "a contact form without the challenge got $(status), want 403"
@@ -139,6 +150,16 @@ wp eval 'update_option( "agent_custody_door", array( "preset" => "humans" ) + ge
 wp eval 'wp_mkdir_p( WPMU_PLUGIN_DIR ); file_put_contents( WPMU_PLUGIN_DIR . "/full.php", "<?php add_filter( \"agent_custody_door_max_pending\", \"__return_zero\" );" );'
 post "$site/wp-comments-post.php" -d comment_post_ID=1 -d author=Flood -d email=flood@example.com -d comment="one of many"
 [ "$(status)" = 403 ] || fail "a comment while the queue was full got $(status), want 403"
+[ -z "$(receipt)" ] || fail "a comment while the queue was full names receipt $(receipt), which the door did not store"
+# WordPress reaches the REST route also with a line break at its end.
+post "$site/?rest_route=/wp/v2/comments%0A" -d post=1 -d content="a comment through another spelling of the route"
+[ "$(status)" = 403 ] || fail "a REST comment at the route with a line break got $(status), want 403"
+[ -z "$(receipt)" ] || fail "a REST comment while the queue was full names receipt $(receipt), which the door did not store"
+wp eval 'update_option( "agent_custody_door", array( "preset" => "watch" ) + get_option( "agent_custody_door" ) );'
+post "$site/wp-login.php" -d log=owner -d pwd=wrong
+[ "$(status)" = 200 ] || fail "a login in Watch while the queue was full got $(status), want 200 from WordPress"
+[ -z "$(receipt)" ] || fail "a login in Watch while the queue was full names receipt $(receipt), which the door did not store"
+wp eval 'update_option( "agent_custody_door", array( "preset" => "humans" ) + get_option( "agent_custody_door" ) );'
 wp eval 'unlink( WPMU_PLUGIN_DIR . "/full.php" );'
 compose start log > /dev/null 2>&1
 sleep 2

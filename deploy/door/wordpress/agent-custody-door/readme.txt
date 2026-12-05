@@ -18,6 +18,8 @@ The door decides each comment, login, registration, and lost-password request be
 * Humans: a visitor must pass a Cloudflare Turnstile or hCaptcha challenge. A signed-in user needs no challenge for a comment or another form. Login, registration, and lost password always need it.
 * Strict: each submission must pass the challenge.
 
+In each preset, also in Watch, the door turns off the XML-RPC methods that make a comment or sign in, for each form that it protects. It also refuses a REST batch request with a protected form in it. The door decides one request at a time, so it cannot decide these requests.
+
 The door signs a receipt for each decision with a key that stays on your site, and appends the hash of the receipt to an agent-custody log. The receipt shows what arrived, what the policy decided, and what WordPress answered. A person with your public key can verify a receipt without trust in you or in the log's operator.
 
 This plugin checks no agent credential. An arrival that presents a grant, a signature, or a passport is recorded as a claim.
@@ -29,7 +31,7 @@ This plugin checks no agent credential. An arrival that presents a grant, a sign
 
 == Privacy ==
 
-Each receipt holds the address and the User-Agent of the arrival, the form, and the decision. Receipts are in your site's database. A receipt that is in the log is deleted after 90 days, and the table keeps the newest 10,000 of them.
+Each receipt holds the address and the User-Agent of the arrival, the form, and the decision. For one minute, the door also keeps a count of the challenge checks of each address, under a hash of the address. Receipts are in your site's database. A receipt that is in the log is deleted after 90 days, and the table keeps the newest 10,000 of them.
 
 == Installation ==
 

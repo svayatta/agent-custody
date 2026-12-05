@@ -17,8 +17,10 @@ const harness = resolve(import.meta.dirname, "..", "..", "..", "deploy", "door",
 // the door signs with sodium, which WordPress supplies where PHP has none
 const hasPhp = spawnSync("php", ["-r", "exit(function_exists('sodium_crypto_sign_keypair') ? 0 : 1);"]).status === 0;
 
-interface Call { fn: string; args: unknown[]; http?: { status: number; body: string } | { error: string } }
-interface Answer { result?: unknown; error?: string; requests: { method: string; url: string; headers: Record<string, string>; body: string }[] }
+// A call with `wordpress` runs a hook of the plugin file in the harness's stand-in for WordPress.
+interface Call { fn: string; args: unknown[]; http?: { status: number; body: string } | { error: string }; wordpress?: Record<string, unknown> }
+interface Row { status: string; decision: string; bundle: string }
+interface Answer { result?: unknown; error?: string; died?: { status: number; message: string } | null; rows?: Record<string, Row>; requests: { method: string; url: string; headers?: Record<string, string>; body?: string; timeout?: number }[] }
 function php(calls: Call[]): Answer[] {
   const run = spawnSync("php", [harness], { input: JSON.stringify(calls), encoding: "utf8" });
   if (run.status !== 0) throw new Error(`php exited with ${run.status}: ${run.stderr}${run.stdout}`);
@@ -237,5 +239,108 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
       route("index.php", "", "/wp-json/wp/v2/comments", ["login"]),
     ]);
     expect(answers.map((a) => a.result)).toEqual(["comment", "login", "register", "lostpassword", "lostpassword", null, "login", "login", null, null, null, null, "form", "form", "form", null, "form", "form", "form", "form", null, "form", null, "form", "form", "form", "form", "comment", "register", "comment", "comment", "comment", "comment", "comment", null, null]);
+  });
+
+  it("matches a REST route with a line break at its end: WordPress reaches the route with it", () => {
+    const answers = php([
+      { fn: "route", args: ["index.php", "", ["/", "/wp-json//wp/v2/comments\n"], ["comment"], []] },
+      { fn: "route", args: ["index.php", "", "/wp-json/wp/v2/comments%0A", ["comment"], []] },
+      { fn: "route", args: ["index.php", "", "/wp-json/wp/v2/comments%0D%0A/", ["comment"], []] },
+      { fn: "route", args: ["index.php", "", ["/", "/wp-json//contact-form-7/v1/x\n"], [], ["/wp-json/contact-form-7/v1/x"]] },
+    ]);
+    expect(answers.map((a) => a.result)).toEqual(["comment", "comment", "comment", "form"]);
+  });
+
+  it("finds a protected route in the parts of a REST batch request", () => {
+    const all = ["comment", "login", "register", "lostpassword"];
+    const batch = (paths: unknown[], protect = all, extra: string[] = []) => ({ fn: "batch_route", args: [paths.map((path) => ({ method: "POST", path })), protect, extra] });
+    const answers = php([
+      batch(["/wp/v2/posts"]),
+      batch(["/wp/v2/posts", "/wp/v2/comments"]),
+      // the spellings of a part's path that WordPress reads as the route
+      batch(["/WP/v2/Comments?post=1"]),
+      batch(["/wp/v2/comments#x"]),
+      batch(["https://other.example/wp/v2/comments"]),
+      batch(["/contact-form-7/v1/contact-forms/5/feedback"], all, ["/wp-json/contact-form-7/*"]),
+      batch(["/wp/v2/comments"], ["login"]),
+      batch([7, null]),
+      { fn: "batch_route", args: ["not a list", all, []] },
+    ]);
+    expect(answers.map((a) => a.result)).toEqual([null, "comment", "comment", "comment", "comment", "form", null, null, null]);
+  });
+
+  describe("in WordPress", () => {
+    const site = { log_url: "https://log.example/", log_keys: logKeys, preset: "humans" };
+    const comment = { REQUEST_METHOD: "POST", REQUEST_URI: "/wp-comments-post.php", REMOTE_ADDR: "203.0.113.7" };
+    const wordpress = (state: Record<string, unknown> = {}, settings: Record<string, unknown> = {}) => ({ options: { agent_custody_door: { ...site, ...settings }, agent_custody_door_key: key }, server: comment, pagenow: "wp-comments-post.php", ...state });
+    const receiptIn = (a: Answer) => /Receipt: (\S+)$/.exec(a.died!.message)![1]!;
+
+    it("names a receipt in its answer only when it stored the receipt", () => {
+      const [full, room] = php([
+        { fn: "init", args: [], wordpress: wordpress({ filters: { agent_custody_door_max_pending: 0 } }) },
+        { fn: "init", args: [], wordpress: wordpress() },
+      ]);
+      // the queue is full: the door refuses, stores no receipt, and names none
+      expect(full!.died).toEqual({ status: 403, message: "This form does not accept this request." });
+      expect(full!.rows).toEqual([]);
+      expect(room!.died!.status).toBe(403);
+      expect(room!.rows).toEqual({ [receiptIn(room!)]: expect.objectContaining({ status: "pending", decision: "deny" }) });
+    });
+
+    it("sets aside a queued receipt that cannot go to the log, and sends the receipts after it", async () => {
+      const d = one<{ head: Record<string, unknown>; denied: unknown }>("decide", [key, "humans", arrivalOf(null), headers, false]);
+      const envelope = one<Envelope>("receipt", [d.head, d.denied, null, key]);
+      const answer = await log.append(canonicalize(envelope));
+      const row = (bundle: string) => ({ created: "2026-12-01 00:00:00", route: "comment", class: "unknown", decision: "deny", status: "pending", bundle });
+      const rows = { bad: { receipt_id: "bad", ...row("{") }, odd: { receipt_id: "odd", ...row(JSON.stringify({ envelope: "x" })) }, good: { receipt_id: "good", ...row(JSON.stringify({ envelope })) } };
+      const [down, up] = php([
+        { fn: "agent_custody_door_flush", args: [], wordpress: wordpress({ rows }), http: { error: "timed out" } },
+        { fn: "agent_custody_door_flush", args: [], wordpress: wordpress({ rows }), http: { status: 200, body: JSON.stringify(answer) } },
+      ]);
+      const statuses = (a: Answer) => Object.fromEntries(Object.entries(a.rows!).map(([id, r]) => [id, r.status]));
+      // while the log is down, a receipt that can go waits for the next run
+      expect(statuses(down!)).toEqual({ bad: "failed", odd: "failed", good: "pending" });
+      expect(statuses(up!)).toEqual({ bad: "failed", odd: "failed", good: "logged" });
+      expect(up!.requests).toEqual([{ method: "POST", url: "https://log.example/append", timeout: 5 }]);
+    });
+
+    it("asks the provider at most a set number of times a minute for one address, with a short timeout", () => {
+      const challenge = { site_key: "site", secret: "s3cret", hostnames: "shop.example" };
+      const refused = { status: 200, body: JSON.stringify({ success: false, "error-codes": ["invalid-input-response"] }) };
+      const from = (address: string): Call => ({ fn: "init", args: [], http: refused, wordpress: wordpress({ server: { ...comment, REMOTE_ADDR: address }, post: { "cf-turnstile-response": "t0k3n" }, filters: { agent_custody_door_challenge_limit: 2 } }, challenge) });
+      // an IPv6 /64 counts as one address, and an IPv4-mapped address stays whole
+      const addresses = ["203.0.113.7", "203.0.113.7", "203.0.113.7", "198.51.100.1", "2001:db8::1", "2001:db8::1", "2001:db8::2", "2001:db8:0:1::1", "::ffff:198.51.100.2", "::ffff:198.51.100.3"];
+      const answers = php(addresses.map(from));
+      expect(answers.map((a) => a.requests.length)).toEqual([1, 1, 0, 1, 1, 1, 0, 1, 1, 1]);
+      expect(answers[0]!.requests).toEqual([{ method: "POST", url: "https://challenges.cloudflare.com/turnstile/v0/siteverify", timeout: 3 }]);
+      // past the limit, the challenge is unavailable, and the door refuses
+      expect(answers.map((a) => a.died?.status)).toEqual(addresses.map(() => 403));
+      const envelope = (JSON.parse(answers[2]!.rows![receiptIn(answers[2]!)]!.bundle) as { envelope: Envelope }).envelope;
+      const statement = JSON.parse(Buffer.from(envelope.payload, "base64").toString()) as ReceiptStatement;
+      expect(statement.predicate.facts.arrival!.value).toMatchObject({ challenge: { provider: "turnstile", outcome: "unavailable", error: expect.stringContaining("the provider was not asked") } });
+    });
+
+    it("turns off the XML-RPC methods that make a comment or sign in, in each preset, for each form that the door protects", () => {
+      const methods = { "wp.newComment": "this:wp_newComment", "pingback.ping": "this:pingback_ping", "wp.getPosts": "this:wp_getPosts" };
+      const xmlrpc = (settings: Record<string, unknown> = {}): Call[] => [
+        { fn: "xmlrpc_methods", args: [methods], wordpress: wordpress({}, settings) },
+        { fn: "xmlrpc_enabled", args: [true], wordpress: wordpress({}, settings) },
+      ];
+      const answers = php([...xmlrpc(), ...xmlrpc({ preset: "watch" }), ...xmlrpc({ protect: ["register"] }), ...xmlrpc({ log_url: "" })]);
+      const off = [{ "wp.getPosts": "this:wp_getPosts" }, false];
+      expect(answers.map((a) => a.result)).toEqual([...off, ...off, methods, true, methods, true]);
+    });
+
+    it("refuses a REST batch request with a part on a protected route", () => {
+      const handler = (method: string) => ({ callback: ["server", method] });
+      const parts = [{ method: "POST", path: "/wp/v2/posts" }, { method: "POST", path: "/wp/v2/comments" }];
+      const answers = php([
+        { fn: "rest_request_before_callbacks", args: [null, handler("serve_batch_request_v1"), { requests: parts }], wordpress: wordpress() },
+        { fn: "rest_request_before_callbacks", args: [null, handler("serve_batch_request_v1"), { requests: parts.slice(0, 1) }], wordpress: wordpress() },
+        { fn: "rest_request_before_callbacks", args: [null, handler("create_item"), { requests: parts }], wordpress: wordpress() },
+        { fn: "rest_request_before_callbacks", args: [null, handler("serve_batch_request_v1"), { requests: parts }], wordpress: wordpress({}, { log_url: "" }) },
+      ]);
+      expect(answers.map((a) => a.result)).toEqual([{ code: "agent_custody_door_batch", message: expect.stringContaining("not in a batch") }, null, null, null]);
+    });
   });
 });

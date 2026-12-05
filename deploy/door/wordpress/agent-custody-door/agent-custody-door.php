@@ -21,7 +21,8 @@ const ACD_OPTION     = 'agent_custody_door';
 const ACD_KEY_OPTION = 'agent_custody_door_key';
 const ACD_CRON       = 'agent_custody_door_flush';
 // The requests to the log and to the challenge provider are made while a visitor waits.
-const ACD_HTTP_TIMEOUT = 5;
+const ACD_HTTP_TIMEOUT      = 5;
+const ACD_CHALLENGE_TIMEOUT = 3;
 
 function acd_table() {
 	global $wpdb;
@@ -59,6 +60,24 @@ function acd_connected( array $s ) {
 	return '' !== $s['log_url'] && ! empty( $s['log_keys'] ) && get_option( ACD_KEY_OPTION );
 }
 
+/**
+ * The settings when the door is on, or null. The way back in for an owner whom the door locked out:
+ * `define( 'AGENT_CUSTODY_DOOR_OFF', true );` in wp-config.php.
+ */
+function acd_active() {
+	if ( defined( 'AGENT_CUSTODY_DOOR_OFF' ) && AGENT_CUSTODY_DOOR_OFF ) {
+		return null;
+	}
+	$s = acd_settings();
+	return acd_connected( $s ) ? $s : null;
+}
+
+/** Whether the door is on and protects the form. */
+function acd_protects( $route ) {
+	$s = acd_active();
+	return $s && in_array( $route, (array) $s['protect'], true );
+}
+
 function acd_log( array $s ) {
 	return array( 'url' => $s['log_url'], 'token' => $s['log_token'], 'keys' => $s['log_keys'] );
 }
@@ -82,10 +101,10 @@ function acd_paths( array $s ) {
 }
 
 /** HTTP for the door class. A redirect is not followed: it would send the token or the secret to another host. */
-function acd_http( $method, $url, array $headers, $body ) {
+function acd_http( $method, $url, array $headers, $body, $timeout = ACD_HTTP_TIMEOUT ) {
 	$res = wp_remote_request(
 		$url,
-		array( 'method' => $method, 'headers' => $headers, 'body' => $body, 'timeout' => ACD_HTTP_TIMEOUT, 'redirection' => 0 )
+		array( 'method' => $method, 'headers' => $headers, 'body' => $body, 'timeout' => $timeout, 'redirection' => 0 )
 	);
 	if ( is_wp_error( $res ) ) {
 		throw new RuntimeException( $res->get_error_message() );
@@ -191,7 +210,14 @@ add_action(
 		$batch = (int) apply_filters( 'agent_custody_door_flush_batch', 50 );
 		foreach ( $wpdb->get_results( $wpdb->prepare( 'SELECT receipt_id, bundle FROM ' . acd_table() . " WHERE status = 'pending' ORDER BY decision = 'deny', created LIMIT %d", $batch ) ) as $row ) {
 			$bundle = json_decode( $row->bundle, true );
-			if ( ! isset( $bundle['envelope'] ) || ! acd_send( $row->receipt_id, $bundle['envelope'], $s ) ) {
+			// A row with no envelope can never go to the log. It becomes `failed`, so that the rows after it still go.
+			if ( ! isset( $bundle['envelope'] ) || ! is_array( $bundle['envelope'] ) ) {
+				$wpdb->update( acd_table(), array( 'status' => 'failed' ), array( 'receipt_id' => $row->receipt_id ) );
+				error_log( 'agent-custody door: receipt ' . $row->receipt_id . ' is failed: its stored bundle has no envelope, so it cannot go to the log' );
+				continue;
+			}
+			// The log did not take it: the next run tries again.
+			if ( ! acd_send( $row->receipt_id, $bundle['envelope'], $s ) ) {
 				break;
 			}
 		}
@@ -221,13 +247,16 @@ function acd_request_headers() {
 	return $headers;
 }
 
-function acd_refuse( $status, array $head, $message ) {
+/** Refuses the request. The answer names the receipt only when the door stored it (`stored`). */
+function acd_refuse( $status, array $head, $message, $stored = true ) {
 	if ( ! headers_sent() ) {
-		header( 'X-Agent-Custody-Receipt: ' . $head['receiptId'] );
+		if ( $stored ) {
+			header( 'X-Agent-Custody-Receipt: ' . $head['receiptId'] );
+		}
 		header( 'X-Agent-Custody-Class: ' . $head['facts']['arrival']['value']['class'] );
 	}
 	wp_die(
-		esc_html( $message ) . ' ' . esc_html( sprintf( /* translators: %s: receipt id */ __( 'Receipt: %s', 'agent-custody-door' ), $head['receiptId'] ) ),
+		esc_html( $message ) . ( $stored ? ' ' . esc_html( sprintf( /* translators: %s: receipt id */ __( 'Receipt: %s', 'agent-custody-door' ), $head['receiptId'] ) ) : '' ),
 		esc_html__( 'Not accepted', 'agent-custody-door' ),
 		array( 'response' => (int) $status, 'back_link' => true )
 	);
@@ -244,12 +273,8 @@ add_action(
 		if ( in_array( $method, array( 'GET', 'HEAD', 'OPTIONS' ), true ) && ! isset( $_GET['_method'] ) && ! isset( $headers['x-http-method-override'] ) ) {
 			return;
 		}
-		// The way back in for an owner whom the door locked out: `define( 'AGENT_CUSTODY_DOOR_OFF', true );` in wp-config.php.
-		if ( defined( 'AGENT_CUSTODY_DOOR_OFF' ) && AGENT_CUSTODY_DOOR_OFF ) {
-			return;
-		}
-		$s = acd_settings();
-		if ( ! acd_connected( $s ) ) {
+		$s = acd_active();
+		if ( ! $s ) {
 			return;
 		}
 		// Not wp_parse_url: it reads the first segment of a path that starts with `//` as a host.
@@ -269,13 +294,14 @@ add_action(
 		$key       = get_option( ACD_KEY_OPTION );
 		$challenge = acd_challenge( $s );
 		$outcome   = null;
+		$remote    = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '';
 		if ( $challenge ) {
 			$field = Agent_Custody_Door::TOKEN_FIELD[ $challenge['provider'] ];
 			// phpcs:ignore WordPress.Security.NonceVerification -- the token is checked with the provider.
 			$token   = isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) ? wp_unslash( $_POST[ $field ] ) : ( isset( $headers[ Agent_Custody_Door::CHALLENGE_HEADER ] ) ? $headers[ Agent_Custody_Door::CHALLENGE_HEADER ] : '' );
-			$outcome = Agent_Custody_Door::check_challenge( $challenge, $token, 'acd_http' );
+			$outcome = Agent_Custody_Door::check_challenge( $challenge, $token, acd_challenge_http( $remote ) );
 		}
-		$arrival = Agent_Custody_Door::arrival( $headers, isset( $_SERVER['REMOTE_ADDR'] ) ? $_SERVER['REMOTE_ADDR'] : '', $method, $path, $route, $outcome );
+		$arrival = Agent_Custody_Door::arrival( $headers, $remote, $method, $path, $route, $outcome );
 		// The REST API takes the login cookie only with its nonce. Without the nonce, WordPress handles the request as a
 		// visitor's, so the door decides it as a visitor's.
 		$signed_in = is_user_logged_in();
@@ -295,10 +321,11 @@ add_action(
 		if ( ! $d['forward'] ) {
 			// A submission that the policy does not allow costs the sender nothing, so it makes no request to the log here: the
 			// timed flush sends its receipt. When the queue is full, the door still refuses, and it signs no receipt.
-			if ( $room() ) {
+			$stored = $room();
+			if ( $stored ) {
 				acd_record( $head, $d['denied'], null );
 			}
-			acd_refuse( 403, $head, $challenge ? __( 'This form needs the challenge. Go back, complete the challenge, and send the form again.', 'agent-custody-door' ) : __( 'This form does not accept this request.', 'agent-custody-door' ) );
+			acd_refuse( 403, $head, $challenge ? __( 'This form needs the challenge. Go back, complete the challenge, and send the form again.', 'agent-custody-door' ) : __( 'This form does not accept this request.', 'agent-custody-door' ), $stored );
 		}
 
 		// The decision is in the log before WordPress acts on the request. If the log does not take it, the request stops here.
@@ -319,13 +346,17 @@ add_action(
 			}
 			error_log( 'agent-custody door (watch): the log did not commit the authorization for receipt ' . $head['receiptId'] . ': ' . $e->getMessage() );
 		}
+		// In Watch, a submission that the policy does not allow gets no receipt while the queue is full, so its answer names none.
+		$stored = $allowed || $room();
 		if ( ! headers_sent() ) {
-			header( 'X-Agent-Custody-Receipt: ' . $head['receiptId'] );
+			if ( $stored ) {
+				header( 'X-Agent-Custody-Receipt: ' . $head['receiptId'] );
+			}
 			header( 'X-Agent-Custody-Class: ' . $arrival['class'] );
 		}
 		register_shutdown_function(
-			function () use ( $head, $authorization, $s, $allowed, $room ) {
-				if ( ! $allowed && ! $room() ) {
+			function () use ( $head, $authorization, $s, $allowed, $stored ) {
+				if ( ! $stored ) {
 					return;
 				}
 				$envelope = acd_record( $head, Agent_Custody_Door::answered( http_response_code() ), $authorization );
@@ -338,6 +369,28 @@ add_action(
 	1
 );
 
+/**
+ * HTTP for the challenge check of one address. The visitor waits for the provider, so the timeout is short. An address
+ * gets at most `agent_custody_door_challenge_limit` checks in a minute (20 by default). Past that, the door does not ask
+ * the provider: the outcome is `unavailable`, and no preset admits the request. One IPv6 client has a /64 of addresses,
+ * so a /64 counts as one address, as in the Node door. An IPv4-mapped address stays whole.
+ */
+function acd_challenge_http( $remote ) {
+	$ip     = filter_var( $remote, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ? inet_pton( $remote ) : false;
+	$client = false !== $ip && "\0\0\0\0\0\0\0\0\0\0\xff\xff" !== substr( $ip, 0, 12 ) ? substr( $ip, 0, 8 ) : $remote;
+	$key    = 'acd_challenge_' . md5( $client );
+	return function ( $method, $url, array $headers, $body ) use ( $key ) {
+		// The count and the time of the first check in the minute.
+		$seen = get_transient( $key );
+		list( $start, $count ) = is_array( $seen ) && time() - $seen[0] < MINUTE_IN_SECONDS ? $seen : array( time(), 0 );
+		if ( $count >= (int) apply_filters( 'agent_custody_door_challenge_limit', 20 ) ) {
+			throw new RuntimeException( 'this address had ' . $count . ' challenge checks in a minute, so the provider was not asked' );
+		}
+		set_transient( $key, array( $start, $count + 1 ), MINUTE_IN_SECONDS );
+		return acd_http( $method, $url, $headers, $body, ACD_CHALLENGE_TIMEOUT );
+	};
+}
+
 /** At shutdown: the visitor has the answer before the receipt goes to the log. */
 function acd_finish( $receipt_id, array $envelope, array $s ) {
 	if ( function_exists( 'fastcgi_finish_request' ) ) {
@@ -345,6 +398,46 @@ function acd_finish( $receipt_id, array $envelope, array $s ) {
 	}
 	acd_send( $receipt_id, $envelope, $s );
 }
+
+// ---- the requests that the door cannot decide one at a time ----
+
+// XML-RPC makes a comment (`wp.newComment`, `pingback.ping`) and signs in (each method with a user name and a password)
+// without the forms, and one call can hold many calls (`system.multicall`). So when the door is on, these methods are
+// off for each form that the door protects, in each preset.
+add_filter(
+	'xmlrpc_methods',
+	function ( $methods ) {
+		if ( acd_protects( 'comment' ) ) {
+			unset( $methods['wp.newComment'], $methods['pingback.ping'] );
+		}
+		return $methods;
+	}
+);
+add_filter(
+	'xmlrpc_enabled',
+	function ( $enabled ) {
+		return $enabled && ! acd_protects( 'login' );
+	}
+);
+
+// A REST batch request (`/batch/v1`) holds many requests. The door refuses a batch with a part on a protected route.
+// It finds the batch by its handler, which each spelling of the route reaches.
+add_filter(
+	'rest_request_before_callbacks',
+	function ( $response, $handler, $request ) {
+		$callback = $handler['callback'];
+		if ( is_wp_error( $response ) || ! is_array( $callback ) || ! isset( $callback[1] ) || 'serve_batch_request_v1' !== $callback[1] ) {
+			return $response;
+		}
+		$s = acd_active();
+		if ( $s && null !== Agent_Custody_Door::batch_route( $request['requests'], (array) $s['protect'], acd_paths( $s ), rest_get_url_prefix() ) ) {
+			return new WP_Error( 'agent_custody_door_batch', __( 'The door decides each form by itself. Send this request alone, not in a batch.', 'agent-custody-door' ), array( 'status' => 403 ) );
+		}
+		return $response;
+	},
+	10,
+	3
+);
 
 // ---- the challenge widget ----
 
