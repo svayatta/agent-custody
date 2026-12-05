@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { restorePaths, type CaptureNote } from "@agent-custody/receipts";
-import type { Fact, Ledger, RetractEvent } from "./ledger.ts";
+import { actorText, type Fact, type Ledger, type RetractEvent } from "./ledger.ts";
 
 /** The parts of a receipt this query needs. Decoded from a bundle's statement; nothing here is verified, so verify first. */
 export interface ReceiptSummary {
@@ -91,8 +91,8 @@ export async function blastRadius(ledger: Ledger, receipts: ReceiptSummary[], fa
 
 export function formatBlastRadius(b: BlastRadius, factId: string): string {
   const lines: string[] = [];
-  lines.push(b.fact ? `fact ${factId}: ${b.fact.subject} ${b.fact.predicate} = ${JSON.stringify(b.fact.value)} (space ${b.fact.space}, by ${b.fact.actor}, ${b.fact.provenance})` : `fact ${factId}: not in this ledger`);
-  lines.push(b.retraction ? `retracted at ${b.retraction.txTime} by ${b.retraction.actor}: ${b.retraction.reason}` : "not retracted");
+  lines.push(b.fact ? `fact ${factId}: ${b.fact.subject} ${b.fact.predicate} = ${JSON.stringify(b.fact.value)} (space ${b.fact.space}, by ${actorText(b.fact)}, ${b.fact.provenance})` : `fact ${factId}: not in this ledger`);
+  lines.push(b.retraction ? `retracted at ${b.retraction.txTime} by ${actorText(b.retraction)}: ${b.retraction.reason}` : "not retracted");
   lines.push(`${b.receipts.length} call(s) made after the agent was shown it:`);
   for (const r of b.receipts) lines.push(`  ${r.timestamp}  ${r.tool.padEnd(18)} ${r.status.padEnd(9)} receipt ${r.receiptId.slice(0, 8)}`);
   lines.push(`${b.derivedFacts.length} belief(s) written in those calls, ${b.stillBelieved.length} still believed:`);
