@@ -326,6 +326,8 @@ export class PostgresStore implements EventStore {
     await this.client.query(`UPDATE ${this.table} SET json = $1 WHERE event_id = $2`, [JSON.stringify(event), event.eventId]);
   }
   async compact(): Promise<void> {
+    // A compact can be the first call on a new store, and the table must be there.
+    await this.init();
     // An UPDATE leaves the old row image in the table until vacuum; VACUUM FULL rewrites the table without it.
     // The write-ahead log, replicas and backups keep their own copies for as long as their retention says.
     if (this.vacuum) await this.client.query(`VACUUM FULL ${this.table}`);
