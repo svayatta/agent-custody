@@ -610,3 +610,29 @@ describe("the gateway as an A2A agent when the handler throws", () => {
     }
   });
 });
+
+describe("a redirect from the remote agent", () => {
+  const card = () => new Response(JSON.stringify({ name: "document_agent", supportedInterfaces: [{ url: "https://docs-agent.example/a2a", protocolBinding: "JSONRPC" }] }), { status: 200, headers: { "content-type": "application/json" } });
+
+  it("is not followed: the card fetch fails, and a call is an error result", async () => {
+    const inits: RequestInit[] = [];
+    let cancelled = 0;
+    const moved = (async (_url: string | URL | Request, init?: RequestInit) => { inits.push(init ?? {}); return new Response(new ReadableStream({ cancel() { cancelled += 1; } }), { status: 302, headers: { location: "https://other.example/card.json" } }); }) as typeof fetch;
+    await expect(fetchAgentCard("https://docs-agent.example", {}, moved, 5000)).rejects.toThrow(/redirect/);
+    // the answer's body is let go, so the connection is free
+    expect(cancelled).toBe(1);
+    expect(inits[0]!.redirect).toBe("manual");
+
+    const posts: RequestInit[] = [];
+    const f = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== "POST") return card();
+      posts.push(init);
+      return new Response(null, { status: 307, headers: { location: "https://other.example/a2a" } });
+    }) as typeof fetch;
+    const up = a2aUpstream("docs", { url: "https://docs-agent.example", timeoutMs: 5000, prefix: "docs" }, { fetch: f, env: {} });
+    const r = (await up.callTool({ name: "docs.send", arguments: { text: "summarise" } })) as { isError?: boolean };
+    expect(r.isError).toBe(true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.redirect).toBe("manual");
+  });
+});

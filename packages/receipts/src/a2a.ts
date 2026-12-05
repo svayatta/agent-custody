@@ -114,7 +114,12 @@ export async function fetchAgentCard(url: string, headers: Record<string, string
   const candidates = u.pathname.endsWith(".json") ? [u.toString()] : [new URL(A2A_CARD_PATH, u).toString(), new URL(A2A_LEGACY_CARD_PATH, u).toString()];
   let last = "";
   for (const cardUrl of candidates) {
-    const res = await f(cardUrl, { headers: { accept: "application/json", ...headers }, signal: AbortSignal.timeout(timeoutMs) });
+    // the configured headers, a credential among them, go to the configured URL and to no Location
+    const res = await f(cardUrl, { headers: { accept: "application/json", ...headers }, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`agent card ${cardUrl}: the gateway follows no redirect; name the card's own URL`);
+    }
     if (res.status === 404) {
       last = `${cardUrl}: 404`;
       continue;
@@ -257,6 +262,7 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
         method: "POST",
         headers: { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", ...(r.legacy ? {} : { "a2a-version": "1.0" }), ...headers },
         body: JSON.stringify(rpc),
+        redirect: "manual",
         signal: AbortSignal.timeout(cfg.timeoutMs),
       });
       const body = await res.text();

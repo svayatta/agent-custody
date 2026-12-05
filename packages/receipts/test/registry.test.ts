@@ -594,7 +594,7 @@ when {
       // a write without the digest, and a digest that is not of this body
       expect((await send(signedBy(agent, { cover: ["@authority", "@method", "@path", "@query", PASSPORT_HEADER] }))).arrival.passport).toMatchObject({ outcome: "unbound", error: expect.stringContaining("content-digest") });
       const swapped = await send(signedBy(agent), BODY(4999));
-      expect(swapped).toMatchObject({ status: 403, arrival: { class: "claimed", passport: { outcome: "unbound", error: expect.stringContaining("does not match the body") } }, ok: true });
+      expect(swapped).toMatchObject({ status: 403, arrival: { class: "claimed", passport: { outcome: "unbound", error: expect.stringContaining("does not match the body"), agent: didKeyOf(agent.publicKey) } }, ok: true });
     });
 
     it("does not let a signature made without a passport be replayed with one", async () => {
