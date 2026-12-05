@@ -446,16 +446,23 @@ export class Ledger {
   }
 
   /**
-   * Runs one step at a time per fact id in this process, so the check and the append of two writes about one fact
-   * cannot interleave: an assert, a repair, a confirmation, a retraction, a hold, a release, and a forget of one id, and an assert
-   * that supersedes a fact and a confirmation of that fact or of another replacement of it. The ids are locked in one
-   * order, so two steps cannot wait on each other.
-   * Two processes that share a store need the check and the append in one transaction (for example a per-fact-id advisory lock), which this version does not do.
+   * Runs one step at a time per fact id, so the check and the append of two writes about one fact cannot interleave:
+   * an assert, a repair, a confirmation, a retraction, a hold, a release, and a forget of one id, and an assert that
+   * supersedes a fact and a confirmation of that fact or of another replacement of it. The steps of this Ledger
+   * object take their turn first, with the ids in one order, so two steps cannot wait on each other. The step then
+   * runs under the store's lock on the ids (`EventStore.exclusive`), which holds against every other Ledger object
+   * and every other process on the same store. A store without that method orders only the steps of this object:
+   * two processes that share such a store can make a check and an append around each other's writes.
    */
-  private async exclusive<T>(factIds: (string | undefined)[], step: () => Promise<T>): Promise<T> {
-    const [factId, ...rest] = [...new Set(factIds.filter((id): id is string => id !== undefined))].sort();
+  private exclusive<T>(factIds: (string | undefined)[], step: () => Promise<T>): Promise<T> {
+    const ids = [...new Set(factIds.filter((id): id is string => id !== undefined))].sort();
+    return this.inTurn(ids, () => (this.store.exclusive ? this.store.exclusive(ids, step) : step()));
+  }
+
+  private async inTurn<T>(factIds: string[], step: () => Promise<T>): Promise<T> {
+    const [factId, ...rest] = factIds;
     if (factId === undefined) return step();
-    const run = (this.locks.get(factId) ?? Promise.resolve()).then(() => this.exclusive(rest, step));
+    const run = (this.locks.get(factId) ?? Promise.resolve()).then(() => this.inTurn(rest, step));
     const tail = run.then(() => {}, () => {});
     this.locks.set(factId, tail);
     try {

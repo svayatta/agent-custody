@@ -212,6 +212,8 @@ Types: `CaptureMode`, `CaptureSide`, `CaptureRule`, `CaptureConfig`, `CaptureNot
 
 `httpLog(url, { token?, hashOnly?, retries? = 3, timeoutMs? = 10000, fetch? })` is what the gateway and SDK use for a remote log: `POST <url>append` with `{ leaf }` or `{ leafHash }`, retrying 429 and 5xx with backoff and honouring `Retry-After`. `fileLog(path, key)` is the local one. Both are `LogSink`s: `append(leaf): Promise<{ inclusion, treeHead }>`. `openLog(config, key)` picks from a config.
 
+`takeLock(lockFile, staleMs)` takes the lock file that the local log, prune, the outbox, and the memory ledger's JSONL store take: an exclusive create that records the owner process, its host, and, where `/proc` has them, the kernel's boot id and the PID namespace. It returns the release, or `undefined` while a live process holds the lock. It takes over at once the lock of an owner that has ended on this host, on this kernel, and in this PID namespace. The lock of any other owner (another machine, another container even with the same hostname, an earlier version that recorded no namespace) it takes over once the file is older than `staleMs`. Without `/proc`, the hostname alone decides. It does not wait.
+
 ## Verifying in code
 
 ```ts

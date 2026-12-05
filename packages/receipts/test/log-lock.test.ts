@@ -4,13 +4,14 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSy
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { breakLock, takeLock, withLock } from "../src/lock.ts";
+import { breakLock, ownProcessSpace, takeLock, withLock } from "../src/lock.ts";
 import { leafHash, MerkleLog, rootOf } from "../src/log.ts";
 import { pruneLog } from "../src/retention.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "mlock-"));
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
-const ownerBody = (o: object) => JSON.stringify({ token: "other", host: hostname(), ...o });
+// an owner on this host, on this kernel, and in this PID namespace, unless the test says otherwise
+const ownerBody = (o: object) => JSON.stringify({ token: "other", host: hostname(), ...ownProcessSpace(), ...o });
 const deadPid = () => {
   const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
   return Number(child.stdout);
@@ -64,6 +65,29 @@ describe("the lock", () => {
     for (const [index, leaf] of acks) expect(lines[index]).toBe(leaf);
     expect(existsSync(`${file}.torn`)).toBe(false);
   }, 60_000);
+
+  // The containers of one pod share a hostname, and each can have a PID namespace of its own. There the owner's pid
+  // names no process, or another one, so the pid cannot say that the owner is gone. Taken at once, a live lock lets two
+  // writers into one step: a hold recorded inside a forget, a leaf written over another.
+  it("leaves the lock of an owner in another PID namespace on this host until it is stale", () => {
+    const lock = join(dir(), "x.lock");
+    writeFileSync(lock, ownerBody({ pid: deadPid(), pidns: "pid:[1]" }));
+    expect(takeLock(lock, 60_000)).toBeUndefined();
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    expect(takeLock(lock, 60_000)).toBeTypeOf("function");
+  });
+
+  // An earlier version recorded no kernel and no namespace, so its owner may be in another container. Where /proc
+  // does not exist, no owner records them, and the pid decides as before.
+  it.skipIf(!ownProcessSpace().pidns)("leaves the lock of an earlier version, which names no PID namespace, until it is stale", () => {
+    const lock = join(dir(), "x.lock");
+    writeFileSync(lock, JSON.stringify({ token: "other", host: hostname(), pid: deadPid() }));
+    expect(takeLock(lock, 60_000)).toBeUndefined();
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    expect(takeLock(lock, 60_000)).toBeTypeOf("function");
+  });
 
   it("does not take the lock file of another host as dead, and leaves a lock file with no owner for a minute", () => {
     const lock = join(dir(), "x.lock");
