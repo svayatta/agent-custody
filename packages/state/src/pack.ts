@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { digestOf, dsseSign, dsseVerify, verifyBundle, type Envelope, type KeyPair, type PublicKeyRef, type ReceiptBundle } from "@agent-custody/receipts";
 import { blastRadius, loadReceipts, type BlastRadius } from "./blast.ts";
-import type { Fact, Ledger, LedgerEvent } from "./ledger.ts";
+import { actorText, type Fact, type ForgetEvent, type Ledger, type LedgerEvent } from "./ledger.ts";
 
 export const PACK_TYPE = "https://agent-custody.dev/custody-pack/v0.1";
 
@@ -162,11 +162,11 @@ export function verifyPack(envelope: Envelope, packKeys: PublicKeyRef[], receipt
 
 export function formatPack(p: CustodyPack): string {
   const lines: string[] = [];
-  lines.push(p.fact ? `fact ${p.factId}: ${p.fact.subject} ${p.fact.predicate}${p.fact.forgotten ? " = (erased)" : ` = ${JSON.stringify(p.fact.value)}`} (space ${p.fact.space}, by ${p.fact.actor}, ${p.fact.provenance})` : `fact ${p.factId}: not in this ledger`);
+  lines.push(p.fact ? `fact ${p.factId}: ${p.fact.subject} ${p.fact.predicate}${p.fact.forgotten ? " = (erased)" : ` = ${JSON.stringify(p.fact.value)}`} (space ${p.fact.space}, by ${actorText(p.fact)}, ${p.fact.provenance})` : `fact ${p.factId}: not in this ledger`);
   lines.push(`history: ${p.history.map((e) => e.kind).join(" → ")}`);
   lines.push(`receipts in pack: ${Object.keys(p.receipts).length}${p.missingReceipts.length ? `, missing ${p.missingReceipts.length}` : ""}`);
-  if (p.holds.length) lines.push(`holds: ${p.holds.map((e) => (e.kind === "hold" || e.kind === "release" ? `${e.kind} by ${e.actor} (${e.reason})` : e.kind)).join("; ")}`);
-  if (p.forget) lines.push(`forgotten at ${p.forget.event.txTime} by ${(p.forget.event as { actor: string }).actor}; receipt ${p.forget.receiptId?.slice(0, 8) ?? "none"}; stores: ${p.forget.verification ? Object.entries(p.forget.verification).map(([k, v]) => `${k}=${v}`).join(", ") : "none"}`);
+  if (p.holds.length) lines.push(`holds: ${p.holds.map((e) => (e.kind === "hold" || e.kind === "release" ? `${e.kind} by ${actorText(e)} (${e.reason})` : e.kind)).join("; ")}`);
+  if (p.forget) lines.push(`forgotten at ${p.forget.event.txTime} by ${actorText(p.forget.event as ForgetEvent)}; receipt ${p.forget.receiptId?.slice(0, 8) ?? "none"}; stores: ${p.forget.verification ? Object.entries(p.forget.verification).map(([k, v]) => `${k}=${v}`).join(", ") : "none"}`);
   lines.push(`blast radius: ${p.blast.receipts.length} later call(s), ${p.blast.derivedFacts.length} derived belief(s), ${p.blast.stillBelieved.length} still believed${p.blast.withheld?.length ? `; INCOMPLETE: ${p.blast.withheld.length} later call(s) withhold what the agent had been shown under a capture rule and may depend on it` : ""}`);
   return lines.join("\n");
 }

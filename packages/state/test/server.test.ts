@@ -5,14 +5,17 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
+import { text } from "node:stream/consumers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { createDelegation, createGateway, formatReport, generateKeyPair, loadConfig, loadPublicKey, RECEIPT_META_KEY, verifyBundle, writeKeyPair, type Gateway } from "@agent-custody/receipts";
+import { createDelegation, createGateway, createGatewayHost, delegateFrom, formatReport, generateKeyPair, loadConfig, loadPublicKey, publicKeyToPem, RECEIPT_META_KEY, verifyBundle, writeKeyPair, type Gateway, type GatewayHost } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
 import { createMemoryServer, durationMs, retentionCutoff } from "../src/server.ts";
-import { blastRadius, loadReceipts } from "../src/blast.ts";
+import { blastRadius, formatBlastRadius, loadReceipts } from "../src/blast.ts";
 import { PGlite } from "@electric-sql/pglite";
 import { openStore, PostgresStore } from "../src/storage.ts";
 import type { Store, StoreEntry } from "../src/stores.ts";
@@ -137,6 +140,70 @@ describe("memory server, driven directly", () => {
     const forgets = (await ledger.export()).filter((e: any) => e.kind === "forget") as any[];
     expect(forgets.map((e) => [e.factId, e.actor, e.source.receiptId.slice(0, 8)]).sort()).toEqual([[ids[0], "agent-one", "11111111"], [ids[1], "agent-two", "22222222"]].sort());
     await c.close();
+  });
+
+  it("only the gateway sets the delegation chain: the same _meta from a direct caller records no chain, and its write is claimed", async () => {
+    const meta = { "agent-custody/receipt": "44444444-4444-4444-8444-444444444444", "agent-custody/agent": "sub-agent", "agent-custody/chain": ["fleet-admin", "sub-agent"] };
+    const write = async (file: string, opts: { requireGateway: boolean }) => {
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await createMemoryServer(new Ledger(join(dir, file)), opts).connect(a);
+      const c = new Client({ name: "test", version: "0" });
+      await c.connect(b);
+      const r = (await c.callTool({ name: "memory.write", arguments: { subject: "s", predicate: "p", value: 1, space: "org", actor: "me" }, _meta: meta })) as CallToolResult;
+      await c.close();
+      return value(r).fact;
+    };
+    // the control: a server whose one caller is the gateway believes the chain, and the actor is its first agent
+    const trusted = await write("chain-gateway.jsonl", { requireGateway: true });
+    expect(trusted).toMatchObject({ actor: "fleet-admin", provenance: "attested" });
+    expect(trusted.source).toEqual({ receiptId: meta["agent-custody/receipt"], actorChain: ["fleet-admin", "sub-agent"] });
+    const direct = await write("chain-direct.jsonl", { requireGateway: false });
+    expect(direct).toMatchObject({ actor: "me", provenance: "claimed" });
+    expect(direct.source).toEqual({ receiptId: null });
+  });
+
+  it("a delegation chain that is not well formed refuses the call, and a chain of one id changes nothing", async () => {
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const ledger = new Ledger(join(dir, "chain-malformed.jsonl"));
+    await createMemoryServer(ledger, { requireGateway: true }).connect(a);
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(b);
+    const call = (name: string, chain: unknown, agent: string | null = "sub-agent") =>
+      c.callTool({ name, arguments: name === "memory.write" ? { subject: "s", predicate: "p", value: 1, space: "org" } : {}, _meta: { "agent-custody/receipt": "55555555-5555-4555-8555-555555555555", ...(agent === null ? {} : { "agent-custody/agent": agent }), "agent-custody/chain": chain } }) as Promise<CallToolResult>;
+    // the last entry is a chain with no agent beside it
+    const malformed: [unknown, null?][] = [["root"], [null], [{}], [[]], [[""]], [["root", ""]], [["root", 7]], [["root", ["sub-agent"]]], [["a", "b", "c", "d", "sub-agent"]], [["sub-agent", "root"]], [["root", "other"]], [["sub-agent"], null]];
+    for (const [chain, ...agent] of malformed) {
+      for (const tool of ["memory.write", "memory.read"]) {
+        const r = await call(tool, chain, ...agent);
+        expect(r.isError, `${tool} ${JSON.stringify(chain)}`).toBe(true);
+        expect((r.content[0] as any).text).toMatch(/delegation chain is malformed/);
+      }
+    }
+    expect(await ledger.count()).toBe(0);
+    // the longest chain that a verifier accepts
+    expect(value(await call("memory.write", ["a", "b", "c", "sub-agent"])).fact).toMatchObject({ actor: "a", source: { actorChain: ["a", "b", "c", "sub-agent"] } });
+    const one = value(await call("memory.write", ["sub-agent"])).fact;
+    expect(one).toMatchObject({ actor: "sub-agent", provenance: "attested" });
+    expect(one.source).toEqual({ receiptId: "55555555-5555-4555-8555-555555555555" });
+    await c.close();
+  });
+
+  it("prints one line on stderr, one time for each process, when a gateway call carries no delegation chain", async () => {
+    // A process of its own: the line is printed one time, and other tests of this file send calls with no chain.
+    const stderrOf = async (file: string, chains: (string[] | undefined)[]) => {
+      const transport = new StdioClientTransport({ command: process.execPath, args: [join(import.meta.dirname, "..", "src", "cli.ts"), "serve", "--ledger", join(dir, file)], stderr: "pipe" });
+      const printed = text(transport.stderr as Readable);
+      const c = new Client({ name: "test", version: "0" });
+      await c.connect(transport);
+      for (const [i, chain] of chains.entries()) {
+        const r = (await c.callTool({ name: "memory.write", arguments: { subject: `s${i}`, predicate: "p", value: i, space: "org" }, _meta: { "agent-custody/receipt": `6666666${i}-6666-4666-8666-666666666666`, "agent-custody/agent": "support-agent", ...(chain ? { "agent-custody/chain": chain } : {}) } })) as CallToolResult;
+        expect(value(r).fact).toMatchObject({ actor: "support-agent", provenance: "attested" });
+      }
+      await c.close();
+      return (await printed).match(/carries no delegation chain.*earlier version.*Update the gateway/g) ?? [];
+    };
+    expect(await stderrOf("skew-new.jsonl", [["support-agent"], ["support-agent"]])).toHaveLength(0);
+    expect(await stderrOf("skew-old.jsonl", [undefined, ["support-agent"], undefined])).toHaveLength(1);
   });
 
   it("with requireGateway, a call carrying no receipt id is refused", async () => {
@@ -303,6 +370,121 @@ permit(principal, action in [Action::"memory.hold", Action::"memory.release"], r
     const b = await blastRadius(new Ledger(ledgerFile), loadReceipts(join(dir, "receipts")), factId);
     expect(b.retraction?.reason).toBe("stale CRM value");
     expect(b.stillBelieved.length).toBeGreaterThan(0);
+  });
+});
+
+describe("memory server behind the receipts gateway, under a delegated grant", () => {
+  let dir: string;
+  let host: GatewayHost;
+  let ledgerFile: string;
+  let delegated: Gateway;
+  let direct: Gateway;
+  let gatewayPub: string;
+  let principalPub: string;
+  // A rule that gives a right by the actor of a fact: only a fact that finance-agent wrote can be retracted.
+  const POLICY = `permit(principal, action in [Action::"memory.write", Action::"memory.get", Action::"memory.history", Action::"memory.confirm", Action::"memory.forget", Action::"memory.hold", Action::"memory.release", Action::"memory.sweep"], resource);
+permit(principal, action == Action::"memory.retract", resource) when { context.facts.target.actor == "finance-agent" || context.facts.target.space == "scratch" };
+// The unsafe rule: an id after the first in actorChain is a name that the agent before it chose.
+permit(principal, action == Action::"memory.retract", resource) when { context.facts.target.space == "probe" && context.facts.target has actorChain && context.facts.target.actorChain.contains("finance-agent") };
+`;
+  let seeded: string;
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "memory-delegated-"));
+    gatewayPub = writeKeyPair(generateKeyPair(), join(dir, "keys"), "gateway").pubFile;
+    const principalKp = generateKeyPair();
+    principalPub = writeKeyPair(principalKp, join(dir, "keys"), "principal").pubFile;
+    const intern = generateKeyPair();
+    const now = Date.now();
+    const scopes = ["memory.write", "memory.get", "memory.retract", "memory.history", "memory.confirm", "memory.forget", "memory.hold", "memory.release", "memory.sweep"];
+    // The principal names intern-agent. The id of the sub-agent is the word of intern-agent alone.
+    const parent = createDelegation(principalKp, { version: "0.1", principal: "user_456", agent: "intern-agent", scopes, issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString(), agentKey: publicKeyToPem(intern.publicKey) });
+    const child = delegateFrom(parent, intern, { agent: "finance-agent", scopes });
+    writeFileSync(join(dir, "grant.json"), JSON.stringify(parent));
+    writeFileSync(join(dir, "policy.cedar"), POLICY);
+    ledgerFile = join(dir, "ledger.jsonl");
+    // a claimed fact for the confirmation, in the ledger before the gateway starts
+    seeded = (await new Ledger(ledgerFile).assert({ subject: "acct:9", predicate: "owner", value: "dana", space: "scratch", actor: "sdk-bot" })).fact.factId;
+    writeFileSync(join(dir, "gateway.json"), JSON.stringify({
+      identity: { keyFile: "keys/gateway.key" },
+      upstream: { command: process.execPath, args: [join(import.meta.dirname, "..", "src", "cli.ts"), "serve", "--ledger", ledgerFile] },
+      grantFile: "grant.json",
+      trustedPrincipalKeys: ["keys/principal.pub"],
+      policyFile: "policy.cedar",
+      facts: [{ name: "target", tool: "memory.get", args: { factId: "$args.factId" }, forTools: ["memory.retract"] }],
+      receiptsDir: "receipts",
+      logFile: "log.jsonl",
+    }));
+    host = await createGatewayHost(loadConfig(join(dir, "gateway.json")));
+    delegated = host.open(child);
+    direct = host.open(parent);
+  });
+  afterAll(async () => host.close());
+
+  it("a write records the first agent of the chain as the actor and the whole chain in the source, and a rule on the actor of a fact reads the agent that the principal named", async () => {
+    const w = await delegated.handleCall({ name: "memory.write", arguments: { subject: "acct:42", predicate: "limit", value: 10 ** 6, space: "org", actor: "someone-else" } });
+    expect(w.isError).toBeFalsy();
+    const fact = value(w).fact;
+    const receiptId = String(w._meta?.[RECEIPT_META_KEY]);
+    expect(fact).toMatchObject({ actor: "intern-agent", provenance: "attested" });
+    expect(fact.source).toEqual({ receiptId, actorChain: ["intern-agent", "finance-agent"] });
+    // the receipt names the agent that made the call, and carries the chain that a verifier walks
+    const v = verifyBundle(JSON.parse(readFileSync(join(dir, "receipts", `${receiptId}.json`), "utf8")), { issuerKeys: [loadPublicKey(gatewayPub)], principalKeys: [loadPublicKey(principalPub)] });
+    expect(v.ok).toBe(true);
+    expect(v.statement?.predicate.agent).toEqual({ id: "finance-agent", provenance: "attested" });
+    // a gateway fact lookup gets the same actor, and the chain
+    expect(value(await delegated.handleCall({ name: "memory.get", arguments: { factId: fact.factId } }))).toMatchObject({ actor: "intern-agent", actorChain: ["intern-agent", "finance-agent"], source: receiptId });
+    const text = formatBlastRadius(await blastRadius(new Ledger(ledgerFile), loadReceipts(join(dir, "receipts")), fact.factId), fact.factId);
+    expect(text).toContain("by intern-agent (delegation chain intern-agent → finance-agent), attested");
+    // the id that intern-agent gave its sub-agent gets no right from the rule
+    const retract = await delegated.handleCall({ name: "memory.retract", arguments: { factId: fact.factId, reason: "not mine to undo" } });
+    expect(retract.isError).toBe(true);
+    expect((retract.content[0] as any).text).toMatch(/Denied by policy/);
+    expect((await new Ledger(ledgerFile).history(fact.factId)).map((e) => e.kind)).toEqual(["assert"]);
+  });
+
+  it("each event records the first agent of the chain as the actor and the whole chain in the source: confirm, hold, release, forget, retract, and the forget of a sweep", async () => {
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const r = await delegated.handleCall({ name, arguments: args });
+      expect(r.isError, `${name}: ${JSON.stringify(r.content)}`).toBeFalsy();
+      return { out: value(r), receiptId: String(r._meta?.[RECEIPT_META_KEY]) };
+    };
+    const write = async (subject: string, space = "scratch") => (await call("memory.write", { subject, predicate: "phone", value: "+1 555 0142", space })).out.fact.factId as string;
+    const made: Record<string, { factId: string; receiptId: string }> = {};
+    const event = async (kind: string, tool: string, factId: string, args: Record<string, unknown> = {}) => (made[kind] = { factId, receiptId: (await call(tool, tool === "memory.sweep" ? args : { factId, ...args })).receiptId });
+    await event("confirm", "memory.confirm", seeded);
+    const held = await write("person:1");
+    await event("hold", "memory.hold", held, { reason: "litigation hold 7" });
+    await event("release", "memory.release", held, { reason: "matter closed" });
+    await event("forget", "memory.forget", held, { reason: "deletion request" });
+    await event("retract", "memory.retract", await write("person:2"), { reason: "wrong number" });
+    // the sweep's own forget event, of a fact in a space that holds nothing else
+    const swept = await write("person:3", "sweep");
+    await event("sweep", "memory.sweep", swept, { before: new Date(Date.now() + 3600_000).toISOString(), space: "sweep", reason: "retention" });
+    for (const [kind, { factId, receiptId }] of Object.entries(made)) {
+      const events = (await call("memory.history", { factId })).out.events as any[];
+      const ev = events.find((e) => e.kind === (kind === "sweep" ? "forget" : kind));
+      expect(ev, kind).toMatchObject({ actor: "intern-agent" });
+      expect(ev.source, kind).toEqual({ receiptId, actorChain: ["intern-agent", "finance-agent"] });
+    }
+  });
+
+  it("a rule that gives a right by an id after the first in actorChain gives it to a name that the delegating agent chose", async () => {
+    const w = await delegated.handleCall({ name: "memory.write", arguments: { subject: "acct:44", predicate: "limit", value: 1, space: "probe" } });
+    const factId = value(w).fact.factId;
+    // This is why the docs say: do not grant or forbid by those ids. The sub-agent that intern-agent named finance-agent gets the right.
+    expect((await delegated.handleCall({ name: "memory.retract", arguments: { factId, reason: "the unsafe rule allows it" } })).isError).toBeFalsy();
+    // A fact that a principal-signed grant wrote has no actorChain, and the rule tests `has actorChain` first, so it gives nothing there.
+    const own = value(await direct.handleCall({ name: "memory.write", arguments: { subject: "acct:45", predicate: "limit", value: 1, space: "probe" } })).fact.factId;
+    expect((await direct.handleCall({ name: "memory.retract", arguments: { factId: own, reason: "no chain, no right" } })).isError).toBe(true);
+  });
+
+  it("a call under a grant that the principal signed records the grant's agent and no chain, as before", async () => {
+    const w = await direct.handleCall({ name: "memory.write", arguments: { subject: "acct:43", predicate: "limit", value: 5, space: "org" } });
+    expect(w.isError).toBeFalsy();
+    const fact = value(w).fact;
+    expect(fact).toMatchObject({ actor: "intern-agent", provenance: "attested" });
+    expect(fact.source).toEqual({ receiptId: String(w._meta?.[RECEIPT_META_KEY]) });
+    expect(value(await direct.handleCall({ name: "memory.get", arguments: { factId: fact.factId } }))).not.toHaveProperty("actorChain");
   });
 });
 
@@ -571,6 +753,23 @@ describe("repair: store entries whose ledger append failed", () => {
     const r = (await client.callTool({ name: "memory.repair", arguments: { reason: "append failed", ...args } })) as CallToolResult;
     return { isError: r.isError === true, out: JSON.parse((r.content.at(-1) as { text: string }).text) };
   };
+
+  it("a repair through the gateway under a delegated grant records the first agent of the chain as the actor and the whole chain in the source", async () => {
+    const { ledger } = flakyLedger();
+    const store = memoryStore("vec");
+    store.rows.set("vec-orphan", { externalId: "vec-orphan", factId: "orphan", text: "acct:1 plan", storedAt: hourAgo() });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await createMemoryServer(ledger, { stores: [store], requireGateway: true, verify: { attempts: 1 } }).connect(a);
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(b);
+    const receiptId = "77777777-7777-4777-8777-777777777777";
+    const r = (await client.callTool({ name: "memory.repair", arguments: { reason: "append failed" }, _meta: { "agent-custody/receipt": receiptId, "agent-custody/agent": "finance-agent", "agent-custody/chain": ["intern-agent", "finance-agent"] } })) as CallToolResult;
+    expect(r.isError).toBeFalsy();
+    const [ev] = (await ledger.history("orphan")) as any[];
+    expect(ev).toMatchObject({ kind: "repair", actor: "intern-agent" });
+    expect(ev.source).toEqual({ receiptId, actorChain: ["intern-agent", "finance-agent"] });
+    await client.close();
+  });
 
   it("removes the entry a failed append left, once, verifies the removal, records it, and keeps every entry the ledger has", async () => {
     const { ledger, fail } = flakyLedger();

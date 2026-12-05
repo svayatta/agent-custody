@@ -18,6 +18,7 @@ The full rules are in `CLAUDE.md` (every change) and `CONTRIBUTING.md` (by area)
 - **A request that can end a server.** `timingSafeEqual` on values whose byte lengths were not compared, request input read before a handler's `try`, or a handler promise with no `catch`.
 - **A portal route that changes a tenant it did not create**, or that decides a tenant id is free from `PostgresTenancy.tenant()`, which answers from a cache. The portal creates tenants with `createTenant` only.
 - **Caches and shared state** that can give one caller's decision, policy, or session to another. For example, an id reused while a live entry still holds it, or a session keyed only by a value the caller chooses.
+- **A memory actor that the principal did not attest.** The memory server recording, as the `actor` of a fact or an event, an agent id of a delegation chain other than the first; believing `_meta["agent-custody/chain"]` from a caller that is not the gateway; or ignoring a chain that is not well formed instead of refusing the call. The gateway building that chain from anything but the verified grant.
 - **Deploy secrets.** A compose service other than `log-file` that loads the whole `.env`, `SIGNER_TOKEN` or the `signer` network given to a service other than `signer` and `log`, a signer that signs more than its one payload type, a backup that leaves the VM without age encryption, or a deploy script that writes a token to a default path or prints it.
 
 ## Flag as a gap
