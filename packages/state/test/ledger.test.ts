@@ -173,10 +173,14 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     await expect(l.confirm({ factId: claimed.fact.factId, actor: "x" })).rejects.toThrow(/already attested/);
     await expect(l.confirm({ factId: attested.fact.factId, actor: "x" })).rejects.toThrow(/already attested/);
     await expect(l.confirm({ factId: "nope", actor: "x" })).rejects.toThrow(/unknown fact/);
+    // a retraction that is for a claimed fact only is refused once the fact has left quarantine, however it left
+    for (const fact of [claimed, attested]) await expect(l.retract({ factId: fact.fact.factId, actor: "sdk-bot", reason: "wrong", claimedOnly: true })).rejects.toThrow(/attested or confirmed/);
     await l.retract({ factId: claimed.fact.factId, actor: "x", reason: "wrong" });
     await expect(l.confirm({ factId: claimed.fact.factId, actor: "x" })).rejects.toThrow(/is retracted/);
+    const draft = await l.assert({ subject: "acct:42", predicate: "note", value: "call back", space: "org", actor: "sdk-bot" });
+    expect((await l.retract({ factId: draft.fact.factId, actor: "sdk-bot", reason: "wrong", claimedOnly: true })).kind).toBe("retract");
     const reopened = new Ledger(f, c);
-    expect(await reopened.count()).toBe(4);
+    expect(await reopened.count()).toBe(6);
   });
 
   it("forgetting erases the value from the file, keeps its digest, stops believing it, and survives reopening", async () => {

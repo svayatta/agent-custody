@@ -7,7 +7,10 @@
 // A relayed connection is committed to the log before any byte moves, so the bypass is on record even if the witness dies;
 // a log that refuses means nothing is relayed. A permit for a host name never becomes a request to an internal address,
 // because a name the agent chose, or a DNS answer someone else chose, would otherwise reach the metadata service. A
-// connection still committing or connecting when the witness stops cannot outlive close().
+// connection still committing or connecting when the witness stops cannot outlive close(). An address the agent writes as
+// a literal is never looked up, so the same guard has to see it: the witness's own loopback, the metadata service, and
+// the private network are dialled only when the config names the address, in observe mode too, where no policy stands
+// in the way.
 // Every receipt verifies with public keys alone. A Rego policy file decides on the same request as Cedar, an unverified
 // agent is not its principal either, and a reload that does not compile leaves the policy in force: a broken edit must
 // never open, or silently close, the agent's network.
@@ -15,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { createServer as createTcpServer, type AddressInfo, type LookupFunction } from "node:net";
-import { internalAddress, isAddressLiteral, sameAddress } from "../src/addresses.ts";
+import { internalAddress, isAddressLiteral, isAddressRange, mayDial, sameAddress } from "../src/addresses.ts";
 import type { LogSink } from "../src/log-sink.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,7 +26,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadEgressConfig } from "../src/config.ts";
 import { loadPublicKey, sha256Hex } from "../src/crypto.ts";
 import { RECEIPT_HEADER } from "../src/door.ts";
-import { DESTINATION_FACT, checkProxyCredential, createEgressHost, type EgressOptions, destinationName, normalizeHost, parseAuthority, serveEgress, type Destination, type EgressResult } from "../src/egress.ts";
+import { DESTINATION_FACT, checkProxyCredential, createEgressHost, dialGuard, type EgressOptions, destinationName, normalizeHost, parseAuthority, serveEgress, type Destination, type EgressResult } from "../src/egress.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { evaluate, policyDigest } from "../src/policy.ts";
@@ -63,7 +66,7 @@ describe("parsing what the agent asked for", () => {
     expect(normalizeHost("2130706433")).toBeNull();
   });
 
-  it("classes loopback, private, shared, link-local, and metadata addresses as internal, in IPv4, IPv6, mapped, and NAT64 form", () => {
+  it("classes loopback, private, shared, link-local, and metadata addresses as internal, in IPv4, IPv6, mapped, NAT64, and 6to4 form", () => {
     for (const a of ["127.0.0.1", "10.1.2.3", "172.31.255.255", "192.168.0.1", "169.254.169.254", "192.0.0.192", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "not-an-address"]) expect(internalAddress(a), a).toBe(true);
     for (const a of ["1.1.1.1", "104.16.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:1.1.1.1"]) expect(internalAddress(a), a).toBe(false);
     // a DNS64 answer can wrap an internal IPv4 address in the NAT64 prefix
@@ -87,6 +90,19 @@ describe("parsing what the agent asked for", () => {
     // leading zeros are not an address, in all three verifiers: Python's ipaddress refuses them too
     expect(isAddressLiteral("010.0.0.1")).toBe(false);
     expect(internalAddress("010.0.0.1")).toBe(true);
+  });
+
+  it("one decision says whether an address is dialled: a public one is, an internal one only when it is named, by itself or by a range", () => {
+    for (const a of ["1.1.1.1", "2606:4700::1111"]) expect(mayDial(a), a).toBe(true);
+    for (const a of ["127.0.0.1", "169.254.169.254", "10.20.0.5", "::1", "fd00::1", "not an address"]) expect(mayDial(a), a).toBe(false);
+    const named = ["10.20.0.5", "192.168.7.0/24", "fd00:1::/32"];
+    for (const a of ["10.20.0.5", "::ffff:10.20.0.5", "192.168.7.200", "fd00:1::9"]) expect(mayDial(a, named), a).toBe(true);
+    // the next address, the next range, the metadata address, and a NAT64 or a 6to4 address that carries a named IPv4 address
+    for (const a of ["10.20.0.6", "192.168.8.1", "fd00:2::9", "169.254.169.254", "127.0.0.1", "64:ff9b::a14:5", "2002:a14:5::1"]) expect(mayDial(a, named), a).toBe(false);
+    // an entry that does not read names nothing, so a typing mistake cannot open a range
+    expect(mayDial("10.20.0.5", ["10.20.0.5/40", "10.20.0", "internal.example"])).toBe(false);
+    for (const r of ["10.20.0.5", "10.20.0.0/16", "0.0.0.0/0", "::1", "fd00::/8"]) expect(isAddressRange(r), r).toBe(true);
+    for (const r of ["10.20.0.0/33", "10.20.0/16", "10.20.0.5/", "10.20.0.0/016", "fd00::/129", "internal.example", "", "10.20.0.0/16/8"]) expect(isAddressRange(r), r).toBe(false);
   });
 
   it("names an agent only when its secret matches; a guessed id is a claim", () => {
@@ -211,7 +227,8 @@ describe("the witness, enforcing", () => {
 describe("the witness's limits and modes", () => {
   it("observe mode relays a denied destination and records the deny as not enforced", async () => {
     const echo = await startEcho();
-    const w = await start({ mode: "observe" }, "forbid(principal, action, resource);\n");
+    // the stand-in destination is on loopback, so this witness's config names it; the next tests are a config that does not
+    const w = await start({ mode: "observe", internalAddresses: ["127.0.0.1"] }, "forbid(principal, action, resource);\n");
     try {
       const a = await connectThrough(w.port, `127.0.0.1:${echo.port}`, good);
       expect(a.status).toBe(200);
@@ -278,11 +295,120 @@ describe("the witness's limits and modes", () => {
       });
       expect(plain).toBe(502);
       expect(reached).toBe(0);
-      // an address the policy names is the action itself, and is dialled
+      // the same address as a literal is dialled: this config names it (the fixture's internalAddresses) and the policy
+      // permits it. Naming it did not open it to the two host names above
       const literal = await connectThrough(w.port, `127.0.0.1:${port}`, good);
       expect(literal.status).toBe(200);
       literal.socket.destroy();
     } finally { await w.stop(); await new Promise<void>((r) => inside.close(() => r())); }
+  });
+
+  const listening = async (onConnection: () => void) => {
+    const server = createTcpServer((s) => { onConnection(); s.destroy(); });
+    const port = await new Promise<number>((r) => server.listen(0, "127.0.0.1", () => r((server.address() as AddressInfo).port)));
+    return { port, close: () => new Promise<void>((r) => server.close(() => r())) };
+  };
+  const resolved = (lookup: LookupFunction, name: string) => new Promise<string>((done) => {
+    (lookup as unknown as (n: string, o: object, cb: (e: Error | null, a?: string) => void) => void)(name, {}, (e, a) => done(e ? `error: ${e.message}` : a!));
+  });
+
+  it("the guard answers for a literal, which is never looked up, and filters the answer for a name", async () => {
+    expect(dialGuard("203.0.113.7").refused).toBeUndefined();
+    for (const host of ["127.0.0.1", "169.254.169.254", "10.20.0.5", "::1", "::ffff:a9fe:a9fe"]) expect(dialGuard(host).refused, host).toBe(`${host} is an internal address`);
+    expect(dialGuard("10.20.0.5", { internal: ["10.20.0.0/16"] }).refused).toBeUndefined();
+    expect(dialGuard("10.21.0.5", { internal: ["10.20.0.0/16"] }).refused).toBe("10.21.0.5 is an internal address");
+    // a name is not refused here: the lookup the guard returns decides when the answer is known. A public answer is used;
+    // an internal one is dropped even when the list names it, since the list is for an address somebody wrote down
+    const guard = dialGuard("docs.example", { internal: ["127.0.0.1"], resolve: resolver({ "docs.example": "203.0.113.7", "inside.example": "127.0.0.1" }) });
+    expect(guard.refused).toBeUndefined();
+    expect(await resolved(guard.lookup, "docs.example")).toBe("203.0.113.7");
+    expect(await resolved(guard.lookup, "inside.example")).toContain("resolves only to internal addresses");
+  });
+
+  it("observe mode never dials an internal address the config does not name, whatever the policy says, and receipts the attempt", async () => {
+    let reached = 0;
+    const inside = await listening(() => { reached += 1; });
+    try {
+      for (const policy of ["forbid(principal, action, resource);\n", ANY]) {
+        const w = await start({ mode: "observe", internalAddresses: undefined }, policy);
+        try {
+          // loopback comes first: a witness that dials it fails here, before anything is asked to leave this machine
+          for (const target of [`127.0.0.1:${inside.port}`, `2130706433:${inside.port}`, `[::1]:${inside.port}`, "169.254.169.254:80", "10.255.255.1:8080", "[fd00::1]:443", "[::ffff:169.254.169.254]:80"]) {
+            const a = await connectThrough(w.port, target, good);
+            expect(a.status, target).toBe(502);
+            expect(JSON.parse(a.body).detail, target).toContain("is an internal address");
+            a.socket.destroy();
+            const b = await waitForReceipt(w.fx, a.headers[RECEIPT_HEADER]!);
+            const p = decode(b).predicate;
+            expect(p.execution, target).toMatchObject({ status: "error" });
+            // the receipt says why, and names the setting that would open it
+            expect(String((p.execution as { error: string }).error), target).toMatch(/is an internal address.*internalAddresses/);
+            expect(p.facts[DESTINATION_FACT]!.value, target).toMatchObject({ internal: true });
+            expect(p.policy, target).toMatchObject({ enforced: false });
+            expect(failing(verified(w.fx, b)), target).toEqual([]);
+          }
+          const plain = await new Promise<number>((resolve) => {
+            request({ host: "127.0.0.1", port: w.port, path: `http://127.0.0.1:${inside.port}/`, headers: { "proxy-authorization": good } }, (res) => { res.resume(); resolve(res.statusCode!); }).end();
+          });
+          expect(plain).toBe(502);
+        } finally { await w.stop(); }
+      }
+      expect(reached).toBe(0);
+    } finally { await inside.close(); }
+  });
+
+  it("a rule that permits every destination does not reach an internal address: the config names the ones that may be dialled", async () => {
+    let reached = 0;
+    const inside = await listening(() => { reached += 1; });
+    const unnamed = await start({ internalAddresses: undefined }, ANY);
+    const named = await start({ internalAddresses: ["127.0.0.0/8"] }, ANY);
+    try {
+      const a = await connectThrough(unnamed.port, `127.0.0.1:${inside.port}`, good);
+      expect(a.status).toBe(502);
+      a.socket.destroy();
+      const b = await waitForReceipt(unnamed.fx, a.headers[RECEIPT_HEADER]!);
+      // the policy's allow is on the receipt as it was decided; what stopped the connection is the witness, and it says so
+      expect(decode(b).predicate.policy).toMatchObject({ decision: "allow" });
+      expect(decode(b).predicate.execution).toMatchObject({ status: "error" });
+      expect(failing(verified(unnamed.fx, b))).toEqual([]);
+      expect(reached).toBe(0);
+      const relayed = await connectThrough(named.port, `127.0.0.1:${inside.port}`, good);
+      expect(relayed.status).toBe(200);
+      relayed.socket.destroy();
+      expect(reached).toBe(1);
+    } finally { await unnamed.stop(); await named.stop(); await inside.close(); }
+  });
+
+  it("a policy can permit any public destination without an internal one, because the destination fact says which it is", async () => {
+    const PUBLIC_ONLY = `permit(principal == Agent::"${EGRESS_AGENT}", action, resource) when { !context.facts.destination.internal };\n`;
+    let reached = 0;
+    const inside = await listening(() => { reached += 1; });
+    // loopback is named in the config, so only the policy stands between the agent and it. The name never resolves, so
+    // the allowed connection ends at the connect timeout without leaving this machine
+    const w = await start({ internalAddresses: ["127.0.0.1"], connectTimeoutMs: 300 }, PUBLIC_ONLY, { lookup: resolver({}) });
+    try {
+      const a = await connectThrough(w.port, `127.0.0.1:${inside.port}`, good);
+      expect(a.status).toBe(403);
+      a.socket.destroy();
+      const refused = decode(await waitForReceipt(w.fx, a.headers[RECEIPT_HEADER]!)).predicate;
+      expect(refused.execution.status).toBe("denied");
+      expect(refused.facts[DESTINATION_FACT]!.value).toMatchObject({ host: "127.0.0.1", internal: true });
+      expect(reached).toBe(0);
+      const o = await connectThrough(w.port, "docs.example:443", good);
+      expect(o.status).toBe(502);
+      o.socket.destroy();
+      const allowed = decode(await waitForReceipt(w.fx, o.headers[RECEIPT_HEADER]!)).predicate;
+      expect(allowed.policy).toMatchObject({ decision: "allow" });
+      expect(allowed.facts[DESTINATION_FACT]!.value).toMatchObject({ host: "docs.example", internal: false });
+      expect(String((allowed.execution as { error: string }).error)).toContain("no connection within 300 ms");
+    } finally { await w.stop(); await inside.close(); }
+  });
+
+  it("a config whose internalAddresses holds something that is not an address or a range does not load", () => {
+    for (const entry of ["internal.example", "10.20.0.0/33", "10.20.0"]) {
+      const fx = buildEgressFixture(mkdtempSync(join(tmpdir(), "egress-")), { internalAddresses: [entry] });
+      expect(() => loadEgressConfig(fx.configFile), entry).toThrow(/an IP address or a CIDR range/);
+    }
   });
 
   it("a connection still connecting when the witness stops is answered and receipted, and close() does not wait for it", async () => {

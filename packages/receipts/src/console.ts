@@ -8,6 +8,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
+import { a2aToolNames } from "./a2a.ts";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import { approvalRequestPayload, approvalRequestSigners, denyApprovalRequest, listApprovalRequests, signApprovalRequest } from "./approval-requests.ts";
 import { checkConfig } from "./check.ts";
@@ -219,7 +220,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     (cfg.upstreams ?? (cfg.upstream ? [{ name: "upstream", ...cfg.upstream }] : [])).map((u) => {
       const name = "name" in u ? u.name : "upstream";
       if ("rest" in u) return { name, kind: "rest", target: u.rest.baseUrl, tools: u.rest.tools.map((t) => t.name) };
-      if ("a2a" in u) return { name, kind: "a2a", target: u.a2a.url, tools: [`${u.a2a.prefix}.send`, `${u.a2a.prefix}.card`] };
+      if ("a2a" in u) return { name, kind: "a2a", target: u.a2a.url, tools: a2aToolNames(u.a2a.prefix) };
       if ("url" in u) return { name, kind: "mcp-http", target: u.url, tools: null };
       return { name, kind: "mcp-stdio", target: [u.command, ...u.args].join(" "), tools: null };
     });

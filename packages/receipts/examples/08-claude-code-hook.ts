@@ -1,9 +1,10 @@
-// Aspect: Claude Code and Claude Agent SDK hooks. Source: src/sdk/claude.ts, src/cli.ts (hook)
+// Aspect: Claude Code and Claude Agent SDK hooks. Source: src/sdk/claude.ts, src/claude-hook.ts, src/hook.ts
 // Run:    node examples/08-claude-code-hook.ts
 //
 // Claude Code runs a command hook with the event as JSON on stdin. The same handler serves the Agent SDK in-process.
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { renameSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { loadSdkConfig } from "../src/config.ts";
 import { claudeAgentHooks, handleHookEvent } from "../src/sdk/claude.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
@@ -41,7 +42,19 @@ const r = spawnSync(process.execPath, [resolve(import.meta.dirname, "..", "src",
 });
 console.log("   exit:", r.status, "stdout:", r.stdout.trim());
 
-step(6, "the Claude Agent SDK takes the same handler in-process: query({ options: { hooks: claudeAgentHooks(issuer) } })");
+step(6, "a hook that cannot decide refuses: the policy file is gone, and the call the policy would allow gets a deny, not exit code 1");
+// src/hook.ts is the hook alone, which `init claude-code` registers; --enforce in the command is the mode
+const hook = [resolve(import.meta.dirname, "..", "src", "hook.ts"), "--enforce", "--config", fx.configFile];
+renameSync(join(fx.dir, "policy.cedar"), join(fx.dir, "policy.cedar.away"));
+const refused = spawnSync(process.execPath, hook, { input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "stripe.refund", tool_input: { amount: 100 } }), encoding: "utf8" });
+console.log("   exit:", refused.status, "stdout:", refused.stdout.trim());
+const check = spawnSync(process.execPath, [...hook, "--check"], { encoding: "utf8" });
+console.log("   hook --check, exit", check.status);
+console.log(check.stdout.trimEnd().split("\n").map((l) => "   " + l).join("\n"));
+renameSync(join(fx.dir, "policy.cedar.away"), join(fx.dir, "policy.cedar"));
+if (refused.status !== 0 || !refused.stdout.includes('"permissionDecision":"deny"') || check.status !== 1) throw new Error("the hook did not refuse");
+
+step(7, "the Claude Agent SDK takes the same handler in-process: query({ options: { hooks: claudeAgentHooks(issuer) } })");
 console.log("   events registered:", Object.keys(claudeAgentHooks(issuer)).join(", "));
 
 console.log("\nOK");

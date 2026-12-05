@@ -40,6 +40,8 @@ export function buildEgressFixture(dir: string, extra: Record<string, unknown> =
   const config = {
     identity: { keyFile: "keys/egress.key" },
     agents: [{ id: EGRESS_AGENT, secretEnv: EGRESS_SECRET_ENV }],
+    // the stand-in destination is on this machine, and the witness dials an internal address only when the config names it
+    internalAddresses: ["127.0.0.1"],
     policyFile: "policy.cedar",
     receiptsDir: "receipts",
     logFile: "log.jsonl",

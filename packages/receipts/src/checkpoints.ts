@@ -2,7 +2,7 @@
 // serve. A verifier who kept a head can fetch a later checkpoint and the consistency proof between them, and
 // learn that nothing was rewritten while nobody was watching. On disk they are plain files, one per tree size,
 // meant to be served statically from a second host; in Postgres they are rows, so the API can list them too.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Envelope } from "./crypto.ts";
 import type { PostgresLike } from "./log-store.ts";
@@ -25,9 +25,17 @@ export interface CheckpointStore {
 
 const safe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
 
-/** Files: <dir>/<tenant>/<treeSize>.json and <dir>/<tenant>/latest.json. Serve the directory read-only from the checkpoints host. */
-export function dirCheckpoints(dir: string): CheckpointStore {
+/**
+ * Files: <dir>/<tenant>/<treeSize>.json and <dir>/<tenant>/latest.json. Serve the directory read-only from the checkpoints host.
+ * `list` leaves out a `<treeSize>.json` that does not read, and finds nothing in a directory that is not there. With
+ * `strict` it throws for both, for a check that must not count a head it could not read as no head.
+ */
+export function dirCheckpoints(dir: string, options: { strict?: boolean } = {}): CheckpointStore {
   const folder = (tenant: string) => join(dir, safe(tenant));
+  const unreadable = (tenant: string, n: number): null => {
+    if (options.strict) throw new Error(`${join(folder(tenant), `${n}.json`)} does not read as a checkpoint`);
+    return null;
+  };
   const read = (tenant: string, name: string): Checkpoint | null => {
     try {
       return JSON.parse(readFileSync(join(folder(tenant), name), "utf8")) as Checkpoint;
@@ -47,6 +55,8 @@ export function dirCheckpoints(dir: string): CheckpointStore {
       try {
         names = readdirSync(folder(tenant));
       } catch {
+        // a tenant with no heads here has no folder
+        if (options.strict && !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${dir} is not a directory`);
         return [];
       }
       return names
@@ -54,7 +64,7 @@ export function dirCheckpoints(dir: string): CheckpointStore {
         .map((n) => Number(n.slice(0, -5)))
         .filter((n) => n > since)
         .sort((a, b) => a - b)
-        .map((n) => read(tenant, `${n}.json`))
+        .map((n) => read(tenant, `${n}.json`) ?? unreadable(tenant, n))
         .filter((c): c is Checkpoint => c !== null);
     },
     async latest(tenant) {

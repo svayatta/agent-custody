@@ -15,6 +15,7 @@ import { Ledger } from "../src/ledger.ts";
 import { createMemoryServer } from "../src/server.ts";
 import { mem0Store, pgvectorStore, zepStore, type ZepLike } from "../src/stores.ts";
 import type { Fact } from "../src/ledger.ts";
+import { asGateway } from "./helpers.ts";
 
 interface Seen { method: string; path: string; body: any; auth: string | undefined }
 /** A store index that keeps surfacing a deleted item for `lag` searches after the delete: the thing #10 exists to catch. */
@@ -98,8 +99,8 @@ describe("write-through stores", () => {
     ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "stores-")), "ledger.jsonl"));
     const stores = [mem0Store(new MemoryClient({ apiKey: "test-key", host: mem0.url }), { userId: "user_42" }), zepStore(new ZepClient({ apiKey: "test-key", baseUrl: zep.url }), { userId: "user_42" })];
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(ledger, { stores, verify: { attempts: 3, delayMs: 1 } }).connect(a);
-    client = new Client({ name: "test", version: "0" });
+    await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
+    client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(b);
   });
   afterAll(async () => {
@@ -118,7 +119,7 @@ describe("write-through stores", () => {
     expect(add.body.messages).toEqual([{ role: "user", content: "acct:42 plan: pro" }]);
     expect(add.body.user_id).toBe("user_42");
     expect(add.body.infer).toBe(false);
-    expect(add.body.metadata).toMatchObject({ space: "team:support", actor: "support-agent", provenance: "claimed", source: "agent-custody", storedAt: ISO });
+    expect(add.body.metadata).toMatchObject({ space: "team:support", actor: "support-agent", provenance: "attested", source: "agent-custody", storedAt: ISO });
     const graph = zep.seen.find((s) => s.path === "/graph")!;
     expect(graph.body.user_id).toBe("user_42");
     expect(graph.body.type).toBe("json");
@@ -215,8 +216,8 @@ describe("write-through stores", () => {
     const calls: string[] = [];
     const blind = { name: "blind", async put() { calls.push("put"); return "b1"; }, async delete() { calls.push("delete"); } };
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(new Ledger(join(mkdtempSync(join(tmpdir(), "blind-")), "l.jsonl")), { stores: [blind] }).connect(a);
-    const c = new Client({ name: "t", version: "0" });
+    await createMemoryServer(new Ledger(join(mkdtempSync(join(tmpdir(), "blind-")), "l.jsonl")), { stores: [blind], requireGateway: true }).connect(a);
+    const c = asGateway(new Client({ name: "t", version: "0" }));
     await c.connect(b);
     const w = value((await c.callTool({ name: "memory.write", arguments: { subject: "s", predicate: "p", value: 1, space: "org" } })) as CallToolResult);
     const r = value((await c.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "r" } })) as CallToolResult);
