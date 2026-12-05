@@ -481,10 +481,14 @@ def test_integers_beyond_2_53_print_as_the_double_javascript_reads():
 
 def test_egress_addresses_match_the_typescript_list():
     # the same cases as packages/receipts/test/egress.test.ts: a leading zero is not an address, NAT64 carries its IPv4
-    for a in ("127.0.0.1", "169.254.169.254", "192.0.0.192", "::1", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "010.0.0.1", "not-an-address"):
+    for a in ("127.0.0.1", "169.254.169.254", "192.0.0.192", "::1", "::", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "010.0.0.1", "not-an-address"):
         assert v._internal_address(a), a
     for a in ("1.1.1.1", "172.32.0.1", "2606:4700::1111", "::ffff:1.1.1.1", "64:ff9b::808:808"):
         assert not v._internal_address(a), a
+    # a 6to4 address is as internal as the IPv4 address it carries; site-local and IPv4-compatible addresses are never public
+    for a in ("2002:a9fe:a9fe::1", "2002:7f00:1::", "2002:a00:1::1", "2002:c0a8:101:ffff::2", "fec0::1", "feff::1", "::10.0.0.1", "::1.1.1.1", "::2"):
+        assert v._internal_address(a), a
+    assert not v._internal_address("2002:808:808::1")
     assert v._address("010.0.0.1") is None
     assert v._address("::1") == v._address("0:0:0:0:0:0:0:1")
 

@@ -66,12 +66,17 @@ describe("parsing what the agent asked for", () => {
     expect(normalizeHost("2130706433")).toBeNull();
   });
 
-  it("classes loopback, private, shared, link-local, and metadata addresses as internal, in IPv4, IPv6, mapped, and NAT64 form", () => {
+  it("classes loopback, private, shared, link-local, and metadata addresses as internal, in IPv4, IPv6, mapped, NAT64, and 6to4 form", () => {
     for (const a of ["127.0.0.1", "10.1.2.3", "172.31.255.255", "192.168.0.1", "169.254.169.254", "192.0.0.192", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "::", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "not-an-address"]) expect(internalAddress(a), a).toBe(true);
     for (const a of ["1.1.1.1", "104.16.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:1.1.1.1"]) expect(internalAddress(a), a).toBe(false);
     // a DNS64 answer can wrap an internal IPv4 address in the NAT64 prefix
     for (const a of ["64:ff9b::a9fe:a9fe", "64:ff9b::169.254.169.254", "64:ff9b::7f00:1", "64:ff9b:1::1"]) expect(internalAddress(a), a).toBe(true);
     expect(internalAddress("64:ff9b::808:808")).toBe(false);
+    // a 6to4 address is delivered to the IPv4 address it carries, so it is as internal as that address
+    for (const a of ["2002:a9fe:a9fe::1", "2002:7f00:1::", "2002:a00:1::1", "2002:c0a8:101:ffff::2"]) expect(internalAddress(a), a).toBe(true);
+    expect(internalAddress("2002:808:808::1")).toBe(false);
+    // site-local and IPv4-compatible addresses are no longer assigned: none of them is a public address
+    for (const a of ["fec0::1", "feff::1", "::10.0.0.1", "::1.1.1.1", "::2"]) expect(internalAddress(a), a).toBe(true);
     expect(sameAddress("::1", "0:0:0:0:0:0:0:1")).toBe(true);
     expect(sameAddress("10.0.0.1", "::ffff:10.0.0.1")).toBe(true);
     expect(sameAddress("8.8.8.8", "169.254.169.254")).toBe(false);
@@ -85,8 +90,8 @@ describe("parsing what the agent asked for", () => {
     for (const a of ["127.0.0.1", "169.254.169.254", "10.20.0.5", "::1", "fd00::1", "not an address"]) expect(mayDial(a), a).toBe(false);
     const named = ["10.20.0.5", "192.168.7.0/24", "fd00:1::/32"];
     for (const a of ["10.20.0.5", "::ffff:10.20.0.5", "192.168.7.200", "fd00:1::9"]) expect(mayDial(a, named), a).toBe(true);
-    // the next address, the next range, the metadata address, and a NAT64 address that carries a named IPv4 address
-    for (const a of ["10.20.0.6", "192.168.8.1", "fd00:2::9", "169.254.169.254", "127.0.0.1", "64:ff9b::a14:5"]) expect(mayDial(a, named), a).toBe(false);
+    // the next address, the next range, the metadata address, and a NAT64 or a 6to4 address that carries a named IPv4 address
+    for (const a of ["10.20.0.6", "192.168.8.1", "fd00:2::9", "169.254.169.254", "127.0.0.1", "64:ff9b::a14:5", "2002:a14:5::1"]) expect(mayDial(a, named), a).toBe(false);
     // an entry that does not read names nothing, so a typing mistake cannot open a range
     expect(mayDial("10.20.0.5", ["10.20.0.5/40", "10.20.0", "internal.example"])).toBe(false);
     for (const r of ["10.20.0.5", "10.20.0.0/16", "0.0.0.0/0", "::1", "fd00::/8"]) expect(isAddressRange(r), r).toBe(true);

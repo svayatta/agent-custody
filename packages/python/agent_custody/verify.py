@@ -42,7 +42,7 @@ FORWARDED = ("executed", "failed", "error")
 # Addresses that are not the public internet; the same list as packages/receipts/src/addresses.ts.
 _INTERNAL_NETWORKS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
-    "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+    "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "::/96", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
     "64:ff9b:1::/48")]
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
@@ -66,6 +66,9 @@ def _internal_address(ip: str) -> bool:
     if addr.version == 6 and addr in _NAT64:
         # a DNS64 answer can wrap an internal IPv4 address
         addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    elif addr.version == 6 and addr.sixtofour is not None:
+        # a 6to4 address (2002::/16) is delivered to the IPv4 address it carries
+        addr = addr.sixtofour
     return any(addr.version == n.version and addr in n for n in _INTERNAL_NETWORKS)
 STATUSES = ("executed", "failed", "denied", "error", "withheld")
 MAX_CHAIN_DEPTH = 3
