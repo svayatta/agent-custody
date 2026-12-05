@@ -69,6 +69,7 @@ export type { IssuerOptions } from "./issue.ts";
 export type { RestOptions, UpstreamClient } from "./rest.ts";
 export * from "./config.ts";
 export * from "./operations.ts";
+export { takeLock } from "./lock.ts";
 export * from "./crypto.ts";
 export * from "./delegation.ts";
 export { base58btcDecode, base58btcEncode, DID_KEY_PREFIX, didKeyOf, publicKeyFromDidKey } from "./did-key.ts";
