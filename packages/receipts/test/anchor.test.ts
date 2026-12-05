@@ -908,6 +908,26 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     expect((await restarted.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: third.hash });
   });
 
+  it("names the fee and the remedy when only the rule for a replacement is above the cap", async () => {
+    const a = make("near-cap", { resendAfterMs: 1_800_000 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    // the first send pays a fee near the cap, and then the market falls
+    net.baseFeeGwei = 15n;
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    const first = net.sent[net.sent.length - 1]!;
+    expect(first.maxFeePerGas * 9n).toBeGreaterThan(20_000_000_000n * 8n);
+    net.mine(false);
+    net.baseFeeGwei = 2n;
+    vi.setSystemTime(Date.now() + 1_800_000);
+    const before = net.sent.length;
+    expect((await a.runOnce()).tx.outcome).toBe("pending");
+    expect(net.sent.length).toBe(before);
+    expect(warnings.some((w) => /a replacement must pay [0-9.]+ gwei per gas.*above the cap of 20: raise --max-fee-gwei/.test(w))).toBe(true);
+    // the earlier transaction lands, and the anchor goes on
+    net.mine();
+    expect((await a.runOnce()).tx).toMatchObject({ outcome: "anchored", txHash: first.hash });
+  });
+
   it("takes no resend time under a minute and no log name that is a directory, and a run does not reject when a warning or the state cannot be written", async () => {
     expect(() => make("bounds", { resendAfterMs: 0 })).toThrow(/resendAfterMs must be 60000 or more/);
     for (const tenant of ["..", ".", ""]) expect(() => make("bounds", { tenants: [tenant] })).toThrow(/is not the name of a log/);

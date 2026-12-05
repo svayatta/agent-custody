@@ -59,6 +59,9 @@ export async function evmChain(o: EvmChainOptions): Promise<AnchorChain> {
         maxFeePerGas = raised(wei(replaces.fees?.maxFeePerGas) ?? earlier?.maxFeePerGas, maxFeePerGas);
         maxPriorityFeePerGas = raised(wei(replaces.fees?.maxPriorityFeePerGas) ?? earlier?.maxPriorityFeePerGas, maxPriorityFeePerGas);
       }
+      // The market is under the cap, and only the rule for a replacement is above it: say which fee, and the way out
+      if (replaces && maxFeePerGas > cap && fees.maxFeePerGas <= cap)
+        throw new Error(`a replacement must pay ${viem.formatGwei(maxFeePerGas)} gwei per gas, an eighth more than the transaction it replaces, above the cap of ${o.maxFeeGwei}: raise --max-fee-gwei to at least that, or wait for the earlier transaction`);
       if (maxFeePerGas > cap) throw new Error(`fees are ${viem.formatGwei(maxFeePerGas)} gwei per gas, above the cap of ${o.maxFeeGwei}`);
       // The count of the address's transactions in blocks is the first nonce that is free. The anchor has one
       // transaction in flight at most, so this is the nonce of the one it replaces. A nonce that also counted the

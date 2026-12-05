@@ -121,7 +121,7 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
     // the block's time is the chain's, so a host that stopped anchoring cannot make a log look covered
     const age = now() - Date.parse(r.blockTime);
     const ahead = head.treeSize > record.treeSize;
-    add(tenant, "anchor keeps up with the log", !ahead || age <= (o.maxAnchorLagMs ?? 13 * 3_600_000), ahead ? `the head at ${head.treeSize} is ahead of an anchor ${Math.round(age / 60_000)} min old` : `the anchor covers the head; anchored ${Math.round(age / 60_000)} min ago`);
+    add(tenant, "anchor keeps up with the log", age >= -MAX_SKEW_MS && (!ahead || age <= (o.maxAnchorLagMs ?? 13 * 3_600_000)), age < -MAX_SKEW_MS ? `the block time ${r.blockTime} is in the future` : ahead ? `the head at ${head.treeSize} is ahead of an anchor ${Math.round(age / 60_000)} min old` : `the anchor covers the head; anchored ${Math.round(age / 60_000)} min ago`);
   };
 
   let keys: PublicKeyRef[] = [];
