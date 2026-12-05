@@ -157,11 +157,14 @@ export const REPAIR_MIN_AGE_MS = 10 * 60_000;
  */
 const repairTurns = new WeakMap<Ledger, Promise<void>>();
 /**
- * A counter, by ledger, that is present while the ledger's store can still hold a value that a forget of this process
- * erased. Each such forget and each compact that did not complete adds one. A compact that completes removes the
- * counter only when no forget came after its start. The counter is at module level for the same reason as the repair turns.
+ * By ledger: `pending` is true while the ledger's store can still hold a value that a forget of this process erased.
+ * Each such forget and each compact that did not complete sets it and adds one to `gen`. A compact that completes
+ * clears `pending` only when `gen` is the value at its start, and `gen` never goes back, so a compact that started
+ * before a forget cannot clear it. A ledger with no record is one that this process has not yet reclaimed, and an
+ * earlier process can have left a value there, so it starts as pending. The record is at module level for the same
+ * reason as the repair turns.
  */
-const unreclaimed = new WeakMap<Ledger, number>();
+const unreclaimed = new WeakMap<Ledger, { gen: number; pending: boolean }>();
 
 const json = (v: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
 const fail = (msg: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: msg }] });
@@ -242,16 +245,21 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     return { removedFrom, stillHeld, verification };
   }
 
-  const markUnreclaimed = () => unreclaimed.set(ledger, (unreclaimed.get(ledger) ?? 0) + 1);
+  const reclaim = unreclaimed.get(ledger) ?? { gen: 0, pending: true };
+  unreclaimed.set(ledger, reclaim);
+  const markUnreclaimed = () => {
+    reclaim.gen++;
+    reclaim.pending = true;
+  };
   /**
    * Tells the ledger's store to reclaim what it can still hold of erased values. Returns null, or what to report when
    * the store could not. A second memory.forget of a forgotten fact, or the next memory.sweep, then runs the compact again.
    */
   async function compactLedger(): Promise<string | null> {
-    const atStart = unreclaimed.get(ledger);
+    const atStart = reclaim.gen;
     try {
       await ledger.compact();
-      if (unreclaimed.get(ledger) === atStart) unreclaimed.delete(ledger);
+      if (reclaim.gen === atStart) reclaim.pending = false;
       return null;
     } catch (e) {
       markUnreclaimed();
@@ -262,7 +270,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
   async function forgetOne(factId: string, reason: string, who: { actor: string; receiptId: string | null }, keepDigest?: boolean, compact = true) {
     const fact = await ledger.get(factId);
     // A forget can leave the value in a store, or in what the ledger's store did not reclaim. A second forget of that fact asks again, and the ledger keeps its one event.
-    const prior = fact?.forgotten && (inStores(fact) || unreclaimed.has(ledger)) ? (await ledger.history(factId)).find((e): e is ForgetEvent => e.kind === "forget" && e.factId === factId) : undefined;
+    const prior = fact?.forgotten && (inStores(fact) || reclaim.pending) ? (await ledger.history(factId)).find((e): e is ForgetEvent => e.kind === "forget" && e.factId === factId) : undefined;
     // The compact comes last: when it does not complete, the event is recorded and the stores are already asked.
     const ev = prior ?? (await ledger.forget({ factId, actor: who.actor, reason, source: { receiptId: who.receiptId }, ...(keepDigest === undefined ? {} : { keepDigest }), compact: false }));
     if (!prior) markUnreclaimed();
@@ -424,7 +432,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
               break;
             }
           }
-          const ledgerHolds = forgotten.length > 0 || stopped || unreclaimed.has(ledger) ? await compactLedger() : null;
+          const ledgerHolds = forgotten.length > 0 || stopped || reclaim.pending ? await compactLedger() : null;
           const stillHeld = [...(stopped ? [stopped] : []), ...(ledgerHolds ? [ledgerHolds] : []), ...forgotten.flatMap((o) => o.stillHeld)];
           const out = { before: a.before ?? null, retention: a.before ? null : (opts.retention ?? null), space: a.space ?? null, forgotten: forgotten.map((o) => ({ factId: o.factId, valueDigest: o.valueDigest, digestKind: o.digestKind, ...(o.digestInput ? { digestInput: o.digestInput } : {}), removedFrom: o.removedFrom, verification: o.verification })), held, stillHeld, erasedFromLedger: ledgerHolds === null && stopped === null };
           if (stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `swept the ledger, but some values are still held${ledgerHolds || stopped ? "" : " by stores"}: ${stillHeld.join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };

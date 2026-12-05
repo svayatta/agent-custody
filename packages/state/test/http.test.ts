@@ -191,6 +191,60 @@ describe("memory server over HTTP: an erasure that the ledger's store did not re
     await close();
   });
 
+  it("a compact that started before a later forget does not close the reclaim of that forget", async () => {
+    const gate = () => {
+      let open = () => {};
+      const wait = new Promise<void>((resolve) => (open = resolve));
+      return { wait, open };
+    };
+    const [firstCompact, firstCompactStarted, secondDelete, secondDeleteStarted] = [gate(), gate(), gate(), gate()];
+    const state = { compacts: 0, slowDelete: "" };
+    // The first compact waits, the second completes, and each later one fails.
+    const compact = async () => {
+      const n = ++state.compacts;
+      if (n === 1) {
+        firstCompactStarted.open();
+        await firstCompact.wait;
+      }
+      if (n > 2) throw new Error("the checkpoint did not complete");
+    };
+    const vec: Store = {
+      name: "vec",
+      put: async (fact) => fact.factId,
+      delete: async (entry) => {
+        if (entry.factId !== state.slowDelete) return;
+        secondDeleteStarted.open();
+        await secondDelete.wait;
+      },
+      verifyDeleted: async () => true,
+    };
+    const events = openStore(join(mkdtempSync(join(tmpdir(), "memory-http-order-")), "ledger.jsonl"));
+    const running = await serveMemoryHttp(new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) })), { port: 0, tokens: ["gateway-secret"], directTokens: ["direct-secret"], requireGateway: false, stores: [vec], verify: { attempts: 1 } });
+    const client = new Client({ name: "sdk-agent", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: "Bearer direct-secret" } } }));
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<CallToolResult>;
+    const write = async (subject: string) => value(await call("memory.write", { subject, predicate: "plan", value: "pro", space: "org" })).fact.factId as string;
+    const sweepNothing = () => call("memory.sweep", { reason: "retention", before: "2000-01-01T00:00:00Z" });
+    const [first, second] = [await write("acct:42"), await write("acct:43")];
+    state.slowDelete = second;
+
+    const firstForget = call("memory.forget", { factId: first, reason: "request" });
+    await firstCompactStarted.wait;
+    expect(value(await sweepNothing())).toMatchObject({ erasedFromLedger: true });
+    const secondForget = call("memory.forget", { factId: second, reason: "request" });
+    await secondDeleteStarted.wait;
+    firstCompact.open();
+    await firstForget;
+    // The ledger's store has not reclaimed the value of the second fact, so a sweep runs the compact and reports its answer.
+    const swept = await sweepNothing();
+    expect(state.compacts).toBe(3);
+    expect(JSON.parse((swept.content[1] as { text: string }).text)).toMatchObject({ erasedFromLedger: false });
+    secondDelete.open();
+    await secondForget;
+    await client.close();
+    await running.close();
+  });
+
   it("the next memory.sweep, in another request, completes an erasure that the store did not reclaim", async () => {
     const { blocked, call, write, close } = await blockedServer();
     const factId = await write("acct:41");
