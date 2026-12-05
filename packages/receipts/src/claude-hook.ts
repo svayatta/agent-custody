@@ -111,9 +111,21 @@ export async function runHook(args: string[]): Promise<number> {
   const pre = input === undefined || input.hook_event_name === PRE;
   const blocks = () => pre && at.mode !== "observe";
 
+  // Until the decision is on stdout the exit code can still be 2, and then the model gets stderr. So a line for stderr
+  // waits until the exit code is known: with any other code it is written, and with 2 it is dropped for one fixed line.
+  const stderr = console.error;
+  const held: unknown[][] = [];
+  if (pre) console.error = (...line: unknown[]) => void held.push(line);
+  const end = (code: number, refusal?: string): number => {
+    console.error = stderr;
+    for (const line of held.splice(0)) if (code !== 2) stderr(...line);
+    if (code === 2 && refusal) stderr(refusal);
+    return code;
+  };
+
   const lastResort = (e: unknown) => {
-    console.error(blocks() ? "agent-custody hook: the hook failed; the call is refused" : `agent-custody hook: the hook failed: ${message(e)}`);
-    process.exit(blocks() ? 2 : 1);
+    if (!blocks()) console.error(`agent-custody hook: the hook failed: ${message(e)}`);
+    process.exit(end(blocks() ? 2 : 1, "agent-custody hook: the hook failed; the call is refused"));
   };
   process.on("uncaughtException", lastResort);
   process.on("unhandledRejection", lastResort);
@@ -125,19 +137,17 @@ export async function runHook(args: string[]): Promise<number> {
       throw unreadable;
     }
     at.kind = "the event could not be handled";
-    return (await say(JSON.stringify(await handleHookEvent(issuer, input)))) ? 0 : blocks() ? 2 : 1;
+    return end((await say(JSON.stringify(await handleHookEvent(issuer, input)))) ? 0 : blocks() ? 2 : 1);
   } catch (e) {
     if (!blocks()) {
       console.error(`agent-custody hook: ${at.kind}: ${message(e)}`);
       console.error(pre ? "agent-custody hook: observe mode: the call is not blocked, and no receipt was recorded for it" : "agent-custody hook: no receipt was recorded for this call");
-      return 1;
+      return end(1);
     }
-    if (!input) {
-      console.error(`agent-custody hook: ${at.kind}; the call is refused`);
-      return 2;
-    }
+    const refusal = `agent-custody hook: ${at.kind}; the call is refused`;
+    if (!input) return end(2, refusal);
     console.error(`agent-custody hook: ${at.kind}: ${message(e)}`);
     const reason = `agent-custody refused this call: its hook cannot decide, because ${at.kind}. No receipt was recorded. "agent-custody hook --check" shows the cause.`;
-    return (await say(JSON.stringify({ continue: true, hookSpecificOutput: { hookEventName: PRE, permissionDecision: "deny", permissionDecisionReason: reason } }))) ? 0 : 2;
+    return end((await say(JSON.stringify({ continue: true, hookSpecificOutput: { hookEventName: PRE, permissionDecision: "deny", permissionDecisionReason: reason } }))) ? 0 : 2, refusal);
   }
 }

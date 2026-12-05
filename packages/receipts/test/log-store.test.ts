@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair } from "../src/crypto.ts";
-import { leafHash, MerkleLog, verifyConsistency, verifyInclusion } from "../src/log.ts";
+import { leafHash, MerkleLog, rootOf, verifyConsistency, verifyInclusion } from "../src/log.ts";
 import { httpLog, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { importLogFile, PostgresLog, PostgresTenancy, RateLimiter } from "../src/log-store.ts";
 
@@ -97,6 +97,48 @@ describe("PostgresLog", () => {
     const empty = new PostgresLog(db, "older-empty");
     expect(await empty.root()).toBe(new MerkleLog(join(mkdtempSync(join(tmpdir(), "pglog-empty-")), "log.jsonl")).root());
   }, 30_000);
+
+  it("stores an older release's subtrees a page at a time: a fill that stops keeps its pages, and the next request goes on from there", async () => {
+    // 9,000 leaves and no subtree, which is more than two pages. The upgrade of a large tenant is this, many times
+    // over: in one transaction it would hold the tenant's lock for all of it and lose all of it to one timeout.
+    await PostgresLog.ensureSchema(db);
+    await db.query("INSERT INTO log_leaves (tenant_id, seq, leaf_hash) SELECT 'paged', g, sha256(convert_to('leaf-' || g, 'UTF8')) FROM generate_series(0, 8999) AS g");
+    const hashes = ((await db.query("SELECT leaf_hash FROM log_leaves WHERE tenant_id = 'paged' ORDER BY seq")).rows as { leaf_hash: Uint8Array }[]).map((r) => Buffer.from(r.leaf_hash));
+    const pairs = async () => Number(((await db.query("SELECT count(*) AS n FROM log_nodes WHERE tenant_id = 'paged' AND level = 1")).rows[0] as { n: string | number }).n);
+    // the connection drops one time, while the second page of leaves is read
+    const pages: number[] = [];
+    let drop = true;
+    const client = {
+      query: async (text: string, values?: unknown[]) => {
+        if (/^SELECT leaf_hash FROM log_leaves .* ORDER BY seq$/.test(text) && values?.[0] === "paged") {
+          pages.push(values[1] as number);
+          if (drop && values[1] === 4096) {
+            drop = false;
+            throw new Error("the connection dropped");
+          }
+        }
+        return db.query(text, values);
+      },
+    };
+    const pg = new PostgresLog(client, "paged");
+    await expect(pg.root()).rejects.toThrow("the connection dropped");
+    expect(await pairs()).toBe(2048);
+    expect(await pg.root()).toBe(rootOf(hashes));
+    expect(pages).toEqual([0, 4096, 4096, 8192]);
+    expect(await pairs()).toBe(4500);
+    // and the log goes on from there
+    const appended = await pg.append("new-9000");
+    expect(appended.rootHash).toBe(rootOf([...hashes, leafHash("new-9000")]));
+  }, 60_000);
+
+  it("refuses an append when a stored subtree is missing and there is nothing left to fill: no leaf is appended, and it does not try for ever", async () => {
+    const pg = new PostgresLog(db, "damaged");
+    for (let i = 0; i < 6; i++) await pg.append(`leaf-${i}`);
+    // the subtree of leaves 0 to 4 is gone, and every pair of leaves still has its node: a fill finds nothing to store
+    await db.query("DELETE FROM log_nodes WHERE tenant_id = 'damaged' AND level = 2");
+    await expect(pg.append("leaf-6")).rejects.toThrow("log damaged: the subtree of leaves 0 to 4 is not stored; the leaf was not appended");
+    expect(await pg.size()).toBe(6);
+  });
 
   it("reads the few rows an answer is made of, never a tenant's leaves: no statement returns more rows than a proof has hashes", async () => {
     let most = 0;

@@ -119,10 +119,15 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
       return true;
     }
     const addr = clientAddress(req, opts.trustProxy);
-    // A refusal is in the trail while its address is within the budget above: an attempt is recorded, a flood is not.
+    const h = req.headers.authorization ?? "";
+    const operator = await opts.tenancy.operatorOf(h.startsWith("Bearer ") ? h.slice(7) : null);
+    // Who did it, for the audit trail: the account the token belongs to, and the address the request came from.
+    const actor = `admin:${operator ?? "unauthenticated"}@${addr}`;
+    // A refusal is in the trail, under that name, while the name is within the budget above: an attempt is recorded,
+    // a flood is not. An operator's own refused request does not use up the budget of the address for guesses.
     const refuse = async (status: number, error: string): Promise<true> => {
-      const counted = failures.take(`admin:${addr}`);
-      if (counted) await opts.tenancy.record(`admin:unauthenticated@${addr}`, "admin.denied", null, { method: req.method ?? "", path: url.pathname.slice(0, 200), reason: error });
+      const counted = failures.take(actor);
+      if (counted) await opts.tenancy.record(actor, "admin.denied", null, { method: req.method ?? "", path: url.pathname.slice(0, 200), reason: error });
       if (!counted && status === 401) json(429, { error: "too many attempts; wait a minute" }, { "retry-after": "60" });
       else json(status, { error });
       return true;
@@ -143,8 +148,6 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
     }
     // No challenge goes with the 401: a browser that is asked for Basic credentials keeps them and sends them on
     // every later request to the origin, another site's included.
-    const h = req.headers.authorization ?? "";
-    const operator = await opts.tenancy.operatorOf(h.startsWith("Bearer ") ? h.slice(7) : null);
     if (operator === null) return refuse(401, "an operator's token is required");
     const body = async (): Promise<Record<string, unknown>> => {
       let text = "";
@@ -154,8 +157,6 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
       }
       return text ? (JSON.parse(text) as Record<string, unknown>) : {};
     };
-    // Who did it, for the audit trail: the account the token belongs to, and the address the request came from.
-    const actor = `admin:${operator}@${addr}`;
     try {
       const t = opts.tenancy;
       const parts = url.pathname.split("/").filter(Boolean); // ["admin", ...]

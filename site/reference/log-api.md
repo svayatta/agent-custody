@@ -20,7 +20,7 @@ Or `--file log.jsonl --key log.key [--token-env NAME] [--tenants tenants.json]` 
 | --- | --- |
 | `GET /health` | `{ "ok": true, "keyid": "6ddd…", "checkpoints": true }`; `503` when the signer or the default log does not answer |
 | `GET /.well-known/agent-custody-log.json` | the key document, below |
-| `GET /head`, `GET /t/<tenant>/head` | `{ "treeHead": <signed envelope> }`, the current head, signed on request |
+| `GET /head`, `GET /t/<tenant>/head` | `{ "treeHead": <signed envelope> }`, the current head, signed on request; `500` when the head and the last head the log signed are not one history, as for an append below |
 | `GET /root?size=N` | `{ "treeSize": N, "rootHash": "<hex>" }`; `400` if `size` is not in `0..current` |
 | `GET /consistency?old=M&new=N` | `{ "oldSize": M, "newSize": N, "hashes": ["<hex>", …] }`, the RFC 6962 consistency proof; `new` defaults to the current size |
 | `GET /checkpoints?since=S` | `{ "checkpoints": [{ "treeSize", "rootHash", "signedAt", "treeHead": <signed envelope> }, …] }` with `treeSize > S` |
@@ -54,7 +54,7 @@ Current key first, retired keys after it, so heads they signed keep verifying. A
 | `413` | body over the cap |
 | `429 { "error": "too many appends; retry shortly" }` with `Retry-After: 1` | rate limit: 50 a second, burst 100, per token |
 | `429 { "error": "monthly quota reached: …" }` with `Retry-After: <seconds to month end>` | the tenant's [plan allowance](./hosted#plans) is used |
-| `500` | the server proves that each append's head extends the last head it signed, and this one did not: nothing was signed, and the operator's log has a line that starts `ALARM` and names the two heads. The leaf is in the log without a receipt; append again |
+| `500` | before it signs a head, the server proves that the head and the last head it signed for the log are one history, and these were not: nothing was signed, and the operator's log has a line that starts `ALARM` and names the two heads. The server keeps the last signed head with the log, so the proof holds after a restart and for each instance. The leaf is in the log without a receipt; append again |
 | `503 { "error": "log unavailable: …" }` | the store or the signer did not answer |
 
 The client retries 429 and 5xx three times with backoff and then fails the call; nothing is issued for a leaf the log did not take.

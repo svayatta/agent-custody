@@ -203,14 +203,18 @@ describe("a request that another site starts", () => {
         expect([r.status, await r.json()], JSON.stringify(headers)).toEqual([403, { error: "an admin write must come from the admin page's own origin" }]);
       }
       expect(await disabledAt()).toBeNull();
-      // every refusal is in the trail, with no credential in it
+      // every refusal is in the trail, with no credential in it. One that came with an operator's token is under
+      // that account: a token that someone else uses shows up beside its owner's name, not among the anonymous guesses
       const denied = await f.denied();
       expect(denied.map((e) => [e.actor, e.detail.reason])).toEqual([
-        ...Array.from({ length: 3 }, () => ["admin:unauthenticated@203.0.113.1", "an admin write needs content-type: application/json"]),
-        ...Array.from({ length: 5 }, () => ["admin:unauthenticated@203.0.113.2", "an admin write must come from the admin page's own origin"]),
+        ["admin:ada@203.0.113.1", "an admin write needs content-type: application/json"],
+        ...Array.from({ length: 2 }, () => ["admin:unauthenticated@203.0.113.1", "an admin write needs content-type: application/json"]),
+        ...Array.from({ length: 5 }, () => ["admin:ada@203.0.113.2", "an admin write must come from the admin page's own origin"]),
       ]);
       expect(denied[0]!.detail).toEqual({ method: "POST", path: "/admin/tenants/victim/disable", reason: "an admin write needs content-type: application/json" });
       expect(JSON.stringify(denied)).not.toContain(f.token);
+      // and an operator's refused requests leave the address its budget for guesses: a guess from there is still answered as one
+      expect((await send(f.url, "GET", "admin/info", { authorization: `Bearer ${"0".repeat(64)}`, ...from("203.0.113.2") })).status).toBe(401);
 
       // the page's own request, as a browser sends it, and a script that is no browser
       const own = await signedIn("POST", "admin/tenants/victim/disable", {}, { origin: `https://${ADMIN_HOST}`, "sec-fetch-site": "same-origin" });

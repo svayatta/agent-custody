@@ -144,6 +144,42 @@ describe("the hook in enforce mode", () => {
     expect(await new Promise((done) => child.on("close", done))).toBe(2);
   });
 
+  it.each(BROKEN)("$name, and a deny that cannot be written: the blocking exit code, and stderr, which the model then gets, has the kind of failure and not the error", async ({ options, damage, kind, stderr }) => {
+    const i = install({ enforce: true, ...options?.() });
+    damage(i);
+    const child = spawn(i.command("PreToolUse"), { shell: true, env: { ...env, HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+    // the reader is gone before the hook answers
+    child.stdout.destroy();
+    let said = "";
+    child.stderr.on("data", (chunk) => (said += chunk));
+    child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", ...DESTROY }));
+    expect(await new Promise((done) => child.on("close", done))).toBe(2);
+    // one fixed line: from the hook when the write reports the failure, or from its last handler when the pipe does
+    expect([`agent-custody hook: ${kind}; the call is refused`, "agent-custody hook: the hook failed; the call is refused"]).toContain(said.trim());
+    expect(said).not.toMatch(stderr);
+    expect(said).not.toContain(i.dir);
+  });
+
+  it("a denial whose receipt cannot be recorded, and a deny that cannot be written: stderr, which the model then gets, has none of the error", async () => {
+    const i = install({ enforce: true });
+    // the receipt has nowhere to go, so the handler has an error to report, and the error names a path
+    mkdirSync(join(i.dir, "receipts"), { recursive: true });
+    chmodSync(join(i.dir, "receipts"), 0o500);
+    // with a reader the deny is written, and then the error is on stderr for the person
+    const answered = pre(i.command("PreToolUse"));
+    expect(answered.status).toBe(0);
+    expect(decisionOf(answered)!.permissionDecisionReason).toContain("no receipt: the receipt could not be recorded)");
+    expect(answered.stderr).toMatch(/agent-custody: no receipt: .*EACCES/);
+
+    const child = spawn(i.command("PreToolUse"), { shell: true, env: { ...env, HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+    child.stdout.destroy();
+    let said = "";
+    child.stderr.on("data", (chunk) => (said += chunk));
+    child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", ...DESTROY }));
+    expect(await new Promise((done) => child.on("close", done))).toBe(2);
+    expect(["", "agent-custody hook: the hook failed; the call is refused"]).toContain(said.trim());
+  });
+
   it("a failure nothing caught is the blocking exit code", () => {
     // The fault: as soon as the hook has installed its last handler, something outside its own calls throws.
     const preload = join(preloads, "throw-once-guarded.mjs");
