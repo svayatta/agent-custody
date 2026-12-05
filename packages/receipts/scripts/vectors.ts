@@ -72,6 +72,16 @@ function resigned(bundle: ReceiptBundle, issuer: KeyPair, edit: (st: ReceiptStat
   return { ...bundle, envelope: dsseSign(RECEIPT_TYPE, st, issuer) };
 }
 
+/** Re-sign a receipt after `edit` changed the predicate of its precommit, which is re-signed too, with the issuer's key. */
+function resignedPrecommit(bundle: ReceiptBundle, issuer: KeyPair, edit: (ap: AuthorizationStatement["predicate"]) => void): ReceiptBundle {
+  return resigned(bundle, issuer, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString()) as AuthorizationStatement;
+    edit(original.predicate);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, issuer);
+  });
+}
+
 const cases: Case[] = [];
 function addCase(c: Omit<Case, "expected">, opts?: Partial<VerifyOptions>) {
   const tmp = mkdtempSync(join(tmpdir(), "vectors-"));
@@ -165,6 +175,10 @@ const approvalIssuer = loadPrivateKey(join(afx.dir, "keys", "gateway.key"));
 const alog = logLines(afx.logFile);
 const A = { issuerKeys: ["approval-gateway"], principalKeys: ["approval-principal"], logKeys: [] as string[], approvalKeys: ["human", "second-human"] };
 addCase({ name: "gateway-approved-two-humans", description: "Two distinct trusted humans signed the exact refund payload; the gateway precommitted the approval, atomically consumed it, and forwarded once.", bundle: approvedBundle, ...A, log: alog });
+addCase({ name: "resigned-precommit-envelope-declared-withheld-in-clear", description: "The precommit's note names the arguments and the approval envelope as withheld, but its envelope is in clear, and its approval names two signers that did not sign it. A declared envelope counts as withheld only while a commitment stands there, so the clear envelope is checked: `authorization approval was valid` fails in all three verifiers.", bundle: resignedPrecommit(approvedBundle, approvalIssuer, (ap) => {
+  ap.approval!.approverKeyids = ["0".repeat(64), "1".repeat(64)];
+  ap.capture = { mode: "digest", withheld: [["request", "args"], ["approval", "envelope"]] };
+}), ...A, log: alog });
 addCase({ name: "gateway-approval-used", description: "The same approval was presented again. The gateway withheld the call; the refusal is an authentic receipt.", bundle: bundleFile(afx.receiptsDir, String(reused._meta?.[RECEIPT_META_KEY])), ...A, log: alog });
 addCase({ name: "gateway-approval-payload-changed", description: "One penny changed after approval. The gateway denied the action with the binding failure in the receipt.", bundle: bundleFile(afx.receiptsDir, String(changed._meta?.[RECEIPT_META_KEY])), ...A, log: alog });
 addCase({ name: "gateway-approval-expired", description: "An expired approval was refused; the denied receipt still verifies.", bundle: bundleFile(afx.receiptsDir, String(aexpired._meta?.[RECEIPT_META_KEY])), ...A, log: alog });
@@ -222,6 +236,16 @@ for (const variant of ["clear", "private"] as const) {
   const vlog = logLines(vfx.logFile);
   addCase({ name: `gateway-approval-cedar-denied${variant === "private" ? "-private-args" : ""}`, description: `A valid single-human approval was presented and the Cedar policy then denied the call${variant === "private" ? ", with the arguments withheld (digest)" : ""}. The gateway records the approval as approved and the call as denied. The call was never forwarded, so the receipt verifies without any human key.`, bundle: bundleFile(vfx.receiptsDir, String(cedarDenied._meta?.[RECEIPT_META_KEY])), ...V, log: vlog });
   if (variant === "private") addCase({ name: "gateway-approved-private-args", description: "A forwarded call with an approval under a private args rule (digest). The receipt withholds the approval envelope, which carries the action fields and an unsalted digest of the arguments. The signature, window, and binding checks pass as committed; the status, the times, and the signer ids stay in clear.", bundle: bundleFile(vfx.receiptsDir, String(forwardedCall._meta?.[RECEIPT_META_KEY])), ...V, approvalKeys: ["human"], log: vlog });
+  if (variant === "private") {
+    const privateBundle = bundleFile(vfx.receiptsDir, String(forwardedCall._meta?.[RECEIPT_META_KEY]));
+    const privateKey = loadPrivateKey(join(vfx.dir, "keys", "gateway.key"));
+    addCase({ name: "resigned-precommit-envelope-commitment-extra-field", description: "The precommit's approval envelope is a commitment with one more field than its variant has. It is not a commitment, so no verifier counts the envelope as withheld: `authorization carries this approval` and `authorization approval was valid` fail.", bundle: resignedPrecommit(privateBundle, privateKey, (ap) => { ap.approval!.envelope = { ...(ap.approval!.envelope as object), note: "clear" } as unknown as Envelope; }), ...V, approvalKeys: ["human"], log: vlog });
+    for (const [name, path, why] of [
+      ["resigned-precommit-note-empty-segment", ["request", "args", ""], "a path with an empty segment"],
+      ["resigned-precommit-note-result-digest", ["execution", "resultDigest"], "the structural part `execution.resultDigest`"],
+      ["resigned-precommit-note-inside-structural", ["operation", "budget", "currency"], "a path inside the structural part `operation.budget`"],
+    ] as const) addCase({ name, description: `The precommit's note names ${why} beside its withheld arguments and approval envelope. Such a note is malformed and names nothing, in all three verifiers, so the envelope commitment is not counted as withheld: \`authorization approval was valid\` fails.`, bundle: resignedPrecommit(privateBundle, privateKey, (ap) => { ap.capture = { mode: "digest", withheld: [...ap.capture!.withheld, [...path]] }; }), ...V, approvalKeys: ["human"], log: vlog });
+  }
 }
 // A grant revoked right after the approval was consumed: the call is withheld, the approval stays recorded as approved
 // with its consumption time, and the precommit exists. Verifies without human keys. The revocation is written from the

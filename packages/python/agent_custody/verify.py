@@ -434,47 +434,31 @@ def _under(path: list[str], prefix: tuple[str, ...]) -> bool:
     return tuple(path[: len(prefix)]) == prefix
 
 
-def _related(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
-    n = min(len(a), len(b))
-    return a[:n] == b[:n]
+# What every check reads. A capture note may not name these, the object above them, or anything inside them.
+# The same rule as `noteProblem` in the TypeScript verifiers.
+STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"}
+STRUCTURAL_IN = {
+    "approval": {"status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"},
+    "request": {"argsDigest", "provenance"},
+    "execution": {"status", "resultDigest", "provenance"},
+    "policy": {"decision", "reasons", "policyDigest", "enforced", "provenance"},
+    "consumed": {"provenance"},
+    "session": {"provenance"},
+    "model": {"provenance"},
+    "operation": {"idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"},
+    "reconciliation": {"original", "lookup"},
+}
 
 
-# What every check reads. A capture note may not name these, or anything above or below them.
-STRUCTURAL = [
-    ("receiptId",),
-    ("issuer", "kind"),
-    ("issuer", "keyid"),
-    ("issuer", "strict"),
-    ("principal", "id"),
-    ("principal", "keyid"),
-    ("principal", "provenance"),
-    ("agent", "id"),
-    ("tool", "name"),
-    ("delegation", "envelope"),
-    ("request", "argsDigest"),
-    ("execution", "status"),
-    ("execution", "resultDigest"),
-    ("policy", "decision"),
-    ("policy", "policyDigest"),
-    ("policy", "enforced"),
-    ("authorization", "envelope"),
-    ("authorization", "treeHead"),
-    ("authorization", "inclusion"),
-    ("approval", "status"),
-    ("approval", "requiredApprovers"),
-    ("approval", "checkedAt"),
-    ("approval", "consumedAt"),
-    ("approval", "approverKeyids"),
-    ("approval", "fields"),
-    ("approval", "provenance"),
-    ("operation", "idempotencyKey"),
-    ("operation", "lookupDigest"),
-    ("operation", "status"),
-    ("operation", "budget"),
-    ("operation", "originalReceiptId"),
-    ("reconciliation", "original"),
-    ("reconciliation", "lookup"),
-]
+def _structural_path(path: list[str]) -> bool:
+    head = path[0]
+    return (
+        head in STRUCTURAL_TOP
+        or (head in STRUCTURAL_IN and (len(path) == 1 or path[1] in STRUCTURAL_IN[head]))
+        or (head == "facts" and (len(path) <= 2 or path[2] in ("tool", "provenance")))
+        or (head == "execution" and len(path) >= 2 and path[1] == "upstream" and (len(path) == 2 or path[2] == "provider"))
+        or (head == "execution" and len(path) >= 3 and path[1] == "result" and path[2] == "isError")
+    )
 
 
 def _note_paths(predicate: dict) -> tuple[Optional[list[list[str]]], str]:
@@ -496,9 +480,8 @@ def _note_paths(predicate: dict) -> tuple[Optional[list[list[str]]], str]:
         seen.add(tuple(path))
         if any(isinstance(other, list) and len(other) > len(path) and other[: len(path)] == path for other in paths):
             return None, f"capture path {'.'.join(path)} has another withheld path inside it"
-        for part in STRUCTURAL:
-            if _related(tuple(path), part):
-                return None, f"capture note names structural part {'.'.join(path)}"
+        if _structural_path(path):
+            return None, f"capture note names structural part {'.'.join(path)}"
     return paths, ""
 
 
@@ -1346,9 +1329,10 @@ def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float
     checked = parse_instant(pre["checkedAt"])
     if receipt_time is None or not receipt_time <= checked <= parse_instant(final["checkedAt"]):
         return False
-    if envelope_withheld:
-        return args_withheld
     env = pre.get("envelope")
+    # a declared envelope counts as withheld only while a commitment stands there; one in clear is checked
+    if envelope_withheld and is_commitment(env):
+        return args_withheld
     payload = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == APPROVAL else None
     if payload is None or _approval_payload_fault(payload):
         return False
@@ -1536,7 +1520,7 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
     # the call was forwarded, or may have been: the precommit's approval must be valid and bind this authorization's own call
     if "approval" in p:
         pre = p["approval"]
-        envelope_withheld = ["approval", "envelope"] in paths
+        envelope_withheld = ["approval", "envelope"] in paths and is_commitment(pre.get("envelope"))
         report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld))
         payload = None if envelope_withheld or _approval_record_fault(pre) else _signed_approval(pre, trust)
         if payload is not None:
