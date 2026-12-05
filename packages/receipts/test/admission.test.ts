@@ -49,6 +49,22 @@ describe("admission lists", () => {
     expect(lists.match(verified({ passport: { outcome: "verified", registry: "https://registry.example/", agentId: "agt_00000000000000a1" } }))).toEqual([]);
   });
 
+  it("matches an entry whether or not the host ends in a dot or the registry path ends in a slash", () => {
+    const spelled = (entry: object) => compileAdmissionLists(JSON.stringify({ lists: { blocked: [entry] } }));
+    const id = "agt_00000000000000a1";
+    for (const [entry, arrival] of [["https://bot.example./", "https://bot.example"], ["https://bot.example", "https://bot.example."], ["https://BOT.example.:443", "https://bot.example"], ["https://bot.example./a", "https://bot.example/a"]] as const) {
+      expect(spelled({ agent: entry }).match(verified({ subject: arrival })), `${entry} ${arrival}`).toEqual(["blocked"]);
+    }
+    for (const [entry, passport] of [["https://app.example/reg", "https://app.example/reg/"], ["https://app.example/reg/", "https://app.example/reg"], ["https://app.example./reg", "https://app.example/reg//"], ["https://app.example.", "https://app.example/"]] as const) {
+      expect(spelled({ registry: entry, agentId: id }).match(verified({ passport: { outcome: "verified", registry: passport, agentId: id } })), `${entry} ${passport}`).toEqual(["blocked"]);
+      expect(spelled({ erc8004: { agentRegistry: "eip155:1:0x8004A169FB4a3325136EB29fA0ceB6D2e539a432", agentId: "7" }, registry: entry }).match(verified({ passport: { outcome: "verified", registry: passport, agentId: id, erc8004: { agentRegistry: "eip155:1:0x8004A169FB4a3325136EB29fA0ceB6D2e539a432", agentId: "7" } } })), `${entry} ${passport}`).toEqual(["blocked"]);
+    }
+    // another path, host, or scheme is another registry
+    for (const other of ["https://app.example/reg2", "https://app.example/", "https://other.example/reg", "http://app.example/reg"]) {
+      expect(spelled({ registry: "https://app.example/reg", agentId: id }).match(verified({ passport: { outcome: "verified", registry: other, agentId: id } })), other).toEqual([]);
+    }
+  });
+
   it("matches an entry however its registry URL or origin is spelled, so a block list cannot miss its agent", () => {
     // the door names a registry as its passports do (with a trailing slash) and a Web Bot Auth agent by URL.origin; an
     // entry spelled another way must still match, or a blocked agent gets in and nothing says so

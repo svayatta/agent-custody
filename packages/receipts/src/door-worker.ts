@@ -207,7 +207,7 @@ const NONCE_CLOCK_MARGIN_MS = 60_000;
 
 /**
  * The Durable Object behind `durableNonceStore`: it holds one nonce until the signature it came with could no longer be
- * accepted, and a minute more, then an alarm empties it. Claims are answered one at a time, so of two arrivals with one
+ * accepted, and a minute more, then an alarm empties it, and only then. Claims are answered one at a time, so of two arrivals with one
  * nonce, one is `claimed` and the other `replayed`.
  */
 export class DoorNonce {
@@ -228,7 +228,12 @@ export class DoorNonce {
     return Response.json({ claim });
   }
   async alarm(): Promise<void> {
-    await this.state.storage.deleteAll();
+    // An alarm can run early, or again after a new claim. A nonce that is still held stays, and the alarm is set again.
+    await this.state.blockConcurrencyWhile(async () => {
+      const held = await this.state.storage.get("until");
+      if (typeof held === "number" && held > Date.now()) await this.state.storage.setAlarm(held);
+      else await this.state.storage.deleteAll();
+    });
   }
 }
 
