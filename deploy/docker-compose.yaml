@@ -12,7 +12,7 @@ name: agent-custody
 
 services:
   signer:
-    # The one process that holds the log's key. Reachable only from the log on the compose network.
+    # The one process that holds the log's key. Only the log joins its network, and it signs tree heads only.
     build:
       context: .
       args:
@@ -24,6 +24,7 @@ services:
       AGENT_CUSTODY_LOG_KEY: /data/keys/log.key
       AGENT_CUSTODY_SIGNER_PORT: "8790"
       SIGNER_TOKEN: "${SIGNER_TOKEN:?set SIGNER_TOKEN in .env (openssl rand -hex 32)}"
+    networks: [signer]
     volumes:
       - logdata:/data
     healthcheck:
@@ -44,14 +45,13 @@ services:
         AGENT_CUSTODY_VERSION: ${AGENT_CUSTODY_VERSION:-0.16.15}
     image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.16.15}
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: false
+    # each service gets the variables listed here and no others: .env is not passed whole
     environment:
       AGENT_CUSTODY_LOG_FILE: /data/log.jsonl
       AGENT_CUSTODY_LOG_KEY: /data/keys/log.key
       AGENT_CUSTODY_LOG_PORT: "8787"
       AGENT_CUSTODY_LOG_ID: ${AGENT_CUSTODY_LOG_ID:-}
+      AGENT_CUSTODY_LOG_TOKEN: "${AGENT_CUSTODY_LOG_TOKEN:-}"
       # tenants, tokens, leaves, and checkpoints in Postgres; the volume keeps the pre-import file log
       DATABASE_URL: postgres://custody:${POSTGRES_PASSWORD:-}@postgres:5432/custody_log
       # the key is in the signer; this process never holds it
@@ -69,6 +69,7 @@ services:
       AGENT_CUSTODY_HASH_ONLY: "${AGENT_CUSTODY_HASH_ONLY:-1}"
       LOG_HOST: "${LOG_HOST:-}"
       CHECKPOINTS_HOST: "${CHECKPOINTS_HOST:-}"
+    networks: [default, signer]
     volumes:
       - logdata:/data
       - checkpoints:/checkpoints
@@ -92,9 +93,7 @@ services:
         condition: service_healthy
     image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.16.15}
     restart: unless-stopped
-    env_file:
-      - path: .env
-        required: false
+    # no SIGNER_TOKEN, and not on the signer's network
     environment:
       ROLE: portal
       DATABASE_URL: postgres://custody:${POSTGRES_PASSWORD:-}@postgres:5432/custody_log
@@ -187,6 +186,12 @@ services:
       - logdata:/data
     ports:
       - "127.0.0.1:8787:8787"
+
+networks:
+  default:
+  # internal: no route out of the host; the signer and the log are its only members
+  signer:
+    internal: true
 
 volumes:
   checkpoints:
