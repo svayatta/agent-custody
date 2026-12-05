@@ -7,8 +7,10 @@ What the pieces hold, so the blast radius of each procedure is clear:
 | piece | holds | if lost | if leaked |
 | --- | --- | --- | --- |
 | `signer` (volume `/data/keys/log.key`) | the private key that signs every tree head and checkpoint | new heads are signed by a new key; old heads keep verifying if the old public key stays published | an attacker can sign a false head; rotate, publish the old key as retired, tell tenants the date |
-| `postgres` | leaf hashes per tenant, the last head signed for each tenant, tenants, token **hashes**, checkpoints | restore from backup; leaves appended since the backup are gone and their receipts no longer verify inclusion | hashes only; nothing to replay, no receipt content |
-| `.env` | `SIGNER_TOKEN`, `POSTGRES_PASSWORD`, `AGENT_CUSTODY_LOG_TOKEN` | regenerate | rotate the leaked one, below |
+| `postgres` | leaf hashes per tenant, the last head signed for each tenant, tenants, operator accounts, token **hashes**, checkpoints, the audit trail, and the policy texts that tenants publish. The portal's tables: accounts (email, name, company, role, phone, Telegram username), scrypt password hashes, hashes of reset tokens and of MFA recovery codes, linked sign-in identities, invites, and Stripe ids. Stored as they are, not hashed: each account's TOTP secret, and each tenant's single sign-on setting with its OIDC client secret | restore from backup; leaves appended since the backup are gone and their receipts no longer verify inclusion | no receipt content, and no token to replay. The personal data of the accounts is exposed. Replace the two secrets that are not hashed: `user mfa-reset <email>` for each account with MFA on, and `sso set` again with a new client secret from each tenant's IdP |
+| the local backups (`/var/backups/agent-custody`) | thirty nights of the key tarball and the database dump, not encrypted, mode 0600 | the off-site copies, when they are set up | the same as the signer's key and `postgres` together |
+| the off-site backups | the same files, each encrypted with age | the local backups | ciphertext; the key that decrypts it is not on the host |
+| `.env` | `SIGNER_TOKEN`, `POSTGRES_PASSWORD`, `AGENT_CUSTODY_LOG_TOKEN`, `PORTAL_SECRET`, and, when they are set, the Stripe keys, `MAIL_API_KEY`, and the GitHub and Google client secrets | regenerate | rotate the leaked one, below |
 | an operator's token (their side; its hash in `postgres`) | the admin page and its API, under that operator's name, from an address in `ADMIN_ALLOW` | `operator revoke <name>`, then `operator add <name>` | revoke it, read the audit trail for that name, below |
 | `/checkpoints` volume | signed checkpoints the second host serves | regenerated from Postgres on the next publish | public data |
 | a tenant's token (their side) | the right to append to their log | mint another | revoke, mint another; appends made with it in between are in their log and visible in usage |
@@ -22,7 +24,7 @@ docker compose --profile public pull && docker compose --profile public up -d
 docker compose --profile public ps
 ```
 
-Both `log` and `signer` restart on the new image; Postgres and Caddy do not. Roll back by setting the previous version and running the same two commands. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
+`log`, `signer`, and `portal` restart on the new image; Postgres and Caddy do not. Roll back by setting the previous version and running the same two commands. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
 
 **Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and recreates Caddy when the Caddyfile changed; `update-docs.sh` removes a docs container left from before.
 
@@ -139,7 +141,7 @@ The witness has its own key, and its rotation is different: see "The witness, on
 
 **A leaked signer token.** Same with `SIGNER_TOKEN`, restarting both `signer` and `log`. Only the log shares a network with the signer, and the signer signs tree heads only, so a leaked token alone signs nothing from outside; treat it as a sign the host may be compromised and rotate the key as well.
 
-**A compromised host.** Assume the private key was read. Rotate the key as above with the old one retired, rotate every secret in `.env`, revoke every tenant token and mint new ones, rebuild the VM from a clean image, and restore Postgres from the last backup you trust. Tell tenants the window between the last checkpoint the witness countersigned and the rotation; heads signed inside it are the ones a verifier should treat as unwitnessed. This is the case the witness exists for: with one running, `audit --witness-url` proves any head from the window that the attacker did not manage to get countersigned.
+**A compromised host.** Assume the private key was read, and everything that `postgres` and the local backups hold (the table at the top). Rotate the key as above with the old one retired, rotate every secret in `.env`, revoke every tenant token and mint new ones, replace the TOTP secrets and the OIDC client secrets as that table says, rebuild the VM from a clean image, and restore Postgres from the last backup you trust. Tell tenants the window between the last checkpoint the witness countersigned and the rotation; heads signed inside it are the ones a verifier should treat as unwitnessed. This is the case the witness exists for: with one running, `audit --witness-url` proves any head from the window that the attacker did not manage to get countersigned.
 
 ## Incidents a monitor failure means
 
