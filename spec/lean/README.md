@@ -1,46 +1,78 @@
-# A Lean 4 specification of the verifier
+# A Lean 4 model of the verifier's Merkle checks
 
-This is a model of the verifier's core in [Lean 4](https://lean-lang.org), with machine-checked proofs. It is not shipped. The TypeScript and Python verifiers stay the ones people run. The model states the acceptance rule precisely. It also checks the conformance vectors as a third implementation, beside those two verifiers, and a differential fuzzer checks that it gives the same verdict as each of them on tens of thousands of generated proofs.
+This is a model of the Merkle checks of the verifier in [Lean 4](https://lean-lang.org), with machine-checked proofs about that model. It is not shipped, and it is not a proof about the TypeScript or the Python code. The TypeScript and Python verifiers stay the ones people run. The model states the acceptance rule precisely. It also checks the conformance vectors as a third implementation, beside those two verifiers, and a differential fuzzer checks that it gives the same verdict as each of them on tens of thousands of generated proofs.
 
 Tracking issue: #224.
 
 ## What is proved
 
-[`AgentCustodySpec/MerkleProofs.lean`](AgentCustodySpec/MerkleProofs.lean) covers the inclusion proofs of RFC 9162. The model in [`Merkle.lean`](AgentCustodySpec/Merkle.lean) follows `packages/receipts/src/log.ts` step for step.
+The model covers the Merkle checks of the log: `verifyInclusion` and `verifyConsistency` of `log.ts`, and the hashes that they use. It does not cover signatures, canonical JSON, or the receipt checks of `verifyBundle`. No theorem here is about them.
+
+No theorem assumes that SHA-256 has no collision. SHA-256 maps 65-byte node inputs to 32 bytes, so collisions exist, and a theorem that assumes none says nothing. Each soundness theorem has this form instead: when the check accepts, the honest conclusion holds, or a program computes a collision. The program is a **collision extractor**. It is a Lean function that reads the leaves of the tree and the inputs of the check.
+
+In the tables, a **collision of `node`** is two different pairs of children with the same node hash (`IsCollision`).
+
+[`AgentCustodySpec/MerkleProofs.lean`](AgentCustodySpec/MerkleProofs.lean) covers the inclusion proofs of RFC 9162, for any hash type and any `node` function. The model in [`Merkle.lean`](AgentCustodySpec/Merkle.lean) follows `packages/receipts/src/log.ts` step for step.
 
 | Theorem | Statement |
 | --- | --- |
 | `verifyInclusion_complete` | For every leaf of every tree, its audit path verifies against the tree's root. |
-| `verifyInclusion_sound` | If the node hash is injective, then any proof that verifies against the root of tree `l`, for leaf `x` at index `i`, satisfies two things: `x` is the leaf at index `i` of `l`, and the proof is exactly that leaf's audit path. |
 | `inclusionRoot_eq_down` | The RFC's verification loop, which steers by the bits of the leaf index and of the last index, computes the same root as reading the audit path from the root down along the tree's own splits. This holds for every list of hashes, including ones that are too short, too long, or wrong. |
+| `verifyInclusion_sound_or_collision` | If a proof verifies against the root of tree `l`, for leaf `x` at index `i` and tree size `l.length`, then one of two things holds. Either `x` is the leaf at index `i` of `l` and the proof is exactly that leaf's audit path, or the extractor `inclusionCollision l i x proof` answers a collision of `node`. |
+| `inclusionCollision_isCollision` | Each answer of `inclusionCollision` is a collision of `node`. This has no hypothesis. |
+| `verifyInclusion_sound` | Corollary: if `node` is injective, an accepted proof puts `x` at index `i`, and it is the audit path. An abstract hash type can have an injective `node`. SHA-256 cannot. |
+| `verifyInclusion_member` | For any index and any tree size, also a size that is not `l.length`: if a proof for `x` verifies against the root of tree `l`, then `x` is a leaf of `l`, or `l` is empty and `x` is the empty tree's root, or a node hash is equal to `x`, to the empty tree's root, or to a leaf of `l`, or `node` has a collision. This theorem has no extractor: it states that the values exist. |
 
 [`AgentCustodySpec/ConsistencyProofs.lean`](AgentCustodySpec/ConsistencyProofs.lean) covers the consistency proofs, modelled from `verifyConsistency` and `subproof` in `log.ts`.
 
 | Theorem | Statement |
 | --- | --- |
 | `iterC_eq_downC` | For `0 < m < n` and every list of hashes, the RFC's consistency loop computes the same old and new roots as reading the proof from the root down along the tree's splits. |
-| `verifyConsistency_sound` | If the node hash is injective, an old root that the check accepts against the root of tree `l`, for any old size `m ≤ l.length`, is the root of the first `m` leaves of `l`. A log cannot pass off a head as extending an old head unless the old tree is a prefix of the new one. |
+| `verifyConsistency_sound_or_collision` | If the check accepts an old root against the root of tree `l`, for an old size `m ≤ l.length`, then one of two things holds. Either the old root is the root of the first `m` leaves of `l`, or the extractor `consistencyCollision l m oldRoot proof` answers a collision of `node`. |
+| `consistencyCollision_isCollision` | Each answer of `consistencyCollision` is a collision of `node`. This has no hypothesis. |
+| `verifyConsistency_sound` | Corollary: if `node` is injective, an accepted old root is the root of the first `m` leaves. |
 
 Writing this proof found a gap. `log.ts` accepted any old root at old size 0, while the Python verifier required the empty tree's root. With that case the theorem is false. Since #226, all three verifiers require `sha256("")` at size 0, for the new head too when both sizes are 0, and vectors cover both cases. This model follows the rules of #226, so it lands after #226.
 
-Those theorems hold for any hash type with an injective `node`. [`AgentCustodySpec/LogProofs.lean`](AgentCustodySpec/LogProofs.lean) applies them to the log's own hash. [`Log.lean`](AgentCustodySpec/Log.lean) runs on 32-byte digests, behind the same hex checks that `log.ts` runs before its loops.
+[`AgentCustodySpec/Sha256.lean`](AgentCustodySpec/Sha256.lean) has one theorem about the model's SHA-256.
 
 | Theorem | Statement |
 | --- | --- |
-| `nodeCollisionFree_of_sha256` | If SHA-256 returns 32 bytes and has no collision on 65-byte inputs, then `NodeCollisionFree` holds: `nodeHash` is injective on 32-byte children. |
-| `Log.verifyInclusion_sound` | With `NodeCollisionFree`, a check that `Log.verifyInclusion` accepts against the root of tree `leaves` puts the 32-byte leaf at its index. |
-| `Log.verifyConsistency_sound` | With `NodeCollisionFree`, an old root that `Log.verifyConsistency` accepts against the root of tree `leaves` is the root of the first `m` leaves. |
+| `Sha256.hash_size` | `(Sha256.hash m).size = 32` for every input `m`. The proof unfolds `hash`: the state is 8 words before and after each block, and the output loop pushes 4 bytes for each word. It says nothing more about the digest. |
+
+[`AgentCustodySpec/LogProofs.lean`](AgentCustodySpec/LogProofs.lean) applies the generic theorems to the log's own hash. [`Log.lean`](AgentCustodySpec/Log.lean) runs on 32-byte digests, behind the same hex checks that `log.ts` runs before its loops. `leafInput data` is `0x00 ‖ data`, and `nodeInput left right` is `0x01 ‖ left ‖ right`. A **SHA-256 collision** is two different byte strings with the same `Sha256.hash` (`Sha256Collision`).
+
+| Theorem | Statement |
+| --- | --- |
 | `Log.verifyInclusion_parsed` | The hex layer only refuses: an accepted check is the generic check on the parsed digests. |
+| `Log.verifyInclusion_complete` | On parsed digests, every audit path verifies against the tree's root. |
+| `Log.nodeInput_inj` | On 32-byte children, two node inputs that are the same byte string have the same children. |
+| `Log.collisionInputs_collision` | A collision of `nodeHash` is a SHA-256 collision on two different 65-byte inputs, the two node inputs. |
+| `Log.verifyInclusion_sound_or_collision` | If `Log.verifyInclusion` accepts a check against the root of tree `leaves`, at tree size `leaves.length`, then one of two things holds. Either the 32-byte leaf is at its index and the proof is the audit path, or the extractor `Log.inclusionCollision leaves i leaf proof` answers two different 65-byte inputs with the same SHA-256 digest. |
+| `Log.inclusionCollision_sound` | Each answer of `Log.inclusionCollision` is two different 65-byte inputs with the same SHA-256 digest. This has no hypothesis. |
+| `Log.verifyConsistency_sound_or_collision` | If `Log.verifyConsistency` accepts an old root against the root of tree `leaves`, for an old size `m ≤ leaves.length`, then one of two things holds. Either the old root is the root of the first `m` leaves, or the extractor `Log.consistencyCollision leaves m oldRoot proof` answers two different 65-byte inputs with the same SHA-256 digest. |
+| `Log.consistencyCollision_sound` | Each answer of `Log.consistencyCollision` is two different 65-byte inputs with the same SHA-256 digest. This has no hypothesis. |
+| `Log.leafInput_ne_nodeInput` | Domain separation: a leaf input and a node input are different byte strings, because the first byte is `0x00` in one and `0x01` in the other. |
+| `Log.leafHash_eq_nodeHash_collision` | If a leaf hash is equal to a node hash, the leaf input and the node input are a SHA-256 collision. |
+| `Log.leafHash_inj_or_collision` | Two entries with the same leaf hash are the same entry, or their leaf inputs are a SHA-256 collision. |
+| `Log.verifyInclusion_entry` | The tree is over the leaf hashes of `entries`. If `Log.verifyInclusion` accepts the leaf hash of `data` at index `i`, at tree size `entries.length`, then `data` is the entry at index `i`, or a SHA-256 collision exists. |
+| `Log.verifyInclusion_entry_any_size` | The same tree, any index and any tree size. If `Log.verifyInclusion` accepts the leaf hash of `data`, then `data` is one of the entries, or a SHA-256 collision exists. Thus a proof that stops at an interior node and names it as a leaf does not pass for an entry. The theorem does not say at which index `data` is. |
+
+The two `_entry` theorems state that a collision exists. They do not come with an extractor program.
 
 Each theorem depends only on Lean's standard axioms: `propext`, `Classical.choice` and `Quot.sound`. [`check-axioms.sh`](check-axioms.sh) prints the axioms of every theorem above with `#print axioms` ([`Axioms.lean`](Axioms.lean)). It fails if any theorem depends on another axiom, which is how a `sorry` (`sorryAx`), a `native_decide` (`Lean.ofReduceBool`), or a new `axiom` would show.
 
 ## What is assumed
 
-- **One assumption: `NodeCollisionFree`.** Two node inputs, `0x01 ‖ left ‖ right` with 32-byte children, never have the same SHA-256 digest. `nodeCollisionFree_of_sha256` derives it from two facts about SHA-256: it has no collision on 65-byte inputs, and it returns 32 bytes. `lake exe vectors` checks the second; the first is the usual trust in SHA-256. The width is what makes this a collision. On byte arrays of any width, `sha256(0x01 ‖ left ‖ right)` keeps its preimage when the boundary between the children moves. So the model, like `log.ts` and the Python verifier, refuses before the loop any proof hash that is not 64 lowercase hex digits, any root that is not 64 lowercase hex digits, and any leaf that is not 32 bytes.
+- **Nothing about SHA-256 is assumed in a theorem.** The theorems above give a collision. They do not say that a collision is hard to find. That SHA-256 collisions are hard to find is the usual trust in SHA-256, and it stays outside the model.
+- **`Sha256.hash` is the model's SHA-256, and it is tested, not proved.** No theorem says that `Sha256.hash` computes the function of FIPS 180-4. `lake exe vectors` checks the FIPS examples and the Merkle vectors, and the fuzzer compares the model's verdicts with those of the three verifiers. Only the width of the digest is proved.
+- **An extractor reads the leaves of the tree.** `inclusionCollision` and `consistencyCollision` take the leaf hashes of the tree whose root the check used. A party that has an accepted proof and not the leaves cannot run them.
+- **The width of each hash.** On byte arrays of any width, `sha256(0x01 ‖ left ‖ right)` keeps its input when the boundary between the children moves, and that is not a collision. So the model, like `log.ts` and the Python verifier, refuses before the loop any proof hash that is not 64 lowercase hex digits, any root that is not 64 lowercase hex digits, and any leaf that is not 32 bytes. The theorems of `LogProofs.lean` are about checks that pass those refusals.
+- **Not modelled: signatures, canonical JSON, and the receipt checks.** The model has no Ed25519, no DSSE envelope, no signed tree head, no canonical JSON, and none of the checks of `verifyBundle` (delegation, approvals, capture notes, facts). The theorems take the root of the tree as given. That the root comes from a signed tree head is a check of `verifyBundle`, outside the model.
 - **Sizes and indices are integers.** The model takes natural numbers. `log.ts` works on JavaScript numbers, so before its loops it refuses any index or size that is not a non-negative safe integer (`Number.isSafeInteger`). Without that check, the loops halve with floor and a fraction walks a real path: leaf 2's proof also passed at index 2.5. Vectors cover it, and `lake exe vectors` requires a case whose size is not a natural number to expect a refusal.
 - **Sizes below 2^53.** `log.ts` works on JavaScript numbers, which are exact up to 2^53, and refuses any size above 2^53 − 1. The model and the Python verifier take any natural number, so the three agree on sizes up to 2^53 − 1 only. Until the fuzzer below was added, the power-of-two test of `verifyConsistency` was `(oldSize & (oldSize - 1)) === 0` in both TypeScript verifiers. JavaScript's `&` works on the low 32 bits of each side, so an old size such as 2^32 + 1 counted as a power of two, and an honest proof from it was refused. The model copied that test. The fuzzer's cases past 2^32 found that Python disagreed. Now all three test the whole size: `isPowerOfTwo` in TypeScript, `&&&` on natural numbers here, `&` on Python integers. This was a completeness gap, not a soundness one: the soundness theorem held whichever way the test went.
 - **`subproof` within its domain.** `log.ts` calls `subproof` only with `0 < m < n`. Outside that range it would reach a range of one leaf and recurse forever. The model answers `[]` there instead.
-- **The tree size comes from the signed head.** An inclusion check does not pin the tree size by itself. For a leaf in the left subtree, the same proof verifies at size 6 against a 7-leaf root, and a 6-leaf list with that root exists. `verifyBundle` compares the proof's `treeSize` with the signed tree head.
+- **The tree size comes from the signed head.** An inclusion check does not pin the tree size by itself. For a leaf in the left subtree, the same proof verifies at size 6 against a 7-leaf root, and a 6-leaf list with that root exists. `verifyBundle` compares the proof's `treeSize` with the signed tree head. The soundness theorems take the tree size as the number of leaves. At another size, only `verifyInclusion_member` and `Log.verifyInclusion_entry_any_size` apply.
 
 ## Run it
 
@@ -56,6 +88,7 @@ lake exe vectors
 
 `lake build` checks every proof. `lake exe vectors` runs these checks:
 - the FIPS 180-4 SHA-256 examples;
+- the collision extractors on a weak hash, `(a + b) % 4`: a proof for another leaf and another old root are accepted, and each extractor answers the collision;
 - `packages/receipts/vectors/merkle.json`: the leaf hashes, the root of every prefix, each inclusion and consistency verdict, and that `path` and `consistencyProof` produce each vector's proof;
 - changes that each accepted vector must refuse, because the vectors themselves hold almost only accepted proofs:
   - another leaf, index or root;
@@ -101,5 +134,7 @@ The fuzzer checks the hand-written code against the model on the cases it genera
 
 The remaining items of #224:
 - completeness of the consistency check (each proof that `consistencyProof` makes verifies);
-- the receipt acceptance rule of `verifyBundle`;
+- an extractor program for the two `_entry` theorems, which now state only that a collision exists;
+- a proof that `Sha256.hash` is the function of FIPS 180-4;
+- the receipt acceptance rule of `verifyBundle`, with its signatures;
 - canonical JSON.

@@ -101,17 +101,90 @@ theorem down_path (n : Nat) : ∀ (l : List H) (i : Nat) (x : H), l.length = n �
         (by rw [List.getElem?_drop, show split l.length + (i - split l.length) = i by omega]; exact hx)]
       simp
 
+/-! ## Collisions of the node hash -/
+
+/-- A collision of `node`: two different pairs of children with the same node hash. -/
+def IsCollision (c : (H × H) × (H × H)) : Prop := c.1 ≠ c.2 ∧ node c.1.1 c.1.2 = node c.2.1 c.2.2
+
+/-- An injective `node` has no collision. -/
+theorem not_isCollision (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d) (c : (H × H) × (H × H)) :
+    ¬ IsCollision node c := by
+  rintro ⟨hne, he⟩
+  obtain ⟨h1, h2⟩ := hinj _ _ _ _ he
+  exact hne (Prod.ext h1 h2)
+
 /--
-Soundness: if the node hash is injective, a list of hashes that `down` takes from `x` to the root of the tree `l` puts
-`x` at index `i` of `l`, and is exactly the audit path of `i`.
+One level of a walk down the tree. `u` is the pair of children that the proof gives, and `v` is the pair of children
+of the tree's node. When they are the same pair, the walk goes on with `next`. When they are different pairs with the
+same node hash, they are a collision.
 -/
-theorem down_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d) :
+def collisionAt [DecidableEq H] (u v : H × H) (next : Option ((H × H) × (H × H))) : Option ((H × H) × (H × H)) :=
+  if u = v then next else if node u.1 u.2 = node v.1 v.2 then some (u, v) else none
+
+theorem collisionAt_isCollision [DecidableEq H] {u v : H × H} {next : Option ((H × H) × (H × H))}
+    {c : (H × H) × (H × H)} (hn : ∀ c, next = some c → IsCollision node c)
+    (h : collisionAt node u v next = some c) : IsCollision node c := by
+  unfold collisionAt at h
+  split at h
+  · exact hn c h
+  · split at h
+    · cases h; exact ⟨by assumption, by assumption⟩
+    · cases h
+
+/--
+The collision extractor for `down`. It walks the audit path `q`, root first, beside the tree `l`. At each level it
+compares the two children that the proof leads to with the two children of the tree's node, and it answers the first
+pair of different children with the same node hash.
+-/
+def downCollision [DecidableEq H] (i : Nat) (x : H) : List H → List H → Option ((H × H) × (H × H))
+  | [], _ => none
+  | s :: q, l =>
+    if l.length ≤ 1 then none
+    else if i < split l.length then
+      match down node i (split l.length) x q with
+      | none => none
+      | some r =>
+        collisionAt node (r, s) (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+          (downCollision i x q (l.take (split l.length)))
+    else
+      match down node (i - split l.length) (l.length - split l.length) x q with
+      | none => none
+      | some r =>
+        collisionAt node (s, r) (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+          (downCollision (i - split l.length) x q (l.drop (split l.length)))
+
+/-- Each answer of `downCollision` is a collision. This needs no hypothesis. -/
+theorem downCollision_isCollision [DecidableEq H] : ∀ (q l : List H) (i : Nat) (x : H) (c : (H × H) × (H × H)),
+    downCollision node empty i x q l = some c → IsCollision node c := by
+  intro q
+  induction q with
+  | nil => intro l i x c h; simp [downCollision] at h
+  | cons s q ih =>
+    intro l i x c h
+    simp only [downCollision] at h
+    split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h
+        · exact collisionAt_isCollision node (fun c hc => ih _ _ _ c hc) h
+      · split at h
+        · cases h
+        · exact collisionAt_isCollision node (fun c hc => ih _ _ _ c hc) h
+
+/--
+Soundness of `down`, with no assumption on the node hash. A list of hashes that `down` takes from `x` to the root of
+the tree `l` puts `x` at index `i` of `l` and is exactly the audit path of `i`, or `downCollision` answers a collision.
+-/
+theorem down_sound_or_collision [DecidableEq H] :
     ∀ (q l : List H) (i : Nat) (x : H), i < l.length →
-      down node i l.length x q = some (mth node empty l) → l[i]? = some x ∧ q = (path node empty i l).reverse := by
+      down node i l.length x q = some (mth node empty l) →
+      (l[i]? = some x ∧ q = (path node empty i l).reverse) ∨ ∃ c, downCollision node empty i x q l = some c := by
   intro q
   induction q with
   | nil =>
     intro l i x hi h
+    left
     by_cases h2 : l.length ≤ 1
     · obtain ⟨d, rfl⟩ : ∃ d, l = [d] := List.length_eq_one_iff.mp (by omega)
       have : i = 0 := by simp at hi; omega
@@ -130,20 +203,45 @@ theorem down_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d)
     by_cases hik : i < split l.length
     · simp only [down, h2, hik, ite_true, ite_false, Option.map_eq_some_iff] at h
       obtain ⟨r, hr, he⟩ := h
-      obtain ⟨rfl, rfl⟩ := hinj _ _ _ _ he
-      have := ih (l.take (split l.length)) i x (by simp; omega)
-        (by rw [List.length_take, Nat.min_eq_left (by omega)]; exact hr)
-      refine ⟨?_, ?_⟩
-      · rw [← this.1, List.getElem?_take]; simp [hik]
-      · rw [path_left node empty hn hik, this.2]; simp
+      simp only [downCollision, h2, hik, ite_true, ite_false, hr, collisionAt]
+      by_cases hp : (r, s) = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+      · simp only [hp, ite_true]
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
+        rcases ih (l.take (split l.length)) i x (by simp; omega)
+          (by rw [List.length_take, Nat.min_eq_left (by omega)]; exact hr) with this | hc
+        · left
+          refine ⟨?_, ?_⟩
+          · rw [← this.1, List.getElem?_take]; simp [hik]
+          · rw [path_left node empty hn hik, this.2]; simp
+        · exact Or.inr hc
+      · right; simp [hp, he]
     · simp only [down, h2, hik, ite_false, Option.map_eq_some_iff] at h
       obtain ⟨r, hr, he⟩ := h
-      obtain ⟨rfl, rfl⟩ := hinj _ _ _ _ he
-      have := ih (l.drop (split l.length)) (i - split l.length) x (by simp; omega)
-        (by rw [List.length_drop]; exact hr)
-      refine ⟨?_, ?_⟩
-      · rw [← this.1, List.getElem?_drop, show split l.length + (i - split l.length) = i by omega]
-      · rw [path_right node empty hn hik, this.2]; simp
+      simp only [downCollision, h2, hik, ite_false, hr, collisionAt]
+      by_cases hp : (s, r) = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+      · simp only [hp, ite_true]
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
+        rcases ih (l.drop (split l.length)) (i - split l.length) x (by simp; omega)
+          (by rw [List.length_drop]; exact hr) with this | hc
+        · left
+          refine ⟨?_, ?_⟩
+          · rw [← this.1, List.getElem?_drop, show split l.length + (i - split l.length) = i by omega]
+          · rw [path_right node empty hn hik, this.2]; simp
+        · exact Or.inr hc
+      · right; simp [hp, he]
+
+/--
+Corollary of `down_sound_or_collision`, for an injective node hash: a list of hashes that `down` takes from `x` to the
+root of the tree `l` puts `x` at index `i` of `l`, and is exactly the audit path of `i`.
+-/
+theorem down_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d) :
+    ∀ (q l : List H) (i : Nat) (x : H), i < l.length →
+      down node i l.length x q = some (mth node empty l) → l[i]? = some x ∧ q = (path node empty i l).reverse := by
+  classical
+  intro q l i x hi h
+  rcases down_sound_or_collision node empty q l i x hi h with hs | ⟨c, hc⟩
+  · exact hs
+  · exact absurd (downCollision_isCollision node empty q l i x c hc) (not_isCollision node hinj c)
 
 /-! ## The verification loop -/
 
@@ -365,21 +463,142 @@ theorem verifyInclusion_complete [DecidableEq H] (l : List H) (i : Nat) (x : H) 
   simp [verifyInclusion, hi, this, down_path node empty l.length l i x rfl hx]
 
 /--
-Soundness: if the node hash is injective, a proof that `verifyInclusion` accepts against the root of the tree `l`
-puts the leaf at index `i` of `l`, and is exactly the audit path of `i`.
+The collision extractor for `verifyInclusion`: `downCollision` on the proof, read root first. It is a program. Given
+the tree `l` and a proof for leaf `x` at index `i`, it answers two different pairs of children with the same node hash,
+or `none`.
+-/
+def inclusionCollision [DecidableEq H] (l : List H) (i : Nat) (x : H) (p : List H) : Option ((H × H) × (H × H)) :=
+  downCollision node empty i x p.reverse l
 
-For SHA-256 this reads: accepting a leaf that is not at index `i`, or a proof that is not the audit path, would need
-two different inputs to `nodeHash` with the same digest, a SHA-256 collision.
+/-- Each answer of `inclusionCollision` is a collision. This needs no hypothesis. -/
+theorem inclusionCollision_isCollision [DecidableEq H] {l : List H} {i : Nat} {x : H} {p : List H}
+    {c : (H × H) × (H × H)} (h : inclusionCollision node empty l i x p = some c) : IsCollision node c :=
+  downCollision_isCollision node empty _ _ _ _ c h
+
+/--
+Soundness, with no assumption on the node hash. When `verifyInclusion` accepts a proof against the root of the tree
+`l`, one of two things holds. Either the leaf is at index `i` of `l` and the proof is exactly the audit path of `i`, or
+`inclusionCollision` answers a collision of `node`.
+
+For SHA-256 this reads: from an accepted proof for a leaf that is not at index `i`, or from an accepted proof that is
+not the audit path, the extractor computes two different inputs to `nodeHash` with the same digest.
+-/
+theorem verifyInclusion_sound_or_collision [DecidableEq H] (l : List H) (i : Nat) (x : H) (p : List H)
+    (h : verifyInclusion node x i l.length p (mth node empty l) = true) :
+    (l[i]? = some x ∧ p = path node empty i l) ∨
+      ∃ c, inclusionCollision node empty l i x p = some c ∧ IsCollision node c := by
+  simp only [verifyInclusion, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  obtain ⟨hi, h⟩ := h
+  have e := inclusionRoot_eq_down node p.reverse i l.length x hi
+  rw [List.reverse_reverse, h] at e
+  rcases down_sound_or_collision node empty p.reverse l i x hi e.symm with ⟨h1, h2⟩ | ⟨c, hc⟩
+  · exact Or.inl ⟨h1, by rw [← List.reverse_reverse p, h2, List.reverse_reverse]⟩
+  · exact Or.inr ⟨c, hc, inclusionCollision_isCollision node empty hc⟩
+
+/--
+Corollary of `verifyInclusion_sound_or_collision`, for an injective node hash: a proof that `verifyInclusion` accepts
+against the root of the tree `l` puts the leaf at index `i` of `l`, and is exactly the audit path of `i`.
+
+An abstract hash type can have an injective `node`. SHA-256 cannot: it maps 65-byte inputs to 32 bytes. For the log's
+hash, use `verifyInclusion_sound_or_collision`.
 -/
 theorem verifyInclusion_sound [DecidableEq H] (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d)
     (l : List H) (i : Nat) (x : H) (p : List H)
     (h : verifyInclusion node x i l.length p (mth node empty l) = true) :
     l[i]? = some x ∧ p = path node empty i l := by
+  rcases verifyInclusion_sound_or_collision node empty l i x p h with hs | ⟨c, -, hc⟩
+  · exact hs
+  · exact absurd hc (not_isCollision node hinj c)
+
+/-! ## Any tree size -/
+
+/--
+What an accepted walk says when the tree size `n` of the proof is not the size of the tree `l`. The walk can stop at an
+interior node of `l`, so the leaf `x` is not always a leaf of `l`. One of four things holds:
+- `x` is a leaf of `l`;
+- `l` is empty and `x` is the empty tree's root;
+- a node hash is equal to `x`, to the empty tree's root, or to a leaf of `l`;
+- `node` has a collision.
+-/
+theorem down_member : ∀ (q l : List H) (i n : Nat) (x : H), down node i n x q = some (mth node empty l) →
+    x ∈ l ∨ (l = [] ∧ x = empty) ∨ (∃ a b, node a b = x ∨ node a b = empty ∨ node a b ∈ l) ∨
+      ∃ c, IsCollision node c := by
+  intro q
+  induction q with
+  | nil =>
+    intro l i n x h
+    simp only [down] at h
+    split at h
+    · cases h
+      rcases l with _ | ⟨d, _ | ⟨d', l⟩⟩
+      · exact Or.inr (Or.inl ⟨rfl, mth_nil node empty⟩)
+      · rw [mth_single]; simp
+      · rw [mth_split node empty (by simp)]; exact Or.inr (Or.inr (Or.inl ⟨_, _, Or.inl rfl⟩))
+    · cases h
+  | cons s q ih =>
+    intro l i n x h
+    -- the two children that the proof gives at this level, and the walk below them
+    obtain ⟨a, b, i', n', r, hr, hrab, he⟩ : ∃ a b i' n' r, down node i' n' x q = some r ∧ (r = a ∨ r = b) ∧
+        node a b = mth node empty l := by
+      simp only [down] at h
+      split at h
+      · cases h
+      · split at h
+        · obtain ⟨r, hr, he⟩ := Option.map_eq_some_iff.mp h
+          exact ⟨r, s, _, _, r, hr, Or.inl rfl, he⟩
+        · obtain ⟨r, hr, he⟩ := Option.map_eq_some_iff.mp h
+          exact ⟨s, r, _, _, r, hr, Or.inr rfl, he⟩
+    by_cases h2 : l.length ≤ 1
+    · refine Or.inr (Or.inr (Or.inl ⟨a, b, Or.inr ?_⟩))
+      rcases l with _ | ⟨d, _ | ⟨d', l⟩⟩
+      · exact Or.inl (he.trans (mth_nil node empty))
+      · rw [mth_single] at he; simp [he]
+      · simp at h2
+    have hn : 2 ≤ l.length := by omega
+    have ⟨hk1, hk2⟩ := split_bounds (n := l.length) hn
+    have hk0 := split_pos l.length
+    rw [mth_split node empty hn] at he
+    by_cases hp : (a, b) = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
+      -- the walk goes on in the left or the right subtree of `l`
+      obtain ⟨l', hsub, hne, hr'⟩ :
+          ∃ l' : List H, (∀ y, y ∈ l' → y ∈ l) ∧ l' ≠ [] ∧ r = mth node empty l' := by
+        rcases hrab with rfl | rfl
+        · refine ⟨_, fun y hy => List.mem_of_mem_take hy, ?_, rfl⟩
+          intro e
+          have := congrArg List.length e
+          simp only [List.length_take, List.length_nil] at this
+          omega
+        · refine ⟨_, fun y hy => List.mem_of_mem_drop hy, ?_, rfl⟩
+          intro e
+          have := congrArg List.length e
+          simp only [List.length_drop, List.length_nil] at this
+          omega
+      rw [hr'] at hr
+      rcases ih l' i' n' x hr with hm | ⟨he', -⟩ | ⟨a', b', hab⟩ | hc
+      · exact Or.inl (hsub x hm)
+      · exact absurd he' hne
+      · refine Or.inr (Or.inr (Or.inl ⟨a', b', ?_⟩))
+        rcases hab with hab | hab | hab
+        · exact Or.inl hab
+        · exact Or.inr (Or.inl hab)
+        · exact Or.inr (Or.inr (hsub _ hab))
+      · exact Or.inr (Or.inr (Or.inr hc))
+    · exact Or.inr (Or.inr (Or.inr ⟨(_, _), hp, he⟩))
+
+/--
+`down_member` for `verifyInclusion`, at any index `i` and any tree size `n`. When `verifyInclusion` accepts a proof for
+`x` against the root of the tree `l`, `x` is a leaf of `l`, or `l` is empty and `x` is the empty tree's root, or a node
+hash is equal to `x`, to the empty tree's root, or to a leaf of `l`, or `node` has a collision.
+-/
+theorem verifyInclusion_member [DecidableEq H] (l : List H) (i n : Nat) (x : H) (p : List H)
+    (h : verifyInclusion node x i n p (mth node empty l) = true) :
+    x ∈ l ∨ (l = [] ∧ x = empty) ∨ (∃ a b, node a b = x ∨ node a b = empty ∨ node a b ∈ l) ∨
+      ∃ c, IsCollision node c := by
   simp only [verifyInclusion, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
   obtain ⟨hi, h⟩ := h
-  have e := inclusionRoot_eq_down node p.reverse i l.length x hi
+  have e := inclusionRoot_eq_down node p.reverse i n x hi
   rw [List.reverse_reverse, h] at e
-  obtain ⟨h1, h2⟩ := down_sound node empty hinj p.reverse l i x hi e.symm
-  exact ⟨h1, by rw [← List.reverse_reverse p, h2, List.reverse_reverse]⟩
+  exact down_member node empty p.reverse l i n x e.symm
 
 end AgentCustodySpec.Merkle

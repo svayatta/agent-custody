@@ -111,11 +111,33 @@ def consistencyVectors (j : Json) : Check Unit := do
       for k in [0:proof.length] do
         expect s!"consistency {m} -> {n}: hash {k} changed is refused" (!Log.verifyConsistency m oldRoot n newRoot (swapHash proof k))
 
+/--
+The collision extractors run. SHA-256 has no known collision, so these checks use a hash that has many: `weak a b` is
+`(a + b) % 4` on natural numbers. The tree is `[1, 2, 3]`, with root 2.
+-/
+def extractorExamples : Check Unit := do
+  let weak (a b : Nat) : Nat := (a + b) % 4
+  let l := [1, 2, 3]
+  let root := Merkle.mth weak 0 l
+  -- leaf 2 is not at index 0, and the check accepts it: weak 2 1 = weak 1 2
+  expect "weak hash: an inclusion proof for another leaf is accepted" (Merkle.verifyInclusion weak 2 0 3 [1, 3] root)
+  expect "weak hash: the inclusion extractor answers the collision"
+    (Merkle.inclusionCollision weak 0 l 0 2 [1, 3] == some ((2, 1), (1, 2)))
+  expect "weak hash: the inclusion extractor answers nothing for the audit path"
+    (Merkle.inclusionCollision weak 0 l 0 1 (Merkle.path weak 0 0 l) == none)
+  -- the root of the first 2 leaves is 3, and the check accepts 7: weak 7 3 = weak 3 3
+  expect "weak hash: another old root is accepted" (Merkle.verifyConsistency weak 0 2 7 3 root [3])
+  expect "weak hash: the consistency extractor answers the collision"
+    (Merkle.consistencyCollision weak 0 l 2 7 [3] == some ((7, 3), (3, 3)))
+  expect "weak hash: the consistency extractor answers nothing for the old root"
+    (Merkle.consistencyCollision weak 0 l 2 3 (Merkle.consistencyProof weak 0 l 2 3) == none)
+
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../../packages/receipts/vectors"
   let merkle ← match Json.parse (← IO.FS.readFile s!"{dir}/merkle.json") with
     | .ok j => pure j
     | .error e => throw (IO.userError s!"merkle.json: {e}")
-  let ((), (pass, fail)) ← (do sha256Examples; merkleVectors merkle; consistencyVectors merkle : Check Unit).run (0, 0)
+  let ((), (pass, fail)) ←
+    (do sha256Examples; extractorExamples; merkleVectors merkle; consistencyVectors merkle : Check Unit).run (0, 0)
   IO.println s!"{pass} passed, {fail} failed"
   return if fail == 0 then 0 else 1
