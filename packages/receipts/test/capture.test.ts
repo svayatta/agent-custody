@@ -9,14 +9,14 @@ import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { aadFor, captureKeyFrom, checkCommitment, digestSalt, effectiveRule, getAt, isCommitment, pathKey, privateView, REST, restorePaths, reveal, ruleFor, setAt, withhold, type CaptureNote, type Path } from "../src/capture.ts";
-import { dsseSign, generateKeyPair } from "../src/crypto.ts";
+import { dsseSign, generateKeyPair, loadPrivateKey } from "../src/crypto.ts";
 import { contentDigest, signResult, UPSTREAM_SIG_META_KEY, UPSTREAM_TYPE } from "../src/upstream.ts";
 import { sha256Hex } from "../src/crypto.ts";
 import { pruneLog, SALTS_DIR } from "../src/retention.ts";
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { digestOf, loadPublicKey } from "../src/crypto.ts";
 import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
-import type { AuthorizationStatement, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "../src/receipt.ts";
+import { RECEIPT_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { buildFixture, buildSdkFixture, type Fixture } from "../scripts/fixture.ts";
@@ -97,6 +97,11 @@ describe("the view of a statement under a rule", () => {
     // the encrypted form carries a 12-byte iv and a 16-byte tag, nothing shorter
     expect(isCommitment({ ...e.commitment, tag: Buffer.alloc(8).toString("base64") })).toBe(false);
     expect(isCommitment({ ...e.commitment, iv: Buffer.alloc(8).toString("base64") })).toBe(false);
+    // in canonical base64 only: extra padding that keeps the length, or stray low bits, is not a commitment
+    expect(isCommitment({ ...e.commitment, iv: "AAAA============" })).toBe(false);
+    expect(isCommitment({ ...e.commitment, tag: "AAAAAA==================" })).toBe(false);
+    expect(isCommitment({ ...e.commitment, tag: "AAAAAAAAAAAAAAAAAAAAAB==" })).toBe(false);
+    expect(isCommitment({ ...e.commitment, iv: "AAAAAAAAAAAAAAAB" })).toBe(true);
     // a key is 64 hex characters or 44 of strict base64: a string with stray characters never decodes to a different key by accident
     expect(() => captureKeyFrom(`${KEY_HEX.slice(0, 63)}g`)).toThrow(/64 hex characters or 44 characters of base64/);
     expect(() => captureKeyFrom(`${Buffer.from(KEY_HEX, "hex").toString("base64").slice(0, 43)}!`)).toThrow(/64 hex/);
@@ -213,6 +218,32 @@ describe("the view of a statement under a rule", () => {
     expect(digestOf(back.predicate.request.args, saltFor(v.capture, salts, ["request", "args"]))).toBe(v.request.argsDigest);
     expect(restorePaths(persisted, persisted.capture, disclose(v, salts, { request: { args } })).problems).toEqual([]);
     expect(({} as Record<string, unknown>).secret).toBeUndefined();
+  });
+
+  it("a field both in clear and in the restored rest is a problem, so one receipt cannot show one value without the key and another with it", () => {
+    for (const parent of [["request", "args"], ["execution", "result"], ["facts", "customer", "value"]]) {
+      for (const field of ["amount", "__proto__", "constructor"]) {
+        const restPath = [...parent, REST];
+        const rest = JSON.parse(`{${JSON.stringify(field)}:999999,"reason":"x"}`) as Record<string, unknown>;
+        const w = withhold(rest, key, aadFor("r-1", restPath));
+        const clear = JSON.parse(`{${JSON.stringify(field)}:100}`) as Record<string, unknown>;
+        let p: Record<string, unknown> = { receiptId: "r-1" };
+        p = setAt(p, parent, { ...clear, [REST]: w.commitment });
+        const note: CaptureNote = { mode: "encrypted", withheld: [restPath] };
+        const disclosed = setAt({} as Record<string, unknown>, restPath, { $custody: "disclosed", salt: w.salt, value: rest });
+        for (const back of [restorePaths(p, note, undefined, key), restorePaths(p, note, disclosed)]) {
+          expect(back.problems.map((x) => x.path), `${parent.join(".")} ${field}`).toEqual([restPath]);
+          expect(back.problems[0]!.error).toMatch(/is both in clear and in the withheld rest/);
+          expect(getAt(back.predicate, [...parent, field])).toBe(100);
+        }
+      }
+    }
+    // the issuer never writes such a receipt: each field goes either to the view or to the rest
+    const args = JSON.parse('{"__proto__":1,"constructor":2,"amount":3,"$rest":4}') as Record<string, unknown>;
+    const { predicate: v } = privateView(predicate({ request: { args, argsDigest: "x", provenance: "claimed" } }), { args: { mode: "encrypted", clear: ["amount", "__proto__", "constructor", REST] } }, key);
+    const back = restorePaths(JSON.parse(JSON.stringify(v)) as ReceiptPredicate, v.capture, undefined, key);
+    expect(back.problems).toEqual([]);
+    expect(JSON.parse(JSON.stringify(back.predicate.request.args))).toEqual(args);
   });
 
   it("the note decides what is withheld: a named path that is not a commitment is a problem, and commitment-shaped data outside the note is data", () => {
@@ -576,6 +607,23 @@ describe("private evidence through the gateway", () => {
     const other = verifyBundle(bundle, { ...opts, disclosed: { receiptId: "someone-else", ...disclose(p, salts, { request: { args } }) } });
     expect(other.ok).toBe(false);
     expect(check("disclosure names this receipt", other).ok).toBe(false);
+  });
+
+  it("a re-signed receipt whose encrypted rest repeats a field kept in clear fails the args digest check under the key", async () => {
+    const r = await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 100, reason: "duplicate charge" } });
+    const bundle = bundleOf(r);
+    const st = decode(bundle);
+    const restPath = ["request", "args", REST];
+    const w = withhold({ reason: "duplicate charge", amount: 999999 }, key, aadFor(st.predicate.receiptId, restPath));
+    (st.predicate.request.args as Record<string, unknown>)[REST] = w.commitment;
+    st.predicate.request.argsDigest = digestOf({ customer_id: "cust_123", amount: 999999, reason: "duplicate charge" }, digestSalt([w.salt]));
+    st.subject[0]!.digest.sha256 = st.predicate.request.argsDigest;
+    const forged = { ...bundle, envelope: dsseSign(RECEIPT_TYPE, st, loadPrivateKey(join(fx.dir, "keys", "gateway.key"))) };
+    expect(check("request args digest", verifyBundle(forged, opts)).ok).toBe(true);
+    const withKey = verifyBundle(forged, { ...opts, captureKey: key });
+    expect(withKey.ok).toBe(false);
+    expect(check("request args digest", withKey).ok).toBe(false);
+    expect(check("request args digest", withKey).detail).toMatch(/request.args.amount is both in clear and in the withheld rest/);
   });
 
   it("a fact argument is withheld by the call argument it copies, whatever it is called, and a constant stays in clear", async () => {

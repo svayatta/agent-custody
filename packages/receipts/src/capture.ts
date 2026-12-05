@@ -95,7 +95,7 @@ export function isCommitment(v: unknown): v is Commitment {
   if (c.$custody === "withheld") return true;
   if (c.$custody !== "encrypted") return false;
   // a 12-byte iv and a 16-byte tag, as AES-256-GCM is used here; a shorter tag would be accepted by the cipher and must not be
-  return c.alg === "A256GCM" && typeof c.keyid === "string" && HEX64.test(c.keyid) && [c.iv, c.ciphertext, c.tag].every((f) => typeof f === "string" && (f as string).length > 0 && B64.test(f as string)) && (c.iv as string).length === 16 && (c.tag as string).length === 24;
+  return c.alg === "A256GCM" && typeof c.keyid === "string" && HEX64.test(c.keyid) && typeof c.ciphertext === "string" && c.ciphertext.length > 0 && B64.test(c.ciphertext) && typeof c.iv === "string" && canonicalBase64(c.iv, 12) && typeof c.tag === "string" && canonicalBase64(c.tag, 16);
 }
 /** What an encrypted commitment is bound to: the receipt and the path, so a ciphertext moved to another receipt or path does not decrypt. */
 export function aadFor(receiptId: unknown, path: Path): string {
@@ -608,6 +608,13 @@ export function restorePaths<P>(predicate: P, note: CaptureNote | undefined, dis
     const merged: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(parent)) if (k !== REST) merged[k] = v;
     const rest = parent[REST];
+    // the issuer puts each field either in clear or in the rest, never in both: a field in both would show one value
+    // to a reader without the key and another to a reader with it
+    const twice = isObject(rest) ? Object.keys(rest).find((k) => Object.hasOwn(merged, k)) : undefined;
+    if (twice !== undefined) {
+      r.problems.push({ path, error: `${pathText([...parentPath, twice])} is both in clear and in the withheld rest` });
+      continue;
+    }
     if (isObject(rest)) for (const [k, v] of Object.entries(rest)) merged[k] = v;
     r.predicate = setAt(r.predicate, parentPath, merged);
   }

@@ -204,6 +204,12 @@ def _b64(text: Any) -> Optional[bytes]:
         return None
 
 
+def _b64_exact(text: Any, size: int) -> bool:
+    """base64 that decodes to exactly `size` bytes and encodes back to itself"""
+    raw = _b64(text)
+    return raw is not None and len(raw) == size and base64.b64encode(raw).decode("ascii") == text
+
+
 def _is_envelope(env: Any) -> bool:
     return (
         isinstance(env, dict)
@@ -396,15 +402,13 @@ def is_commitment(value: Any) -> bool:
     if kind == "encrypted":
         if set(value) != {"$custody", "alg", "keyid", "iv", "ciphertext", "tag", "sha256"}:
             return False
-        iv, tag, ciphertext = _b64(value["iv"]), _b64(value["tag"]), _b64(value["ciphertext"])
+        ciphertext = _b64(value["ciphertext"])
         return (
             value["alg"] == "A256GCM"
             and isinstance(value["keyid"], str)
             and bool(HEX64.fullmatch(value["keyid"]))
-            and iv is not None
-            and len(iv) == 12
-            and tag is not None
-            and len(tag) == 16
+            and _b64_exact(value["iv"], 12)
+            and _b64_exact(value["tag"], 16)
             and ciphertext is not None
         )
     return False
