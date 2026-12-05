@@ -40,7 +40,7 @@ caddy_up() {
 if [ "$what" = docs ]; then
   [ "$after" = "$before" ] || recreate_caddy
 else
-  if [ -x /etc/cron.daily/agent-custody-log-backup ]; then /etc/cron.daily/agent-custody-log-backup; else echo "no backup script; continuing without a backup" >&2; fi
+  ./backup.sh --local
   old=$(sed -n 's/^AGENT_CUSTODY_VERSION=//p' .env)
   set_version() { sed -i "s/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=$1/" .env; }
   healthy() {

@@ -11,7 +11,8 @@ import { loadSdkConfig } from "../src/config.ts";
 import { dsseVerify, generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope } from "../src/crypto.ts";
 import { CheckpointPublisher, fileResolver, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { PostgresTenancy } from "../src/log-store.ts";
-import { TREEHEAD_TYPE } from "../src/receipt.ts";
+import { PASSPORT_TYPE } from "../src/passport.ts";
+import { RECEIPT_TYPE, TREEHEAD_TYPE } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { connectSigner, fetchLogKeys, localSigner, serveSigner, type RunningSigner } from "../src/signer.ts";
 import { auditExtends, verifyBundle } from "../src/verify.ts";
@@ -58,6 +59,19 @@ describe("the signer", () => {
     await expect(bad.sign(TREEHEAD_TYPE, {})).rejects.toThrow(/401/);
     const local = localSigner(loadPrivateKey(logKey.keyFile));
     expect((await local.keys()).keys[0]?.keyid).toBe(remote.keyid);
+  });
+
+  it("signs the tree head type only, and a registry's signer signs passports only", async () => {
+    const sign = (url: string, payloadType: string) => fetch(new URL("sign", url), { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer signer-secret" }, body: JSON.stringify({ payloadType, payload: { treeSize: 1, rootHash: "ab" } }) });
+    for (const other of [RECEIPT_TYPE, PASSPORT_TYPE, "text/plain"]) expect([other, (await sign(signer.url, other)).status]).toEqual([other, 400]);
+    expect((await sign(signer.url, TREEHEAD_TYPE)).status).toBe(200);
+    const registry = await serveSigner(generateKeyPair(), { port: 0, token: "signer-secret", payloadType: PASSPORT_TYPE });
+    try {
+      expect((await sign(registry.url, TREEHEAD_TYPE)).status).toBe(400);
+      expect((await sign(registry.url, PASSPORT_TYPE)).status).toBe(200);
+    } finally {
+      await registry.close();
+    }
   });
 
   it("a log server that signs through the signer never holds the key, serves the key document, and its heads verify against fetched keys", async () => {
