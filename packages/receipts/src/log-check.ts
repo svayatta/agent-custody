@@ -9,6 +9,7 @@ import { verifyConsistency } from "./log.ts";
 import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
 import { fetchLogKeys } from "./signer.ts";
 import { fetchWitnessKeys } from "./witness.ts";
+import { treeHeadOf } from "./receipt.ts";
 
 export interface LogCheckOptions {
   logUrl: string;
@@ -71,6 +72,15 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
   };
 
   const anchorChecks = async (tenant: string, head: TreeHead) => {
+    const aBase = o.anchorUrl!.endsWith("/") ? o.anchorUrl! : `${o.anchorUrl!}/`;
+    // The anchor writes an alarm for a log when it refuses a checkpoint of that log, and sends nothing for it. Only
+    // "no such file" shows that there is no alarm: any other answer, or none, is a failure.
+    try {
+      const alarm = await f(new URL(`${tenant}/ALARM.json`, aBase), { signal: AbortSignal.timeout(10_000) });
+      add(tenant, "anchor has raised no alarm", alarm.status === 404, alarm.status === 404 ? undefined : alarm.ok ? "ALARM.json is present: the anchor refused a checkpoint of this log" : `ALARM.json answers ${alarm.status}`);
+    } catch (e) {
+      add(tenant, "anchor has raised no alarm", false, e instanceof Error ? e.message : String(e));
+    }
     if (!o.anchorAddress || !o.anchorRpcUrls?.length) {
       add(tenant, "anchor verifies on chain", false, "an anchor URL needs the pinned anchor address and at least one JSON-RPC endpoint");
       return;
@@ -80,7 +90,6 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
       add(tenant, "anchor verifies on chain", false, `checking an anchor needs the log id of ${tenant} pinned (--anchor-log-id ${tenant}=<id>)`);
       return;
     }
-    const aBase = o.anchorUrl!.endsWith("/") ? o.anchorUrl! : `${o.anchorUrl!}/`;
     let record: AnchorRecord;
     try {
       record = (await get(new URL(`${tenant}/latest.json`, aBase))) as AnchorRecord;
@@ -137,7 +146,7 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
     try {
       const { treeHead } = (await get(path("head"))) as { treeHead: Envelope };
       const v = dsseVerify(treeHead, keys);
-      head = v.ok && treeHead.payloadType === TREEHEAD_TYPE ? (v.payload as TreeHead) : null;
+      head = v.ok && treeHead.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
       add(tenant, "head verifies against the published keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
     } catch (e) {
       add(tenant, "head verifies against the published keys", false, e instanceof Error ? e.message : String(e));
@@ -147,27 +156,24 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
     if (o.anchorUrl) await anchorChecks(tenant, head);
     if (!o.checkpointsUrl) continue;
     const cpBase = o.checkpointsUrl.endsWith("/") ? o.checkpointsUrl : `${o.checkpointsUrl}/`;
-    interface Cp {
-      treeSize: number;
-      rootHash: string;
-      signedAt: string;
-      envelope: Envelope;
-    }
-    let cp: Cp | null = null;
+    // A checkpoint is what the log signed: its size, its root, and the time of the signature. The fields beside the
+    // envelope are not signed, and whoever serves the file can set them, so no check reads them.
+    let cp: TreeHead | null = null;
     try {
-      const fetched = (await get(new URL(`${tenant}/latest.json`, cpBase))) as Cp;
+      const fetched = (await get(new URL(`${tenant}/latest.json`, cpBase))) as { envelope: Envelope };
       const v = dsseVerify(fetched.envelope, keys);
-      add(tenant, "latest checkpoint verifies", v.ok, v.ok ? `size ${fetched.treeSize} signed ${fetched.signedAt}` : v.error);
-      if (v.ok) cp = fetched;
+      cp = v.ok && fetched.envelope.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
+      add(tenant, "latest checkpoint verifies", cp !== null, cp ? `size ${cp.treeSize} signed ${cp.timestamp}` : v.ok ? "not a tree head" : v.error);
     } catch (e) {
       add(tenant, "latest checkpoint verifies", false, e instanceof Error ? e.message : String(e));
     }
     if (!cp) continue;
-    const age = now() - Date.parse(cp.signedAt);
+    // a signed time that is not a time gives NaN, and each comparison below then fails
+    const age = now() - Date.parse(cp.timestamp);
     if (cp.treeSize < head.treeSize) {
-      // the head moved on; the publisher must follow within maxLag of the head's own timestamp
-      const lag = now() - Date.parse(head.timestamp);
-      add(tenant, "checkpoint keeps up with the head", lag <= maxLag, `checkpoint at ${cp.treeSize}, head at ${head.treeSize}, head signed ${Math.round(lag / 1000)}s ago`);
+      // The head moved on, and the publisher must follow within maxLag of the last checkpoint it signed. The head's own
+      // time measures nothing: the log signs a head anew for each GET /head, so that time is always the present.
+      add(tenant, "checkpoint keeps up with the head", age <= maxLag, `checkpoint at ${cp.treeSize} signed ${Math.round(age / 1000)}s ago, head at ${head.treeSize}`);
     } else {
       add(tenant, "checkpoint keeps up with the head", cp.treeSize === head.treeSize && age <= maxIdle, cp.treeSize > head.treeSize ? `checkpoint at ${cp.treeSize} is AHEAD of the head at ${head.treeSize}` : `at the head, checkpoint signed ${Math.round(age / 60_000)} min ago`);
     }
@@ -182,10 +188,13 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
     if (o.witnessUrl && witnessKeys.length > 0) {
       const wBase = o.witnessUrl.endsWith("/") ? o.witnessUrl : `${o.witnessUrl}/`;
       try {
-        const w = (await get(new URL(`${tenant}/latest.json`, wBase))) as { treeSize: number; envelope: Envelope };
+        const w = (await get(new URL(`${tenant}/latest.json`, wBase))) as { envelope: Envelope };
         const by = dsseVerifiers(w.envelope, witnessKeys);
-        add(tenant, "witness has countersigned", by.length > 0, by.length ? `at size ${w.treeSize}` : "latest witnessed checkpoint carries no witness signature");
-        add(tenant, "witness keeps up with the checkpoints", w.treeSize >= cp.treeSize || now() - Date.parse(cp.signedAt) <= maxLag, `witness at ${w.treeSize}, checkpoint at ${cp.treeSize}`);
+        // the size the witness is at is the size in the head that the log signed and the witness countersigned
+        const wv = dsseVerify(w.envelope, keys);
+        const wHead = wv.ok && w.envelope.payloadType === TREEHEAD_TYPE ? treeHeadOf(wv.payload) : null;
+        add(tenant, "witness has countersigned", by.length > 0 && wHead !== null, !wHead ? `the witnessed checkpoint is not a tree head under the log's keys${wv.ok ? "" : `: ${wv.error}`}` : by.length ? `at size ${wHead.treeSize}` : "latest witnessed checkpoint carries no witness signature");
+        add(tenant, "witness keeps up with the checkpoints", wHead !== null && (wHead.treeSize >= cp.treeSize || age <= maxLag), `witness at ${wHead?.treeSize ?? "no signed size"}, checkpoint at ${cp.treeSize}`);
         const alarm = await f(new URL(`${tenant}/ALARM.json`, wBase), { signal: AbortSignal.timeout(10_000) });
         add(tenant, "witness has raised no alarm", alarm.status === 404, alarm.status === 404 ? undefined : `ALARM.json is present (${alarm.status})`);
       } catch (e) {

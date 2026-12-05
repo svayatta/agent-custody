@@ -142,13 +142,15 @@ One replica, `Recreate` strategy, a `ReadWriteOnce` volume: a log has one writer
 
 `deploy/witness/` is a separate compose stack: the same image with `ROLE=witness`, and a Caddy serving what it signs. It belongs on a machine and under an account that the log's operator does not control; run on the log's own machine it proves nothing. It needs the log's API URL, the checkpoints URL, and the tenants to watch, generates its own key on first start, and publishes that key at `/.well-known/agent-custody-witness.json` on its host. Every five minutes it fetches each watched log's latest checkpoint, proves it extends the last head it signed with the log's own consistency proof, and countersigns it; a checkpoint that does not extend, or a second history at the same size, gets an `ALARM.json` on the host instead of a signature. Verifiers add `--witness-url https://witness.example.org/` to `audit` and the newer head must then carry the witness's signature. `audit --older` and `--newer` accept checkpoint files from either host as well as receipt bundles.
 
-**Alarm notice.** The witness writes `ALARM.json` and sends no message. Anyone can poll for it from any host with the public URLs, so no token is needed. `log-check` fails the check "witness has raised no alarm" when `<tenant>/ALARM.json` exists on the witness host, and the command then exits 1. The check runs only when `--checkpoints-url` and `--witness-url` are both set. Put this line in the crontab of a machine that is not the log's, and set `MAILTO` so that cron mails the output:
+**Alarm notice.** The witness writes `ALARM.json` and sends no message. Anyone can poll for it from any host with the public URLs, so no token is needed. `log-check` fails the check "witness has raised no alarm" when `<tenant>/ALARM.json` exists on the witness host, and the command then exits 1. The check runs only when `--checkpoints-url` and `--witness-url` are both set. The anchor does the same in its own directory, and `log-check` fails "anchor has raised no alarm" for it whenever `--anchor-url` is set. Put this line in the crontab of a machine that is not the log's, and set `MAILTO` so that cron mails the output:
 
 ```
 */10 * * * * out=$(agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --witness-url https://witness.example.org/ --tenant default --max-lag 900 2>&1) || printf '%s\n' "$out"
 ```
 
 The line prints only when a check fails. The witness never deletes `ALARM.json`, so the line keeps failing until the witness operator removes the file after the cause is understood.
+
+**The witness's state.** The witness writes the head that it signs to `state.json` before it publishes the signature. Only a missing `state.json` means that the witness has signed nothing for that log. If the file is there and the witness cannot read a head from it, the witness signs nothing for that log, and each run reports the log as `unavailable`, until the file is restored. Do not delete the file to start the witness again: a witness without its last head signs whatever history the log shows it.
 
 **Rotating the witness key.** Run these steps in `deploy/witness/` on the witness host. Keep the `witnessed` volume: it holds `state.json`, the last head the witness signed.
 

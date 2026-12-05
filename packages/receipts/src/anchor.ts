@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { canonicalize, dsseVerify, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { inclusionProof, leafHash, rootOf, verifyConsistency, verifyInclusion, type InclusionProof } from "./log.ts";
-import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
+import { TREEHEAD_TYPE, treeHeadOf } from "./receipt.ts";
 import { fetchLogKeys } from "./signer.ts";
 
 /**
@@ -39,8 +39,13 @@ export interface AnchorChain {
   chainId: number;
   /** the anchor's address, lowercase hex; every anchor is a zero-value transaction from it to itself */
   address: string;
-  /** sends `data` as calldata and resolves to the transaction hash; throws when fees are above the cap */
-  send(data: string): Promise<string>;
+  /**
+   * Sends `data` as calldata and resolves to the transaction hash; throws when fees are above the cap. The transaction
+   * takes the address's first nonce that is not in a block. `replaces` is the hash of an earlier send of the same data
+   * that is in no block: the new transaction takes its place, so the two cannot both land, and the new one cannot wait
+   * behind it.
+   */
+  send(data: string, replaces?: string): Promise<string>;
   /** null while the transaction is not in a block; `finalized` once that block is finalized */
   included(txHash: string): Promise<{ blockNumber: number; ok: boolean; finalized: boolean } | null>;
 }
@@ -105,6 +110,8 @@ interface State {
   anchored: Record<string, Entry>;
   /** sent and not yet finalized; `blockNumber` once it is in a block, `lostAt` once a reorg took it out again */
   pending?: { txHash: string; root: string; sentAt: string; entries: Entry[]; blockNumber?: number; lostAt?: string };
+  /** logs anchored before that the address's newest transaction does not cover: the next run that verifies one sends for it */
+  behind?: string[];
 }
 
 const safe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -139,12 +146,28 @@ export class Anchor {
     return this.o.chain.address;
   }
 
+  /**
+   * Only a state file that does not exist means that nothing is anchored yet. A file that cannot be read, or that does
+   * not hold a state, stops the run: an anchor that started again from nothing would forget the transaction in flight
+   * and the checkpoints that later ones must extend.
+   */
   private load(): State {
+    const file = join(this.o.outDir, "state.json");
+    let text: string;
     try {
-      return JSON.parse(readFileSync(join(this.o.outDir, "state.json"), "utf8")) as State;
-    } catch {
-      return { anchored: {} };
+      text = readFileSync(file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { anchored: {} };
+      throw new Error(`the anchor's state cannot be read: ${e instanceof Error ? e.message : String(e)}`);
     }
+    let s: State | null = null;
+    try {
+      s = JSON.parse(text) as State | null;
+    } catch {
+      /* not JSON: refused below */
+    }
+    if (!s || typeof s !== "object" || !s.anchored || typeof s.anchored !== "object") throw new Error(`${file} does not hold the anchor's state; nothing is sent until it is restored`);
+    return s;
   }
 
   private save(s: State): void {
@@ -185,16 +208,23 @@ export class Anchor {
   }
 
   private async pass(): Promise<AnchorRun> {
-    const state = this.load();
+    const unavailable = (reason: string): AnchorRun => {
+      this.warn(`agent-custody anchor: ${reason}`);
+      return { tenants: this.o.tenants.map((tenant) => ({ tenant, outcome: "unavailable", reason })), tx: { outcome: "none" } };
+    };
+    let state: State;
+    try {
+      state = this.load();
+    } catch (e) {
+      return unavailable(e instanceof Error ? e.message : String(e));
+    }
     // a transaction in flight holds the address's nonce: nothing new is sent until it is finalized, or fails and the next run resends
     if (state.pending) return { tenants: [], tx: await this.settle(state) };
     let keys: PublicKeyRef[];
     try {
       keys = (await fetchLogKeys(slash(this.o.logUrl), this.f)).keys;
     } catch (e) {
-      const reason = e instanceof Error ? e.message : String(e);
-      this.warn(`agent-custody anchor: ${reason}`);
-      return { tenants: this.o.tenants.map((tenant) => ({ tenant, outcome: "unavailable", reason })), tx: { outcome: "none" } };
+      return unavailable(e instanceof Error ? e.message : String(e));
     }
     const tenants: AnchorTenantOutcome[] = [];
     const entries: Entry[] = [];
@@ -208,12 +238,17 @@ export class Anchor {
         r = { outcome: { tenant, outcome: "unavailable", reason } };
       }
       tenants.push(r.outcome);
-      // Every transaction covers every log anchored before, at its new checkpoint or its last good one. A verifier
-      // then requires a record from the address's newest transaction, so an older record cannot be passed off as current.
-      const entry = r.entry ?? state.anchored[tenant];
+      // A transaction covers each log that this run verified. A log that moved goes in at its new checkpoint, and a
+      // log whose checkpoint is still the anchored one goes in at that checkpoint. A verifier requires a record from
+      // the address's newest transaction, so an older record cannot be passed off as current. A log that was refused,
+      // or that could not be read, stays out: its record keeps the block that it has, and the chain shows that the
+      // newest anchor does not cover it.
+      const entry = r.entry ?? (r.outcome.outcome === "unchanged" ? state.anchored[tenant] : undefined);
       if (entry) entries.push(entry);
     }
-    if (!tenants.some((t) => t.outcome === "moved")) return { tenants, tx: { outcome: "none" } };
+    // a log that an earlier transaction left out, and that verifies again, gets a transaction even if no log moved
+    const due = (t: AnchorTenantOutcome) => t.outcome === "moved" || (t.outcome === "unchanged" && (state.behind ?? []).includes(t.tenant));
+    if (!tenants.some(due)) return { tenants, tx: { outcome: "none" } };
     const root = rootOf(entries.map((e) => anchorLeaf(e.checkpoint)));
     let txHash: string;
     try {
@@ -224,6 +259,7 @@ export class Anchor {
       return { tenants, tx: { outcome: "failed", reason } };
     }
     state.pending = { txHash, root, sentAt: new Date().toISOString(), entries };
+    state.behind = Object.keys(state.anchored).filter((tenant) => !entries.some((e) => e.tenant === tenant));
     this.save(state);
     const deadline = Date.now() + (this.o.waitMs ?? 600_000);
     for (;;) {
@@ -238,8 +274,9 @@ export class Anchor {
     if (!cp) return { outcome: { tenant, outcome: "unavailable", reason: "no checkpoint published yet" } };
     const v = dsseVerify(cp.envelope, keys);
     if (!v.ok || cp.envelope.payloadType !== TREEHEAD_TYPE) return { outcome: this.refuse(tenant, `checkpoint does not verify against the log's published keys: ${v.ok ? "not a tree head" : v.error}`, cp.envelope) };
-    const head = v.payload as TreeHead;
-    const prev = state.anchored[tenant];
+    const head = treeHeadOf(v.payload);
+    if (!head) return { outcome: this.refuse(tenant, "the log signed a checkpoint that is not a tree head: its size, root, time, or log id is malformed", cp.envelope) };
+    const prev = Object.hasOwn(state.anchored, tenant) ? state.anchored[tenant] : undefined;
     if (prev) {
       if (prev.logId !== head.log) return { outcome: this.refuse(tenant, `checkpoint names log ${head.log ?? "none"}, the last one anchored named ${prev.logId ?? "none"}`, cp.envelope) };
       if (head.treeSize < prev.treeSize) return { outcome: this.refuse(tenant, `checkpoint at size ${head.treeSize} is smaller than the last one anchored at ${prev.treeSize}`, cp.envelope) };
@@ -272,21 +309,27 @@ export class Anchor {
         delete p.blockNumber;
         p.lostAt = new Date().toISOString();
         this.save(state);
-      } else if (p.lostAt && Date.now() - Date.parse(p.lostAt) >= (this.o.resendAfterMs ?? 1_800_000)) {
+      } else if (Date.now() - Date.parse(p.lostAt ?? p.sentAt) >= (this.o.resendAfterMs ?? 1_800_000)) {
+        // In no block for too long, counted from the reorg that took it out, or from the send when it never got into
+        // one: the nodes dropped it, or its fee is too low. The same root goes out again in its place. Without this,
+        // a transaction that never lands holds the address, and nothing is anchored again.
+        const lost = p.txHash;
         try {
-          p.txHash = await this.o.chain.send(anchorCalldata(p.root));
+          p.txHash = await this.o.chain.send(anchorCalldata(p.root), lost);
           p.sentAt = new Date().toISOString();
           delete p.lostAt;
           this.save(state);
-          this.warn(`agent-custody anchor: the reorged transaction did not land again; sent the same root as ${p.txHash}`);
+          this.warn(`agent-custody anchor: transaction ${lost} is in no block; sent the same root again as ${p.txHash}`);
         } catch (e) {
-          this.warn(`agent-custody anchor: resending after a reorg: ${e instanceof Error ? e.message : String(e)}`);
+          this.warn(`agent-custody anchor: sending the root of ${lost} again: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
       return { outcome: "pending", txHash: p.txHash, sentAt: p.sentAt };
     }
     if (!inc.ok) {
       delete state.pending;
+      // the failed transaction is the address's newest, so no record is from the newest any more
+      state.behind = Object.keys(state.anchored);
       this.save(state);
       const reason = `transaction ${p.txHash} failed in block ${inc.blockNumber}`;
       this.warn(`agent-custody anchor: ${reason}; the checkpoints go in the next run`);
@@ -336,7 +379,11 @@ export class Anchor {
     if (this.timers.length) return;
     this.timers.push(setInterval(() => void this.runOnce(), everyMs));
     this.timers.push(setInterval(() => {
-      if (this.pending) void this.runOnce();
+      try {
+        if (this.pending) void this.runOnce();
+      } catch {
+        /* a state that cannot be read: the next full run reports it */
+      }
     }, settleMs));
     for (const t of this.timers) t.unref?.();
     void this.runOnce();
@@ -390,7 +437,8 @@ export async function checkAnchorRecord(record: AnchorRecord, o: AnchorCheckOpti
   if (lower(a.address) !== address) return { ok: false, error: `anchored from ${a.address}, the pinned anchor is ${o.address}` };
   const v = dsseVerify(record.checkpoint, o.logKeys);
   if (!v.ok || record.checkpoint.payloadType !== TREEHEAD_TYPE) return { ok: false, error: `checkpoint does not verify against the log's keys: ${v.ok ? "not a tree head" : v.error}` };
-  const head = v.payload as TreeHead;
+  const head = treeHeadOf(v.payload);
+  if (!head) return { ok: false, error: "the checkpoint is not a tree head: its size, root, time, or log id is malformed" };
   if (head.treeSize !== record.treeSize || head.rootHash !== record.rootHash || head.log !== record.logId) return { ok: false, error: "the record's size, root, or log id is not the checkpoint's" };
   if (!verifyInclusion(anchorLeaf(record.checkpoint), a.proof, a.root)) return { ok: false, error: "the checkpoint is not under the anchored root" };
   let data: string;
@@ -420,7 +468,8 @@ export async function checkAnchorRecord(record: AnchorRecord, o: AnchorCheckOpti
       if (!block || lower(block.hash) !== lower(receipt.blockHash)) return { ok: false, error: `block ${a.blockNumber} is not the one the transaction is in` };
       const fin = (await rpc(f, url, "eth_getBlockByNumber", ["finalized", false])) as Record<string, unknown> | null;
       const here = { blockHash: String(lower(block.hash)), blockNumber: a.blockNumber, blockTime: new Date(Number(block.timestamp) * 1000).toISOString(), finalized: fin !== null && Number(fin.number) >= a.blockNumber };
-      if (seen && seen.blockHash !== here.blockHash) return { ok: false, error: `the endpoints disagree on block ${a.blockNumber}` };
+      // every endpoint must give the same block and the same time for it, so no single endpoint decides when the anchor was made
+      if (seen && (seen.blockHash !== here.blockHash || seen.blockTime !== here.blockTime)) return { ok: false, error: `the endpoints disagree on block ${a.blockNumber}` };
       // finality is only as good as the least-finalized endpoint says
       seen = seen ? { ...here, finalized: seen.finalized && here.finalized } : here;
     } catch (e) {

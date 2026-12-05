@@ -4,12 +4,12 @@
 // to different people, and against the log's operator rewriting history, because the witness kept the earlier
 // head and refuses, loudly, when the new one does not extend it. It is the phase of the hosted log that makes the
 // log hold against us. It publishes what it signs as files, to be served from a host of its own.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { dsseCountersign, dsseVerify, publicKeyFromPem, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 import { verifyConsistency } from "./log.ts";
-import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
-import type { KeyDocument } from "./signer.ts";
+import { isSizeAndRoot, TREEHEAD_TYPE, treeHeadOf } from "./receipt.ts";
+import { fetchLogKeys, type KeyDocument } from "./signer.ts";
 
 export interface WitnessOptions {
   /** the log's API base, e.g. https://log.example.com/; the key document and consistency proofs come from here */
@@ -48,16 +48,42 @@ interface State {
 }
 
 const safe = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "_");
+const slash = (u: string) => (u.endsWith("/") ? u : `${u}/`);
+
+/** Replaces a file by a whole copy that is on the disk before the name points at it, and then synchronizes the directory. */
+function replaceFile(file: string, text: string): void {
+  const sync = (path: string, flags: string, write: (fd: number) => void = () => {}) => {
+    const fd = openSync(path, flags);
+    try {
+      write(fd);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  sync(`${file}.tmp`, "w", (fd) => writeFileSync(fd, text));
+  renameSync(`${file}.tmp`, file);
+  sync(dirname(file), "r");
+}
 
 export class Witness {
   private readonly o: WitnessOptions;
   private readonly f: typeof fetch;
   private readonly warn: (m: string) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private running: Promise<WitnessOutcome[]> | null = null;
   constructor(opts: WitnessOptions) {
     this.o = opts;
     this.f = opts.fetch ?? fetch;
-    this.warn = opts.warn ?? ((m) => console.error(m));
+    const warn = opts.warn ?? ((m) => console.error(m));
+    // a warning that cannot be written must not end a run
+    this.warn = (m) => {
+      try {
+        warn(m);
+      } catch {
+        /* the outcome of the run still says what went wrong */
+      }
+    };
     mkdirSync(join(opts.outDir, ".well-known"), { recursive: true });
     // The witness's own key document, for verifiers to pin the way they pin the log's.
     const doc: KeyDocument = { keys: [{ keyid: opts.key.keyid, alg: "ed25519", publicKeyPem: opts.key.publicKey.export({ type: "spki", format: "pem" }) as string, validFrom: new Date().toISOString() }] };
@@ -74,43 +100,61 @@ export class Witness {
     return d;
   }
 
+  /**
+   * The last head signed, or null when this witness has signed none. Only a state file that does not exist means
+   * "none": a file that cannot be read, or that does not hold a head, stops the run for that log. A witness that
+   * started again from nothing would sign whatever history the log showed it next.
+   */
   private state(tenant: string): State | null {
+    const file = join(this.folder(tenant), "state.json");
+    let text: string;
     try {
-      return JSON.parse(readFileSync(join(this.folder(tenant), "state.json"), "utf8")) as State;
-    } catch {
-      return null;
+      text = readFileSync(file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new Error(`the last head signed for ${tenant} cannot be read: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }
-
-  private async logKeys(): Promise<PublicKeyRef[]> {
-    const res = await this.f(new URL("/.well-known/agent-custody-log.json", this.o.logUrl), { signal: AbortSignal.timeout(10_000) });
-    if (!res.ok) throw new Error(`log key document: ${res.status}`);
-    const doc = (await res.json()) as KeyDocument;
-    return doc.keys.map((k) => publicKeyFromPem(k.publicKeyPem));
+    let s: State | null = null;
+    try {
+      s = JSON.parse(text) as State | null;
+    } catch {
+      /* not JSON: refused below */
+    }
+    if (!s || typeof s !== "object" || !isSizeAndRoot(s.treeSize, s.rootHash) || (s.logId !== undefined && typeof s.logId !== "string")) throw new Error(`${file} does not hold the last head signed for ${tenant}; nothing is signed until it is restored`);
+    return s;
   }
 
   private async latest(tenant: string): Promise<{ envelope: Envelope } | null> {
-    const base = this.o.checkpointsUrl.endsWith("/") ? this.o.checkpointsUrl : `${this.o.checkpointsUrl}/`;
-    const res = await this.f(new URL(`${safe(tenant)}/latest.json`, base), { signal: AbortSignal.timeout(10_000) });
+    const res = await this.f(new URL(`${safe(tenant)}/latest.json`, slash(this.o.checkpointsUrl)), { signal: AbortSignal.timeout(10_000) });
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`checkpoint for ${tenant}: ${res.status}`);
     return (await res.json()) as { envelope: Envelope };
   }
 
   private async proof(tenant: string, oldSize: number, newSize: number): Promise<string[]> {
-    const base = this.o.logUrl.endsWith("/") ? this.o.logUrl : `${this.o.logUrl}/`;
     const path = tenant === "default" ? `consistency?old=${oldSize}&new=${newSize}` : `t/${tenant}/consistency?old=${oldSize}&new=${newSize}`;
-    const res = await this.f(new URL(path, base), { signal: AbortSignal.timeout(10_000) });
+    const res = await this.f(new URL(path, slash(this.o.logUrl)), { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`consistency proof for ${tenant}: ${res.status}`);
     return ((await res.json()) as { hashes: string[] }).hashes;
   }
 
-  /** One pass over every watched log. Never throws; every outcome is returned and the bad ones are also on disk. */
-  async runOnce(): Promise<WitnessOutcome[]> {
+  /**
+   * One pass over every watched log. Never throws; every outcome is returned and the bad ones are also on disk. Runs
+   * that overlap share one pass, so two passes never read and write one state at the same time.
+   */
+  runOnce(): Promise<WitnessOutcome[]> {
+    this.running ??= this.pass().finally(() => {
+      this.running = null;
+    });
+    return this.running;
+  }
+
+  private async pass(): Promise<WitnessOutcome[]> {
     const out: WitnessOutcome[] = [];
     let keys: PublicKeyRef[];
     try {
-      keys = await this.logKeys();
+      // each listed key must be the key its keyid names, as for every other reader of the log's key document
+      keys = (await fetchLogKeys(slash(this.o.logUrl), this.f)).keys;
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       this.warn(`agent-custody witness: ${reason}`);
@@ -133,26 +177,32 @@ export class Witness {
     if (!cp) return { tenant, outcome: "unavailable", reason: "no checkpoint published yet" };
     const v = dsseVerify(cp.envelope, keys);
     if (!v.ok || cp.envelope.payloadType !== TREEHEAD_TYPE) return this.refuse(tenant, `checkpoint does not verify against the log's published keys: ${v.ok ? "not a tree head" : v.error}`, cp.envelope);
-    const head = v.payload as TreeHead;
+    const head = treeHeadOf(v.payload);
+    if (!head) return this.refuse(tenant, "the log signed a checkpoint that is not a tree head: its size, root, time, or log id is malformed", cp.envelope);
     const prev = this.state(tenant);
+    const dir = this.folder(tenant);
     if (prev) {
       if (prev.logId !== head.log) return this.refuse(tenant, `checkpoint names log ${head.log ?? "none"}, the last one signed named ${prev.logId ?? "none"}`, cp.envelope);
       if (head.treeSize < prev.treeSize) return this.refuse(tenant, `checkpoint at size ${head.treeSize} is smaller than the last one signed at ${prev.treeSize}`, cp.envelope);
       if (head.treeSize === prev.treeSize) {
         if (head.rootHash !== prev.rootHash) return this.refuse(tenant, `a different root at the same size ${head.treeSize}: the log shows two histories`, cp.envelope);
-        return { tenant, outcome: "unchanged", treeSize: head.treeSize };
+        // A stop between the state and the files leaves this head signed and not published. It is published now.
+        if (existsSync(join(dir, `${head.treeSize}.json`))) return { tenant, outcome: "unchanged", treeSize: head.treeSize };
+      } else {
+        const proof = await this.proof(tenant, prev.treeSize, head.treeSize);
+        if (!verifyConsistency(prev.treeSize, prev.rootHash, head.treeSize, head.rootHash, proof)) return this.refuse(tenant, `the log at ${head.treeSize} does not extend the head signed at ${prev.treeSize}: history was rewritten`, cp.envelope);
       }
-      const proof = await this.proof(tenant, prev.treeSize, head.treeSize);
-      if (!verifyConsistency(prev.treeSize, prev.rootHash, head.treeSize, head.rootHash, proof)) return this.refuse(tenant, `the log at ${head.treeSize} does not extend the head signed at ${prev.treeSize}: history was rewritten`, cp.envelope);
     }
     const envelope = dsseCountersign(cp.envelope, this.o.key);
     const at = new Date().toISOString();
     const record: WitnessedCheckpoint = { tenant, logId: head.log, treeSize: head.treeSize, rootHash: head.rootHash, envelope, witness: { keyid: this.o.key.keyid, at } };
-    const dir = this.folder(tenant);
     const text = JSON.stringify(record, null, 2);
-    writeFileSync(join(dir, `${head.treeSize}.json`), text);
-    writeFileSync(join(dir, "latest.json"), text);
-    writeFileSync(join(dir, "state.json"), JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash, logId: head.log } satisfies State));
+    // The state goes first, and is on the disk before a signature is published. A witness that published first and
+    // then stopped would start again from the older head, and could sign a second history at this size.
+    replaceFile(join(dir, "state.json"), JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash, logId: head.log } satisfies State));
+    replaceFile(join(dir, "latest.json"), text);
+    // written last: while it is absent, the next run publishes this head again
+    replaceFile(join(dir, `${head.treeSize}.json`), text);
     return { tenant, outcome: "countersigned", treeSize: head.treeSize };
   }
 
@@ -172,9 +222,11 @@ export class Witness {
 
   start(everyMs = 300_000): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.runOnce(), everyMs);
+    // a run that is still going when the next one is due is shared, not started again, and no run rejects unhandled
+    const run = () => void this.runOnce().catch((e: unknown) => this.warn(`agent-custody witness: ${e instanceof Error ? e.message : String(e)}`));
+    this.timer = setInterval(run, everyMs);
     this.timer.unref?.();
-    void this.runOnce();
+    run();
   }
 
   stop(): void {
@@ -189,5 +241,9 @@ export async function fetchWitnessKeys(witnessUrl: string, f: typeof fetch = fet
   if (!res.ok) throw new Error(`witness ${witnessUrl} serves no key document: ${res.status}`);
   const doc = (await res.json()) as KeyDocument;
   if (!Array.isArray(doc.keys) || doc.keys.length === 0) throw new Error(`witness ${witnessUrl} lists no keys`);
-  return doc.keys.map((k) => publicKeyFromPem(k.publicKeyPem));
+  return doc.keys.map((k) => {
+    const ref = publicKeyFromPem(k.publicKeyPem);
+    if (ref.keyid !== k.keyid) throw new Error(`witness ${witnessUrl} lists key ${String(k.keyid).slice(0, 12)} whose pem has keyid ${ref.keyid.slice(0, 12)}`);
+    return ref;
+  });
 }
