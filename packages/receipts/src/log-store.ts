@@ -442,7 +442,7 @@ export interface OperatorRecord {
 /** A policy version a tenant published: a name for the digest that receipts carry. Never read by the gateway. */
 export interface PolicyRecord { id: string; tenantId: string; name: string; digest: string; bytes: number; createdAt: string; createdBy: string }
 
-/** A tenant that the database does not have. `disableTenant` and `enableTenant` throw it after they asked the database, not the cache of `tenant`. */
+/** A tenant that the database does not have. `disableTenant` and `enableTenant` throw it: they ask the database in the statement that changes the row, not the cache of `tenant`. */
 export class UnknownTenant extends Error {}
 
 /** Tenants and their tokens, in Postgres. Tokens are stored hashed; a lookup hashes what the caller presented. */
@@ -614,13 +614,20 @@ export class PostgresTenancy {
     await this.setDisabled(id, false, by);
   }
 
-  // The trail gets an entry when the state changed, and none for a tenant that was already there.
+  // The trail gets an entry when the state changed, and none for a tenant that was already there. One statement says
+  // whether the row changed and whether the tenant was there, both about one moment: a tenant that is made after it
+  // was not changed by this call, and the call does not end as if it had been.
   private async setDisabled(id: string, disabled: boolean, by?: string): Promise<void> {
     await this.init();
-    const changed = (await this.client.query(`UPDATE ${this.prefix}tenants SET disabled_at = ${disabled ? "now()" : "NULL"} WHERE id = $1 AND disabled_at IS ${disabled ? "" : "NOT "}NULL RETURNING id`, [id])).rows.length > 0;
+    const tenants = `${this.prefix}tenants`;
+    const [row] = (await this.client.query(
+      `WITH changed AS (UPDATE ${tenants} SET disabled_at = ${disabled ? "now()" : "NULL"} WHERE id = $1 AND disabled_at IS ${disabled ? "" : "NOT "}NULL RETURNING id)
+       SELECT EXISTS (SELECT 1 FROM changed) AS changed, EXISTS (SELECT 1 FROM ${tenants} WHERE id = $1) AS present`,
+      [id],
+    )).rows as { changed: boolean; present: boolean }[];
     this.tenantCache.delete(id);
-    if (changed) return this.record(by, disabled ? "tenant.disable" : "tenant.enable", id, {});
-    if (!(await this.tenant(id))) throw new UnknownTenant(`unknown tenant ${id}`);
+    if (row!.changed) return this.record(by, disabled ? "tenant.disable" : "tenant.enable", id, {});
+    if (!row!.present) throw new UnknownTenant(`unknown tenant ${id}`);
   }
 
   /**

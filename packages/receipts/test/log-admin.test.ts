@@ -365,6 +365,40 @@ describe("disabling a tenant and enabling it again", () => {
     }
   }, 30_000);
 
+  // "Disabled" is an answer that an operator acts on. A tenant that did not exist when the statement ran was not
+  // disabled by it, even when another instance makes it a moment later.
+  it("does not answer a disable as done for a tenant that another instance made right after the statement ran", async () => {
+    const d = new PGlite();
+    await d.query("SELECT 1");
+    const other = new PostgresTenancy(d);
+    await other.addTenant("default", "x");
+    const { token } = await other.addOperator("ada", "test");
+    let made = false;
+    const here = new PostgresTenancy({
+      query: async (text, values) => {
+        const answer = await d.query(text, values);
+        if (!made && /SET disabled_at/.test(text)) {
+          made = true;
+          await other.addTenant("late", "late", "test");
+        }
+        return answer;
+      },
+    });
+    const srv = await serveLog(postgresResolver(here), generateKeyPair(), { port: 0, trustProxy: true, admin: { tenancy: here, host: ADMIN_HOST } });
+    try {
+      const r = await as(srv.url, token)("POST", "admin/tenants/late/disable");
+      expect(made).toBe(true);
+      expect([r.status, await r.json()]).toEqual([404, { error: "unknown tenant" }]);
+      expect((await other.tenant("late"))!.disabledAt).toBeNull();
+      // the next request finds the tenant and disables it
+      expect(await (await as(srv.url, token)("POST", "admin/tenants/late/disable")).json()).toEqual({ disabled: "late" });
+      expect((await new PostgresTenancy(d).tenant("late"))!.disabledAt).not.toBeNull();
+    } finally {
+      await srv.close();
+      await d.close();
+    }
+  }, 30_000);
+
   it("a disabled tenant's appends are refused until it is enabled; each change is one entry; a tenant that does not exist answers 404 and leaves none", async () => {
     const f = await fresh();
     try {
