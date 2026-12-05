@@ -201,51 +201,121 @@ theorem leafHash_eq_nodeHash_collision {data : ByteArray} {l r : Digest} (h : le
 
 /--
 Entries at the signed tree size. `entries` are the entries of the log, and the tree is over their leaf hashes. When
-`log.ts` accepts a check of the leaf hash of `data` at index `i` against the root of that tree, `data` is the entry at
-index `i`, or two different byte strings have the same SHA-256 digest.
+`log.ts` accepts a check of the leaf hash of `data` at index `i` against the root of that tree, one of three things
+holds. `data` is the entry at index `i`. Or the entry at index `i` is another entry, and its leaf input and the leaf
+input of `data` are a SHA-256 collision. Or `inclusionCollision` answers two different 65-byte inputs with the same
+SHA-256 digest.
 -/
 theorem verifyInclusion_entry (entries : List ByteArray) (i : Nat) (data : ByteArray) (proof : List String)
     (rootHex : String) (hr : rootOfHex rootHex = some (root (entries.map leafHash)))
     (h : verifyInclusion (leafHash data).1 i entries.length proof rootHex = true) :
-    entries[i]? = some data ∨ ∃ x y, Sha256Collision x y := by
+    entries[i]? = some data ∨
+      (∃ e, entries[i]? = some e ∧ Sha256Collision (leafInput e) (leafInput data)) ∨
+      ∃ c, inclusionCollision (entries.map leafHash) i (leafHash data).1 proof = some c ∧ NodeInputCollision c := by
   rw [← List.length_map (f := leafHash)] at h
-  rcases verifyInclusion_sound_or_collision _ i _ proof rootHex hr h with ⟨d, h1, h2, -⟩ | ⟨c, -, -, -, hc⟩
+  rcases verifyInclusion_sound_or_collision _ i _ proof rootHex hr h with ⟨d, h1, h2, -⟩ | hc
   · rw [List.getElem?_map, Option.map_eq_some_iff] at h1
     obtain ⟨e, he, rfl⟩ := h1
     rcases leafHash_inj_or_collision (Subtype.ext h2) with rfl | hc
     · exact Or.inl he
-    · exact Or.inr ⟨_, _, hc⟩
-  · exact Or.inr ⟨_, _, hc⟩
+    · exact Or.inr (Or.inl ⟨e, he, hc⟩)
+  · exact Or.inr (Or.inr hc)
+
+/--
+The collision extractor for an entry at any tree size. It is a program. It runs `Merkle.inclusionMember` on the tree
+over the leaf hashes of `entries`, and it turns the answer into two byte strings:
+- for `leaf`, the leaf input of an entry that is not `data` and has the leaf hash of `data`, and the leaf input of
+  `data`;
+- for `emptyRoot`, the leaf input of `data` and the empty byte string;
+- for `leafIsNode`, the leaf input of `data` and a node input;
+- for `nodeIsEmpty`, a node input and the empty byte string;
+- for `nodeIsLeaf`, the leaf input of an entry with that node hash as its leaf hash, and the node input;
+- for `collision`, two node inputs.
+-/
+def entryCollision (entries : List ByteArray) (i n : Nat) (data : ByteArray) (proof : List String) :
+    Option (ByteArray × ByteArray) :=
+  match proof.mapM hashOfHex with
+  | none => none
+  | some p =>
+    match Merkle.inclusionMember nodeHash emptyRoot (entries.map leafHash) i n (leafHash data) p with
+    | none => none
+    | some .leaf =>
+      (entries.find? (fun e => decide (leafHash e = leafHash data ∧ e ≠ data))).map
+        (fun e => (leafInput e, leafInput data))
+    | some .emptyRoot => some (leafInput data, ByteArray.empty)
+    | some (.leafIsNode a b) => some (leafInput data, nodeInput a b)
+    | some (.nodeIsEmpty a b) => some (nodeInput a b, ByteArray.empty)
+    | some (.nodeIsLeaf a b) =>
+      (entries.find? (fun e => decide (leafHash e = nodeHash a b))).map (fun e => (leafInput e, nodeInput a b))
+    | some (.collision c) => some (collisionInputs c)
+
+/-- Each answer of `entryCollision` is a SHA-256 collision. This needs no hypothesis. -/
+theorem entryCollision_sound {entries : List ByteArray} {i n : Nat} {data : ByteArray} {proof : List String}
+    {c : ByteArray × ByteArray} (h : entryCollision entries i n data proof = some c) : Sha256Collision c.1 c.2 := by
+  unfold entryCollision at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · obtain ⟨e, he, rfl⟩ := Option.map_eq_some_iff.mp h
+      have hp := List.find?_some he
+      simp only [decide_eq_true_eq] at hp
+      exact ⟨fun hi => hp.2 (leafInput_inj hi), hash_eq_of_sha256_eq hp.1⟩
+    · rename_i hw
+      cases h
+      exact ⟨leafInput_ne_empty data, hash_eq_of_sha256_eq (Merkle.inclusionMember_holds nodeHash emptyRoot hw).2⟩
+    · rename_i hw
+      cases h
+      exact leafHash_eq_nodeHash_collision (Merkle.inclusionMember_holds nodeHash emptyRoot hw).symm
+    · rename_i hw
+      cases h
+      exact ⟨nodeInput_ne_empty _ _, hash_eq_of_sha256_eq (Merkle.inclusionMember_holds nodeHash emptyRoot hw)⟩
+    · obtain ⟨e, he, rfl⟩ := Option.map_eq_some_iff.mp h
+      have hp := List.find?_some he
+      simp only [decide_eq_true_eq] at hp
+      exact leafHash_eq_nodeHash_collision hp
+    · rename_i hw
+      cases h
+      exact (collisionInputs_collision (Merkle.inclusionMember_holds nodeHash emptyRoot hw)).2.2
 
 /--
 Entries at any tree size. The inclusion check does not pin the tree size, so a proof can stop at an interior node and
-name it as a leaf. Domain separation closes that: when `log.ts` accepts a check of the leaf hash of `data` against the
-root of the tree over `entries`, at any index `i` and any tree size `n`, `data` is one of the entries, or two different
-byte strings have the same SHA-256 digest. The theorem does not say at which index `data` is.
+name it as a leaf. When `log.ts` accepts a check of the leaf hash of `data` against the root of the tree over
+`entries`, at any index `i` and any tree size `n`, one of two things holds. Either `data` is one of the entries, or
+`entryCollision` answers two different byte strings with the same SHA-256 digest. The theorem does not say at which
+index `data` is.
 -/
 theorem verifyInclusion_entry_any_size (entries : List ByteArray) (i n : Nat) (data : ByteArray)
     (proof : List String) (rootHex : String) (hr : rootOfHex rootHex = some (root (entries.map leafHash)))
     (h : verifyInclusion (leafHash data).1 i n proof rootHex = true) :
-    data ∈ entries ∨ ∃ x y, Sha256Collision x y := by
-  obtain ⟨l, p, r, hl, -, hr', hv⟩ := verifyInclusion_parsed h
+    data ∈ entries ∨ ∃ c, entryCollision entries i n data proof = some c ∧ Sha256Collision c.1 c.2 := by
+  obtain ⟨l, p, r, hl, hp, hr', hv⟩ := verifyInclusion_parsed h
   rw [hr] at hr'; cases hr'
   have hl' : l = leafHash data := Subtype.ext (digestOf_val hl)
   subst hl'
-  have ofMem : ∀ {d : Digest}, d ∈ entries.map leafHash → ∃ e, e ∈ entries ∧ leafHash e = d := by
-    intro d hd
-    exact List.mem_map.mp hd
-  rcases Merkle.verifyInclusion_member nodeHash emptyRoot _ i n _ p hv with
-    hmem | ⟨-, he⟩ | ⟨a, b, hn⟩ | ⟨c, hc⟩
-  · obtain ⟨e, he, heq⟩ := ofMem hmem
-    rcases leafHash_inj_or_collision heq with rfl | hc
-    · exact Or.inl he
-    · exact Or.inr ⟨_, _, hc⟩
-  · exact Or.inr ⟨_, _, leafInput_ne_empty data, hash_eq_of_sha256_eq he⟩
-  · rcases hn with hn | hn | hn
-    · exact Or.inr ⟨_, _, leafHash_eq_nodeHash_collision hn.symm⟩
-    · exact Or.inr ⟨_, _, nodeInput_ne_empty a b, hash_eq_of_sha256_eq hn⟩
-    · obtain ⟨e, -, heq⟩ := ofMem hn
-      exact Or.inr ⟨_, _, leafHash_eq_nodeHash_collision heq⟩
-  · exact Or.inr ⟨_, _, (collisionInputs_collision hc).2.2⟩
+  by_cases hmem : data ∈ entries
+  · exact Or.inl hmem
+  obtain ⟨w, hw, hholds⟩ := Merkle.verifyInclusion_member nodeHash emptyRoot _ i n _ p hv
+  suffices hs : ∃ c, entryCollision entries i n data proof = some c by
+    obtain ⟨c, hc⟩ := hs
+    exact Or.inr ⟨c, hc, entryCollision_sound hc⟩
+  -- an entry that `find?` looks for is in `entries`, so `find?` has an answer
+  have found : ∀ (q : ByteArray → Bool) (f : ByteArray → ByteArray × ByteArray), (∃ e, e ∈ entries ∧ q e = true) →
+      ∃ c, (entries.find? q).map f = some c := by
+    intro q f he
+    obtain ⟨e, he'⟩ := Option.isSome_iff_exists.mp (List.find?_isSome.mpr he)
+    exact ⟨f e, by rw [he']; rfl⟩
+  simp only [entryCollision, hp, hw]
+  cases w with
+  | leaf =>
+    obtain ⟨e, he, heq⟩ := List.mem_map.mp hholds
+    exact found _ _ ⟨e, he, decide_eq_true ⟨heq, fun hed => hmem (hed ▸ he)⟩⟩
+  | nodeIsLeaf a b =>
+    obtain ⟨e, he, heq⟩ := List.mem_map.mp hholds
+    exact found _ _ ⟨e, he, decide_eq_true heq⟩
+  | emptyRoot => exact ⟨_, rfl⟩
+  | leafIsNode a b => exact ⟨_, rfl⟩
+  | nodeIsEmpty a b => exact ⟨_, rfl⟩
+  | collision c => exact ⟨_, rfl⟩
 
 end AgentCustodySpec.Log

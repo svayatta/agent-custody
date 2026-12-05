@@ -21,7 +21,8 @@ In the tables, a **collision of `node`** is two different pairs of children with
 | `verifyInclusion_sound_or_collision` | If a proof verifies against the root of tree `l`, for leaf `x` at index `i` and tree size `l.length`, then one of two things holds. Either `x` is the leaf at index `i` of `l` and the proof is exactly that leaf's audit path, or the extractor `inclusionCollision l i x proof` answers a collision of `node`. |
 | `inclusionCollision_isCollision` | Each answer of `inclusionCollision` is a collision of `node`. This has no hypothesis. |
 | `verifyInclusion_sound` | Corollary: if `node` is injective, an accepted proof puts `x` at index `i`, and it is the audit path. An abstract hash type can have an injective `node`. SHA-256 cannot. |
-| `verifyInclusion_member` | For any index and any tree size, also a size that is not `l.length`: if a proof for `x` verifies against the root of tree `l`, then `x` is a leaf of `l`, or `l` is empty and `x` is the empty tree's root, or a node hash is equal to `x`, to the empty tree's root, or to a leaf of `l`, or `node` has a collision. This theorem has no extractor: it states that the values exist. |
+| `verifyInclusion_member` | For any index and any tree size, also a size that is not `l.length`: if a proof for `x` verifies against the root of tree `l`, then the extractor `inclusionMember l i n x proof` has an answer, and the answer holds. An answer is one of six cases: `x` is a leaf of `l`; `l` is empty and `x` is the empty tree's root; `x` is the node hash of two values that the answer gives; the node hash of two values that the answer gives is the empty tree's root; that node hash is a leaf of `l`; or the answer is a collision of `node`. |
+| `inclusionMember_holds` | Each answer of `inclusionMember` holds. This has no hypothesis. |
 
 [`AgentCustodySpec/ConsistencyProofs.lean`](AgentCustodySpec/ConsistencyProofs.lean) covers the consistency proofs, modelled from `verifyConsistency` and `subproof` in `log.ts`.
 
@@ -55,10 +56,13 @@ Writing this proof found a gap. `log.ts` accepted any old root at old size 0, wh
 | `Log.leafInput_ne_nodeInput` | Domain separation: a leaf input and a node input are different byte strings, because the first byte is `0x00` in one and `0x01` in the other. |
 | `Log.leafHash_eq_nodeHash_collision` | If a leaf hash is equal to a node hash, the leaf input and the node input are a SHA-256 collision. |
 | `Log.leafHash_inj_or_collision` | Two entries with the same leaf hash are the same entry, or their leaf inputs are a SHA-256 collision. |
-| `Log.verifyInclusion_entry` | The tree is over the leaf hashes of `entries`. If `Log.verifyInclusion` accepts the leaf hash of `data` at index `i`, at tree size `entries.length`, then `data` is the entry at index `i`, or a SHA-256 collision exists. |
-| `Log.verifyInclusion_entry_any_size` | The same tree, any index and any tree size. If `Log.verifyInclusion` accepts the leaf hash of `data`, then `data` is one of the entries, or a SHA-256 collision exists. Thus a proof that stops at an interior node and names it as a leaf does not pass for an entry. The theorem does not say at which index `data` is. |
+| `Log.verifyInclusion_entry` | The tree is over the leaf hashes of `entries`. If `Log.verifyInclusion` accepts the leaf hash of `data` at index `i`, at tree size `entries.length`, then one of three things holds. `data` is the entry at index `i`. Or the entry at index `i` is another entry `e`, and `leafInput e` and `leafInput data` are a SHA-256 collision. Or the extractor `Log.inclusionCollision` answers two different 65-byte inputs with the same SHA-256 digest. |
+| `Log.verifyInclusion_entry_any_size` | The same tree, any index and any tree size. If `Log.verifyInclusion` accepts the leaf hash of `data`, then `data` is one of the entries, or the extractor `Log.entryCollision entries i n data proof` answers two different byte strings with the same SHA-256 digest. The theorem does not say at which index `data` is. |
+| `Log.entryCollision_sound` | Each answer of `Log.entryCollision` is two different byte strings with the same SHA-256 digest. This has no hypothesis. |
 
-The two `_entry` theorems state that a collision exists. They do not come with an extractor program.
+`Log.entryCollision` runs `inclusionMember` and turns its answer into two byte strings. When the walk of a proof ends at an interior node of the tree, and the hash of that node is the leaf hash of `data`, the two byte strings are `leafInput data` and the node input of that node. They are different because of the first byte. The other answers are a leaf input and the empty input, a node input and the empty input, a node input and the leaf input of an entry, the leaf inputs of two entries, or two node inputs. So `Log.verifyInclusion_entry_any_size` does not say that such a proof is refused. It says that, when the check accepts it and `data` is not an entry, the program computes a SHA-256 collision from the entries and the inputs of the check.
+
+In each theorem above, the alternative to the honest conclusion names its values: it is the answer of an extractor, or it is about the entry at index `i`. No theorem has an alternative of the form "a collision exists", because that statement is true by itself and such a theorem would hold for any check.
 
 Each theorem depends only on Lean's standard axioms: `propext`, `Classical.choice` and `Quot.sound`. [`check-axioms.sh`](check-axioms.sh) prints the axioms of every theorem above with `#print axioms` ([`Axioms.lean`](Axioms.lean)). It fails if any theorem depends on another axiom, which is how a `sorry` (`sorryAx`), a `native_decide` (`Lean.ofReduceBool`), or a new `axiom` would show.
 
@@ -66,7 +70,7 @@ Each theorem depends only on Lean's standard axioms: `propext`, `Classical.choic
 
 - **Nothing about SHA-256 is assumed in a theorem.** The theorems above give a collision. They do not say that a collision is hard to find. That SHA-256 collisions are hard to find is the usual trust in SHA-256, and it stays outside the model.
 - **`Sha256.hash` is the model's SHA-256, and it is tested, not proved.** No theorem says that `Sha256.hash` computes the function of FIPS 180-4. `lake exe vectors` checks the FIPS examples and the Merkle vectors, and the fuzzer compares the model's verdicts with those of the three verifiers. Only the width of the digest is proved.
-- **An extractor reads the leaves of the tree.** `inclusionCollision` and `consistencyCollision` take the leaf hashes of the tree whose root the check used. A party that has an accepted proof and not the leaves cannot run them.
+- **An extractor reads the leaves of the tree.** `inclusionCollision`, `consistencyCollision` and `inclusionMember` take the leaf hashes of the tree whose root the check used, and `Log.entryCollision` takes the entries. A party that has an accepted proof and not the leaves cannot run them.
 - **The width of each hash.** On byte arrays of any width, `sha256(0x01 ‖ left ‖ right)` keeps its input when the boundary between the children moves, and that is not a collision. So the model, like `log.ts` and the Python verifier, refuses before the loop any proof hash that is not 64 lowercase hex digits, any root that is not 64 lowercase hex digits, and any leaf that is not 32 bytes. The theorems of `LogProofs.lean` are about checks that pass those refusals.
 - **Not modelled: signatures, canonical JSON, and the receipt checks.** The model has no Ed25519, no DSSE envelope, no signed tree head, no canonical JSON, and none of the checks of `verifyBundle` (delegation, approvals, capture notes, facts). The theorems take the root of the tree as given. That the root comes from a signed tree head is a check of `verifyBundle`, outside the model.
 - **Sizes and indices are integers.** The model takes natural numbers. `log.ts` works on JavaScript numbers, so before its loops it refuses any index or size that is not a non-negative safe integer (`Number.isSafeInteger`). Without that check, the loops halve with floor and a fraction walks a real path: leaf 2's proof also passed at index 2.5. Vectors cover it, and `lake exe vectors` requires a case whose size is not a natural number to expect a refusal.
@@ -88,7 +92,7 @@ lake exe vectors
 
 `lake build` checks every proof. `lake exe vectors` runs these checks:
 - the FIPS 180-4 SHA-256 examples;
-- the collision extractors on a weak hash, `(a + b) % 4`: a proof for another leaf and another old root are accepted, and each extractor answers the collision;
+- the generic extractors on a weak hash, `(a + b) % 4`: a proof for another leaf, another old root, and an interior node as a leaf at another tree size are accepted, and each extractor answers the expected values;
 - `packages/receipts/vectors/merkle.json`: the leaf hashes, the root of every prefix, each inclusion and consistency verdict, and that `path` and `consistencyProof` produce each vector's proof;
 - changes that each accepted vector must refuse, because the vectors themselves hold almost only accepted proofs:
   - another leaf, index or root;
@@ -134,7 +138,6 @@ The fuzzer checks the hand-written code against the model on the cases it genera
 
 The remaining items of #224:
 - completeness of the consistency check (each proof that `consistencyProof` makes verifies);
-- an extractor program for the two `_entry` theorems, which now state only that a collision exists;
 - a proof that `Sha256.hash` is the function of FIPS 180-4;
 - the receipt acceptance rule of `verifyBundle`, with its signatures;
 - canonical JSON.

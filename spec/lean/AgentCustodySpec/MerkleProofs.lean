@@ -513,16 +513,177 @@ theorem verifyInclusion_sound [DecidableEq H] (hinj : ∀ a b c d, node a b = no
 /-! ## Any tree size -/
 
 /--
-What an accepted walk says when the tree size `n` of the proof is not the size of the tree `l`. The walk can stop at an
-interior node of `l`, so the leaf `x` is not always a leaf of `l`. One of four things holds:
-- `x` is a leaf of `l`;
-- `l` is empty and `x` is the empty tree's root;
-- a node hash is equal to `x`, to the empty tree's root, or to a leaf of `l`;
-- `node` has a collision.
+What `downMember` answers about a leaf `x` and a tree `l`, when the tree size of the proof is possibly not the size of
+`l`. `Member.Holds` gives the statement of each case.
 -/
-theorem down_member : ∀ (q l : List H) (i n : Nat) (x : H), down node i n x q = some (mth node empty l) →
-    x ∈ l ∨ (l = [] ∧ x = empty) ∨ (∃ a b, node a b = x ∨ node a b = empty ∨ node a b ∈ l) ∨
-      ∃ c, IsCollision node c := by
+inductive Member (H : Type) where
+  /-- `x` is a leaf of `l`. -/
+  | leaf : Member H
+  /-- `l` is empty and `x` is the empty tree's root. -/
+  | emptyRoot : Member H
+  /-- `x` is the node hash of `a` and `b`: the proof names an interior node of `l` as a leaf. -/
+  | leafIsNode (a b : H) : Member H
+  /-- The node hash of `a` and `b` is the empty tree's root. -/
+  | nodeIsEmpty (a b : H) : Member H
+  /-- The node hash of `a` and `b` is a leaf of `l`. -/
+  | nodeIsLeaf (a b : H) : Member H
+  /-- A collision of `node`. -/
+  | collision (c : (H × H) × (H × H)) : Member H
+  deriving DecidableEq
+
+/-- The statement of each answer of `downMember`, for the tree `l` and the leaf `x`. -/
+def Member.Holds (l : List H) (x : H) : Member H → Prop
+  | .leaf => x ∈ l
+  | .emptyRoot => l = [] ∧ x = empty
+  | .leafIsNode a b => node a b = x
+  | .nodeIsEmpty a b => node a b = empty
+  | .nodeIsLeaf a b => node a b ∈ l
+  | .collision c => IsCollision node c
+
+/-- An answer for a part of the tree that is not empty is an answer for the tree. -/
+theorem Member.Holds.mono {l' l : List H} {x : H} {w : Member H} (hsub : ∀ y, y ∈ l' → y ∈ l) (hne : l' ≠ [])
+    (h : w.Holds node empty l' x) : w.Holds node empty l x := by
+  cases w with
+  | leaf => exact hsub _ h
+  | emptyRoot => exact absurd h.1 hne
+  | leafIsNode a b => exact h
+  | nodeIsEmpty a b => exact h
+  | nodeIsLeaf a b => exact hsub _ h
+  | collision c => exact h
+
+/--
+One level of the walk of `downMember`. `u` is the pair of children that the proof gives, beside the tree `l`. A tree of
+0 or 1 leaves has no node there: the answer is the node hash that is equal to the empty tree's root or to the leaf. In
+a larger tree, the same pair as the tree's node goes on with `next`, and another pair with the same node hash is a
+collision.
+-/
+def memberAt [DecidableEq H] (u : H × H) (l : List H) (next : Option (Member H)) : Option (Member H) :=
+  if l.length = 0 then (if node u.1 u.2 = empty then some (.nodeIsEmpty u.1 u.2) else none)
+  else if l.length = 1 then (if node u.1 u.2 ∈ l then some (.nodeIsLeaf u.1 u.2) else none)
+  else collisionAtMember u (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length))) next
+where
+  /-- As `collisionAt`, with the answer type of `downMember`. -/
+  collisionAtMember (u v : H × H) (next : Option (Member H)) : Option (Member H) :=
+    if u = v then next else if node u.1 u.2 = node v.1 v.2 then some (.collision (u, v)) else none
+
+/--
+The extractor for a proof at any tree size `n`. It walks the audit path `q`, root first, beside the tree `l`, as
+`downCollision` does. It answers which case of `Member` it finds, with the values of that case, or `none`.
+-/
+def downMember [DecidableEq H] (i n : Nat) (x : H) : List H → List H → Option (Member H)
+  | [], l =>
+    if l.length = 0 then (if x = empty then some .emptyRoot else none)
+    else if l.length = 1 then (if x ∈ l then some .leaf else none)
+    else if node (mth node empty (l.take (split l.length))) (mth node empty (l.drop (split l.length))) = x then
+      some (.leafIsNode (mth node empty (l.take (split l.length))) (mth node empty (l.drop (split l.length))))
+    else none
+  | s :: q, l =>
+    if n ≤ 1 then none
+    else if i < split n then
+      match down node i (split n) x q with
+      | none => none
+      | some r => memberAt node empty (r, s) l (downMember i (split n) x q (l.take (split l.length)))
+    else
+      match down node (i - split n) (n - split n) x q with
+      | none => none
+      | some r =>
+        memberAt node empty (s, r) l (downMember (i - split n) (n - split n) x q (l.drop (split l.length)))
+
+theorem take_split_sub {l : List H} (hn : 2 ≤ l.length) :
+    (∀ y, y ∈ l.take (split l.length) → y ∈ l) ∧ l.take (split l.length) ≠ [] := by
+  have hk0 := split_pos l.length
+  refine ⟨fun y hy => List.mem_of_mem_take hy, ?_⟩
+  intro e
+  have := congrArg List.length e
+  simp only [List.length_take, List.length_nil] at this
+  omega
+
+theorem drop_split_sub {l : List H} (hn : 2 ≤ l.length) :
+    (∀ y, y ∈ l.drop (split l.length) → y ∈ l) ∧ l.drop (split l.length) ≠ [] := by
+  have := split_lt hn
+  refine ⟨fun y hy => List.mem_of_mem_drop hy, ?_⟩
+  intro e
+  have := congrArg List.length e
+  simp only [List.length_drop, List.length_nil] at this
+  omega
+
+theorem memberAt_holds [DecidableEq H] {u : H × H} {l : List H} {x : H} {next : Option (Member H)} {w : Member H}
+    (hn : 2 ≤ l.length → ∀ w, next = some w → w.Holds node empty l x)
+    (h : memberAt node empty u l next = some w) : w.Holds node empty l x := by
+  unfold memberAt at h
+  split at h
+  · split at h
+    · cases h; assumption
+    · cases h
+  · split at h
+    · split at h
+      · cases h; assumption
+      · cases h
+    · unfold memberAt.collisionAtMember at h
+      split at h
+      · exact hn (by omega) w h
+      · split at h
+        · cases h; exact ⟨by assumption, by assumption⟩
+        · cases h
+
+/-- Each answer of `downMember` holds. This needs no hypothesis. -/
+theorem downMember_holds [DecidableEq H] : ∀ (q l : List H) (i n : Nat) (x : H) (w : Member H),
+    downMember node empty i n x q l = some w → w.Holds node empty l x := by
+  intro q
+  induction q with
+  | nil =>
+    intro l i n x w h
+    simp only [downMember] at h
+    split at h
+    · split at h
+      · cases h; exact ⟨List.eq_nil_of_length_eq_zero (by assumption), by assumption⟩
+      · cases h
+    · split at h
+      · split at h
+        · cases h; assumption
+        · cases h
+      · split at h
+        · cases h; assumption
+        · cases h
+  | cons s q ih =>
+    intro l i n x w h
+    simp only [downMember] at h
+    split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h
+        · exact memberAt_holds node empty
+            (fun hn w hw => (ih _ _ _ _ w hw).mono node empty (take_split_sub hn).1 (take_split_sub hn).2) h
+      · split at h
+        · cases h
+        · exact memberAt_holds node empty
+            (fun hn w hw => (ih _ _ _ _ w hw).mono node empty (drop_split_sub hn).1 (drop_split_sub hn).2) h
+
+theorem memberAt_some [DecidableEq H] {u : H × H} {l : List H} {next : Option (Member H)}
+    (he : node u.1 u.2 = mth node empty l)
+    (hn : 2 ≤ l.length → u = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length))) →
+      ∃ w, next = some w) :
+    ∃ w, memberAt node empty u l next = some w := by
+  unfold memberAt
+  by_cases h0 : l.length = 0
+  · rw [List.eq_nil_of_length_eq_zero h0, mth_nil] at he
+    simp [h0, he]
+  by_cases h1 : l.length = 1
+  · obtain ⟨d, rfl⟩ := List.length_eq_one_iff.mp h1
+    rw [mth_single] at he
+    simp [he]
+  rw [mth_split node empty (by omega)] at he
+  simp only [h0, h1, ite_false, memberAt.collisionAtMember, he, ite_true]
+  split
+  · exact hn (by omega) (by assumption)
+  · exact ⟨_, rfl⟩
+
+/--
+When `down` takes `x` to the root of the tree `l`, at any index `i` and any tree size `n`, `downMember` has an answer.
+-/
+theorem down_member [DecidableEq H] : ∀ (q l : List H) (i n : Nat) (x : H),
+    down node i n x q = some (mth node empty l) → ∃ w, downMember node empty i n x q l = some w := by
   intro q
   induction q with
   | nil =>
@@ -530,75 +691,61 @@ theorem down_member : ∀ (q l : List H) (i n : Nat) (x : H), down node i n x q 
     simp only [down] at h
     split at h
     · cases h
-      rcases l with _ | ⟨d, _ | ⟨d', l⟩⟩
-      · exact Or.inr (Or.inl ⟨rfl, mth_nil node empty⟩)
-      · rw [mth_single]; simp
-      · rw [mth_split node empty (by simp)]; exact Or.inr (Or.inr (Or.inl ⟨_, _, Or.inl rfl⟩))
+      simp only [downMember]
+      by_cases h0 : l.length = 0
+      · rw [List.eq_nil_of_length_eq_zero h0, mth_nil]; simp
+      by_cases h1 : l.length = 1
+      · obtain ⟨d, rfl⟩ := List.length_eq_one_iff.mp h1
+        rw [mth_single]; simp
+      simp [h0, h1, ← mth_split node empty (show 2 ≤ l.length by omega)]
     · cases h
   | cons s q ih =>
     intro l i n x h
-    -- the two children that the proof gives at this level, and the walk below them
-    obtain ⟨a, b, i', n', r, hr, hrab, he⟩ : ∃ a b i' n' r, down node i' n' x q = some r ∧ (r = a ∨ r = b) ∧
-        node a b = mth node empty l := by
-      simp only [down] at h
-      split at h
-      · cases h
-      · split at h
-        · obtain ⟨r, hr, he⟩ := Option.map_eq_some_iff.mp h
-          exact ⟨r, s, _, _, r, hr, Or.inl rfl, he⟩
-        · obtain ⟨r, hr, he⟩ := Option.map_eq_some_iff.mp h
-          exact ⟨s, r, _, _, r, hr, Or.inr rfl, he⟩
-    by_cases h2 : l.length ≤ 1
-    · refine Or.inr (Or.inr (Or.inl ⟨a, b, Or.inr ?_⟩))
-      rcases l with _ | ⟨d, _ | ⟨d', l⟩⟩
-      · exact Or.inl (he.trans (mth_nil node empty))
-      · rw [mth_single] at he; simp [he]
-      · simp at h2
-    have hn : 2 ≤ l.length := by omega
-    have ⟨hk1, hk2⟩ := split_bounds (n := l.length) hn
-    have hk0 := split_pos l.length
-    rw [mth_split node empty hn] at he
-    by_cases hp : (a, b) = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
-    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
-      -- the walk goes on in the left or the right subtree of `l`
-      obtain ⟨l', hsub, hne, hr'⟩ :
-          ∃ l' : List H, (∀ y, y ∈ l' → y ∈ l) ∧ l' ≠ [] ∧ r = mth node empty l' := by
-        rcases hrab with rfl | rfl
-        · refine ⟨_, fun y hy => List.mem_of_mem_take hy, ?_, rfl⟩
-          intro e
-          have := congrArg List.length e
-          simp only [List.length_take, List.length_nil] at this
-          omega
-        · refine ⟨_, fun y hy => List.mem_of_mem_drop hy, ?_, rfl⟩
-          intro e
-          have := congrArg List.length e
-          simp only [List.length_drop, List.length_nil] at this
-          omega
-      rw [hr'] at hr
-      rcases ih l' i' n' x hr with hm | ⟨he', -⟩ | ⟨a', b', hab⟩ | hc
-      · exact Or.inl (hsub x hm)
-      · exact absurd he' hne
-      · refine Or.inr (Or.inr (Or.inl ⟨a', b', ?_⟩))
-        rcases hab with hab | hab | hab
-        · exact Or.inl hab
-        · exact Or.inr (Or.inl hab)
-        · exact Or.inr (Or.inr (hsub _ hab))
-      · exact Or.inr (Or.inr (Or.inr hc))
-    · exact Or.inr (Or.inr (Or.inr ⟨(_, _), hp, he⟩))
+    simp only [down] at h
+    split at h
+    · cases h
+    rename_i h2
+    split at h
+    · rename_i hik
+      obtain ⟨r, hr, he⟩ := Option.map_eq_some_iff.mp h
+      simp only [downMember, h2, hik, ite_true, ite_false, hr]
+      refine memberAt_some node empty he (fun _ hu => ?_)
+      rw [(Prod.mk.inj hu).1] at hr
+      exact ih _ _ _ _ hr
+    · rename_i hik
+      obtain ⟨r, hr, he⟩ := Option.map_eq_some_iff.mp h
+      simp only [downMember, h2, hik, ite_false, hr]
+      refine memberAt_some node empty he (fun _ hu => ?_)
+      rw [(Prod.mk.inj hu).2] at hr
+      exact ih _ _ _ _ hr
 
 /--
-`down_member` for `verifyInclusion`, at any index `i` and any tree size `n`. When `verifyInclusion` accepts a proof for
-`x` against the root of the tree `l`, `x` is a leaf of `l`, or `l` is empty and `x` is the empty tree's root, or a node
-hash is equal to `x`, to the empty tree's root, or to a leaf of `l`, or `node` has a collision.
+The extractor for `verifyInclusion` at any index `i` and any tree size `n`: `downMember` on the proof, read root first.
+It is a program.
+-/
+def inclusionMember [DecidableEq H] (l : List H) (i n : Nat) (x : H) (p : List H) : Option (Member H) :=
+  downMember node empty i n x p.reverse l
+
+/-- Each answer of `inclusionMember` holds. This needs no hypothesis. -/
+theorem inclusionMember_holds [DecidableEq H] {l : List H} {i n : Nat} {x : H} {p : List H} {w : Member H}
+    (h : inclusionMember node empty l i n x p = some w) : w.Holds node empty l x :=
+  downMember_holds node empty _ _ _ _ _ w h
+
+/--
+Any index `i` and any tree size `n`, also a size that is not `l.length`. When `verifyInclusion` accepts a proof for `x`
+against the root of the tree `l`, `inclusionMember` has an answer, and the answer holds. The answer is one of these:
+`x` is a leaf of `l`; `l` is empty and `x` is the empty tree's root; `x` is the node hash of two values that the
+answer gives; the node hash of two values that the answer gives is the empty tree's root or a leaf of `l`; or two
+different pairs of children that the answer gives have the same node hash.
 -/
 theorem verifyInclusion_member [DecidableEq H] (l : List H) (i n : Nat) (x : H) (p : List H)
     (h : verifyInclusion node x i n p (mth node empty l) = true) :
-    x ∈ l ∨ (l = [] ∧ x = empty) ∨ (∃ a b, node a b = x ∨ node a b = empty ∨ node a b ∈ l) ∨
-      ∃ c, IsCollision node c := by
+    ∃ w, inclusionMember node empty l i n x p = some w ∧ w.Holds node empty l x := by
   simp only [verifyInclusion, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
   obtain ⟨hi, h⟩ := h
   have e := inclusionRoot_eq_down node p.reverse i n x hi
   rw [List.reverse_reverse, h] at e
-  exact down_member node empty p.reverse l i n x e.symm
+  obtain ⟨w, hw⟩ := down_member node empty p.reverse l i n x e.symm
+  exact ⟨w, hw, inclusionMember_holds node empty hw⟩
 
 end AgentCustodySpec.Merkle

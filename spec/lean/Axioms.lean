@@ -10,6 +10,7 @@ import AgentCustodySpec
 #print axioms AgentCustodySpec.Merkle.inclusionCollision_isCollision
 #print axioms AgentCustodySpec.Merkle.verifyInclusion_sound_or_collision
 #print axioms AgentCustodySpec.Merkle.verifyInclusion_sound
+#print axioms AgentCustodySpec.Merkle.inclusionMember_holds
 #print axioms AgentCustodySpec.Merkle.verifyInclusion_member
 #print axioms AgentCustodySpec.Merkle.inclusionRoot_eq_down
 #print axioms AgentCustodySpec.Merkle.iterC_eq_downC
@@ -28,4 +29,5 @@ import AgentCustodySpec
 #print axioms AgentCustodySpec.Log.leafHash_inj_or_collision
 #print axioms AgentCustodySpec.Log.leafHash_eq_nodeHash_collision
 #print axioms AgentCustodySpec.Log.verifyInclusion_entry
+#print axioms AgentCustodySpec.Log.entryCollision_sound
 #print axioms AgentCustodySpec.Log.verifyInclusion_entry_any_size

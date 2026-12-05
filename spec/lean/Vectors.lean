@@ -125,6 +125,13 @@ def extractorExamples : Check Unit := do
     (Merkle.inclusionCollision weak 0 l 0 2 [1, 3] == some ((2, 1), (1, 2)))
   expect "weak hash: the inclusion extractor answers nothing for the audit path"
     (Merkle.inclusionCollision weak 0 l 0 1 (Merkle.path weak 0 0 l) == none)
+  -- at tree size 2, the check accepts 3 as a leaf. It is the node hash of the first two leaves: weak 1 2 = 3
+  expect "weak hash: an interior node is accepted as a leaf at another tree size"
+    (Merkle.verifyInclusion weak 3 0 2 [3] root)
+  expect "weak hash: the any-size extractor answers the node"
+    (Merkle.inclusionMember weak 0 l 0 2 3 [3] == some (.leafIsNode 1 2))
+  expect "weak hash: the any-size extractor answers `leaf` for the audit path"
+    (Merkle.inclusionMember weak 0 l 0 3 1 (Merkle.path weak 0 0 l) == some .leaf)
   -- the root of the first 2 leaves is 3, and the check accepts 7: weak 7 3 = weak 3 3
   expect "weak hash: another old root is accepted" (Merkle.verifyConsistency weak 0 2 7 3 root [3])
   expect "weak hash: the consistency extractor answers the collision"
