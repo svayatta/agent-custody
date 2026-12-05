@@ -7,7 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { sign as edSign } from "node:crypto";
 import { request as httpRequest } from "node:http";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -178,7 +178,7 @@ describe("a did:key grant at the door", () => {
     const sfxGrant = (agentId: string) => createDelegation(sfx.principalKey, { version: "0.1", principal: "shop-owner", agent: agentId, scopes: ["refund"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 3600_000).toISOString() });
 
     beforeAll(async () => {
-      sfx = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-did-key-sig-")), origin.url, { webBotAuth: { agents: ["https://crawler.example"], authorities: [AUTHORITY] } });
+      sfx = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-did-key-sig-")), origin.url, { revokedGrants: "revoked.json", webBotAuth: { agents: ["https://crawler.example"], authorities: [AUTHORITY] } });
       // the did:key carries its key, so the door fetches nothing: a directory fetch fails the test
       shost = await createDoorHost(loadDoorConfig(sfx.configFile), { fetch: ((input: string | URL | Request, init?: RequestInit) => (String(input instanceof Request ? input.url : input).startsWith("https://") ? Promise.reject(new Error("the door fetched a directory")) : fetch(input, init))) as typeof fetch });
       sdoor = await serveDoor(shost, { port: 0, log: () => {} });
@@ -231,6 +231,22 @@ describe("a did:key grant at the door", () => {
       const again = await send(headers, sfxGrant(did));
       expect(again.arrival).toMatchObject({ signature: "invalid", signatureError: "sig1 repeats a nonce already used" });
       expect(again.ok).toBe(true);
+    });
+
+    it("a signature under an expired grant or a revoked grant keeps no nonce, and one under a grant in force keeps it", async () => {
+      const expired = createDelegation(sfx.principalKey, { version: "0.1", principal: "shop-owner", agent: did, scopes: ["refund"], issuedAt: new Date(Date.now() - 7200_000).toISOString(), expiresAt: new Date(Date.now() - 3600_000).toISOString() });
+      const revoked = sfxGrant(did);
+      writeFileSync(join(sfx.dir, "revoked.json"), JSON.stringify([grantDigest(revoked)]));
+      for (const [grant, state] of [[expired, "invalid"], [revoked, "revoked"]] as const) {
+        const headers = signedBy(agent);
+        expect((await send(headers, grant)).arrival).toMatchObject({ class: "claimed", grant: state });
+        const again = await send(headers, grant);
+        expect(again.arrival).toMatchObject({ class: "claimed", grant: state });
+        expect(again.arrival.signatureError, state).not.toMatch(/repeats a nonce/);
+      }
+      const headers = signedBy(agent);
+      expect((await send(headers, sfxGrant(did))).arrival.signature).toBe("verified");
+      expect((await send(headers, sfxGrant(did))).arrival.signatureError).toBe("sig1 repeats a nonce already used");
     });
 
     it("a did:key signature keeps its nonce only for the agent of a trusted grant, so a stranger's keys cannot fill the nonce store", async () => {

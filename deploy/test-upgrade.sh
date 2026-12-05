@@ -15,7 +15,8 @@ mkdir -p "$work/host/deploy" "$work/bin"
 cp "$here/upgrade.sh" "$work/host/deploy/upgrade.sh"
 printf 'site-0.7\n' > "$work/host/deploy/Caddyfile"
 printf '#!/bin/sh\nexit 0\n' > "$work/host/deploy/update-docs.sh"
-chmod +x "$work/host/deploy/upgrade.sh" "$work/host/deploy/update-docs.sh"
+printf '#!/bin/sh\necho "backup $*" >> "$STUB_LOG"\n' > "$work/host/deploy/backup.sh"
+chmod +x "$work/host/deploy/upgrade.sh" "$work/host/deploy/update-docs.sh" "$work/host/deploy/backup.sh"
 printf 'AGENT_CUSTODY_VERSION=0.7.0\n' > "$work/host/deploy/.env"
 cat > "$work/bin/docker" <<'STUB'
 #!/bin/sh
@@ -49,6 +50,7 @@ recreates() { grep -c -- "--force-recreate --no-deps caddy" "$STUB_LOG" || true;
 [ "$(cat marker)" = released ] || fail "the released files are not the ones on disk"
 grep -q '^AGENT_CUSTODY_VERSION=0.8.0$' .env || fail "the version was not set"
 [ "$(recreates)" = 1 ] || fail "the proxy was not recreated for a changed Caddyfile"
+grep -q '^backup --local$' "$STUB_LOG" || fail "the version deploy took no local backup"
 
 ./upgrade.sh docs > "$work/out2" 2>&1 || { cat "$work/out2" >&2; fail "docs failed"; }
 [ "$(git -C .. rev-parse HEAD)" = "$tip" ] || fail "docs did not return the checkout to main"

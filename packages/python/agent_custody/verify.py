@@ -42,16 +42,20 @@ FORWARDED = ("executed", "failed", "error")
 # Addresses that are not the public internet; the same list as packages/receipts/src/addresses.ts.
 _INTERNAL_NETWORKS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
-    "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
-    "64:ff9b:1::/48")]
+    "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "::/96", "::ffff:0:0:0/96", "64:ff9b:1::/48", "100::/64",
+    "2001::/23", "2001:db8::/32", "3ffe::/16", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8")]
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 
 def _address(ip: str):
     """The address, with an IPv4-mapped one as IPv4, or None when it is not an address."""
+    # brackets count only as one pair around a whole IPv6 address, and only an IPv6 address has a zone
+    text = ip[1:-1] if ip.startswith("[") and ip.endswith("]") else ip
     try:
-        addr = ipaddress.ip_address(ip.strip("[]").split("%")[0])
+        addr = ipaddress.ip_address(text.split("%")[0])
     except ValueError:
+        return None
+    if addr.version == 4 and text.split("%")[0] != ip:
         return None
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped
@@ -66,6 +70,8 @@ def _internal_address(ip: str) -> bool:
     if addr.version == 6 and addr in _NAT64:
         # a DNS64 answer can wrap an internal IPv4 address
         addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    elif addr.version == 6 and addr.sixtofour is not None:
+        addr = addr.sixtofour
     return any(addr.version == n.version and addr in n for n in _INTERNAL_NETWORKS)
 STATUSES = ("executed", "failed", "denied", "error", "withheld")
 MAX_CHAIN_DEPTH = 3

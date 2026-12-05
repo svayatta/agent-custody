@@ -6,6 +6,7 @@ import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dsseSign, publicKeyFromPem, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
+import { TREEHEAD_TYPE } from "./receipt.ts";
 
 /** What a log publishes about its keys. Verifiers pin by keyid; retired keys stay listed so old heads keep verifying. */
 export interface KeyDocument {
@@ -88,16 +89,19 @@ export interface SignerServerOptions {
   token?: string;
   retired?: RetiredKey[];
   validFrom?: string;
+  /** the one payload type that /sign accepts; the default is the log's tree head. A registry's signer sets the passport type. */
+  payloadType?: string;
 }
 
 /**
  * The signer as a node:http handler.
- *   POST /sign  {payloadType, payload}  -> DSSE envelope     (token required when one is configured)
+ *   POST /sign  {payloadType, payload}  -> DSSE envelope     (token required when one is configured; one payload type only)
  *   GET  /keys                          -> KeyDocument
  *   GET  /health                        -> {keyid}
  */
 export function signerHandler(kp: KeyPair, opts: SignerServerOptions = {}): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const signer = localSigner(kp, opts);
+  const payloadType = opts.payloadType ?? TREEHEAD_TYPE;
   const authorized = (req: IncomingMessage): boolean => {
     if (!opts.token) return true;
     const h = req.headers.authorization ?? "";
@@ -128,6 +132,7 @@ export function signerHandler(kp: KeyPair, opts: SignerServerOptions = {}): (req
         return json(400, { error: "body must be JSON {payloadType, payload}" });
       }
       if (typeof parsed.payloadType !== "string" || parsed.payload === undefined) return json(400, { error: "body must be JSON {payloadType, payload}" });
+      if (parsed.payloadType !== payloadType) return json(400, { error: `this signer signs ${payloadType} only` });
       return json(200, await signer.sign(parsed.payloadType, parsed.payload));
     }
     return json(404, { error: "not found" });
