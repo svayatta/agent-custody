@@ -46,6 +46,29 @@ export function hasPermitRule(policyText: string): boolean {
   });
 }
 
+/**
+ * Whether a rule that names `body` in a condition can apply to an action: an attribute, a `has` test, a record key, or a
+ * string counts. Cedar parses the text, so a comment does not count; Cedar's JSON names each condition's expression
+ * `body`, so only the expressions are searched. A rule that does not name its actions one by one (`action`, or
+ * `action in` a group) applies to every action, and so does a policy set that does not parse: either refuses more,
+ * never less.
+ */
+export function policyReadsBody(policyText: string): (action: string) => boolean {
+  const parts = cedar.policySetTextToParts(policyText);
+  if (parts.type !== "success") return () => true;
+  const actions = new Set<string>();
+  for (const p of parts.policies) {
+    const j = cedar.policyToJson(p);
+    if (j.type !== "success") return () => true;
+    if (!(j.json.conditions ?? []).some((c) => JSON.stringify(c.body).includes('"body"'))) continue;
+    const scope = j.json.action as { op: string; entity?: { id: string }; entities?: { id: string }[] };
+    if (scope.op === "==" && scope.entity) actions.add(scope.entity.id);
+    else if (scope.op === "in" && scope.entities) for (const e of scope.entities) actions.add(e.id);
+    else return () => true;
+  }
+  return (action) => actions.has(action);
+}
+
 /** Why Cedar cannot parse the policy set, or an empty list when it can. */
 export function policyParseErrors(policyText: string): string[] {
   const parsed = cedar.checkParsePolicySet({ staticPolicies: policyText });
