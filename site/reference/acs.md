@@ -8,7 +8,7 @@ The agent chooses to ask, and nothing makes it honor the answer. A guardian rece
 
 ## Config
 
-`acs.json`, paths relative to the file. `loadAcsGuardianConfig(path)`; schema `AcsGuardianConfigSchema`.
+`acs.json`, paths relative to the file. `loadAcsGuardianConfig(path)`; schema `AcsGuardianConfigSchema`. A key that the schema does not know, at any depth, is refused before the guardian starts: the error names its path and the known key nearest to it.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |

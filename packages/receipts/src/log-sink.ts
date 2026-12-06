@@ -16,7 +16,7 @@ import { adminRoutes, type AdminOptions } from "./log-admin.ts";
 import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
 import { httpLog, type LogAppend, type LogSink } from "./log-http.ts";
 
-export { httpLog, type HttpLogOptions, type LogAppend, type LogSink } from "./log-http.ts";
+export { httpLog, LogRefused, type HttpLogOptions, type LogAppend, type LogSink } from "./log-http.ts";
 
 function signedHead(e: { treeSize: number; rootHash: string }, key: KeyPair, logId?: string): Envelope {
   const head: TreeHead = { treeSize: e.treeSize, rootHash: e.rootHash, timestamp: new Date().toISOString(), ...(logId ? { log: logId } : {}) };

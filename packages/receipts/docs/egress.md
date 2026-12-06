@@ -50,7 +50,7 @@ Each receipt is an **observed bypass**: evidence that the agent connected to a d
 
 Run it with `agent-custody egress --config egress.json [--port 8791] [--host 127.0.0.1]`.
 
-`agent-custody check --config egress.json` reports what it can find before the witness starts: unknown keys; a key file that is missing or does not load (the witness does not start without it); an unset secret variable of an agent, and an unset `log.tokenEnv`, `splunk.tokenEnv`, or `otel.headersEnv` variable (by name, never the value); a missing `log.keys` file; a policy that does not exist, a Cedar policy that does not parse, or a Rego policy that does not compile (this needs `opa` on PATH, as the witness does); and that exactly one of `logFile` and `log` is set. It warns on a key file that other users can read, a Cedar policy with no permit rule, and `mode: "observe"`. It exits 1 on an error.
+`agent-custody check --config egress.json` reports what it can find before the witness starts: unknown keys at any depth, which the witness refuses at start; a key file that is missing or does not load (the witness does not start without it); an unset secret variable of an agent, and an unset `log.tokenEnv`, `splunk.tokenEnv`, or `otel.headersEnv` variable (by name, never the value); a missing `log.keys` file; a policy that does not exist, a Cedar policy that does not parse, or a Rego policy that does not compile (this needs `opa` on PATH, as the witness does); and that exactly one of `logFile` and `log` is set. It warns on a key file that other users can read, a Cedar policy with no permit rule, and `mode: "observe"`. It exits 1 on an error.
 
 ## How an agent uses it
 
@@ -152,7 +152,7 @@ Tutorial: [42-egress-draft.ts](../examples/42-egress-draft.ts).
 | past `maxInFlight` | `503`, `Retry-After: 1` | none |
 | malformed target, or `https://` in a plain request | `400` | none |
 
-Every answer that has a receipt carries `x-agent-custody-receipt`. A plain HTTP request is relayed without `Proxy-Authorization`, so the agent's secret never reaches the destination. The `Host` header is set to the destination the policy decided on, whatever the agent wrote. A request in origin form (`GET /…`) is for the witness itself: `GET /.well-known/agent-custody-egress` answers the key id, the policy digest, and the number of receipts waiting for the log.
+Every answer that has a receipt carries `x-agent-custody-receipt`. A plain HTTP request is relayed without `Proxy-Authorization`, so the agent's secret never reaches the destination. The `Host` header is set to the destination the policy decided on, whatever the agent wrote. A request in origin form (`GET /…`) is for the witness itself: `GET /.well-known/agent-custody-egress` answers the key id, the policy digest, the number of receipts waiting for the log, and the number set aside because the log refused them.
 
 ## The receipt
 

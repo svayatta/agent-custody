@@ -7,7 +7,7 @@
 import { effectiveRule, getAt, privateView, type CaptureConfig, type CaptureContext, type PrivateView } from "./capture.ts";
 import { canonicalize, dsseSign, dsseVerify, type Envelope, type KeyPair } from "./crypto.ts";
 import type { Issuer } from "./issue.ts";
-import type { LogAppend, LogSink } from "./log-http.ts";
+import { LogRefused, type LogAppend, type LogSink } from "./log-http.ts";
 import { buildAuthorizationStatement, buildStatement, RECEIPT_TYPE, type AuthorizationBundle, type AuthorizationPredicate, type ReceiptBundle, type ReceiptPredicate } from "./receipt.ts";
 import { ReceiptPending, type FlushResult } from "./receipt-pending.ts";
 
@@ -35,7 +35,9 @@ export interface ObjectIssuerOptions {
  * has taken it; with `deferLog`, a refused append keeps the signed receipt in the outbox and throws `ReceiptPending`,
  * and `flushOutbox` appends it later. There is no lock across processes: two flushes at once (two Worker isolates) can
  * each append one outbox entry, which puts the receipt in the log twice, under two leaves. Either inclusion proves it.
- * `pending` counts the outbox entries this issuer has seen, since a count of the store would need a listing.
+ * A receipt the log refuses (`LogRefused`) is set aside as `<prefix>outbox/<id>.json.refused`, with the log's answer,
+ * and the flush goes on. `pending` and `refused` count the entries this issuer has seen in the outbox and set aside,
+ * since a count of the store would need a listing.
  */
 export function createObjectIssuer(key: KeyPair, store: ObjectStore, sink: LogSink, opts: ObjectIssuerOptions = {}): Issuer {
   const prefix = opts.prefix ?? "";
@@ -51,6 +53,7 @@ export function createObjectIssuer(key: KeyPair, store: ObjectStore, sink: LogSi
   const COMMITTED_FOR_MS = 60 * 60 * 1000;
   const COMMITTED_AT_MOST = 10_000;
   let outboxSeen = 0;
+  let refusedSeen = 0;
   const keepSalts = async (v: PrivateView<AuthorizationPredicate>) => {
     const salts = Object.fromEntries((v.predicate.capture?.withheld ?? []).filter((w) => (getAt(v.predicate, w) as { $custody?: string } | undefined)?.$custody === "withheld").map((w) => [JSON.stringify(w), v.salts[JSON.stringify(w)]!]));
     if (!Object.keys(salts).length) return;
@@ -106,11 +109,13 @@ export function createObjectIssuer(key: KeyPair, store: ObjectStore, sink: LogSi
       return bundle;
     },
     pending: () => outboxSeen,
+    refused: () => refusedSeen,
     async flushOutbox(): Promise<FlushResult> {
       const keys = (await store.list(`${prefix}outbox/`)).filter((k) => k.endsWith(".json"));
       let sent = 0;
       let setAside = 0;
       let foreign = 0;
+      const refused: { receiptId: string; error: string }[] = [];
       const errors: string[] = [];
       for (const k of keys) {
         const id = k.slice(`${prefix}outbox/`.length, -".json".length);
@@ -133,8 +138,15 @@ export function createObjectIssuer(key: KeyPair, store: ObjectStore, sink: LogSi
             try {
               entry = await sink.append(canonicalize(envelope));
             } catch (e) {
-              errors.push(e instanceof Error ? e.message : String(e));
-              break;
+              if (!(e instanceof LogRefused)) {
+                errors.push(e instanceof Error ? e.message : String(e));
+                break;
+              }
+              // as in the file issuer: kept, signed, with the log's answer, out of the way of the receipts behind it
+              await store.put(`${k}.refused`, JSON.stringify({ envelope, refused: { at: new Date().toISOString(), status: e.status, error: e.message } }));
+              await store.delete(k);
+              refused.push({ receiptId: id, error: e.message });
+              continue;
             }
             // until the bundle is written, the answer is the only proof that the log has the leaf
             await store.put(k, JSON.stringify({ envelope, appended: entry }));
@@ -146,9 +158,11 @@ export function createObjectIssuer(key: KeyPair, store: ObjectStore, sink: LogSi
           errors.push(`outbox entry ${k}: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
-      const remaining = (await store.list(`${prefix}outbox/`)).filter((k) => k.endsWith(".json")).length;
+      const listed = await store.list(`${prefix}outbox/`);
+      const remaining = listed.filter((k) => k.endsWith(".json")).length;
       outboxSeen = remaining;
-      return { sent, pending: remaining, setAside, foreign, ...(errors.length ? { error: errors.length === 1 ? errors[0]! : `${errors[0]} (and ${errors.length - 1} more)` } : {}) };
+      refusedSeen = listed.filter((k) => k.endsWith(".json.refused")).length;
+      return { sent, pending: remaining, setAside, foreign, ...(refused.length ? { refused } : {}), ...(errors.length ? { error: errors.length === 1 ? errors[0]! : `${errors[0]} (and ${errors.length - 1} more)` } : {}) };
     },
   };
 }

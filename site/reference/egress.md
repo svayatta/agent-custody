@@ -8,7 +8,7 @@ It sees the destination, the times, and the byte counts. It never sees payloads.
 
 ## Config
 
-`egress.json`, paths relative to the file. `loadEgressConfig(path)`; schema `EgressConfigSchema`.
+`egress.json`, paths relative to the file. `loadEgressConfig(path)`; schema `EgressConfigSchema`. A key that the schema does not know, at any depth, is refused before the witness starts: the error names its path and the known key nearest to it.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ const running = await serveEgress(host, { port: 8791, host: "0.0.0.0" });
 // on shutdown: host.close() receipts each open connection as witness-stopped, then running.close()
 ```
 
-`createEgressHost(cfg, { log?, exporter?, autoFlush?, lookup? })` returns `{ keyid, policyDigest(), handleRequest(req, res), handleConnect(req, socket, head), flushOutbox(), pendingReceipts(), close() }`. `draftEgressPolicy(receiptsDir, { issuerKeys, logKeys?, logFile? })` returns `{ policy, agents, read, used, skipped }`: the draft text that `agent-custody egress draft-policy` prints, each agent with its destinations (`name`, `scheme`, `count`, `first`, `last`, `internal`), and each skipped file with its `kind` (`not-a-file`, `unverified`, `not-egress`, `no-agent`, `not-relayed`, `unsafe-name`) and reason. `DRAFT_WARNING` holds the lines the draft starts with. The guide is [writing egress policies](/guide/egress-policies).
+`createEgressHost(cfg, { log?, exporter?, autoFlush?, lookup? })` returns `{ keyid, policyDigest(), handleRequest(req, res), handleConnect(req, socket, head), flushOutbox(), pendingReceipts(), refusedReceipts(), close() }`. `draftEgressPolicy(receiptsDir, { issuerKeys, logKeys?, logFile? })` returns `{ policy, agents, read, used, skipped }`: the draft text that `agent-custody egress draft-policy` prints, each agent with its destinations (`name`, `scheme`, `count`, `first`, `last`, `internal`), and each skipped file with its `kind` (`not-a-file`, `unverified`, `not-egress`, `no-agent`, `not-relayed`, `unsafe-name`) and reason. `DRAFT_WARNING` holds the lines the draft starts with. The guide is [writing egress policies](/guide/egress-policies).
 
 Also exported: `checkProxyCredential(header, agents)`, `parseAuthority(authority)`, `normalizeHost(host)`, `destinationName(host, port)`, `dialGuard(host, { internal?, resolve? })`, `DESTINATION_FACT`, `EGRESS_VERSION`, `PROXY_REALM`.
 
@@ -47,7 +47,7 @@ Also exported: `checkProxyCredential(header, agents)`, `parseAuthority(authority
 
 - `CONNECT host:port`: a tunnel. The port is required. A host is a DNS name or an IP address, and an IPv6 address is in brackets. The host is made canonical by the URL parser, as a plain request's is, so `2130706433:443` is decided on as `127.0.0.1:443`. A name whose last label is all digits or starts with `0x`, and an IPv4 part with a leading zero in the verifiers, is never treated as a name for an address.
 - A plain request in absolute form, `GET http://host[:port]/path`. It is relayed without hop-by-hop headers, `Proxy-Authorization`, or `Expect`, and with `Host` set to the target. An `https://` URL, or credentials in the URL, gets 400.
-- A request in origin form is for the witness itself. `GET /.well-known/agent-custody-egress` answers `{ keyid, policyDigest, version, pendingReceipts }`. Any other path gets 404.
+- A request in origin form is for the witness itself. `GET /.well-known/agent-custody-egress` answers `{ keyid, policyDigest, version, pendingReceipts, refusedReceipts }`. Any other path gets 404.
 - `Proxy-Authorization: Basic base64(id:secret)` identifies the agent. Nothing else does.
 
 ## The Cedar request

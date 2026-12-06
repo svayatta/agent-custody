@@ -4,13 +4,14 @@
 // deployed from deploy/door/cloudflare-worker/.
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { z } from "zod";
-import { DoorConfigSchema, type DoorConfig } from "./config.ts";
+import { configIssues, DoorConfigSchema, type DoorConfig } from "./config.ts";
 import { keyidOf, publicKeyFromPem, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 import { createDoorCoreWith, registryKeysOf, DOOR_VERSION, jsonAnswer, readStream, RECEIPT_HEADER, relayedAnswer, relayToOrigin, type DoorAnswer, type DoorCore, type DoorIO, type DoorRequest, type ObservedFact, type OriginTarget } from "./door-core.ts";
 import { FORM_SCRIPT_PATH, formScript } from "./door-form.ts";
 import type { TlsObservation } from "./door-signals.ts";
 import { httpLog } from "./log-http.ts";
 import { createObjectIssuer, type ObjectStore } from "./object-issuer.ts";
+import { refusedLines } from "./receipt-pending.ts";
 import type { NonceStore } from "./web-bot-auth.ts";
 
 /** What the Worker needs of an R2 bucket binding. */
@@ -150,7 +151,7 @@ export function workerDoorConfig(env: DoorWorkerEnv): DoorConfig {
   if (Object.hasOwn(origin, "url")) throw new Error("DOOR_CONFIG has origin.url: the origin is the ORIGIN_URL variable");
   if (raw.behaviour && typeof raw.behaviour === "object" && Object.hasOwn(raw.behaviour, "tlsHeader")) throw new Error("DOOR_CONFIG has behaviour.tlsHeader, which a Worker does not take: the Worker reads the TLS fingerprint from Cloudflare (request.cf)");
   if (raw.webBotAuth && !env.NONCES) throw new Error("DOOR_CONFIG has webBotAuth, which needs the NONCES Durable Object binding: one isolate's memory cannot refuse a signature replayed to another");
-  return DoorConfigSchema.parse({
+  const parsed = DoorConfigSchema.safeParse({
     ...raw,
     identity: { keyFile: "(the DOOR_KEY secret)" },
     policyFile: "(the DOOR_POLICY variable)",
@@ -158,6 +159,8 @@ export function workerDoorConfig(env: DoorWorkerEnv): DoorConfig {
     log: { url: env.LOG_URL, keys: ["(the LOG_KEYS variable)"], ...(env.LOG_ID ? { logId: env.LOG_ID } : {}) },
     origin: { ...origin, url: env.ORIGIN_URL },
   });
+  if (!parsed.success) throw new Error(`DOOR_CONFIG is not a valid door config: ${configIssues(parsed.error.issues).join("; ")}`);
+  return parsed.data;
 }
 
 /** An R2 bucket as the object store the issuer writes to; a listing follows the bucket's cursor to the end. */
@@ -365,7 +368,7 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
       }
       const { core, cfg } = d;
       const url = new URL(request.url);
-      if (request.method === "GET" && url.pathname === "/.well-known/agent-custody-door") return answer(jsonAnswer(200, {}, { keyid: core.keyid, policyDigest: core.policyDigest(), version: DOOR_VERSION, pendingReceipts: core.pendingReceipts() }));
+      if (request.method === "GET" && url.pathname === "/.well-known/agent-custody-door") return answer(jsonAnswer(200, {}, { keyid: core.keyid, policyDigest: core.policyDigest(), version: DOOR_VERSION, pendingReceipts: core.pendingReceipts(), refusedReceipts: core.refusedReceipts() }));
       if (request.method === "GET" && url.pathname === FORM_SCRIPT_PATH) {
         if (!cfg.challenge) return answer(jsonAnswer(404, {}, { error: "this door has no challenge configured, so it has no form protector" }));
         return new Response(formScript(cfg.challenge, !!cfg.behaviour), { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" } });
@@ -388,7 +391,10 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
     },
     async scheduled(_event: unknown, env: DoorWorkerEnv, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {
       const d = build(env);
-      ctx.waitUntil(d.core.flushOutbox().then((r) => { if (r.sent || r.pending || r.error) console.error(`agent-custody door: outbox: ${r.sent} sent, ${r.pending} pending${r.error ? `; ${r.error}` : ""}`); }));
+      ctx.waitUntil(d.core.flushOutbox().then((r) => {
+        if (r.sent || r.pending || r.error) console.error(`agent-custody door: outbox: ${r.sent} sent, ${r.pending} pending${r.error ? `; ${r.error}` : ""}`);
+        for (const line of refusedLines(r)) console.error(`agent-custody door: ${line}`);
+      }));
     },
   };
 }

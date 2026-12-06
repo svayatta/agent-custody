@@ -1,15 +1,17 @@
 // A log outage after an ordinary call must not lose the receipt or tell the agent that the call failed: the signed
 // receipt waits in the outbox and is appended when the log is back.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { checkConfig } from "../src/check.ts";
 import { loadConfig } from "../src/config.ts";
-import { dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, type Envelope } from "../src/crypto.ts";
+import { dsseSign, dsseVerify, generateKeyPair, loadPrivateKey, loadPublicKey, type Envelope } from "../src/crypto.ts";
 import { createGatewayHost, LOG_PENDING_META_KEY, RECEIPT_META_KEY } from "../src/gateway.ts";
-import { fileLog, type LogSink } from "../src/log-sink.ts";
+import { serveHttp } from "../src/gateway-http.ts";
+import { fileLog, httpLog, serveLog, type LogSink } from "../src/log-sink.ts";
 import { pathKey } from "../src/capture.ts";
 import { RECEIPT_TYPE, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { verifyBundle } from "../src/verify.ts";
@@ -32,14 +34,15 @@ async function outage(prefix: string, edit?: (config: Record<string, any>) => vo
     writeFileSync(f.configFile, JSON.stringify(raw));
   }
   const inner = fileLog(f.logFile, loadPrivateKey(join(dir, "keys", "gateway.key")));
-  const state = { down: true, delayMs: 0, appended: [] as string[] };
+  // `sink` is the log behind the outage, the local file log unless a test puts another in its place
+  const state = { down: true, delayMs: 0, appended: [] as string[], sink: inner as LogSink };
   const log: LogSink = {
     kind: inner.kind,
     where: inner.where,
     async append(leaf) {
       if (state.down) throw new Error("log unreachable");
       if (state.delayMs) await sleep(state.delayMs);
-      const entry = await inner.append(leaf);
+      const entry = await state.sink.append(leaf);
       state.appended.push(decodeEnvelope(JSON.parse(leaf) as Envelope).predicate.receiptId);
       return entry;
     },
@@ -140,6 +143,103 @@ describe("the outbox flush", () => {
       expect(o.state.appended).toEqual(ids);
     } finally {
       await o.host.close();
+    }
+  });
+
+  it("sets aside a receipt the log refuses for good, with the log's answer, and appends the receipts behind it", async () => {
+    // Calls made while the log was down wait in the outbox. The log comes back and refuses the oldest, which is over
+    // its body limit, every time. Until now the flush stopped there, so no receipt behind it ever reached the log.
+    const o = await outage("refused");
+    const logKey = generateKeyPair();
+    const token = randomUUID();
+    const operatorLog = join(o.f.dir, "operator.jsonl");
+    let server = await serveLog(operatorLog, logKey, { port: 0, maxBodyBytes: 16_384, tokens: [token] });
+    const tried: string[] = [];
+    const remote = (url: string): LogSink => {
+      const sink = httpLog(url, { token, keys: [logKey] });
+      return { ...sink, append: (leaf) => (tried.push(decodeEnvelope(JSON.parse(leaf) as Envelope).predicate.receiptId), sink.append(leaf)) };
+    };
+    o.state.sink = remote(server.url);
+    const verifiesInLog = (id: string) => verifyBundle(JSON.parse(readFileSync(join(o.f.receiptsDir, `${id}.json`), "utf8")) as ReceiptBundle, { issuerKeys: o.keys.issuerKeys, principalKeys: o.keys.principalKeys, logKeys: [logKey] }).ok;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const big = String((await o.gw.handleCall({ name: "stripe.refund", arguments: { customer_id: `cust_${"x".repeat(20_000)}`, amount: 2500 } }))._meta?.[RECEIPT_META_KEY]);
+      const small: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        await sleep(5);
+        small.push(await o.pendingCall());
+      }
+      o.state.down = false;
+      error.mockClear();
+
+      const first = await o.host.flushOutbox();
+      expect(first).toMatchObject({ sent: 5, pending: 0, setAside: 0, foreign: 0 });
+      expect(first.error).toBeUndefined();
+      expect(first.refused).toEqual([{ receiptId: big, error: expect.stringMatching(/refused the append: 413 .*larger than 16384 bytes/) }]);
+      expect(o.state.appended).toEqual(small);
+      for (const id of small) expect(verifiesInLog(id)).toBe(true);
+      // kept whole beside the outbox with the log's answer, signed by this gateway, and not in the log
+      expect(readdirSync(o.outbox)).toEqual([`${big}.json.refused`]);
+      const kept = JSON.parse(readFileSync(join(o.outbox, `${big}.json.refused`), "utf8")) as { envelope: Envelope; refused: { at: string; status: number; error: string } };
+      expect(kept.refused).toMatchObject({ status: 413, error: first.refused![0]!.error });
+      expect(Number.isNaN(Date.parse(kept.refused.at))).toBe(false);
+      expect(dsseVerify(kept.envelope, [loadPublicKey(o.f.gatewayPub)]).ok).toBe(true);
+      expect(decodeEnvelope(kept.envelope).predicate.receiptId).toBe(big);
+      expect(existsSync(join(o.f.receiptsDir, `${big}.json`))).toBe(false);
+      // reported once by receipt id on stderr, and counted in the status output
+      expect(error.mock.calls.flat().filter((line) => String(line).includes(big))).toEqual([expect.stringMatching(new RegExp(`receipt ${big} is not in the log: .*413.*outbox/${big}\\.json\\.refused`))]);
+      expect([o.host.pendingReceipts(), o.host.refusedReceipts()]).toEqual([0, 1]);
+      const http = await serveHttp(o.host, { port: 0, log: () => {} });
+      try {
+        expect(await (await fetch(new URL("/health", http.url))).json()).toEqual({ ok: true, sessions: 0, keyid: o.host.keyid, pendingReceipts: 0, refusedReceipts: 1 });
+      } finally {
+        await http.close();
+      }
+
+      // it is not sent again, and not reported again
+      error.mockClear();
+      expect(await o.host.flushOutbox()).toEqual({ sent: 0, pending: 0, setAside: 0, foreign: 0 });
+      expect(tried.filter((id) => id === big)).toHaveLength(1);
+      expect(error).not.toHaveBeenCalled();
+
+      // the operator removes the cause (here the log's limit) and puts the entry back: the next flush appends it
+      await server.close();
+      server = await serveLog(operatorLog, logKey, { port: 0, maxBodyBytes: 1_048_576, tokens: [token] });
+      o.state.sink = remote(server.url);
+      renameSync(join(o.outbox, `${big}.json.refused`), join(o.outbox, `${big}.json`));
+      expect(await o.host.flushOutbox()).toEqual({ sent: 1, pending: 0, setAside: 0, foreign: 0 });
+      expect(verifiesInLog(big)).toBe(true);
+      expect(readdirSync(o.outbox)).toEqual([]);
+      expect(o.host.refusedReceipts()).toBe(0);
+    } finally {
+      error.mockRestore();
+      await o.host.close();
+      await server.close();
+    }
+  });
+
+  it("stops at a refusal of the client, not of the receipt: a wrong token sets nothing aside, and the outbox empties once it is right", async () => {
+    // a 401 is about the token, so every receipt would get it: setting each one aside would only empty the outbox
+    const o = await outage("unauthorized");
+    const logKey = generateKeyPair();
+    const token = randomUUID();
+    const server = await serveLog(join(o.f.dir, "operator.jsonl"), logKey, { port: 0, tokens: [token] });
+    o.state.sink = httpLog(server.url, { token: randomUUID(), keys: [logKey] });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const ids = [await o.pendingCall(), await o.pendingCall()];
+      o.state.down = false;
+      const refused = await o.host.flushOutbox();
+      expect(refused).toMatchObject({ sent: 0, pending: 2, setAside: 0, foreign: 0, error: expect.stringMatching(/refused the append: 401/) });
+      expect(refused.refused).toBeUndefined();
+      expect(readdirSync(o.outbox).sort()).toEqual(ids.map((id) => `${id}.json`).sort());
+      expect(o.host.refusedReceipts()).toBe(0);
+      o.state.sink = httpLog(server.url, { token, keys: [logKey] });
+      expect(await o.host.flushOutbox()).toEqual({ sent: 2, pending: 0, setAside: 0, foreign: 0 });
+    } finally {
+      error.mockRestore();
+      await o.host.close();
+      await server.close();
     }
   });
 

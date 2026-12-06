@@ -196,7 +196,7 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | it checks | an error or a warning |
 | --- | --- |
 | the config parses, with each problem and its path | **error** |
-| a key that is not in the schema (a typo such as `precomit` is otherwise silently ignored, and the setting stays at its default) | **error**, with the key it nearly is |
+| a key that is not in the schema, at any depth (a typo such as `precomit` or `log.hashonly`), which the gateway refuses at start | **error**, with its path and the key it nearly is; the other checks run once the config loads |
 | the gateway key loads, and is not readable by other users | error, and a warning |
 | every trusted principal key loads | error |
 | the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision | error, and a warning |
@@ -217,6 +217,7 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | --- | --- | --- |
 | `environment variable X is not set` | a `tokenEnv`, `headerEnv`, `log.tokenEnv`, or `captureKeyEnv` names a variable the process does not have | set it where the gateway runs |
 | `tool "t" is offered by both upstream "a" and upstream "b"` | two upstreams offer one name | rename one (give REST and A2A tools a prefix) |
+| `unknown key "k" (did you mean "key"?)` | a key that the schema does not know, at any depth, after the path of the object that holds it. Earlier releases dropped such a key, and the setting it was meant for kept its default | correct the spelling or remove the key, then see what the corrected setting does |
 | `exactly one of upstream or upstreams is required` | both, or neither | use `upstream` for one source and `upstreams` for several |
 | `exactly one of logFile or log is required` | both, or neither | a local file, or a remote log |
 | `precommit with a remote log needs log.keys` | a remote log gating consequential calls without a pinned key | add the log's public key file to `log.keys` |

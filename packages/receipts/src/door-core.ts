@@ -14,7 +14,7 @@ import { parseGrantHeader, GRANT_HEADER } from "./grant-header.ts";
 import { MAX_PASSPORT_HEADER, PASSPORT_HEADER, parsePassportHeader, passportSignedBy, verifyPassport } from "./passport.ts";
 import { canonicalRegistry, compileAdmissionLists, type AdmissionLists } from "./admission.ts";
 import type { Issuer } from "./issue.ts";
-import { ReceiptPending, type FlushResult } from "./receipt-pending.ts";
+import { ReceiptPending, refusedLines, type FlushResult } from "./receipt-pending.ts";
 import { contentDigestMatches, createWebBotAuthVerifier, normalizeAuthority, type NonceStore, type SignatureCheck, type SignedRequest } from "./web-bot-auth.ts";
 import { createHistoryTracker, createSeenCounter, fingerprintKey, FORM_REPORT_HEADER, historySource, observationOf, signalsOf, type ArrivalBehaviour, type ArrivalFingerprint, type TlsObservation } from "./door-signals.ts";
 import { createPartnerEngine, PARTNER_FACT, PARTNER_TOOL, type ArrivalPartner, type PartnerVerdict } from "./door-partner.ts";
@@ -686,6 +686,8 @@ export interface DoorCore {
   unrecorded(d: DoorDecision, execution: Execution, notSent: boolean): DoorAnswer;
   flushOutbox(): Promise<FlushResult>;
   pendingReceipts(): number;
+  /** the receipts set aside because the log refused them; they are not in the log */
+  refusedReceipts(): number;
   close(): void;
 }
 
@@ -983,7 +985,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
   let inFlight = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   if (opts.autoFlush) {
-    const flush = () => void issuer.flushOutbox().catch((e: unknown) => console.error(`agent-custody door: outbox flush failed: ${e instanceof Error ? e.message : String(e)}`));
+    const flush = () => void issuer.flushOutbox().then((r) => { for (const line of refusedLines(r)) console.error(`agent-custody door: ${line}`); }).catch((e: unknown) => console.error(`agent-custody door: outbox flush failed: ${e instanceof Error ? e.message : String(e)}`));
     flush();
     timer = setInterval(flush, 30_000);
     timer.unref?.();
@@ -1037,6 +1039,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     },
     flushOutbox: () => issuer.flushOutbox(),
     pendingReceipts: () => issuer.pending(),
+    refusedReceipts: () => issuer.refused(),
     close() {
       if (timer) clearInterval(timer);
       rates.close();

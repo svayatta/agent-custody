@@ -16,6 +16,7 @@ import { internalLiteral, mayDial } from "./addresses.ts";
 import { digestOf, loadPrivateKey } from "./crypto.ts";
 import { RECEIPT_HEADER } from "./door.ts";
 import { createIssuer, ReceiptPending, type FlushResult } from "./issue.ts";
+import { refusedLines } from "./receipt-pending.ts";
 import { openLog, type LogSink } from "./log-sink.ts";
 import { openExporter, type ReceiptExporter } from "./otel.ts";
 import { evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
@@ -189,6 +190,8 @@ export interface EgressHost {
   handleConnect(req: IncomingMessage, client: Duplex, head: Buffer): Promise<void>;
   flushOutbox(): Promise<FlushResult>;
   pendingReceipts(): number;
+  /** the receipts set aside because the log refused them; they are not in the log */
+  refusedReceipts(): number;
   /** closes every relayed connection (each is receipted as `witness-stopped`) and waits for their receipts */
   close(): Promise<void>;
 }
@@ -585,7 +588,7 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
 
   let timer: ReturnType<typeof setInterval> | undefined;
   if (options.autoFlush) {
-    const flush = () => void issuer.flushOutbox().catch((e: unknown) => console.error(`agent-custody egress: outbox flush failed: ${e instanceof Error ? e.message : String(e)}`));
+    const flush = () => void issuer.flushOutbox().then((r) => { for (const line of refusedLines(r)) console.error(`agent-custody egress: ${line}`); }).catch((e: unknown) => console.error(`agent-custody egress: outbox flush failed: ${e instanceof Error ? e.message : String(e)}`));
     flush();
     timer = setInterval(flush, 30_000);
     timer.unref?.();
@@ -598,6 +601,7 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
     handleConnect,
     flushOutbox: () => issuer.flushOutbox(),
     pendingReceipts: () => issuer.pending(),
+    refusedReceipts: () => issuer.refused(),
     async close() {
       closing = true;
       if (timer) clearInterval(timer);
@@ -632,7 +636,7 @@ export async function serveEgress(host: EgressHost, opts: EgressServerOptions): 
       req.resume();
       if (req.method === "GET" && req.url === "/.well-known/agent-custody-egress") {
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify({ keyid: host.keyid, policyDigest: host.policyDigest(), version: EGRESS_VERSION, pendingReceipts: host.pendingReceipts() }));
+        res.end(JSON.stringify({ keyid: host.keyid, policyDigest: host.policyDigest(), version: EGRESS_VERSION, pendingReceipts: host.pendingReceipts(), refusedReceipts: host.refusedReceipts() }));
       } else {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "this is a forward proxy: name an absolute http:// URL, or CONNECT host:port" }));

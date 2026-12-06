@@ -871,11 +871,13 @@ describe("the door", () => {
     const good = checkDoorConfig(fx.configFile);
     expect(good.filter((f) => f.level === "error")).toEqual([]);
     expect(good.map((f) => f.check)).toEqual(expect.arrayContaining(["config", "key", "principal keys", "policy", "routes", "origin", "paths"]));
-    const broken = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-check-")), origin.url, { routs: [], trustedPrincipalKeys: [], origin: { url: "http://shop.example", headerEnv: { "x-secret": "DOOR_TEST_UNSET_VARIABLE" } }, splunk: { url: "https://splunk.example:8088", tokenEnv: "DOOR_TEST_UNSET_SPLUNK" }, otel: { url: "https://otel.example", headersEnv: { authorization: "DOOR_TEST_UNSET_OTEL" } } });
+    // a mistyped key is a config the door refuses, so check names it and stops there, as for any other config error
+    const typo = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-check-typo-")), origin.url, { routs: [] });
+    expect(checkDoorConfig(typo.configFile).filter((f) => f.level === "error")).toEqual([{ level: "error", check: "config", message: 'unknown key "routs" (did you mean "routes"?)' }]);
+    const broken = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-check-")), origin.url, { trustedPrincipalKeys: [], origin: { url: "http://shop.example", headerEnv: { "x-secret": "DOOR_TEST_UNSET_VARIABLE" } }, splunk: { url: "https://splunk.example:8088", tokenEnv: "DOOR_TEST_UNSET_SPLUNK" }, otel: { url: "https://otel.example", headersEnv: { authorization: "DOOR_TEST_UNSET_OTEL" } } });
     writeFileSync(join(broken.dir, "policy.cedar"), "permit(principal, action, resource");
     const findings = checkDoorConfig(broken.configFile);
     const messages = findings.filter((f) => f.level === "error").map((f) => `${f.check}: ${f.message}`);
-    expect(messages.some((m) => m.startsWith("config: unknown key \"routs\"") && m.includes("routes"))).toBe(true);
     expect(messages.some((m) => m.startsWith("policy:"))).toBe(true);
     expect(messages.some((m) => m.startsWith("credentials:") && m.includes("DOOR_TEST_UNSET_VARIABLE"))).toBe(true);
     expect(messages.some((m) => m.startsWith("credentials:") && m.includes("DOOR_TEST_UNSET_SPLUNK"))).toBe(true);
@@ -1264,9 +1266,9 @@ describe("the door", () => {
     }
   });
 
-  it("the well-known endpoint names the key and the policy", async () => {
+  it("the well-known endpoint names the key and the policy, and counts the receipts not yet in the log", async () => {
     const res = await fetch(`${door.url}/.well-known/agent-custody-door`);
-    expect(await res.json()).toMatchObject({ keyid: host.keyid, policyDigest: host.policyDigest() });
+    expect(await res.json()).toMatchObject({ keyid: host.keyid, policyDigest: host.policyDigest(), pendingReceipts: host.pendingReceipts(), refusedReceipts: 0 });
   });
 });
 
@@ -1912,7 +1914,7 @@ describe("failures around the door", () => {
 
   it("a handler that fails before it answers gets a 500 that says the outcome is unknown, and the failure is logged", async () => {
     const logged: string[] = [];
-    const failing: DoorHost = { keyid: "k", policyDigest: () => "p", pendingReceipts: () => 0, flushOutbox: async () => ({ flushed: 0, remaining: 0 }) as never, close: async () => {}, handle: async () => { throw new Error("the disk is gone"); } };
+    const failing: DoorHost = { keyid: "k", policyDigest: () => "p", pendingReceipts: () => 0, refusedReceipts: () => 0, flushOutbox: async () => ({ flushed: 0, remaining: 0 }) as never, close: async () => {}, handle: async () => { throw new Error("the disk is gone"); } };
     const d = await serveDoor(failing, { port: 0, log: (m) => logged.push(m) });
     try {
       const res = await fetch(`${d.url}/catalogue/x`);
