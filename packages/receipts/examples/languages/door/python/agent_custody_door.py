@@ -19,6 +19,8 @@ from urllib.parse import quote
 RECEIPT_HEADER = "X-Agent-Custody-Receipt"
 CLASS_HEADER = "X-Agent-Custody-Class"
 LOG_PENDING_HEADER = "X-Agent-Custody-Log-Pending"
+# on an allow, the request headers the door consumed: the grant (also in Authorization), the passport, the challenge token
+CONSUMED_HEADER = "X-Envoy-Auth-Headers-To-Remove"
 # Hop-by-hop and body fields stay off the check, which is its own GET with no body. The three the door decides on are
 # set here, never copied from the client.
 NOT_FORWARDED = {"connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
@@ -78,7 +80,7 @@ class DoorClient:
             status, body, got = e.code, e.read(65536), e.headers
         except (OSError, http.client.HTTPException, ValueError):  # refused, timed out, reset, malformed, or a header value http.client will not send
             return _unavailable("the door could not be reached")
-        names = (RECEIPT_HEADER, CLASS_HEADER, LOG_PENDING_HEADER, "Content-Type", "Retry-After")
+        names = (RECEIPT_HEADER, CLASS_HEADER, LOG_PENDING_HEADER, CONSUMED_HEADER, "Content-Type", "Retry-After")
         verdict = Verdict(status, body, {n: got[n] for n in names if got.get(n)})
         if status == 200 and not verdict.receipt:
             return _unavailable("the door allowed the request without a receipt")
@@ -111,7 +113,8 @@ def environ_uri(environ):
 
 
 def _admit(environ, verdict):
-    for key in DOOR_ONLY:
+    consumed = ("HTTP_" + n.strip().upper().replace("-", "_") for n in verdict.headers.get(CONSUMED_HEADER, "").split(",") if n.strip())
+    for key in (*DOOR_ONLY, *consumed):
         environ.pop(key, None)
     environ["HTTP_X_AGENT_CUSTODY_RECEIPT"] = verdict.receipt
     environ["HTTP_X_AGENT_CUSTODY_CLASS"] = verdict.arrival_class

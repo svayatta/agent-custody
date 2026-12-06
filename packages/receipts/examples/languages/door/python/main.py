@@ -29,7 +29,7 @@ seen = {}
 def shop(environ, start_response):
     length = int(environ.get("CONTENT_LENGTH") or 0)
     seen.update(ran=True, receipt=environ.get("HTTP_X_AGENT_CUSTODY_RECEIPT"), cls=environ.get("HTTP_X_AGENT_CUSTODY_CLASS"),
-                grant=environ.get("HTTP_X_AGENT_CUSTODY_GRANT"), body=environ["wsgi.input"].read(length).decode())
+                grant=environ.get("HTTP_X_AGENT_CUSTODY_GRANT") or environ.get("HTTP_AUTHORIZATION"), body=environ["wsgi.input"].read(length).decode())
     start_response("200 OK", [("Content-Type", "application/json")])
     return [b'{"shop":"answered"}']
 
@@ -71,8 +71,8 @@ print("python wsgi: POST /refunds refused 403")
 print("receipt denied", receipt)
 
 # 3. A verified agent's refund: allowed after the door committed it to the log; the app gets the body, the receipt,
-# and the class, and never the grant.
-status, receipt, _ = request(wsgi, "POST", "/refunds", '{"amount":1000}', {"Content-Type": "application/json", "X-Agent-Custody-Grant": grant})
+# and the class, and never the grant, in either header.
+status, receipt, _ = request(wsgi, "POST", "/refunds", '{"amount":1000}', {"Content-Type": "application/json", "X-Agent-Custody-Grant": grant, "Authorization": "Bearer " + grant})
 check(status == 200 and seen.get("ran") and seen["cls"] == "verified" and seen["grant"] is None and seen["body"] == '{"amount":1000}' and seen["receipt"] == receipt, "wsgi verified refund: %s %r" % (status, seen))
 print("python wsgi: POST /refunds with a passport allowed, class", seen["cls"])
 print("receipt verified", seen["receipt"])
@@ -108,7 +108,7 @@ class Request:
 
 def view(request):
     seen.update(ran=True, receipt=request.META.get("HTTP_X_AGENT_CUSTODY_RECEIPT"), cls=request.META.get("HTTP_X_AGENT_CUSTODY_CLASS"),
-                grant=request.META.get("HTTP_X_AGENT_CUSTODY_GRANT"), body=request.body)
+                grant=request.META.get("HTTP_X_AGENT_CUSTODY_GRANT") or request.META.get("HTTP_AUTHORIZATION"), body=request.body)
     return HttpResponse(b'{"shop":"answered"}', content_type="application/json")
 
 
@@ -128,7 +128,7 @@ check(res.status_code == 403 and not seen and res.headers.get(RECEIPT_HEADER) an
 print("python django: POST /refunds refused 403")
 print("receipt denied", res[RECEIPT_HEADER])
 
-res = django_call(django, Request("POST", "/refunds", headers={"CONTENT_TYPE": "application/json", "HTTP_X_AGENT_CUSTODY_GRANT": grant}, body='{"amount":1000}'))
+res = django_call(django, Request("POST", "/refunds", headers={"CONTENT_TYPE": "application/json", "HTTP_X_AGENT_CUSTODY_GRANT": grant, "HTTP_AUTHORIZATION": "Bearer " + grant}, body='{"amount":1000}'))
 check(res.status_code == 200 and seen.get("ran") and seen["cls"] == "verified" and seen["grant"] is None and seen["receipt"] == res[RECEIPT_HEADER] and res[CLASS_HEADER] == "verified", "django verified refund: %s %r" % (res.status_code, seen))
 print("python django: POST /refunds with a passport allowed, class", seen["cls"])
 print("receipt verified", seen["receipt"])

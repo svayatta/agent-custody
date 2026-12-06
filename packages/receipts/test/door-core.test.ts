@@ -5,7 +5,7 @@ import { sign as edSign } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DoorConfigSchema, type DoorConfig } from "../src/config.ts";
 import { generateKeyPair, publicKeyToPem, type KeyPair } from "../src/crypto.ts";
 import { createDelegation, delegateFrom } from "../src/delegation.ts";
@@ -117,6 +117,115 @@ describe("the door core over a DoorIO", () => {
     const s = setup();
     const { d } = await arrive(s, request("GET", "/products/42"));
     expect(d.head.facts[ARRIVAL_FACT]?.value).toMatchObject({ class: "unknown", route: "catalogue", path: "/products/42", remote: "203.0.113.9" });
+  });
+});
+
+describe("a policy that reads the body", () => {
+  // a refund above the limit is forbidden: a rule that holds only when the policy is given the body
+  const BODY_POLICY = `permit(principal, action == Action::"refund", resource);
+forbid(principal, action == Action::"refund", resource) when { context.args has body && context.args.body.amount > 5000 };`;
+  const json = { "content-type": "application/json" };
+  const refund = (amount: number, padding = 0) => JSON.stringify({ order: "o-1", amount, note: "x".repeat(padding) });
+
+  it("refuses a JSON body that the policy is not given, too large or not JSON, rather than deciding as if there were no body", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000))).answer.status).toBe(403);
+    const large = await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024));
+    expect(large.answer.status).toBe(413);
+    expect(large.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/the policy reads the body, and the body is larger than 65536 bytes/) });
+    const broken = await arrive(s, request("POST", "/refunds", json), `${refund(9000)}}`);
+    expect(broken.answer.status).toBe(403);
+    expect(broken.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/does not parse/) });
+    expect(s.reached).toEqual([]);
+    // a body the policy reads in full is decided on it, and a request with no body is decided as before
+    expect((await arrive(s, request("POST", "/refunds", json), refund(500))).answer.status).toBe(200);
+    expect((await arrive(s, request("POST", "/refunds"))).answer.status).toBe(200);
+  });
+
+  it("refuses a body that is not application/json, whose JSON the origin could still read", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) });
+    for (const type of [{}, { "content-type": "text/plain" }, { "content-type": "application/x-www-form-urlencoded" }, { "content-type": "application/merge-patch+json" }] as Record<string, string>[]) {
+      const r = await arrive(s, request("POST", "/refunds", type), refund(9000));
+      expect(r.answer.status).toBe(403);
+      expect(r.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/only an application\/json body/) });
+    }
+    expect(s.reached).toEqual([]);
+    // a route whose rules do not name `body` takes any body
+    const other = setup({ readPolicy: () => ({ text: `${BODY_POLICY}\npermit(principal, action == Action::"form", resource);`, key: "v1" }) }, { routes: [{ name: "form", path: "/form", methods: ["POST"] }] });
+    expect((await arrive(other, request("POST", "/form", { "content-type": "text/plain" }), refund(9000))).answer.status).toBe(200);
+  });
+
+  it("in authz mode refuses every request to the route whatever its method and Content-Type, since the door never sees the body", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) }, { routes: [{ name: "refund", path: "/refunds", methods: ["GET", "POST"] }] });
+    const core = createDoorCoreWith(s.cfg, s.io, "test");
+    try {
+      for (const type of [json, {}, { "content-type": "text/plain" }, { "content-type": "application/x-www-form-urlencoded" }, { "content-type": "application/merge-patch+json" }] as Record<string, string>[]) {
+        for (const method of ["POST", "GET"]) {
+          const d = await core.decide(request(method, "/refunds", type), crypto.randomUUID(), null);
+          expect(d.refused).toMatchObject({ status: 403, execution: { status: "withheld", reason: expect.stringMatching(/in authz mode the door does not see the body/) } });
+        }
+      }
+    } finally {
+      core.close();
+    }
+  });
+
+  it("in observe mode records the request it would refuse, and says so", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) }, { mode: "observe" });
+    const said: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((line: string) => void said.push(line));
+    try {
+      expect((await arrive(s, request("POST", "/refunds", { "content-type": "text/plain" }), refund(9000))).answer.status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(said).toEqual([expect.stringMatching(/^agent-custody door \(observe mode\): the policy reads the body, and the door gives the policy only an application\/json body; not enforced, receipt /)]);
+  });
+
+  it("leaves a JSON body alone when the policy does not read the body, also when a comment names it", async () => {
+    const text = `// the door sees the request line and headers, never the body: rules on the body belong at the origin
+permit(principal, action == Action::"refund", resource);`;
+    const s = setup({ readPolicy: () => ({ text, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024))).answer.status).toBe(200);
+    const core = createDoorCoreWith(s.cfg, s.io, "test");
+    const d = await core.decide(request("POST", "/refunds", json), crypto.randomUUID(), null);
+    core.close();
+    expect(d.refused).toBeUndefined();
+  });
+
+  it("finds the body when the policy reads it by index", async () => {
+    const text = `permit(principal, action == Action::"refund", resource) unless { context.args has "body" && context.args["body"].amount > 5000 };`;
+    const s = setup({ readPolicy: () => ({ text, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024))).answer.status).toBe(413);
+  });
+});
+
+describe("the headers the door consumes", () => {
+  it("are each door credential and a grant in Authorization in any form, never the site's own Authorization", () => {
+    const s = setup({ secret: () => "the-secret" }, { challenge: { provider: "turnstile", siteKey: "0x4AAA", secretEnv: "TURNSTILE_SECRET", hostnames: ["shop.example"], header: "x-shop-challenge" }, behaviour: {} });
+    const core = createDoorCoreWith(s.cfg, s.io, "test");
+    const grant = grantFor(s.principal, ["refund"]);
+    const expired = grantHeader(createDelegation(s.principal, { version: "0.1", principal: "shop-owner", agent: "buyer-bot", scopes: ["refund"], issuedAt: new Date(Date.now() - 7200_000).toISOString(), expiresAt: new Date(Date.now() - 3600_000).toISOString() }));
+    const consumed = (headers: Record<string, string>) => {
+      const req = request("GET", "/products/1", headers);
+      return Object.keys(req.headers).filter((name) => core.consumed(name, req, {} as Arrival)).sort();
+    };
+    try {
+      expect(consumed({ "x-agent-custody-grant": grant, "x-agent-custody-agent": "buyer-bot", "x-agent-custody-passport": "e30", "x-shop-challenge": "token", "x-agent-custody-form": "{}", authorization: `Bearer ${expired}` }))
+        .toEqual(["authorization", "x-agent-custody-agent", "x-agent-custody-form", "x-agent-custody-grant", "x-agent-custody-passport", "x-shop-challenge"]);
+      for (const authorization of [`bearer ${grant}`, `BEARER ${grant}`, `Bearer  ${grant}`, `Bearer\t${grant}`]) {
+        expect(consumed({ "x-agent-custody-grant": grant, authorization })).toEqual(["authorization", "x-agent-custody-grant"]);
+      }
+      // a grant in a second Authorization line: Node keeps every line in headersDistinct, and fetch joins them
+      const both = request("GET", "/products/1", { "x-agent-custody-grant": grant, authorization: "Bearer the-site-session" });
+      both.headersDistinct = { authorization: ["Bearer the-site-session", `Bearer ${grant}`] };
+      expect(core.consumed("authorization", both, {} as Arrival)).toBe(true);
+      expect(consumed({ "x-agent-custody-grant": grant, authorization: `Bearer the-site-session, Bearer ${grant}` })).toEqual(["authorization", "x-agent-custody-grant"]);
+      // the site's own credential goes on, and so does the stock challenge header name when the door reads another
+      expect(consumed({ authorization: "Bearer the-site-session", "x-agent-custody-challenge": "token" })).toEqual([]);
+    } finally {
+      core.close();
+    }
   });
 });
 
