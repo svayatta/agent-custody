@@ -198,7 +198,7 @@ With `behaviour` in the config too, the script also sends the form report in `X-
 An allowed request reaches your code with:
 
 - `X-Agent-Custody-Receipt`: the receipt id, and `X-Agent-Custody-Class`: `verified`, `claimed`, or `unknown`. The door sets both; a client that sends either has its value replaced.
-- No grant: `X-Agent-Custody-Grant` is removed, and so is `Authorization` when it carried the grant. `X-Agent-Custody-Agent` and the challenge header are removed too. In Express they leave `req.headers` and `req.rawHeaders` both. With `behaviour` in the config, `X-Agent-Custody-Form` is removed too.
+- No grant: `X-Agent-Custody-Grant` is removed, and so is `Authorization` when it holds a grant. `X-Agent-Custody-Agent` and the challenge header are removed too. In Express they leave `req.headers` and `req.rawHeaders` both. With `behaviour` in the config, `X-Agent-Custody-Form` is removed too.
 - The body the door read, unchanged.
 
 The door does not touch the client-address headers (`X-Forwarded-For`, `X-Real-IP`, and the rest) as the proxy does: in-process, your app reads the socket itself, and what it trusts is its own setting (`app.set("trust proxy")` in Express).

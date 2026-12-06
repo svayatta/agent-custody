@@ -33,7 +33,7 @@ const chain: typeof fetch = async (_url, init) => {
     : abiString(`https://carted.example/${BigInt(`0x${params[0].data.slice(10)}`)}.json`);
   return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { headers: { "content-type": "application/json" } });
 };
-const erc8004 = createErc8004Resolver({ rpc: { "8453": "https://base.example/" }, fetch: chain, fetchFile: async (url) => Buffer.from(files[url] ?? "") });
+const erc8004 = createErc8004Resolver({ rpc: { "8453": "https://base.example/" }, registries: [AGENT_REGISTRY], fetch: chain, fetchFile: async (url) => Buffer.from(files[url] ?? "") });
 
 step(2, "the portal's registry reads Base through that node");
 const db = new PGlite();

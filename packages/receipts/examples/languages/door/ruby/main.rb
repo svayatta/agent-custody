@@ -16,7 +16,7 @@ fail!("set DOOR_URL and CUSTODY_GRANT") if door_url.empty? || grant.empty?
 seen = nil
 shop = lambda do |env|
   seen = { receipt: env["HTTP_X_AGENT_CUSTODY_RECEIPT"], class: env["HTTP_X_AGENT_CUSTODY_CLASS"],
-           grant: env["HTTP_X_AGENT_CUSTODY_GRANT"], body: env["rack.input"].read }
+           grant: env["HTTP_X_AGENT_CUSTODY_GRANT"] || env["HTTP_AUTHORIZATION"], body: env["rack.input"].read }
   [200, { "content-type" => "application/json" }, ['{"shop":"answered"}']]
 end
 
@@ -55,9 +55,10 @@ puts "ruby: POST /refunds refused 403"
 puts "receipt denied #{denied}"
 
 # 3. A verified agent's refund: allowed after the door committed it to the log; the app gets the body, the receipt,
-# and the class, and never the grant.
+# and the class, and never the grant, in either header.
 status, headers, = call.call(guarded, "POST", "/refunds", body: '{"amount":1000}',
-                             headers: { "CONTENT_TYPE" => "application/json", "HTTP_X_AGENT_CUSTODY_GRANT" => grant })
+                             headers: { "CONTENT_TYPE" => "application/json", "HTTP_X_AGENT_CUSTODY_GRANT" => grant,
+                                        "HTTP_AUTHORIZATION" => "Bearer #{grant}" })
 unless status == 200 && seen && seen[:class] == "verified" && seen[:grant].nil? && seen[:body] == '{"amount":1000}' && seen[:receipt] == headers[AgentCustody::Door::RECEIPT]
   fail!("verified refund: status #{status}, seen #{seen.inspect}")
 end

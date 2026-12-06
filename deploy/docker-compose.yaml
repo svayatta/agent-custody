@@ -12,7 +12,8 @@ name: agent-custody
 
 services:
   signer:
-    # The one process that holds the log's key. Only the log joins its network, and it signs tree heads only.
+    # The one process that holds the log's key. Only the log joins its network, and it signs tree heads only. The log
+    # mounts the same volume, without the key's directory.
     build:
       context: .
       args:
@@ -73,6 +74,11 @@ services:
     networks: [default, signer]
     volumes:
       - logdata:/data
+      # the signer's key is on logdata, in /data/keys: an empty read-only tmpfs covers that directory here, so the log
+      # can neither read the key nor replace it
+      - type: tmpfs
+        target: /data/keys
+        read_only: true
       - checkpoints:/checkpoints
     ports:
       # bound to loopback: the host may reach it, the internet may not; the public profile adds Caddy in front

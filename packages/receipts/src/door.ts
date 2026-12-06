@@ -179,6 +179,9 @@ export async function createDoorHost(cfg: DoorConfig, options: DoorOptions = {})
   };
 }
 
+/** on an allowed authz check, the request headers the door consumed, which the proxy removes before it relays (Envoy's ext_authz name) */
+const AUTHZ_REMOVE_HEADER = "x-envoy-auth-headers-to-remove";
+
 /**
  * The door behind nginx `auth_request` or Envoy `ext_authz`: decides each check about the original request with the
  * shared core, receipts the decision, and answers 200 with the receipt id and class, or the refusal. It relays nothing,
@@ -207,7 +210,10 @@ function createAuthzHost(cfg: DoorConfig, options: DoorOptions): DoorHost {
     const recorded = await core.record(d, execution);
     if (!recorded) return sendAnswer(res, core.unrecorded(d, execution, true));
     if (d.refused) return sendAnswer(res, core.refusal(d, recorded.logPending));
-    return sendAnswer(res, json(200, core.mark(d, recorded.logPending), { allowed: true, receipt: d.receiptId }));
+    // the door's credentials stop at the proxy: Envoy removes the headers named here before it relays, and the stock
+    // nginx config reads the same header to drop an Authorization that carried the grant
+    const consumed = Object.keys(original.headers).filter((name) => core.consumed(name, original, d.arrival));
+    return sendAnswer(res, json(200, { ...core.mark(d, recorded.logPending), ...(consumed.length ? { [AUTHZ_REMOVE_HEADER]: consumed.join(", ") } : {}) }, { allowed: true, receipt: d.receiptId }));
   }
 
   return {
