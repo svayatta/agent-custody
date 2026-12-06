@@ -40,7 +40,7 @@ const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)
  * a text that is not an ISO 8601 date-time with Z or an offset, and for a time outside the years 0000 to 9999. The
  * form cuts the digits past the millisecond.
  */
-function fixedWidth(value: string): string | null {
+export function fixedWidth(value: string): string | null {
   const day = typeof value === "string" ? ISO_INSTANT.exec(value)?.[1] : undefined;
   const midnight = day === undefined ? NaN : Date.parse(`${day}T00:00:00Z`);
   // Date.parse moves a day that the month does not have into the next month. Such a value is refused.

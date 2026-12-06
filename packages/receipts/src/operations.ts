@@ -15,13 +15,18 @@ export type OperationStatus = "submitted" | "pending" | "confirmed" | "failed" |
  * the start time cannot be read.
  */
 export function processStamp(pid: number): string | undefined {
+  return processInfo(pid)?.start;
+}
+
+/** The stamp of a process, and whether it is a zombie: it has ended, and its parent has not collected it yet. */
+function processInfo(pid: number): { start: string; zombie: boolean } | undefined {
   try {
-    // Linux: field 22 of /proc/<pid>/stat, in clock ticks since boot. The command name (field 2) may hold spaces.
+    // Linux: fields 3 (state) and 22 (start, in clock ticks since boot) of /proc/<pid>/stat. The command name (field 2) may hold spaces.
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const field = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    if (field) return `proc:${field}`;
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (fields[19]) return { start: `proc:${fields[19]}`, zombie: /^[ZX]/.test(fields[0]!) };
   } catch { /* no /proc: try ps */ }
-  return psStamp(pid);
+  return psInfo(pid);
 }
 
 /**
@@ -29,9 +34,14 @@ export function processStamp(pid: number): string | undefined {
  * UTC: a creator and an operator that run under different TZ values must still get the same text.
  */
 export function psStamp(pid: number): string | undefined {
+  return psInfo(pid)?.start;
+}
+
+function psInfo(pid: number): { start: string; zombie: boolean } | undefined {
   try {
-    const started = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, env: { LC_ALL: "C", TZ: "UTC" }, stdio: ["ignore", "pipe", "ignore"] }).trim();
-    if (started) return `ps:${started}`;
+    const out = execFileSync("/bin/ps", ["-o", "stat=,lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, env: { LC_ALL: "C", TZ: "UTC" }, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const m = /^(\S+)\s+(\S.*)$/.exec(out);
+    if (m) return { start: `ps:${m[2]}`, zombie: m[1]!.startsWith("Z") };
   } catch { /* unreadable */ }
   return undefined;
 }
@@ -46,15 +56,28 @@ export function ownProcessStamp(): string | undefined {
 }
 
 /**
- * Whether the process that created an operation may still run. A process that is gone is not alive. A live process
- * with the same PID but another start time is a different process (a container restart gives PID 1 again). When a
- * start time cannot be compared, the answer is "alive": recovery waits, and never releases a live forward.
+ * Whether the process `pid` with the stamp `start` still runs. "gone": no process has that PID, the process is a
+ * zombie, its start time shows another process, or the PID is not one a process can have (0 and -1 name process
+ * groups). "alive": the process runs and its start time matches. "unknown": a process has the PID, and the start
+ * times cannot be compared, so it may be the owner or a later process.
+ */
+export function ownerState(pid: number, start: string | undefined): "alive" | "gone" | "unknown" {
+  if (pid !== (pid | 0) || pid <= 0) return "gone";
+  // EPERM: a process of another user has the PID. The start time decides whether it is the owner.
+  try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone"; }
+  const now = processInfo(pid);
+  if (now?.zombie) return "gone";
+  if (start === undefined || now === undefined || start.split(":")[0] !== now.start.split(":")[0]) return "unknown";
+  return now.start === start ? "alive" : "gone";
+}
+
+/**
+ * Whether the process that created an operation may still run. A process that is gone, or a zombie, is not alive. A
+ * live process with the same PID but another start time is a different process (a container restart gives PID 1
+ * again). When a start time cannot be compared, the answer is "alive": recovery waits, and never releases a live forward.
  */
 export function ownerAlive(op: Pick<OperationRecord, "ownerPid" | "ownerStart">): boolean {
-  try { process.kill(op.ownerPid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; }
-  const now = op.ownerStart === undefined ? undefined : processStamp(op.ownerPid);
-  if (op.ownerStart === undefined || now === undefined || op.ownerStart.split(":")[0] !== now.split(":")[0]) return true;
-  return now === op.ownerStart;
+  return ownerState(op.ownerPid, op.ownerStart) !== "gone";
 }
 
 export interface OperationRecord {

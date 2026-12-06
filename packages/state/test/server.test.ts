@@ -14,7 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createDelegation, createGateway, createGatewayHost, delegateFrom, formatReport, generateKeyPair, loadConfig, loadPublicKey, publicKeyToPem, RECEIPT_META_KEY, verifyBundle, writeKeyPair, type Gateway, type GatewayHost } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
-import { createMemoryServer, durationMs, retentionCutoff } from "../src/server.ts";
+import { createMemoryServer, durationMs, FACTS_META_KEY, retentionCutoff } from "../src/server.ts";
 import { blastRadius, formatBlastRadius, loadReceipts } from "../src/blast.ts";
 import { PGlite } from "@electric-sql/pglite";
 import { openStore, PostgresStore } from "../src/storage.ts";
@@ -1275,11 +1275,49 @@ describe("repair: store entries whose ledger append failed", () => {
     const fact = value((await client.callTool(write("acct:15"))) as CallToolResult).fact;
     const forget = () => client.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request" } }) as Promise<CallToolResult>;
     expect((await forget()).isError).toBe(true);
+    // Without a listing, the first forget checks the entry after its failed delete, while the ledger still has the text.
+    expect(new Set(queries)).toEqual(new Set(["acct:15 plan: pro"]));
+    queries.length = 0;
     down.on = false;
     const second = await forget();
     expect(queries).toEqual(["acct:15 plan: null"]);
     expect(second.isError).toBeFalsy();
     expect(value(second).verification).toEqual({ search: "unverified" });
+    await client.close();
+  });
+
+  it("a second forget whose delete fails again is an error, also when a search for the text that has no value finds nothing", async () => {
+    const { ledger } = flakyLedger();
+    // A store without a listing, whose search finds an entry only by its exact text and still serves a deleted entry.
+    const index = new Map<string, string>();
+    const queries: string[] = [];
+    const down = { on: true };
+    const search: Store = {
+      name: "search",
+      async put(fact) {
+        index.set(fact.factId, `${fact.subject} ${fact.predicate}: ${fact.value}`);
+        return fact.factId;
+      },
+      async delete() {
+        if (down.on) throw new Error("503");
+      },
+      async verifyDeleted(e) {
+        queries.push(e.text);
+        return index.get(e.externalId) !== e.text;
+      },
+    };
+    const client = await connect(ledger, [search]);
+    const fact = value((await client.callTool(write("acct:15"))) as CallToolResult).fact;
+    const forget = () => client.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    expect((await forget()).isError).toBe(true);
+    // Without a listing, the first forget checks the entry after its failed delete, while the ledger still has the text.
+    expect(new Set(queries)).toEqual(new Set(["acct:15 plan: pro"]));
+    queries.length = 0;
+    // The store is still down: the entry and its value stay, and the search for the text that has no value finds nothing.
+    const second = await forget();
+    expect(queries).toEqual(["acct:15 plan: null"]);
+    expect(second.isError).toBe(true);
+    expect(index.get(fact.factId)).toBe("acct:15 plan: pro");
     await client.close();
   });
 
@@ -1334,6 +1372,170 @@ describe("repair: store entries whose ledger append failed", () => {
     const again = await retract(bare.factId);
     expect(again.isError).toBe(true);
     expect((again.content[0] as { text: string }).text).toMatch(/already retracted/);
+    await client.close();
+  });
+});
+
+describe("stores hold only the facts that the ledger believes now, at the level of each store", () => {
+  const hourAgo = () => new Date(Date.now() - 3_600_000).toISOString();
+  /** A store kept in a map, keyed by the fact id. Its entries look an hour old, and it fails the delete of an entry that is not there. */
+  function mapStore(name: string, include?: Store["include"]): Store & { rows: Map<string, StoreEntry> } {
+    const rows = new Map<string, StoreEntry>();
+    return {
+      name,
+      ...(include ? { include } : {}),
+      rows,
+      async put(f) {
+        rows.set(f.factId, { externalId: f.factId, factId: f.factId, text: `${f.subject} ${f.predicate}`, storedAt: hourAgo() });
+        return f.factId;
+      },
+      async delete(e) {
+        if (!rows.delete(e.externalId)) throw new Error("404");
+      },
+      async verifyDeleted(e) {
+        return !rows.has(e.externalId);
+      },
+      async list() {
+        return [...rows.values()];
+      },
+    };
+  }
+  /** One ledger behind two servers: one for a gateway's calls, one for a direct caller's, as the HTTP server does. */
+  async function serve(stores: Store[]) {
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "memory-levels-")), "ledger.jsonl"));
+    const connect = async (gateway: boolean) => {
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await createMemoryServer(ledger, { stores, trustMeta: gateway, verify: { attempts: 1 } }).connect(a);
+      const c = new Client({ name: "test", version: "0" });
+      await c.connect(b);
+      return gateway ? asGateway(c) : c;
+    };
+    return { ledger, gateway: await connect(true), direct: await connect(false) };
+  }
+  const call = (c: Client, name: string, args: Record<string, unknown>) => c.callTool({ name, arguments: args }) as Promise<CallToolResult>;
+  const write = (c: Client, args: Record<string, unknown>) => call(c, "memory.write", { predicate: "plan", value: "pro", space: "org", ...args });
+  const later = () => new Date(Date.now() + 3_600_000).toISOString();
+
+  it("a write reaches a store only when its provenance is at the store's level and its valid time has come", async () => {
+    const attested = mapStore("attested");
+    const all = mapStore("all", "all");
+    const verified = mapStore("verified", "verified");
+    const { gateway, direct } = await serve([attested, all, verified]);
+    const cw = value(await write(direct, { subject: "acct:1" }));
+    const nw = value(await write(gateway, { subject: "acct:2" }));
+    const fw = value(await write(gateway, { subject: "acct:3", validFrom: later() }));
+    const [claimed, now, future] = [cw.fact, nw.fact, fw.fact];
+    // The result names each store that the write skipped, and why.
+    const below = (level: string, provenance: string) => `the store holds ${level} facts, and this fact is ${provenance}`;
+    const notYet = "validFrom is more than a minute later than now, and the store does not take a fact when it becomes valid";
+    expect(cw.skipped).toEqual({ attested: below("attested", "claimed"), verified: below("verified", "claimed") });
+    expect(nw.skipped).toEqual({ verified: below("verified", "attested") });
+    expect(fw.skipped).toEqual({ attested: notYet, all: notYet, verified: below("verified", "attested") });
+    expect([...attested.rows.keys()]).toEqual([now.factId]);
+    expect([...all.rows.keys()]).toEqual([claimed.factId, now.factId]);
+    expect([...verified.rows.keys()]).toEqual([]);
+    expect(claimed.external).toEqual({ all: claimed.factId });
+    expect(future.external).toBeUndefined();
+  });
+
+  it("a replacement in force takes the fact that it supersedes out of the stores at once, also when it is valid only later; a claimed replacement of an attested fact does so when it is confirmed", async () => {
+    const vec = mapStore("vec");
+    const { gateway, direct } = await serve([vec]);
+    const p = value(await write(gateway, { subject: "acct:1" })).fact;
+    const f = value(await write(gateway, { subject: "acct:1", value: "free", supersedes: p.factId, validFrom: later() })).fact;
+    expect([...vec.rows.keys()]).toEqual([]);
+    const q = value(await write(gateway, { subject: "acct:2" })).fact;
+    const c = value(await write(direct, { subject: "acct:2", value: "free", supersedes: q.factId })).fact;
+    expect([...vec.rows.keys()]).toEqual([q.factId]);
+    expect(value(await call(gateway, "memory.confirm", { factId: c.factId }))).toMatchObject({ factId: c.factId });
+    expect([...vec.rows.keys()]).toEqual([]);
+    // The retraction of the replacement makes p current again. The store fails the delete of p's entry, which is gone, and the retraction of p is still verified.
+    await call(gateway, "memory.retract", { factId: f.factId, reason: "wrong" });
+    const r = await call(gateway, "memory.retract", { factId: p.factId, reason: "wrong too" });
+    expect(r.isError).toBeFalsy();
+    expect(value(r).verification).toEqual({ vec: "verified" });
+  });
+
+  it("repair removes the entry of a fact that the ledger knows and does not believe at the store's level, with no repair event, and keeps the others", async () => {
+    const vec = mapStore("vec");
+    const { ledger, gateway } = await serve([vec]);
+    const kept = value(await write(gateway, { subject: "acct:1" })).fact;
+    const old = value(await write(gateway, { subject: "acct:2" })).fact;
+    const del = vec.delete;
+    vec.delete = async () => Promise.reject(new Error("503"));
+    const w = await write(gateway, { subject: "acct:2", value: "free", supersedes: old.factId });
+    vec.delete = del;
+    expect(w.isError).toBe(true);
+    expect((w.content[0] as { text: string }).text).toBe("written to the ledger, but the fact that it supersedes is still held by vec: 503; memory.repair removes it");
+    const replacement = JSON.parse((w.content[1] as { text: string }).text).fact;
+    // An earlier version put a claimed fact in the store.
+    const claimed = (await ledger.assert({ subject: "acct:3", predicate: "plan", value: "pro", space: "org", actor: "sdk-bot" })).fact;
+    vec.rows.set(claimed.factId, { externalId: claimed.factId, factId: claimed.factId, text: "acct:3 plan", storedAt: hourAgo() });
+    const r = value(await call(gateway, "memory.repair", { reason: "align the store" }));
+    expect(r.repaired).toEqual([old.factId, claimed.factId].map((id) => ({ store: "vec", externalId: id, factId: id, outcome: "verified", eventId: null })));
+    expect([...vec.rows.keys()]).toEqual([kept.factId, replacement.factId]);
+    expect((await ledger.export()).some((e) => e.kind === "repair")).toBe(false);
+  });
+
+  it("refuses a store whose level is not a level", async () => {
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "memory-levels-")), "ledger.jsonl"));
+    for (const include of ["attest", "claimed", ""]) expect(() => createMemoryServer(ledger, { stores: [{ ...mapStore("vec"), include: include as never }] })).toThrow(`store vec has include ${JSON.stringify(include)}; use one of attested, verified, all`);
+  });
+
+  it("a store with no listing: a forget of a superseded fact is verified when the store fails the delete of the entry that is gone, and an error names the store that repair cannot reach", async () => {
+    const { list: _, ...vec } = mapStore("vec");
+    const { gateway } = await serve([vec]);
+    const a = value(await write(gateway, { subject: "acct:1" })).fact;
+    await write(gateway, { subject: "acct:1", value: "free", supersedes: a.factId });
+    expect(vec.rows.size).toBe(1);
+    // The delete of a's entry fails with 404, and the check proves it gone.
+    const fg = await call(gateway, "memory.forget", { factId: a.factId, reason: "request" });
+    expect(fg.isError).toBeFalsy();
+    expect(value(fg).verification).toEqual({ vec: "verified" });
+    const b = value(await write(gateway, { subject: "acct:2" })).fact;
+    vec.delete = async () => Promise.reject(new Error("503"));
+    const w = await write(gateway, { subject: "acct:2", value: "free", supersedes: b.factId });
+    expect((w.content[0] as { text: string }).text).toBe("written to the ledger, but the fact that it supersedes is still held by vec: 503; memory.repair cannot remove it from vec, which cannot list its entries");
+  });
+
+  it("the error after a supersession says which stores memory.repair reaches, when a store with a listing and one without both keep the fact", async () => {
+    const { list: _, ...plain } = mapStore("plain");
+    const vec = mapStore("vec");
+    const { gateway } = await serve([vec, plain]);
+    const b = value(await write(gateway, { subject: "acct:2" })).fact;
+    vec.delete = plain.delete = async () => Promise.reject(new Error("503"));
+    const w = await write(gateway, { subject: "acct:2", value: "free", supersedes: b.factId });
+    expect((w.content[0] as { text: string }).text).toBe("written to the ledger, but the fact that it supersedes is still held by vec: 503; plain: 503; memory.repair removes it from vec, and cannot remove it from plain, which cannot list its entries");
+  });
+
+  it("a validFrom a little later than now, from the clock skew of the caller, reaches the stores; one ten minutes later does not", async () => {
+    const vec = mapStore("vec");
+    const { gateway } = await serve([vec]);
+    const soon = value(await write(gateway, { subject: "acct:1", validFrom: new Date(Date.now() + 2_000).toISOString() }));
+    const late = value(await write(gateway, { subject: "acct:2", validFrom: new Date(Date.now() + 600_000).toISOString() }));
+    expect(soon.skipped).toBeUndefined();
+    expect(late.skipped).toEqual({ vec: "validFrom is more than a minute later than now, and the store does not take a fact when it becomes valid" });
+    expect([...vec.rows.keys()]).toEqual([soon.fact.factId]);
+  });
+});
+
+describe("reads report the facts whose values they return", () => {
+  it("memory.get and memory.history name their facts in the result's _meta, as memory.read does, so the gateway records them as shown", async () => {
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "memory-reads-")), "ledger.jsonl"));
+    await createMemoryServer(ledger).connect(a);
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(b);
+    const call = async (name: string, args: Record<string, unknown>) => (await client.callTool({ name, arguments: args })) as CallToolResult;
+    const p = value(await call("memory.write", { subject: "acct:1", predicate: "plan", value: "pro", space: "org" })).fact;
+    const f = value(await call("memory.write", { subject: "acct:1", predicate: "plan", value: "free", space: "org", supersedes: p.factId })).fact;
+    expect((await call("memory.get", { factId: p.factId }))._meta?.[FACTS_META_KEY]).toEqual([p.factId]);
+    // The history of p holds the assert that superseded it, with that fact's value.
+    expect((await call("memory.history", { factId: p.factId }))._meta?.[FACTS_META_KEY]).toEqual([p.factId, f.factId]);
+    // A forgotten fact has no value to return.
+    await ledger.forget({ factId: p.factId, actor: "ops", reason: "request" });
+    expect((await call("memory.get", { factId: p.factId }))._meta?.[FACTS_META_KEY]).toEqual([]);
+    expect((await call("memory.history", { factId: p.factId }))._meta?.[FACTS_META_KEY]).toEqual([f.factId]);
     await client.close();
   });
 });
