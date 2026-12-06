@@ -110,7 +110,7 @@ describe("a request never ends the portal or the log", () => {
 
   it("the signer and the gateway answer a request target that is not a path with 400, and stay up", async () => {
     const signer = await serveSigner(generateKeyPair(), { port: 0 });
-    const gateway = await serveHttp({ keyid: "k", pendingReceipts: () => 0 } as unknown as GatewayHost, { port: 0, log: () => {} });
+    const gateway = await serveHttp({ keyid: "k", pendingReceipts: () => 0, refusedReceipts: () => 0 } as unknown as GatewayHost, { port: 0, log: () => {} });
     try {
       for (const base of [signer.url, new URL("/", gateway.url).toString()]) {
         expect([base, (await send(base, "GET", "/")).status]).toEqual([base, 400]);

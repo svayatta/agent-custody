@@ -5,7 +5,7 @@ import { RECEIPT_ID, SALTS_DIR, saltsFileFor } from "./retention.ts";
 import { dirname, join } from "node:path";
 import { effectiveRule, getAt, privateView, type CaptureConfig, type CaptureContext, type PrivateView } from "./capture.ts";
 import { canonicalize, dsseSign, dsseVerify, type Envelope, type KeyPair } from "./crypto.ts";
-import { fileLog, type LogSink } from "./log-sink.ts";
+import { fileLog, LogRefused, type LogSink } from "./log-sink.ts";
 import { takeLock } from "./lock.ts";
 import type { ReceiptExporter } from "./otel.ts";
 import { ReceiptPending, type FlushResult } from "./receipt-pending.ts";
@@ -34,15 +34,19 @@ export interface Issuer {
   /** The same for an authorization, signed and committed before a consequential call is forwarded. Rejects if the log refuses; the caller must then not forward. */
   authorize(predicate: AuthorizationPredicate, ctx?: CaptureContext): Promise<AuthorizationBundle>;
   /**
-   * Appends each receipt in the outbox, oldest statement first, and writes its bundle. A log refusal stops the flush;
-   * another failure is reported in `error` and the flush goes on. One flush runs at a time in a process, and a lock
-   * file in the outbox keeps other processes out: when another process holds it, nothing is done. An entry that is
-   * damaged, or that this issuer's key signed under another receipt id, is renamed to `<name>.bad` and counted in
-   * `setAside`. An entry signed by another key stays in the outbox and is counted in `foreign`.
+   * Appends each receipt in the outbox, oldest statement first, and writes its bundle. A receipt the log refuses
+   * (`LogRefused`) is set aside as `<name>.refused`, with the log's answer, and listed in `refused`; the flush goes on.
+   * Any other log failure stops the flush; another failure is reported in `error` and the flush goes on. One flush
+   * runs at a time in a process, and a lock file in the outbox keeps other processes out: when another process holds
+   * it, nothing is done. An entry that is damaged, or that this issuer's key signed under another receipt id, is
+   * renamed to `<name>.bad` and counted in `setAside`. An entry signed by another key stays in the outbox and is
+   * counted in `foreign`.
    */
   flushOutbox(): Promise<FlushResult>;
   /** the receipts in the outbox */
   pending(): number;
+  /** the receipts set aside because the log refused them: signed and kept, and not in the log */
+  refused(): number;
 }
 
 export interface IssuerOptions {
@@ -281,6 +285,7 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
       return bundle;
     },
     pending: () => outboxed().length,
+    refused: () => existsSync(outboxDir) ? readdirSync(outboxDir).filter((f) => f.endsWith(".json.refused") && RECEIPT_ID.test(f.slice(0, -".json.refused".length))).length : 0,
     flushOutbox() {
       flushing ??= (async (): Promise<FlushResult> => {
         const idle = (): FlushResult => ({ sent: 0, pending: outboxed().length, setAside: 0, foreign: 0 });
@@ -291,8 +296,9 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
           let sent = 0;
           let setAside = 0;
           let foreign = 0;
+          const refused: { receiptId: string; error: string }[] = [];
           const errors: string[] = [];
-          const done = () => ({ sent, pending: outboxed().length, setAside, foreign, ...(errors.length ? { error: errors.length === 1 ? errors[0]! : `${errors[0]} (and ${errors.length - 1} more)` } : {}) });
+          const done = () => ({ sent, pending: outboxed().length, setAside, foreign, ...(refused.length ? { refused } : {}), ...(errors.length ? { error: errors.length === 1 ? errors[0]! : `${errors[0]} (and ${errors.length - 1} more)` } : {}) });
           const setAsideFile = (file: string) => {
             try {
               renameSync(file, `${file}.bad`);
@@ -330,8 +336,17 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
                 try {
                   entry = await sink.append(canonicalize(envelope));
                 } catch (e) {
-                  errors.push(e instanceof Error ? e.message : String(e));
-                  return done();
+                  if (!(e instanceof LogRefused)) {
+                    errors.push(e instanceof Error ? e.message : String(e));
+                    return done();
+                  }
+                  // The log will not take this receipt as it is. It is kept, signed, with the log's answer, out of the
+                  // way of the receipts behind it; the rename makes it whole in one place or the other.
+                  writeDurable(file, JSON.stringify({ envelope, refused: { at: new Date().toISOString(), status: e.status, error: e.message } }));
+                  renameSync(file, `${file}.refused`);
+                  syncDir(outboxDir);
+                  refused.push({ receiptId, error: e.message });
+                  continue;
                 }
                 // Until the bundle is written, the answer is the only proof that the log has the leaf. It is kept in
                 // memory and in the entry, so that a failure now does not make the next flush append the leaf again.

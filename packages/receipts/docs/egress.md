@@ -152,7 +152,7 @@ Tutorial: [42-egress-draft.ts](../examples/42-egress-draft.ts).
 | past `maxInFlight` | `503`, `Retry-After: 1` | none |
 | malformed target, or `https://` in a plain request | `400` | none |
 
-Every answer that has a receipt carries `x-agent-custody-receipt`. A plain HTTP request is relayed without `Proxy-Authorization`, so the agent's secret never reaches the destination. The `Host` header is set to the destination the policy decided on, whatever the agent wrote. A request in origin form (`GET /…`) is for the witness itself: `GET /.well-known/agent-custody-egress` answers the key id, the policy digest, and the number of receipts waiting for the log.
+Every answer that has a receipt carries `x-agent-custody-receipt`. A plain HTTP request is relayed without `Proxy-Authorization`, so the agent's secret never reaches the destination. The `Host` header is set to the destination the policy decided on, whatever the agent wrote. A request in origin form (`GET /…`) is for the witness itself: `GET /.well-known/agent-custody-egress` answers the key id, the policy digest, the number of receipts waiting for the log, and the number set aside because the log refused them.
 
 ## The receipt
 

@@ -37,6 +37,8 @@ export interface DoorHost {
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   flushOutbox(): Promise<FlushResult>;
   pendingReceipts(): number;
+  /** the receipts set aside because the log refused them; they are not in the log */
+  refusedReceipts(): number;
   /** the form protector script, when the door has a challenge to protect forms with */
   formScript?(): string | null;
   close(): Promise<void>;
@@ -172,6 +174,7 @@ export async function createDoorHost(cfg: DoorConfig, options: DoorOptions = {})
     handle,
     flushOutbox: core.flushOutbox,
     pendingReceipts: core.pendingReceipts,
+    refusedReceipts: core.refusedReceipts,
     formScript: () => (cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null),
     async close() {
       core.close();
@@ -222,6 +225,7 @@ function createAuthzHost(cfg: DoorConfig, options: DoorOptions): DoorHost {
     handle,
     flushOutbox: core.flushOutbox,
     pendingReceipts: core.pendingReceipts,
+    refusedReceipts: core.refusedReceipts,
     formScript: () => (cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null),
     async close() {
       core.close();
@@ -251,7 +255,7 @@ export async function serveDoor(host: DoorHost, opts: DoorServerOptions): Promis
   const server: HttpServer = createServer((req, res) => {
     if (req.method === "GET" && req.url === "/.well-known/agent-custody-door") {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ keyid: host.keyid, policyDigest: host.policyDigest(), version: DOOR_VERSION, pendingReceipts: host.pendingReceipts() }));
+      res.end(JSON.stringify({ keyid: host.keyid, policyDigest: host.policyDigest(), version: DOOR_VERSION, pendingReceipts: host.pendingReceipts(), refusedReceipts: host.refusedReceipts() }));
       return;
     }
     if (req.method === "GET" && (req.url ?? "").split("?")[0] === FORM_SCRIPT_PATH) {
