@@ -33,7 +33,7 @@ The one thing that ties all of it together is the **tool name**. The grant's sco
 ## Tool names
 
 - A **REST** upstream's tool names are the ones you give them in `tools[].name`.
-- An **A2A** agent offers `<prefix>.send` and `<prefix>.card`, with the prefix you choose.
+- An **A2A** agent offers `<prefix>.send`, `<prefix>.card`, and one tool for each other A2A method (`<prefix>.get`, `<prefix>.cancel`, `<prefix>.push.set` and the rest, listed in the [usage guide](usage.md)), with the prefix you choose.
 - An **MCP** server (stdio or HTTP) offers whatever names the server defines. Run `agent-custody check --config gateway.json --connect` to print them.
 - **One owner per tool.** If two upstreams offer the same name the gateway refuses to start. Give REST and A2A tools a prefix (`billing.refund`, `docs.send`) and the collision cannot happen.
 

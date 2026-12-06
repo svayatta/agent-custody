@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { Ledger } from "./ledger.ts";
+import { Ledger, type FactProvenance } from "./ledger.ts";
 import { createMemoryServer, serveStdio } from "./server.ts";
 import { captureKeyFrom } from "@agent-custody/receipts";
 
@@ -60,6 +60,42 @@ async function callVia(config: string, tool: string, args: Record<string, unknow
   }
 }
 
+/**
+ * Where a JSON value has a key named `__proto__`, as a path such as `value.list[1].__proto__`; null when it has none.
+ * JSON.parse makes that key an own property, and code that copies a value by assignment takes it for a prototype.
+ */
+function protoKeyPath(value: unknown, at = "value"): string | null {
+  if (value === null || typeof value !== "object") return null;
+  if (!Array.isArray(value) && Object.hasOwn(value, "__proto__")) return `${at}.__proto__`;
+  for (const [k, v] of Object.entries(value)) {
+    const found = protoKeyPath(v, Array.isArray(value) ? `${at}[${k}]` : `${at}.${k}`);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * What in a ledger an operator should review. A verified fact whose value has a key named `__proto__`. And what no
+ * gateway stands behind, where the memory server takes it only from a gateway: a forget, hold, release or repair with
+ * no receipt; a retraction with no receipt of a fact that was attested or verified. Work on the ledger itself
+ * (`sweep --ledger`, the library) has no receipt either and is listed with the rest.
+ */
+async function unvouched(ledger: Ledger) {
+  const standing = new Map<string, FactProvenance>();
+  const protoKeys: { factId: string; path: string; provenance: FactProvenance; actor: string; receiptId: string | null; txTime: string }[] = [];
+  const unreceipted: { kind: string; factId: string; actor: string; reason: string; txTime: string }[] = [];
+  for (const e of await ledger.export()) {
+    if (e.kind === "assert") {
+      const { factId, provenance, actor, source } = e.fact;
+      const path = protoKeyPath(e.fact.value);
+      if (path && provenance === "verified") protoKeys.push({ factId, path, provenance, actor, receiptId: source.receiptId, txTime: e.txTime });
+      standing.set(factId, provenance);
+    } else if (e.kind === "confirm") standing.set(e.factId, "attested");
+    else if (e.source.receiptId === null && (e.kind !== "retract" || (standing.get(e.factId) ?? "claimed") !== "claimed")) unreceipted.push({ kind: e.kind, factId: e.factId, actor: e.actor, reason: e.reason, txTime: e.txTime });
+  }
+  return { protoKeys, unreceipted };
+}
+
 const USAGE = `agent-custody-memory <command>
 
   serve --ledger <ledger.jsonl|ledger.sqlite|postgres://…> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--retention 'org=P365D,team:*=P90D']
@@ -82,6 +118,11 @@ const USAGE = `agent-custody-memory <command>
                                                    runs memory.repair through that gateway: removes the store entries that the ledger has no fact
                                                    for (a write whose ledger append failed), verifies each removal, and records a repair event.
                                                    Only entries stored more than ten minutes ago; --before can only move that cutoff earlier.
+  check --ledger <ledger> [--json]                 lists what in a ledger an operator should review: verified facts whose value has a key
+                                                   named __proto__; forgets, holds, releases and repairs with no receipt; retractions with no
+                                                   receipt of a fact that was attested or verified. The memory server takes neither of the last
+                                                   two from a direct caller. Work on the ledger file itself (sweep --ledger) has no receipt and
+                                                   is listed too. Exits 1 when it lists anything.
   eval [--scenarios <file.json>] [--baseline] [--json] [--sign <key> --out <report.json>]
                                                    runs the memory-mutation scenarios on a fresh ledger; --baseline also scores a naive
                                                    overwrite store; --sign writes a signed report. Exits 1 if the ledger regresses.
@@ -176,6 +217,23 @@ async function main(argv: string[]): Promise<number> {
       const { values } = parseArgs({ args: rest, options: { via: { type: "string" }, reason: { type: "string" }, before: { type: "string" } } });
       if (!values.via || !values.reason) throw new Error("repair needs --via <gateway.json> and --reason");
       return callVia(values.via, "memory.repair", { reason: values.reason, ...(values.before ? { before: new Date(values.before).toISOString() } : {}) });
+    }
+    case "check": {
+      const { values } = parseArgs({ args: rest, options: { ledger: { type: "string" }, json: { type: "boolean", default: false } } });
+      if (!values.ledger) throw new Error("check needs --ledger");
+      const checked = new Ledger(values.ledger);
+      const found = await unvouched(checked);
+      await checked.close();
+      // The actor, the reason and the keys of a value are a caller's text: printed as JSON strings, so none of it reaches the terminal raw.
+      const q = JSON.stringify;
+      if (values.json) console.log(q(found, null, 2));
+      else {
+        console.log(`verified facts whose value has a key named __proto__: ${found.protoKeys.length}`);
+        for (const v of found.protoKeys) console.log(`  ${v.txTime}  ${v.factId}  ${v.provenance}  ${q(v.path)}  by ${q(v.actor)}  receipt ${v.receiptId ?? "none"}`);
+        console.log(`forgets, holds, releases and repairs with no receipt, and retractions with none of an attested or verified fact: ${found.unreceipted.length}`);
+        for (const u of found.unreceipted) console.log(`  ${u.txTime}  ${u.kind}  ${u.factId}  by ${q(u.actor)}  ${q(u.reason)}`);
+      }
+      return found.protoKeys.length + found.unreceipted.length > 0 ? 1 : 0;
     }
     case "eval": {
       const { values } = parseArgs({ args: rest, options: { scenarios: { type: "string" }, baseline: { type: "boolean", default: false }, json: { type: "boolean", default: false }, sign: { type: "string" }, out: { type: "string" }, verify: { type: "string" }, key: { type: "string", multiple: true } } });

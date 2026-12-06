@@ -10,8 +10,8 @@ export { checkConfig, formatFindings, type CheckFinding, type CheckOptions } fro
 export { GRANT_HEADER, grantHeader, parseGrantHeader, serveHttp } from "./gateway-http.ts";
 export { AGENT_HEADER, ARRIVAL_FACT, CLASS_HEADER, DOOR_DEFAULT_CAPTURE, DOOR_VERSION, MAX_CHALLENGE_TOKEN, RECEIPT_HEADER, RATE_BURST_MS, RATE_MINUTE_MS, PASSPORT_COVERED, cedarArgs, classifyArrival, createDoorHost, createRateTracker, matchRoute, normalizePath, remoteOf, serveDoor, signedRequestOf, verifyChallengeToken } from "./door.ts";
 export { DIRECTORY_MEDIA_TYPE, DIRECTORY_PATH, WEB_BOT_AUTH_TAG, agentOrigin, contentDigestMatches, createMemoryNonceStore, createWebBotAuthVerifier, jwkThumbprint, normalizeAuthority, parseDictionary, signatureBase } from "./web-bot-auth.ts";
-export { DESTINATION_FACT, EGRESS_VERSION, PROXY_REALM, checkProxyCredential, createEgressHost, destinationName, normalizeHost, parseAuthority, publicOnlyLookup, serveEgress } from "./egress.ts";
-export { internalAddress } from "./addresses.ts";
+export { DESTINATION_FACT, EGRESS_VERSION, PROXY_REALM, checkProxyCredential, createEgressHost, destinationName, dialGuard, normalizeHost, parseAuthority, publicOnlyLookup, serveEgress } from "./egress.ts";
+export { internalAddress, mayDial } from "./addresses.ts";
 export { DRAFT_WARNING, draftEgressPolicy } from "./egress-draft.ts";
 export type { DraftAgent, DraftDestination, DraftSkip, EgressPolicyDraft } from "./egress-draft.ts";
 export type { Destination, EgressEnd, EgressHost, EgressOptions, EgressResult, EgressServerOptions, RunningEgress } from "./egress.ts";
@@ -56,7 +56,7 @@ export type { CompletenessOptions, CompletenessReport, GitHubObject, GitHubSourc
 export type { AnchorChain, AnchorCheck, AnchorCheckOptions, AnchorOptions, AnchorRecord, AnchorRun, AnchorSent, AnchorTenantOutcome, AnchorTxOutcome } from "./anchor.ts";
 export { evmChain } from "./anchor-evm.ts";
 export type { EvmChainOptions } from "./anchor-evm.ts";
-export { checkLog, formatLogCheck } from "./log-check.ts";
+export { checkLog, checkStoredHeads, formatLogCheck } from "./log-check.ts";
 export type { LogCheck, LogCheckOptions, LogCheckResult } from "./log-check.ts";
 export type { WitnessOptions, WitnessOutcome, WitnessedCheckpoint } from "./witness.ts";
 export type { AuditOptions } from "./verify.ts";

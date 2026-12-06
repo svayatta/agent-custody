@@ -33,11 +33,11 @@ The scope is two things: the **packages** (`@agent-custody/receipts`, `@agent-cu
 
 | question | answer |
 | --- | --- |
-| Who can administer the hosted log? | The operator, with the admin token, through the admin page or the command line on the server. The admin token is a single shared secret; the page asks for a name that is recorded with every action. There is no SSO or per-user credential yet. |
+| Who can administer the hosted log? | The operators, each with an account of their own: a name and a token made on the server's command line, where the token is printed once and stored as a hash. The admin page is on a host of its own, which admits only the addresses the operator lists, and it is not on the log's public host. Every action in the audit trail carries the account that made it and the address it came from, and a refused attempt is recorded too. An account is revoked on the command line. There is no SSO or second factor for operators yet. |
 | Is administrative access logged? | Yes. Every tenant created or disabled and every token minted or revoked is recorded with who, from where, what, and when, never the token; tenants see the rows that concern them in their export. |
 | How do tenants authenticate? | An API key per fleet, shown once, stored hashed, revocable individually, rate-limited per API key. Tenants cannot see or affect other tenants. The dashboard, where tenants register and manage keys, uses an email and a password hashed with scrypt, or a GitHub or Google sign-in, with a signed session cookie (HttpOnly, SameSite=Strict, fourteen days) and throttled sign-in. An account can turn on multi-factor authentication (TOTP, with one-time recovery codes); it is optional, and each account turns it on for itself. Single sign-on through a tenant's own identity provider (OIDC or SAML 2.0) is set up for a tenant by the operator, who can also enforce it for the tenant's members. |
 | How is the server accessed? | SSH with a key; root password login is disabled. Password authentication for other accounts is currently enabled by the OS default and is being turned off. Ports open: 22, 80, 443. |
-| Multi-factor authentication? | Publishing to npm requires it on the publishing account. A dashboard account can turn on TOTP; it is optional. The admin page has none beyond the token and the recorded name. |
+| Multi-factor authentication? | Publishing to npm requires it on the publishing account. A dashboard account can turn on TOTP; it is optional. The admin page has none beyond each operator's own token and the list of addresses that may reach it. |
 
 ## Operations
 

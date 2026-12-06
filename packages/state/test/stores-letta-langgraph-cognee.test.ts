@@ -16,6 +16,7 @@ import { InMemoryStore } from "@langchain/langgraph";
 import { Ledger, type Fact } from "../src/ledger.ts";
 import { createMemoryServer } from "../src/server.ts";
 import { cogneeStore, langgraphStore, lettaStore, type LettaLike } from "../src/stores.ts";
+import { asGateway } from "./helpers.ts";
 
 interface Seen { method: string; path: string; body: string; headers: Record<string, string | string[] | undefined> }
 function fake(routes: (req: Seen) => { status: number; body: unknown } | undefined): Promise<{ url: string; seen: Seen[]; close(): void; fail: { on: boolean } }> {
@@ -41,8 +42,8 @@ const expected = (n: number, externalId: string) => ({ externalId, factId: `fact
 async function serverWith(stores: NonNullable<Parameters<typeof createMemoryServer>[1]>["stores"]) {
   const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "stores3-")), "ledger.jsonl"));
   const [a, b] = InMemoryTransport.createLinkedPair();
-  await createMemoryServer(ledger, { stores, verify: { attempts: 3, delayMs: 1 } }).connect(a);
-  const client = new Client({ name: "test", version: "0" });
+  await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
+  const client = asGateway(new Client({ name: "test", version: "0" }));
   await client.connect(b);
   return { ledger, client };
 }
@@ -85,7 +86,7 @@ describe("Letta archival memory, through the real client", () => {
     expect(create.headers.authorization).toBe("Bearer test-key");
     const body = JSON.parse(create.body);
     expect(body.text).toBe("acct:42 plan: pro");
-    expect(body.tags).toEqual(["agent-custody", `fact:${w.fact.factId}`, "space:team:support", expect.stringMatching(/^stored:\d{4}-\d\d-\d\dT/), "support"]);
+    expect(body.tags).toEqual(["agent-custody", `fact:${w.fact.factId}`, "space:team:support", expect.stringMatching(/^stored:\d{4}-\d\d-\d\dT/), `receipt:${w.fact.source.receiptId}`, "support"]);
     const r = value((await ctx.client.callTool({ name: "memory.retract", arguments: { factId: w.fact.factId, reason: "wrong" } })) as CallToolResult);
     expect(r).toMatchObject({ removedFrom: ["letta"], verification: { letta: "verified" } });
     expect(letta.seen.some((s) => s.method === "DELETE" && s.path === "/v1/agents/agent-1/archival-memory/passage-1")).toBe(true);
@@ -224,7 +225,7 @@ describe("a LangGraph store, where LangMem keeps its memories, the real InMemory
     const w = value((await ctx.client.callTool({ name: "memory.write", arguments: { subject: "acct:42", predicate: "plan", value: "pro", space: "team:support", actor: "support-agent" } })) as CallToolResult);
     expect(w.fact.external).toEqual({ langgraph: w.fact.factId });
     const item = await store.get(["memories", "user_42"], w.fact.factId);
-    expect(item?.value).toMatchObject({ content: "acct:42 plan: pro", subject: "acct:42", predicate: "plan", value: "pro", space: "team:support", actor: "support-agent", provenance: "claimed", source: "agent-custody" });
+    expect(item?.value).toMatchObject({ content: "acct:42 plan: pro", subject: "acct:42", predicate: "plan", value: "pro", space: "team:support", actor: "support-agent", provenance: "attested", source: "agent-custody" });
     expect((await store.search(["memories", "user_42"], { filter: { factId: w.fact.factId } })).map((h) => h.key)).toEqual([w.fact.factId]);
     const r = value((await ctx.client.callTool({ name: "memory.retract", arguments: { factId: w.fact.factId, reason: "wrong" } })) as CallToolResult);
     expect(r).toMatchObject({ removedFrom: ["langgraph"], verification: { langgraph: "verified" } });

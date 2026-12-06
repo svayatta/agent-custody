@@ -47,7 +47,8 @@ export function sidecarHandler(issuer: SdkIssuer): (req: IncomingMessage, res: S
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
+    if (!url) return json(400, { error: "the request target is not a path" });
     try {
       if (req.method === "GET" && url.pathname === "/health") return json(200, { agentId: issuer.agentId, keyid: issuer.keyid, log: { kind: issuer.log.kind, where: issuer.log.where } });
       if (req.method !== "POST") return json(404, { error: "not found" });
@@ -83,7 +84,12 @@ export function serveSidecar(issuer: SdkIssuer, opts: { port: number; host?: str
   const host = opts.host ?? "127.0.0.1";
   const handler = sidecarHandler(issuer);
   const server = createServer((req, res) => {
-    void handler(req, res);
+    // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+    void handler(req, res).catch((e) => {
+      console.error(`agent-custody sidecar: ${req.method} request failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      if (res.headersSent) return void res.end();
+      res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "internal error" }));
+    });
   });
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {

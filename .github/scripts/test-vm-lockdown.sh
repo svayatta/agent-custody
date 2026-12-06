@@ -4,8 +4,8 @@
 # check-lockdown.sh with no lockdown (which must fail), with the whole recipe, and with the systemd drop-in alone. It also
 # checks that loading the table leaves another table alone, that a reload or a start of nftables.service (which flushes
 # the ruleset) is followed by the table, that the agent stays down when the table fails to load, that the agent gets no
-# answer from the DNS resolver, that the agent's unit refuses vsock, and that the witness refuses a private address its
-# policy permits.
+# answer from the DNS resolver, that the agent's unit refuses vsock, that the witness refuses a private address its
+# policy permits and its config does not name, and that its unit refuses one the config names as well.
 # It starts nftables.service, which flushes the host's ruleset (docker's included): run it on a throwaway host only.
 # Usage: sudo test-vm-lockdown.sh <@agent-custody/receipts tarball>     needs node 22, nft, curl, python3, openssl
 set -eu
@@ -156,7 +156,7 @@ else
   echo "test-vm-lockdown: skipped vsock: this kernel has no vsock for the agent user to open"
 fi
 
-echo "== the witness refuses a private address that its policy permits"
+echo "== the witness refuses a private address that its policy permits, and its unit one that its config names as well"
 ip addr add 10.255.255.1/32 dev lo
 mkdir -p /srv/private
 echo ok > /srv/private/index.html
@@ -173,17 +173,35 @@ witness_up() {
     sleep 1
   done
 }
-systemctl restart agent-custody-egress
-witness_up
-[ "$(curl -s -m 5 http://10.255.255.1:8080/)" = ok ] || fail "cannot tell: root cannot reach the private listener"
-code=$(private)
-[ "$code" != 200 ] || fail "the witness relayed to 10.255.255.1:8080 although its unit denies 10.0.0.0/8"
-# the control: without the unit's deny list the same permit is relayed, so the deny list is what refused it
+# first without the unit's deny list, so that what refuses is the witness itself: a rule permits the address, and the
+# config does not name it
 install -d /etc/systemd/system/agent-custody-egress.service.d
 printf '[Service]\nIPAddressDeny=\n' > /etc/systemd/system/agent-custody-egress.service.d/zz-no-deny.conf
 systemctl daemon-reload
 systemctl restart agent-custody-egress
 witness_up
-[ "$(private)" = 200 ] || fail "cannot tell: the witness did not relay to the private listener even without the deny list"
-echo "test-vm-lockdown: the witness answered $code for a permitted 10.255.255.1:8080 under its unit, 200 without the deny list"
+[ "$(curl -s -m 5 http://10.255.255.1:8080/)" = ok ] || fail "cannot tell: root cannot reach the private listener"
+code=$(private)
+[ "$code" = 502 ] || fail "the witness answered $code, not 502, for 10.255.255.1:8080, which its policy permits and its config does not name"
+# the control: once internalAddresses names the address, the same permit is relayed
+python3 - << 'PY'
+import json
+path = "/etc/agent-custody/egress/egress.json"
+with open(path) as f:
+    config = json.load(f)
+config["internalAddresses"] = ["10.255.255.1"]
+with open(path, "w") as f:
+    json.dump(config, f, indent=2)
+PY
+systemctl restart agent-custody-egress
+witness_up
+[ "$(private)" = 200 ] || fail "cannot tell: the witness did not relay to the private listener that its config names, without the deny list"
+# the unit's deny list is the second layer: it refuses the address although the config names it
+rm /etc/systemd/system/agent-custody-egress.service.d/zz-no-deny.conf
+systemctl daemon-reload
+systemctl restart agent-custody-egress
+witness_up
+denied=$(private)
+[ "$denied" != 200 ] || fail "the witness relayed to 10.255.255.1:8080 although its unit denies 10.0.0.0/8"
+echo "test-vm-lockdown: the witness answered $code for a permitted 10.255.255.1:8080 that its config does not name, 200 once named, and $denied under its unit's deny list"
 echo "test-vm-lockdown: ok"
