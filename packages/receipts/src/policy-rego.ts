@@ -35,8 +35,10 @@ export function regoInput(req: PolicyRequest): Record<string, unknown> {
 
 /**
  * The decision from the document the policy package evaluates to. Default deny: `allow` must be exactly `true`. Any
- * entry in `deny` wins over `allow`, as a Cedar `forbid` wins over a `permit`, and its strings are the reasons. A
- * document of the wrong shape is an error, and an error is a deny.
+ * entry in `deny` wins over `allow`, as a Cedar `forbid` wins over a `permit`. The reasons name only the rule that
+ * decided, as Cedar's policy ids do. The strings of `deny` go in `errors`: a policy can put the arguments or the facts
+ * in them, and a private capture rule withholds `errors`, never the reasons. A document of the wrong shape is an
+ * error, and an error is a deny.
  */
 export function regoDecision(doc: unknown, policyDigest: string, rule = `data.${REGO_PACKAGE}`, where = rule): PolicyDecision {
   const deny = (errors: string[], reasons: string[] = []): PolicyDecision => ({ decision: "deny", reasons, errors, policyDigest });
@@ -45,7 +47,7 @@ export function regoDecision(doc: unknown, policyDigest: string, rule = `data.${
   const { allow, deny: denied } = doc as { allow?: unknown; deny?: unknown };
   if (allow !== undefined && typeof allow !== "boolean") return deny([`${where}.allow is not a boolean`]);
   if (denied !== undefined && (!Array.isArray(denied) || !denied.every((d) => typeof d === "string"))) return deny([`${where}.deny is not a set of strings`]);
-  if (denied && denied.length > 0) return deny([], denied as string[]);
+  if (denied && denied.length > 0) return deny(denied as string[], [`${rule}.deny`]);
   return allow === true ? { decision: "allow", reasons: [`${rule}.allow`], errors: [], policyDigest } : deny([]);
 }
 

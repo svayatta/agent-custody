@@ -633,10 +633,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         execution = { status: "withheld", reason: `existing operation: not forwarded again; the stored outcome is ${head.operation!.status}`, provenance: "observed" };
       }
 
-      if (!execution && (policy.decision === "allow" || (financial || cfg.strict) && forward) && consequential(tool)) {
+      if (!execution && forward && consequential(tool)) {
         // A consequential call is committed to the log before it goes out, so that evidence of the side effect exists
-        // before the side effect does. If the log will not take the authorization, the call is not forwarded; in
-        // observe mode nothing is withheld, and the missing authorization is printed instead, unless the mode is strict.
+        // before the side effect does, whatever the policy decided: an observe-mode deny is forwarded too. If the log
+        // will not take the authorization, the call is not forwarded; in observe mode nothing is withheld, and the
+        // missing authorization is printed instead, unless the call is financial or the mode is strict.
         try {
           authorization = await issuer.authorize({ ...head, policy: { ...policy, provenance: "observed" } }, captureCtx);
         } catch (e) {
