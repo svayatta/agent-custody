@@ -1,7 +1,8 @@
 // The database of a test that runs on Postgres. By default it is PGlite in this process. With TEST_DATABASE_URL set,
 // it is a new, empty database on that server, through one pg connection: one connection with no `connect`, as PGlite
 // is, so a store runs the same statements on both. CI sets the variable in its Postgres job. Many connections at once
-// are the subject of log-store-postgres.test.ts.
+// are the subject of log-store-postgres.test.ts. The databases stay on the server after the run, so point
+// TEST_DATABASE_URL only at a throwaway server, such as the service container of the CI job.
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { PGlite } from "@electric-sql/pglite";

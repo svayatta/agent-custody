@@ -161,9 +161,9 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
       const { treeHead } = (await get(path("head"))) as { treeHead: Envelope };
       const v = dsseVerify(treeHead, keys);
       head = v.ok && treeHead.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
-      add(tenant, "head verifies against the published keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
+      add(tenant, "head verifies against the trusted keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
     } catch (e) {
-      add(tenant, "head verifies against the published keys", false, e instanceof Error ? e.message : String(e));
+      add(tenant, "head verifies against the trusted keys", false, e instanceof Error ? e.message : String(e));
       continue;
     }
     if (!head) continue;

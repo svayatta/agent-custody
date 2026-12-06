@@ -505,7 +505,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
   it("log-check catches a rewritten tree from the chain alone, with the log's checkpoints host out of the picture", async () => {
     const honest = await watch();
     expect(honest.ok).toBe(true);
-    expect(honest.checks.map((c) => c.name)).toEqual(["key document served", "head verifies against the published keys", "anchor has raised no alarm", "anchor verifies on chain", "anchor and head name the pinned log", "anchor is the newest from its address", "head extends the anchored checkpoint", "anchor keeps up with the log"]);
+    expect(honest.checks.map((c) => c.name)).toEqual(["key document served", "head verifies against the trusted keys", "anchor has raised no alarm", "anchor verifies on chain", "anchor and head name the pinned log", "anchor is the newest from its address", "head extends the anchored checkpoint", "anchor keeps up with the log"]);
     const forged = await forgedLog(["a", "b", "x", "y", "z", "w", "v", "u", "t", "s"]);
     try {
       expect(named(await watch({ logUrl: forged.url }), "head extends the anchored checkpoint")).toMatchObject({ ok: false, detail: expect.stringMatching(/history was rewritten/) });

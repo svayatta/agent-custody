@@ -68,7 +68,7 @@ describe("log-check", () => {
     await witness.runOnce();
     const r = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, witnessUrl: wHost.url });
     expect(failing(r)).toEqual([]);
-    expect(r.checks.map((c) => c.name)).toEqual(["key document served", "witness key document served", "head verifies against the published keys", "latest checkpoint verifies", "checkpoint keeps up with the head", "head extends the checkpoint", "witness has countersigned", "witness keeps up with the checkpoints", "witness has raised no alarm"]);
+    expect(r.checks.map((c) => c.name)).toEqual(["key document served", "witness key document served", "head verifies against the trusted keys", "latest checkpoint verifies", "checkpoint keeps up with the head", "head extends the checkpoint", "witness has countersigned", "witness keeps up with the checkpoints", "witness has raised no alarm"]);
     expect(formatLogCheck(r)).toMatch(/RESULT: LOG HEALTHY/);
     const health = await (await fetch(new URL("health", log.url))).json();
     expect(health).toMatchObject({ ok: true, checkpoints: true });
@@ -78,7 +78,7 @@ describe("log-check", () => {
     const pinned = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, logKeys: [loadPublicKey(logPub)] });
     expect(failing(pinned)).toEqual([]);
     expect(pinned.checks.map((c) => c.name)).toContain("key document lists the pinned keys");
-    expect(failing(await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, logKeys: [generateKeyPair()] }))).toEqual(["key document lists the pinned keys", "head verifies against the published keys"]);
+    expect(failing(await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, logKeys: [generateKeyPair()] }))).toEqual(["key document lists the pinned keys", "head verifies against the trusted keys"]);
   });
 
   it("fails when the checkpoint stops following the head for longer than the allowed lag, and passes again once it catches up", async () => {

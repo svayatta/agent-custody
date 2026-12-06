@@ -53,7 +53,14 @@ While a transaction is pending, the service checks it every minute, so a record 
 
 The anchor keeps the transaction in flight and the anchored checkpoints in `<dir>/state.json`. Only a missing file means that nothing is anchored yet. If the file is there and the anchor cannot read a state from it, the anchor sends nothing until the file is restored. The anchor writes the state, each record, and each alarm as a whole copy that is on the disk before its name points at it.
 
-The pinned keys are the `--log-key` files when they are given; the anchor then does not read the log's key document. Without `--log-key`, the first key document that the anchor reads pins its keyids in `state.json` (`logKeyids`). After that, a checkpoint verifies only under a pinned key, and a key document that does not list every pinned key gets an alarm for each log and no transaction. A refusal changes no state. When the log rotates its key, confirm the new key id through a second channel and run the anchor with `--log-key` for each key in the log's key document that you accept: the next run writes those keyids to `state.json`. A `state.json` from an earlier version has no `logKeyids`, and the next run pins the key document of that run.
+The pinned keys are the `--log-key` files when they are given; the anchor then does not read the log's key document. Without `--log-key`, the first key document that the anchor reads pins its keyids in `state.json` (`logKeyids`). The anchor writes the pin before it checks the logs. After that, a checkpoint verifies only under a pinned key, and a key document that does not list every pinned key gets an alarm for each log and no transaction. A refusal changes no anchored checkpoint, record, or transaction. A `state.json` from an earlier version has no `logKeyids`, and the next run pins the key document of that run.
+
+**When the log rotates its key.** The log's operator tells you the new key id and the time of the switch. Confirm the key id through a second channel. From the switch until step 4, the anchor refuses each checkpoint under the new key with an alarm. This is expected: the anchor fails closed. Do the steps right after the log's key document lists the new key, not before. A pin of a key that the key document does not list yet makes the service refuse every log. The anchor has no lock between two processes, so stop the service first:
+
+1. Stop the anchor service.
+2. Run `agent-custody anchor` with the flags of the service, `--once`, and one `--log-key` for each key in the log's key document that you accept (the log keeps its retired keys there).
+3. Check that `logKeyids` in `<dir>/state.json` lists the keyids of those keys. When a transaction was in flight, the pass only follows it, writes no pin, and prints `no log checked`: run the pass again.
+4. Start the anchor service. Remove `ALARM.json` when the cause is understood.
 
 ## Running it
 
@@ -69,6 +76,7 @@ agent-custody anchor --log-url https://log.example.com/ --checkpoints-url https:
 | --- | --- | --- |
 | `--rpc-url-env NAME` | | the environment variable holding the JSON-RPC URL |
 | `--key-env NAME` | | the environment variable holding the private key, 0x-prefixed hex |
+| `--log-key <pub>` | the key document's keys, pinned at the first run | a log public key to trust; repeat it for each key. The anchor then does not read the log's key document, and writes these keyids to `state.json` as the pin |
 | `--chain` | `ethereum` | `ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, or any EVM chain id; the endpoint must report the same chain |
 | `--max-fee-gwei` | per chain, below | a run whose fee per gas would exceed this is skipped, not sent; required for a chain given by id alone |
 | `--every` | `21600` | seconds between runs |

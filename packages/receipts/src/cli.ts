@@ -758,6 +758,7 @@ async function main(argv: string[]): Promise<number> {
       const a = new Anchor({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], chain, outDir: values.out });
       if (values.once) {
         const run = await a.runOnce();
+        if (!run.tenants.length) console.log("no log checked: this pass only followed the transaction in flight, and wrote no key pin; run it again");
         for (const t of run.tenants) console.log(`${t.tenant.padEnd(20)} ${t.outcome}${"treeSize" in t ? ` at ${t.treeSize}` : ""}${"reason" in t ? `: ${t.reason}` : ""}`);
         const tx = run.tx;
         console.log(`transaction: ${tx.outcome}${"txHash" in tx ? ` ${tx.txHash}` : ""}${"blockNumber" in tx ? ` in block ${tx.blockNumber}` : ""}${"reason" in tx ? `: ${tx.reason}` : ""}`);
