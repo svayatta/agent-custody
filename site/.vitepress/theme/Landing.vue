@@ -23,7 +23,7 @@ const auditCommand = "npx -y @agent-custody/receipts audit-sessions";
 const setupHref = "/guide/getting-started#claude-code-in-one-command";
 // Download counts for the week before `asOf`, from api.npmjs.org (both packages added), pypistats.org, and the GitHub
 // API. They are fixed text, refreshed at each release (CONTRIBUTING.md), so the build fetches nothing.
-const stats = { asOf: "2 December 2026", npm: 1133, pypi: 521, stars: 118 };
+const stats = { asOf: "5 December 2026", npm: 1285, pypi: 596, stars: 118 };
 const fmt = (n: number) => n.toLocaleString("en-GB");
 
 // The Copy button shows "Copied" for 1.5 seconds. The id says which of the two command boxes was used.

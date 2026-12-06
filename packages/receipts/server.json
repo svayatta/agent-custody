@@ -9,13 +9,13 @@
     "source": "github",
     "subfolder": "packages/receipts"
   },
-  "version": "0.16.15",
+  "version": "0.17.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@agent-custody/receipts",
-      "version": "0.16.15",
+      "version": "0.17.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

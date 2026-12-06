@@ -4,6 +4,60 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.17.0 — 2026-12-06
+
+### Breaking changes and operator steps
+
+**Verifier and CLI users**
+
+- `--require-strict` needs the log's key (`--log-key` or `--log-url`). With a log key given, every tree head must verify under a log key. Four 0.16.15 vectors change verdict; the CHANGELOG names them.
+- `completeness` needs `--control-point-key`, the key of each gateway and door. Only receipts that those keys signed count toward COMPLETE. A check over SDK receipts alone ends INCOMPLETE.
+- A receipt signed at exactly `expiresAt` does not verify. The grant window is `[issuedAt, expiresAt)`.
+- All three verifiers use only the first signature by a trusted key in a signed envelope. Approval envelopes and witness cosignatures still count every signer.
+- The Python verifier refuses `NaN` and `Infinity` in a signed payload.
+- `log-check`: the check "head verifies against the published keys" is now "head verifies against the trusted keys". Update a monitor that matches the check by name.
+- `log-check --max-lag`: keep `--checkpoint-heartbeat` plus `--checkpoint-every` below `--max-lag` (defaults 21600 s, 300 s and 900 s), or raise `--max-lag`.
+
+**Memory server (`@agent-custody/state`) operators**
+
+- Before the upgrade: the first `memory.repair` removes the claimed entries from stores at the default level. To keep them, set `include: "all"` on the store first. No level keeps entries of facts whose `validFrom` is later than now.
+- Code that makes its own server behind a gateway must pass `requireGateway: true`. The CLI and `serveMemoryHttp` already do this.
+- Without a forget key, a forget keeps no digest. `keepDigest: true` needs a forget key, or `serve --allow-plain-digest`.
+- `pack --verify` certifies a forget only with `--gateway-key`.
+- `review --verify-case` rebuilds the "CAN I VERIFY IT" answer only with the reader's keys.
+- A custom `Store`: `verifyDeleted` returns `Promise<boolean | "unverified">`.
+- Update the gateway with the memory server. Behind the gateway, under a delegated grant, the `actor` of a fact and of each event is the first agent of the chain (before: the last agent), and `actorChain` holds the chain. A policy gives rights by `actor`, and tests `context.facts.<name> has source` in the same rule. It does not grant or forbid by the later ids of `actorChain`, and it tests `has actorChain` before it reads the field.
+- Several processes on one store: a JSONL or SQLite write waits up to 20 seconds for the lock of another process, and then throws without writing. A JSONL file whose last line is cut short: reads leave that line out, and writes throw until the line is removed or completed. A `PostgresStore` takes the lock only around a `pg` Pool or PGlite. A store of your own takes it only with `EventStore.exclusive`.
+
+**Hosted portal and log operators**
+
+- Run `deploy/stripe-setup.sh` again after the upgrade.
+- A plan that an operator set does not follow Stripe subscription events. To fix a missed checkout, resend the event from Stripe. Do not set the plan by hand.
+- Start `portal` with `--erc8004-registry` for each trusted Identity Registry contract.
+- A client that builds the registration message by hand must sign the v2 message with `proofIssuedAt`. A stale `POST /api/agents/<id>` gets `409`.
+- A SAML tenant whose IdP sends transient NameIDs needs `sso remove` and `sso set` one time after the upgrade.
+- `sso set` with another protocol, issuer or OIDC client id unlinks the members' IdP identities. Each member links again at the next sign-in.
+- Sign-in limits count an IPv6 client as its /64 network.
+- A removed member gets `401` (before: `409`). A sign-out without the JSON content type gets `415`.
+
+**Witness and anchor operators**
+
+- Without `--log-key`, the witness and the anchor pin the log's key ids at their first run. They then refuse a key document that drops a pinned key, and a head signed by a key that the log added later.
+- Log key rotation: the log's operator sends the new key id and the time of the switch. Right after the log's key document lists the new key, and not before, each operator runs one pass with `--log-key` for every key that they accept. For the anchor: stop the service, run the pass, check `logKeyids` in `state.json`, then start the service.
+- `witness --once` exits 1 also when a log is `unavailable`.
+
+**Door, gateway and site owners**
+
+- A site that copied the stock nginx or Envoy config: copy the new lines from `deploy/door/nginx.conf` or `deploy/door/envoy.yaml`, and update the door to this release. Envoy refuses header names with `_`.
+- A door policy rule that reads `body`: the door refuses a request whose body the policy cannot see.
+- WordPress door: an XML-RPC client that signs in does not work while the door protects the login. A site behind a proxy or a CDN must give PHP the client's address.
+- A Rego `deny` rule: its strings are in `policy.errors`, not in the receipt.
+- The Claude Code hook answers with a deny when it cannot decide.
+- `Gateway.listTools()` applies the grant check of a call.
+- An API whose ids hold `/` or `;`: such an id cannot fill a path parameter.
+
+### All changes
+
 - **Security: the memory ledger's rules hold for several processes on one store** (Part of svayatta/pm#132).
   - Every rule of the ledger is a check followed by an append: a hold refuses a forgotten fact, a forget refuses a held fact, a replacement refuses a fact that is already superseded, an assert refuses a fact id that a repair claimed, a claimed-only retraction refuses a fact that is attested or confirmed, and a confirmation and a retraction of one fact take turns. Before, only the writes of one `Ledger` object took turns. Two memory servers on one store, or a server and a scheduled sweep, could each make its check before the other's append, and both writes were recorded: for example a legal hold on a value that the other process then erased. Now the ledger makes each check and its append under a lock that the store holds, through the new optional `EventStore.exclusive(factIds, step)`.
   - JSONL takes the lock file `<file>.lock`, with the lock file design of the receipts package, and reads what other processes appended before each answer. Before, a JSONL store read its file once: a process went on serving a value that another process had erased, and its next forget wrote its earlier copy back, with the erased value and without the record of the erasure. **Change:** a write waits up to 20 seconds for the lock of another process, and then throws without writing. A file whose last line is cut short no longer fails every read: reads leave that line out, and writes throw until the line is removed or completed. A last line that is a whole event with no newline after it gets one before the next event; before, the next event joined it on one line, and no new reader opened the file. On a volume that several machines or containers share, the JSONL rules hold while each step ends within a minute, the age at which another owner's lock is taken over.
