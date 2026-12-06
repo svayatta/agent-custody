@@ -15,11 +15,11 @@ import { checkConfig } from "./check.ts";
 import { loadConfig, type GatewayConfig } from "./config.ts";
 import { loadPrivateKey, loadPublicKey, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, delegationValidAt, grantDigest, verifyDelegation } from "./delegation.ts";
-import { writeRevokedGrants } from "./gateway.ts";
 import { CONSOLE_CSP, CONSOLE_HTML } from "./console-page.ts";
 import { hasPermitRule, policyDigest } from "./policy.ts";
 import { isRegoFile } from "./policy-rego.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
+import { revokeGrant } from "./revocation.ts";
 import { simulatePolicy } from "./simulate.ts";
 import { verifyBundle } from "./verify.ts";
 
@@ -426,9 +426,8 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const decoded = decodeDelegation(env);
       if (!decoded) throw new HttpError(400, "this is not a delegation grant");
       const digest = grantDigest(env);
-      const list = revokedList(cfg);
-      if (!list.includes(digest)) writeRevokedGrants(cfg.revokedGrants, [...list, digest]);
-      audit("grant.revoke", { agent: decoded.agent, principal: decoded.principal, digest, already: list.includes(digest) }, by);
+      const { already } = revokeGrant(cfg.revokedGrants, digest);
+      audit("grant.revoke", { agent: decoded.agent, principal: decoded.principal, digest, already }, by);
       return { digest, agent: decoded.agent, note: "the gateway refuses this grant, and every grant delegated from it, on its next call" };
     },
 

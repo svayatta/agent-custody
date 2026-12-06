@@ -13,7 +13,7 @@ import { MemoryClient } from "mem0ai";
 import { ZepClient } from "@getzep/zep-cloud";
 import { Ledger } from "../src/ledger.ts";
 import { createMemoryServer } from "../src/server.ts";
-import { mem0Store, pgvectorStore, zepStore, type ZepLike } from "../src/stores.ts";
+import { mem0Store, pgvectorStore, zepStore, type PgLike, type ZepLike } from "../src/stores.ts";
 import type { Fact } from "../src/ledger.ts";
 import { asGateway } from "./helpers.ts";
 
@@ -332,6 +332,36 @@ describe("verification and refusals, against plain fake clients", () => {
     const store = zepStore({ graph: { add: async () => ({ uuid: "x" }), episode: { delete: async () => ({}) }, search } }, { graphId: "g1" });
     expect(await store.verifyDeleted!(entry)).toBe(false);
     edges = [{ uuid: "edge-1", fact: "acct:1 is on pro", episodes: ["ep_0"] }];
+    expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("mem0 verifyDeleted is unverified with infer: a memory that Mem0 extracted or rewrote can hold the value in other words", async () => {
+    const results: { id?: string; memory?: string }[] = [];
+    const client = { add: async () => [{ id: "m1" }], delete: async () => ({}), search: async () => ({ results }) };
+    expect(await mem0Store(client, { userId: "u" }).verifyDeleted!(entry)).toBe(true);
+    expect(await mem0Store(client, { userId: "u", infer: true }).verifyDeleted!(entry)).toBe("unverified");
+    results.push({ id: "ep_1" });
+    expect(await mem0Store(client, { userId: "u", infer: true }).verifyDeleted!(entry)).toBe(false);
+  });
+
+  it("zep verifyDeleted asks each scope by name: an episode that only an episode search finds still holds the value, and a node that a node search finds leaves the check unverified", async () => {
+    // As Zep Cloud does: a search without a scope searches edges only.
+    const graph = { episodes: [{ uuid: "ep_1", content: entry.text }], nodes: [{ uuid: "node-1" }] };
+    const search: NonNullable<ZepLike["graph"]["search"]> = async (r) => (r.scope === "episodes" ? { episodes: graph.episodes } : r.scope === "nodes" ? { nodes: graph.nodes } : { edges: [] });
+    const store = zepStore({ graph: { add: async () => ({ uuid: "x" }), episode: { delete: async () => ({}) }, search } }, { userId: "u" });
+    expect(await store.verifyDeleted!(entry)).toBe(false);
+    graph.episodes = [];
+    expect(await store.verifyDeleted!(entry)).toBe("unverified");
+    graph.nodes = [];
+    expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("pgvector verifyDeleted is false while the table holds the row by its key, also when the nearest rows are others", async () => {
+    const rows = new Set(["ep_1"]);
+    const client: PgLike = { query: async (sql, values) => ({ rows: sql.includes("WHERE id = $1") ? (rows.has(String(values?.[0])) ? [{}] : []) : sql.includes("ORDER BY") ? [{ id: "other-1" }, { id: "other-2" }] : [] }) };
+    const store = pgvectorStore(client, { embed: async () => [0, 0, 0], dimensions: 3, topK: 2 });
+    expect(await store.verifyDeleted!(entry)).toBe(false);
+    rows.clear();
     expect(await store.verifyDeleted!(entry)).toBe(true);
   });
 
