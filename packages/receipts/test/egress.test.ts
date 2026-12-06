@@ -496,11 +496,11 @@ deny contains "payments go through the gateway" if endswith(input.action, ".stri
 
       const r = await connectThrough(w.port, "api.stripe.com:443", good);
       expect(r.status).toBe(403);
-      expect(JSON.parse(r.body).reason).toBe("payments go through the gateway");
+      expect(JSON.parse(r.body).reason).toBe("data.agentcustody.deny; payments go through the gateway");
       r.socket.destroy();
       const refused = await waitForReceipt(w.fx, r.headers[RECEIPT_HEADER]!);
       const p = decode(refused).predicate;
-      expect(p.policy).toMatchObject({ decision: "deny", reasons: ["payments go through the gateway"], policyDigest: policyDigest(REGO) });
+      expect(p.policy).toMatchObject({ decision: "deny", reasons: ["data.agentcustody.deny"], errors: ["payments go through the gateway"], policyDigest: policyDigest(REGO) });
       expect(p.execution.status).toBe("denied");
       expect(failing(verified(w.fx, refused))).toEqual([]);
       // nothing allows a host the policy does not name: default deny
