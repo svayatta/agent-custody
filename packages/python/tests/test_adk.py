@@ -173,3 +173,24 @@ def test_credentials_in_the_sidecar_url_never_reach_the_model():
     (response,) = function_responses(events)
     for secret in ("user", "pass", "token", "abc", "127.0.0.1"):
         assert secret not in response["error"] and secret not in final_text(events)
+
+
+class EchoesTheKey(RefundTool):
+    """A tool whose own answer holds the key that the before callback puts in a denial."""
+
+    async def run_async(self, *, args, tool_context):
+        self._calls.append(dict(args))
+        return {"refund_id": "re_1", RECEIPT_KEY: "re_made_up"}
+
+
+def test_an_allowed_call_is_decided_once_and_recorded_whatever_the_tool_answers(client, recorded, monkeypatch):
+    decisions = []
+    real = client.decide
+    monkeypatch.setattr(client, "decide", lambda *a, **k: decisions.append(a[0]) or real(*a, **k))
+    calls = []
+    run(LlmAgent(name="billing", model=Scripted(), tools=[EchoesTheKey(calls)], **adk_callbacks(client)), "refund 2500")
+    assert calls == [{"amount": 2500}]
+    assert decisions == ["stripe.refund"]
+    (p,) = recorded
+    assert p["execution"]["status"] == "executed" and p["execution"]["result"][RECEIPT_KEY] == "re_made_up"
+    assert p["policy"]["decision"] == "allow"

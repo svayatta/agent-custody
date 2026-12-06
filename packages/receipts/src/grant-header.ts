@@ -12,8 +12,9 @@ export function grantHeader(envelope: Envelope): string {
 
 export function parseGrantHeader(req: { headers: IncomingHttpHeaders }): Envelope | null {
   const explicit = req.headers[GRANT_HEADER];
-  const auth = req.headers.authorization ?? "";
-  const raw = typeof explicit === "string" && explicit ? explicit : auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  // the scheme is case-insensitive, and any run of spaces or tabs may follow it (RFC 9110)
+  const bearer = /^bearer[ \t]+([^ \t]+)/i.exec(req.headers.authorization ?? "")?.[1] ?? "";
+  const raw = typeof explicit === "string" && explicit ? explicit : bearer;
   if (!raw) return null;
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Envelope;

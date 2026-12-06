@@ -204,8 +204,28 @@ describe("the agent registry on the portal", () => {
     const elsewhere = registrationProof(key, "https://registry.example/", "kilo");
     expect((await call("POST", "/api/agents", { ...body, ...elsewhere })).json.error).toContain("proof: the signature does not verify");
     // a proof by another key for this key
-    expect((await call("POST", "/api/agents", { ...body, agent: didKeyOf(key.publicKey), proof: keyed("kilo").proof })).json.error).toContain("proof: the signature does not verify");
+    const { proof, proofIssuedAt } = keyed("kilo");
+    expect((await call("POST", "/api/agents", { ...body, agent: didKeyOf(key.publicKey), proof, proofIssuedAt })).json.error).toContain("proof: the signature does not verify");
     expect((await call("POST", "/api/agents", { ...body, ...keyed("kilo", key) })).status).toBe(200);
+  });
+
+  it("takes a proof only within ten minutes of the time it signs, for a registration and for a key rotation", async () => {
+    const call = await owner("quebec");
+    const key = generateKeyPair();
+    const body = { name: "Quebec bot", contact: "q@quebec.example", expiresAt: inDays(30) };
+    const at = (k: KeyPair, ms: number) => registrationProof(k, PORTAL_URL, "quebec", Date.now() + ms);
+    expect((await call("POST", "/api/agents", { ...body, ...at(key, -11 * 60_000) })).json.error).toContain("proofIssuedAt: the registry takes a proof for 10 minutes after it was made");
+    expect((await call("POST", "/api/agents", { ...body, ...at(key, 5 * 60_000) })).json.error).toContain("proofIssuedAt: the time is more than 60 seconds ahead of the registry's clock");
+    // the time is signed: an old proof with a new time does not verify
+    expect((await call("POST", "/api/agents", { ...body, ...at(key, -11 * 60_000), proofIssuedAt: new Date().toISOString() })).json.error).toContain("proof: the signature does not verify");
+    // a proof that names no time is refused
+    const { proofIssuedAt: _time, ...untimed } = at(key, 0);
+    expect((await call("POST", "/api/agents", { ...body, ...untimed })).json.error).toContain("proofIssuedAt: a proof names the time it was made");
+    const r = await call("POST", "/api/agents", { ...body, ...at(key, -9 * 60_000) });
+    expect(r.status).toBe(200);
+    const next = generateKeyPair();
+    expect((await call("POST", `/api/agents/${r.json.agent.id}`, at(next, -11 * 60_000))).json.error).toContain("proofIssuedAt: the registry takes a proof for 10 minutes after it was made");
+    expect((await call("POST", `/api/agents/${r.json.agent.id}`, at(next, 30_000))).json.agent.agent).toBe(didKeyOf(next.publicKey));
   });
 
   it("lets only one of two registrations of one key at once through, and holds the cap under a burst", async () => {
@@ -232,7 +252,7 @@ describe("the agent registry on the portal", () => {
     const v = verifyPassport(u.json.passport, [registryKey], new Date().toISOString());
     expect(v.ok && v.passport.agent).toBe(didKeyOf(second.publicKey));
     expect((await call("POST", `/api/agents/${r.json.agent.id}`, {})).json.error).toContain("nothing to change");
-    expect((await tenancy.audit({ tenant: "charlie" })).find((e) => e.action === "agent.update")?.detail).toMatchObject({ changed: ["agent", "capabilities", "proof"] });
+    expect((await tenancy.audit({ tenant: "charlie" })).find((e) => e.action === "agent.update")?.detail).toMatchObject({ changed: ["agent", "capabilities", "proof", "proofIssuedAt"] });
   });
 
   it("revokes an agent: its entry says so and it gets no more passports; another tenant cannot touch it", async () => {

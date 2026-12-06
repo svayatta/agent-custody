@@ -15,6 +15,8 @@ const (
 	ReceiptHeader    = "X-Agent-Custody-Receipt"
 	ClassHeader      = "X-Agent-Custody-Class"
 	LogPendingHeader = "X-Agent-Custody-Log-Pending"
+	// on an allow, the request headers the door consumed: the grant (also in Authorization), the passport, the challenge token
+	ConsumedHeader = "X-Envoy-Auth-Headers-To-Remove"
 )
 
 // Hop-by-hop and body fields stay off the check, which is its own GET with no body. The three the door decides on
@@ -87,6 +89,11 @@ func Door(doorURL string, timeout time.Duration) func(http.Handler) http.Handler
 			r = r.Clone(r.Context())
 			for _, h := range doorOnly {
 				r.Header.Del(h)
+			}
+			for _, h := range strings.Split(res.Header.Get(ConsumedHeader), ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					r.Header.Del(h)
+				}
 			}
 			r.Header.Set(ReceiptHeader, receipt)
 			r.Header.Set(ClassHeader, res.Header.Get(ClassHeader))
