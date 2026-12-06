@@ -1,7 +1,7 @@
 // Adapter for Claude Code hooks (command hooks over stdin/stdout) and the Claude Agent SDK (in-process hooks).
 // Both use the same input and output JSON, so one handler serves both.
 import { reasonOfRule, type PolicyDecision } from "../policy.ts";
-import { createSdkIssuer, noReceipt, receiptIdOf, type SdkIssuer, type ToolEvent, denies } from "./index.ts";
+import { createSdkIssuer, keptDecisions, noReceipt, receiptIdOf, type SdkIssuer, type ToolEvent, denies } from "./index.ts";
 
 export interface HookInput {
   hook_event_name: string;
@@ -40,9 +40,10 @@ function toEvent(input: HookInput): ToolEvent {
 /**
  * PreToolUse: evaluate policy; on deny, issue a denial receipt and block. On allow or no policy, return no decision,
  * so the host's normal permission flow still applies. This adapter never auto-approves.
- * PostToolUse / PostToolUseFailure: issue the receipt for the completed call.
+ * PostToolUse / PostToolUseFailure: issue the receipt for the completed call, with the decision PreToolUse made when
+ * `decided` kept it. A command hook runs each event in a new process, so there the record decides again.
  */
-export async function handleHookEvent(issuer: SdkIssuer, input: HookInput): Promise<HookOutput> {
+export async function handleHookEvent(issuer: SdkIssuer, input: HookInput, decided = keptDecisions(issuer)): Promise<HookOutput> {
   const ev = toEvent(input);
   switch (input.hook_event_name) {
     case "PreToolUse": {
@@ -65,13 +66,14 @@ export async function handleHookEvent(issuer: SdkIssuer, input: HookInput): Prom
           },
         };
       }
+      decided.keep(ev, policy);
       return {};
     }
     case "PostToolUse":
-      await issuer.record(ev, { status: "executed", result: input.tool_response ?? null }, issuer.decide(ev));
+      await issuer.record(ev, { status: "executed", result: input.tool_response ?? null }, decided.take(ev));
       return {};
     case "PostToolUseFailure":
-      await issuer.record(ev, { status: "failed", result: input.error ?? input.tool_response ?? null }, issuer.decide(ev));
+      await issuer.record(ev, { status: "failed", result: input.error ?? input.tool_response ?? null }, decided.take(ev));
       return {};
     default:
       return {};
@@ -83,7 +85,8 @@ export async function handleHookEvent(issuer: SdkIssuer, input: HookInput): Prom
  * Typed loosely on purpose so this file does not depend on the SDK package.
  */
 export function claudeAgentHooks(issuer: SdkIssuer, matcher?: string) {
-  const cb = async (input: unknown) => handleHookEvent(issuer, input as HookInput);
+  const decided = keptDecisions(issuer);
+  const cb = async (input: unknown) => handleHookEvent(issuer, input as HookInput, decided);
   const entry = matcher === undefined ? { hooks: [cb] } : { matcher, hooks: [cb] };
   return { PreToolUse: [entry], PostToolUse: [entry], PostToolUseFailure: [entry] };
 }

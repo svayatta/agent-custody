@@ -5,6 +5,9 @@
 // token of their own pushes to the same branch, and no receipt exists for that push. An auditor with a read-only token
 // lists the repository's activity over a window and matches each entry to a verified receipt by the commit the branch
 // moved to. Here the list comes from a stand-in that answers the way GitHub's activity API does.
+//
+// The agent's own SDK signs these receipts: they say what the agent did, but no gateway or door saw the merges. The
+// report matches them and lists them apart, and it is never complete on them alone.
 import { checkCompleteness, formatCompleteness, githubSource } from "../src/completeness.ts";
 import { loadSdkConfig } from "../src/config.ts";
 import { loadPublicKey } from "../src/crypto.ts";
@@ -52,6 +55,6 @@ const merges = await check("merges");
 const pushes = await check("pushes");
 for (const report of [merges, pushes]) console.log(formatCompleteness(report).replace(/^/gm, "   "), "\n");
 
-const ok = merges.complete && merges.matched.length === 2 && pushes.providerOnly.length === 1 && pushes.providerOnly[0]!.providerId === direct && !pushes.complete;
+const ok = !merges.complete && merges.matched.length === 2 && merges.selfReported.length === 2 && merges.providerOnly.length === 0 && pushes.providerOnly.length === 1 && pushes.providerOnly[0]!.providerId === direct && !pushes.complete;
 if (!ok) throw new Error("unexpected result");
 console.log("OK");

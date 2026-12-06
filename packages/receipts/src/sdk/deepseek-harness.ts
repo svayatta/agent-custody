@@ -17,7 +17,7 @@
 // `agent-custody hook` command works through it unchanged, one process per call. This plugin is the in-process path.
 import { z } from "zod";
 import { loadSdkConfig } from "../config.ts";
-import { createSdkIssuer, denies, noReceipt, receiptIdOf, type SdkIssuer, type ToolEvent } from "./index.ts";
+import { createSdkIssuer, denies, keptDecisions, noReceipt, receiptIdOf, type SdkIssuer, type ToolEvent } from "./index.ts";
 
 /** The fields of the harness's ToolExecution this adapter reads. */
 export interface DshToolExecution {
@@ -49,14 +49,18 @@ function toEvent(exec: DshToolExecution): ToolEvent {
  * `{ kind: "deny" }` with the reason and the receipt id, which the model sees; otherwise it delegates with `next()`,
  * so the harness's own approvals and other plugins still apply. It never returns `allow` itself. If the denial
  * receipt cannot be issued the call is denied all the same. `postExecute` issues the receipt for the executed or
- * failed call and delegates; a refused leaf is thrown, which the harness reports.
+ * failed call, with the decision `preExecute` made, and delegates; a refused leaf is thrown, which the harness reports.
  */
 export function deepseekHarnessHooks(issuer: SdkIssuer) {
+  const decided = keptDecisions(issuer);
   return {
     preExecute: async (exec: DshToolExecution, next: () => Promise<DshPreToolDecision>): Promise<DshPreToolDecision> => {
       const ev = toEvent(exec);
       const policy = issuer.decide(ev);
-      if (!denies(policy)) return next();
+      if (!denies(policy)) {
+        decided.keep(ev, policy);
+        return next();
+      }
       const reason = [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched";
       try {
         const bundle = await issuer.record(ev, { status: "denied", reason }, policy);
@@ -68,7 +72,7 @@ export function deepseekHarnessHooks(issuer: SdkIssuer) {
     postExecute: async (exec: DshToolExecution, result: DshToolExecutionResult, next: () => Promise<DshPostToolDecision>): Promise<DshPostToolDecision> => {
       const ev = toEvent(exec);
       const outcome = result.isError ? { status: "failed" as const, result: result.error ?? result.content ?? null } : { status: "executed" as const, result: result.content ?? result.value ?? null };
-      await issuer.record(ev, outcome, issuer.decide(ev));
+      await issuer.record(ev, outcome, decided.take(ev));
       return next();
     },
   };
