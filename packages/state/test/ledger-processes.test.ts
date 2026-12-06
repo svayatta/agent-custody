@@ -178,6 +178,20 @@ describe.each(backends)("two writers on one ledger: %s", (_name, open) => {
     expect((await here.history(claim)).map((e) => e.kind)).toEqual(["assert", "confirm", "retract"]);
   });
 
+  // A claimed-only retraction takes back a fact that nobody vouches for, and leaves an attested or confirmed fact
+  // alone. A confirmation that another writer has begun makes the fact confirmed, so the retraction must see it and
+  // refuse. Recorded inside the confirmation, it withdraws a fact that an attested party vouches for.
+  it("refuses a claimed-only retraction of a fact whose confirmation another writer has begun", async () => {
+    const { here, elsewhere } = open();
+    const claim = (await here.assert({ ...fact, value: 5000 })).fact.factId;
+    const confirmation = await elsewhere("confirm", { factId: claim, actor: "support-agent" });
+    const retraction = here.retract({ factId: claim, actor: "agent:billing", reason: "wrong account", claimedOnly: true });
+    await unheld(retraction);
+    expect(await confirmation.finish()).toBe("recorded");
+    await expect(retraction).rejects.toThrow(/attested or confirmed/);
+    expect((await here.history(claim)).map((e) => e.kind)).toEqual(["assert", "confirm"]);
+  });
+
   // "What is the credit limit" has one answer. Both replacements name the same fact, so the second must see the
   // first. Recorded together, both are believed.
   it("keeps one replacement of a fact that two writers supersede together", async () => {
