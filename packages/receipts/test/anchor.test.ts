@@ -339,7 +339,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
     publish(4, "ff".repeat(32));
     expect((await anchor.runOnce()).tenants[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/history was rewritten/) });
     publish(4, "aa".repeat(32), generateKeyPair());
-    expect((await anchor.runOnce()).tenants[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/published keys/) });
+    expect((await anchor.runOnce()).tenants[0]).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/pinned keys/) });
     expect(net.sent.length).toBe(before);
     expect(readdirSync(join(outDir(), "default")).filter((n) => n.startsWith("ALARM-"))).toHaveLength(3);
     expect(record().treeSize).toBe(3);
@@ -505,7 +505,7 @@ describe("anchoring the log's checkpoints on a chain", () => {
   it("log-check catches a rewritten tree from the chain alone, with the log's checkpoints host out of the picture", async () => {
     const honest = await watch();
     expect(honest.ok).toBe(true);
-    expect(honest.checks.map((c) => c.name)).toEqual(["key document served", "head verifies against the published keys", "anchor has raised no alarm", "anchor verifies on chain", "anchor and head name the pinned log", "anchor is the newest from its address", "head extends the anchored checkpoint", "anchor keeps up with the log"]);
+    expect(honest.checks.map((c) => c.name)).toEqual(["key document served", "head verifies against the trusted keys", "anchor has raised no alarm", "anchor verifies on chain", "anchor and head name the pinned log", "anchor is the newest from its address", "head extends the anchored checkpoint", "anchor keeps up with the log"]);
     const forged = await forgedLog(["a", "b", "x", "y", "z", "w", "v", "u", "t", "s"]);
     try {
       expect(named(await watch({ logUrl: forged.url }), "head extends the anchored checkpoint")).toMatchObject({ ok: false, detail: expect.stringMatching(/history was rewritten/) });
@@ -792,6 +792,47 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     expect(anchoredSize("log-id")).toBe(size);
   });
 
+  it("pins the log's keys at its first run, and refuses a key document that drops them or a checkpoint under a key added later", async () => {
+    let served: KeyPair[] | null = null;
+    const keyDoc = (keys: KeyPair[]) => Response.json({ keys: keys.map((k) => ({ keyid: k.keyid, alg: "ed25519", publicKeyPem: k.publicKey.export({ type: "spki", format: "pem" }), validFrom: "2026-01-01T00:00:00.000Z" })) });
+    const swapping: typeof fetch = async (input, init) => (served && String(input).endsWith("agent-custody-log.json") ? keyDoc(served) : faultyFetch(input, init));
+    const a = make("pinned", { fetch: swapping });
+    const size = await anchorNow(a);
+    const stateFile = join(dir, "pinned", "state.json");
+    expect((JSON.parse(readFileSync(stateFile, "utf8")) as { logKeyids: string[] }).logKeyids).toEqual([logKey.keyid]);
+    const state = readFileSync(stateFile, "utf8");
+    // the log grows, and its next checkpoint is signed again under a key that the log's host now serves
+    await post("k");
+    await publisher.publishOnce();
+    const honest = readFileSync(cpFile("default"));
+    const head = JSON.parse(Buffer.from((JSON.parse(honest.toString()) as { envelope: Envelope }).envelope.payload, "base64").toString()) as { treeSize: number };
+    const stranger = generateKeyPair();
+    writeFileSync(cpFile("default"), JSON.stringify({ tenant: "default", envelope: dsseSign(TREEHEAD_TYPE, head, stranger) }));
+    const before = net.sent.length;
+    try {
+      for (const [keys, reason] of [
+        [[stranger], /does not list the pinned key/],
+        [[logKey, stranger], /does not verify against the log's pinned keys/],
+      ] as const) {
+        served = [...keys];
+        expect(await a.runOnce()).toEqual({ tenants: [{ tenant: "default", outcome: "refused", reason: expect.stringMatching(reason) }], tx: { outcome: "none" } });
+        expect(readFileSync(stateFile, "utf8")).toBe(state);
+      }
+    } finally {
+      writeFileSync(cpFile("default"), honest);
+      served = null;
+    }
+    expect(net.sent.length).toBe(before);
+    expect(alarms("pinned")).toHaveLength(2);
+    expect(anchoredSize("pinned")).toBe(size);
+    // with the log's key given (--log-key), the key document is not read
+    failing.set("agent-custody-log.json", 503);
+    const b = make("pinned", { logKeys: [logKey] });
+    expect((await b.runOnce()).tenants).toEqual([{ tenant: "default", outcome: "moved", treeSize: head.treeSize }]);
+    net.mine();
+    expect((await b.runOnce()).tx.outcome).toBe("anchored");
+  });
+
   it("keeps a sent transaction pending while the chain cannot be asked about it, and settles it when the chain answers", async () => {
     let down = false;
     const flaky: AnchorChain = { ...chain, included: (txHash) => (down ? Promise.reject(new Error("rpc is down")) : chain.included(txHash)) };
@@ -938,8 +979,12 @@ describe("the anchor, when the log, its hosts, or the chain fail", () => {
     failing.set("agent-custody-log.json", 503);
     expect((await a.runOnce()).tenants).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/serves no key document: 503/) }]);
     failing.clear();
-    // the state cannot be written after the send: the run says so, and does not reject
+    // the state cannot be written after the send: the run says so, and does not reject. A first run pins the log's
+    // keys in the state and sends nothing, so the write that fails is the one after the send.
     const b = make("no-state");
+    failing.set("/default/latest.json", 500);
+    expect((await b.runOnce()).tx).toEqual({ outcome: "none" });
+    failing.clear();
     mkdirSync(join(dir, "no-state", `state.json.${process.pid}.tmp`), { recursive: true });
     expect((await b.runOnce()).tx).toMatchObject({ outcome: "failed", reason: expect.stringMatching(/EISDIR|EACCES|EPERM/) });
     // that transaction is in no state, so it must land before the next test sends from this address

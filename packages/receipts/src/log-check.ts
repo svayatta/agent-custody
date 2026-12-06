@@ -15,6 +15,11 @@ import { treeHeadOf } from "./receipt.ts";
 
 export interface LogCheckOptions {
   logUrl: string;
+  /**
+   * the log's public keys, pinned from a source other than the log's host: heads and checkpoints verify only under
+   * them, and the key document must list each of them. Without them, the key document of this run is trusted.
+   */
+  logKeys?: PublicKeyRef[];
   checkpointsUrl?: string;
   witnessUrl?: string;
   /** which logs to probe: "default" for the root paths, else tenant names */
@@ -134,6 +139,11 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
     add(null, "key document served", false, e instanceof Error ? e.message : String(e));
     return { ok: false, checks };
   }
+  if (o.logKeys?.length) {
+    const missing = o.logKeys.filter((p) => !keys.some((k) => k.keyid === p.keyid)).map((p) => short(p.keyid));
+    add(null, "key document lists the pinned keys", missing.length === 0, missing.length ? `the key document does not list ${missing.join(", ")}` : undefined);
+    keys = o.logKeys;
+  }
   let witnessKeys: PublicKeyRef[] = [];
   if (o.witnessUrl) {
     try {
@@ -151,9 +161,9 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
       const { treeHead } = (await get(path("head"))) as { treeHead: Envelope };
       const v = dsseVerify(treeHead, keys);
       head = v.ok && treeHead.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
-      add(tenant, "head verifies against the published keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
+      add(tenant, "head verifies against the trusted keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
     } catch (e) {
-      add(tenant, "head verifies against the published keys", false, e instanceof Error ? e.message : String(e));
+      add(tenant, "head verifies against the trusted keys", false, e instanceof Error ? e.message : String(e));
       continue;
     }
     if (!head) continue;

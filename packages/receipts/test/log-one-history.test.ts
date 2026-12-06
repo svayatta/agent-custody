@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { dirCheckpoints, type CheckpointStore } from "../src/checkpoints.ts";
 import { dsseVerify, generateKeyPair, type Envelope, type KeyPair } from "../src/crypto.ts";
 import { leafHash, verifyConsistency } from "../src/log.ts";
@@ -182,9 +182,9 @@ describe("a file log that is restarted", () => {
 });
 
 describe("a Postgres log served by two processes", () => {
-  let db: PGlite;
+  let db: TestDb;
   beforeAll(async () => {
-    db = new PGlite();
+    db = await testDb();
     await db.query("SELECT 1");
   }, 60_000);
   afterAll(async () => {

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Ledger } from "../src/ledger.ts";
 import { PGlite } from "@electric-sql/pglite";
+import { testDb } from "../../receipts/test/pg.ts";
 import { JsonlStore, PostgresStore, SqliteStore, openStore } from "../src/storage.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "storage-"));
@@ -147,7 +148,7 @@ describe("sqlite: a ledger written before the query columns existed", () => {
 
 describe("postgres", () => {
   it("one table is one ledger for every server that opens it: a write through one store is read through another", async () => {
-    const db = new PGlite();
+    const db = await testDb();
     const writer = new Ledger(new PostgresStore(db, { table: "shared" }));
     const reader = new Ledger(new PostgresStore(db, { table: "shared" }));
     const a = await writer.assert({ subject: "s", predicate: "p", value: "from-writer", space: "org", actor: "x" });
@@ -159,7 +160,7 @@ describe("postgres", () => {
   });
 
   it("spaces() lists the distinct spaces, sorted, and none on an empty ledger", async () => {
-    const db = new PGlite();
+    const db = await testDb();
     const store = new PostgresStore(db, { table: "spaces" });
     expect(await store.spaces()).toEqual([]);
     const l = new Ledger(store);
