@@ -294,11 +294,12 @@ describe("Cognee, through its REST API", () => {
     expect(add.body).toContain('name="datasetId"\r\n\r\nds-1');
     expect(add.body).toMatch(/name="external_metadata"\r\n\r\n\[\{"factId":"[^"]+","space":"team:support"/);
     const r = value((await ctx.client.callTool({ name: "memory.retract", arguments: { factId: w.fact.factId, reason: "wrong" } })) as CallToolResult);
-    expect(r).toMatchObject({ removedFrom: ["cognee"], verification: { cognee: "verified" } });
+    // The listing shows data items only, not what cognify made from them: the check cannot prove the value gone.
+    expect(r).toMatchObject({ removedFrom: ["cognee"], verification: { cognee: "unverified" } });
     expect(cognee.seen.some((s) => s.method === "DELETE" && s.path === "/api/v1/datasets/ds-1/data/data-1")).toBe(true);
     const w2 = value((await ctx.client.callTool({ name: "memory.write", arguments: { subject: "person:1", predicate: "email", value: "d@example.com", space: "team:support", actor: "support-agent" } })) as CallToolResult);
     const fg = value((await ctx.client.callTool({ name: "memory.forget", arguments: { factId: w2.fact.factId, reason: "deletion request" } })) as CallToolResult);
-    expect(fg).toMatchObject({ erasedFromLedger: true, removedFrom: ["cognee"], verification: { cognee: "verified" } });
+    expect(fg).toMatchObject({ erasedFromLedger: true, removedFrom: ["cognee"], verification: { cognee: "unverified" } });
     expect(items).toEqual([]);
   });
 
@@ -377,6 +378,26 @@ describe("verifyDeleted and listing edges, against plain fake clients", () => {
     await expect(lettaStore(letta({ create: async () => [{ id: "p1" }, {}] }), { agentId: "a" }).put(aFact(1))).rejects.toThrow("letta returned a passage without an id");
   });
 
+  it("a forget of a split fact is an error while one of its passages stays, for a client with a listing and no search, on the first call and on a retry", async () => {
+    const stored = new Map<string, { text: string; tags: string[] }>();
+    const ctx = await serverWith([lettaStore(letta({
+      create: async (_agent, body) => ["p1", "p2"].map((id) => (stored.set(id, { text: body.text, tags: body.tags ?? [] }), { id })),
+      delete: async (id) => {
+        if (id === "p2" || !stored.delete(id)) throw new Error(`cannot delete ${id}`);
+        return {};
+      },
+      list: async () => [...stored].map(([id, p]) => ({ id, ...p })),
+    }), { agentId: "a" })]);
+    const w = value((await ctx.client.callTool({ name: "memory.write", arguments: { subject: "acct:1", predicate: "plan", value: "pro", space: "org" } })) as CallToolResult);
+    expect(w.fact.external).toEqual({ letta: "p1,p2" });
+    const forget = () => ctx.client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    // The listing holds p2 under its own id, not under "p1,p2": the fact id shows that the fact is still there.
+    expect((await forget()).isError).toBe(true);
+    expect((await forget()).isError).toBe(true);
+    expect([...stored.keys()]).toEqual(["p2"]);
+    await ctx.client.close();
+  });
+
   const custody = (id: string | undefined) => ({ ...(id ? { id } : {}), text: `t ${id}`, tags: ["agent-custody", `fact:f-${id}`] });
   const lettaPages = (pages: ReturnType<typeof custody>[][]) => {
     let i = 0;
@@ -420,20 +441,20 @@ describe("verifyDeleted and listing edges, against plain fake clients", () => {
     return { seen, store: cogneeStore({ url: "http://cognee.invalid", datasetId: "ds-1", fetch, env, ...(tokenEnv ? { tokenEnv } : {}) }) };
   };
 
-  it("cognee verifyDeleted is false while the dataset lists an item with the fact id under another id, and true once it is gone", async () => {
+  it("cognee verifyDeleted is false while the dataset lists an item with the fact id under another id, and unverified once it is gone", async () => {
     const items = [{ id: "data-7", external_metadata: { source: "agent-custody", factId: "fact-1" } }];
     const { store } = cognee(items);
     expect(await store.verifyDeleted!(entry)).toBe(false);
     items.length = 0;
-    expect(await store.verifyDeleted!(entry)).toBe(true);
+    expect(await store.verifyDeleted!(entry)).toBe("unverified");
   });
 
-  it("cognee verifyDeleted is false while the dataset lists an item under the same id, and true once it is gone", async () => {
+  it("cognee verifyDeleted is false while the dataset lists an item under the same id, and unverified once it is gone", async () => {
     const items = [{ id: "id-1", external_metadata: { source: "agent-custody", factId: "fact-other" } }];
     const { store } = cognee(items);
     expect(await store.verifyDeleted!(entry)).toBe(false);
     items.length = 0;
-    expect(await store.verifyDeleted!(entry)).toBe(true);
+    expect(await store.verifyDeleted!(entry)).toBe("unverified");
   });
 
   it("cognee puts each id in the path as one encoded segment, and refuses an id that is a dot segment", async () => {

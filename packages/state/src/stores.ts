@@ -116,7 +116,10 @@ export function mem0Store(client: Mem0Like, opts: Mem0Options): Store {
           async verifyDeleted({ externalId, text }) {
             // Mem0's search scopes by filters, not by top-level entity parameters; the real client refuses the latter.
             const { results } = await client.search!(text, { filters: { user_id: opts.userId } });
-            return !results.some((r) => r.id === externalId || r.memory === text);
+            if (results.some((r) => r.id === externalId || r.memory === text)) return false;
+            // With infer, Mem0 can extract several memories from the text, or rewrite another memory with it, and the store
+            // keeps the first id only. A copy in other words can stay, so the check cannot prove the value gone.
+            return opts.infer ? "unverified" : true;
           },
         }
       : {}),
@@ -494,7 +497,10 @@ export function cogneeStore(opts: CogneeOptions): Store {
       await call("DELETE", `api/v1/datasets/${dataset}/data/${segment(externalId)}`);
     },
     async verifyDeleted({ externalId, factId }) {
-      return !(await list()).some((i) => i.id === externalId || metadataOf(i).factId === factId);
+      if ((await list()).some((i) => i.id === externalId || metadataOf(i).factId === factId)) return false;
+      // The listing shows data items only. The chunks and graph nodes that cognify made from the item are not in it, and
+      // the delete of an item can keep an entity node that other items share. So the check cannot prove the value gone.
+      return "unverified";
     },
     async list() {
       // The data listing carries no text; the repair sweep needs the id and the fact id only, and this store verifies by them.

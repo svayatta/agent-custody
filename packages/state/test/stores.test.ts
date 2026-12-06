@@ -335,6 +335,15 @@ describe("verification and refusals, against plain fake clients", () => {
     expect(await store.verifyDeleted!(entry)).toBe(true);
   });
 
+  it("mem0 verifyDeleted is unverified with infer: a memory that Mem0 extracted or rewrote can hold the value in other words", async () => {
+    const results: { id?: string; memory?: string }[] = [];
+    const client = { add: async () => [{ id: "m1" }], delete: async () => ({}), search: async () => ({ results }) };
+    expect(await mem0Store(client, { userId: "u" }).verifyDeleted!(entry)).toBe(true);
+    expect(await mem0Store(client, { userId: "u", infer: true }).verifyDeleted!(entry)).toBe("unverified");
+    results.push({ id: "ep_1" });
+    expect(await mem0Store(client, { userId: "u", infer: true }).verifyDeleted!(entry)).toBe(false);
+  });
+
   it("zep verifyDeleted asks each scope by name: an episode that only an episode search finds still holds the value, and a node that a node search finds leaves the check unverified", async () => {
     // As Zep Cloud does: a search without a scope searches edges only.
     const graph = { episodes: [{ uuid: "ep_1", content: entry.text }], nodes: [{ uuid: "node-1" }] };

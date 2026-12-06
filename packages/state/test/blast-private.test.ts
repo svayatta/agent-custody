@@ -135,5 +135,8 @@ describe("blast radius and the clocks of two hosts", () => {
     // One hour after the fact, written with a UTC offset of -06:00: as text it sorts before the transaction time.
     const offset = call("offset", at(3_600_000 - 6 * 3_600_000).replace("Z", "-06:00"));
     expect((await blastRadius(ledger, [offset], root.fact.factId, { clockSkewMs: 0 })).withheld.map((x) => x.receiptId)).toEqual(["offset"]);
+    // Without an offset, the time depends on the zone of the reader: it counts as a time that does not parse.
+    const local = call("local", at(-86_400_000).replace("Z", ""));
+    expect((await blastRadius(ledger, [local], root.fact.factId)).withheld.map((x) => x.receiptId)).toEqual(["local"]);
   });
 });

@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { restorePaths, type CaptureNote } from "@agent-custody/receipts";
-import type { Fact, Ledger, RetractEvent } from "./ledger.ts";
+import { fixedWidth, type Fact, type Ledger, type RetractEvent } from "./ledger.ts";
 
 /** The parts of a receipt this query needs. Decoded from a bundle's statement; nothing here is verified, so verify first. */
 export interface ReceiptSummary {
@@ -90,10 +90,11 @@ export async function blastRadius(ledger: Ledger, receipts: ReceiptSummary[], fa
   // What the query cannot see: a call whose consumed ids are withheld, made once the ledger knew the fact, may have
   // relied on it. The bound is the assert's transaction time, never validFrom: a fact valid from tomorrow is readable
   // today (memory.read with validAt), so a call today may already have consumed it. Unknown, no bound at all. The
-  // bound compares instants, not text, and moves earlier by the clock skew; a timestamp that does not parse is inside it.
+  // bound compares instants, not text, and moves earlier by the clock skew. A timestamp that is not an ISO 8601
+  // date-time with Z or an offset is inside it: without an offset, the time depends on the zone of the reader.
   const known = history.find((e) => e.kind === "assert")?.txTime;
   const bound = known ? Date.parse(known) - (opts.clockSkewMs ?? CLOCK_SKEW_MS) : -Infinity;
-  const withheld = receipts.filter((r) => r.consumedWithheld && !hit.has(r.receiptId) && !(Date.parse(r.timestamp) < bound));
+  const withheld = receipts.filter((r) => r.consumedWithheld && !hit.has(r.receiptId) && !(Date.parse(fixedWidth(r.timestamp) ?? "") < bound));
   return { fact, receipts: [...hit.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp)), derivedFacts, retraction, stillBelieved: derivedFacts.filter((f) => believed.has(f.factId)), withheld };
 }
 
