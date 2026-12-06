@@ -46,8 +46,8 @@ describe("what the witness and the anchor write", () => {
     const a = new Anchor({ ...options(dir), chain, waitMs: 0 });
     synced.length = 0;
     expect((await a.runOnce()).tx.outcome).toBe("anchored");
-    // the state with the transaction in flight, then the records, then the state with the checkpoint anchored
-    expect(since(dir)).toEqual(["/state.json.tmp", "", "/default/1.json.tmp", "/default", "/default/latest.json.tmp", "/default", "/state.json.tmp", "", "/state.json.tmp", ""]);
+    // the state with the pinned log keys, the state with the transaction in flight, the records, then the state with the checkpoint anchored
+    expect(since(dir)).toEqual(["/state.json.tmp", "", "/state.json.tmp", "", "/default/1.json.tmp", "/default", "/default/latest.json.tmp", "/default", "/state.json.tmp", "", "/state.json.tmp", ""]);
     shown.rootHash = "ee".repeat(32);
     expect((await a.runOnce()).tenants[0]).toMatchObject({ outcome: "refused" });
     expect(since(dir)).toEqual(["/default/ALARM-time.json.tmp", "/default", "/default/ALARM.json.tmp", "/default"]);

@@ -108,6 +108,12 @@ jobs:
       - name: state on Postgres
         working-directory: packages/state
         run: bunx tsc -p ../receipts/tsconfig.build.json && bunx vitest run test/ledger.test.ts test/storage.test.ts
+      # each test that ran on the server made a database there; none means the tests fell back to PGlite
+      - name: the tests used the server
+        run: |
+          n=$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -tAc "SELECT count(*) FROM pg_database WHERE datname LIKE 'test\_%'")
+          echo "databases made by the tests: $n"
+          test "$n" -gt 0
 
   # Measures test coverage and writes it to the job summary, with the full HTML reports as an artifact. It is a
   # separate job, not part of the required `test` check, so instrumentation never slows or flakes a merge.
