@@ -1,13 +1,63 @@
 // Revoked grants: digests of grant envelopes (`grantDigest` in delegation.ts), in a JSON array the operator edits or
 // `agent-custody revoke` appends to. The gateway and the door read the same file the same way: re-read whenever it
 // changes, so revocation takes effect on the next call or arrival without a restart or a key rotation.
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { withLock } from "./lock.ts";
 
-/** Replaces the revocation file by rename, so a reader never sees half a list. */
-export function writeRevokedGrants(path: string, digests: string[]): void {
+// The work under the lock takes milliseconds, so a wait or a stale age of ten seconds is ample.
+const locked = <T>(path: string, fn: () => T): T => withLock(`${path}.lock`, { staleMs: 10_000, waitMs: 10_000 }, fn);
+
+/** Writes the list to a new file, synchronized to the disk, and renames it into place, so a reader never sees half a list. */
+function replaceList(path: string, digests: unknown[]): void {
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(digests, null, 2) + "\n");
-  renameSync(tmp, path);
+  try {
+    const fd = openSync(tmp, "w");
+    try {
+      writeFileSync(fd, JSON.stringify(digests, null, 2) + "\n");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+  const dir = openSync(dirname(path), "r");
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
+
+function readList(path: string): unknown[] {
+  if (!existsSync(path)) return [];
+  const list = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  if (!Array.isArray(list)) throw new Error(`${path}: expected a JSON array of grant digests`);
+  return list;
+}
+
+/**
+ * Replaces the whole list in the revocation file with `digests`, under `<path>.lock`, the lock that `revokeGrant`
+ * holds. A digest that is in the file and not in `digests` is no longer revoked. To revoke one grant, use `revokeGrant`.
+ */
+export function writeRevokedGrants(path: string, digests: string[]): void {
+  locked(path, () => replaceList(path, digests));
+}
+
+/**
+ * Adds a digest to the revocation file. The read, the change, and the replace run under `<path>.lock`, so a
+ * revocation at the same time in another process is not lost. When it returns, the file lists the digest.
+ */
+export function revokeGrant(path: string, digest: string): { already: boolean; count: number } {
+  return locked(path, () => {
+    const list = readList(path);
+    if (list.includes(digest)) return { already: true, count: list.length };
+    replaceList(path, [...list, digest]);
+    return { already: false, count: list.length + 1 };
+  });
 }
 
 export interface RevocationList {
@@ -15,7 +65,7 @@ export interface RevocationList {
   reload(): void;
   /** true when any of `digests` is revoked, as of the last reload */
   has(digests: string[]): boolean;
-  /** reloads, adds a digest, and writes the file back when there is one */
+  /** adds a digest, with `revokeGrant` when there is a file */
   add(digest: string): void;
   /** reloads and returns every revoked digest */
   list(): string[];
@@ -35,8 +85,7 @@ export function createRevocationList(path: string | undefined): RevocationList {
     const st = statSync(path);
     const m = `${st.ino}:${st.mtimeMs}:${st.size}`;
     if (m === seen) return;
-    const list = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (!Array.isArray(list)) throw new Error(`${path}: expected a JSON array of grant digests`);
+    const list = readList(path);
     revoked.clear();
     for (const d of list) if (typeof d === "string") revoked.add(d);
     seen = m;
@@ -45,9 +94,8 @@ export function createRevocationList(path: string | undefined): RevocationList {
     reload,
     has: (digests) => digests.some((d) => revoked.has(d)),
     add(digest) {
-      reload();
+      if (path) revokeGrant(path, digest);
       revoked.add(digest);
-      if (path) writeRevokedGrants(path, [...revoked]);
     },
     list() {
       reload();
