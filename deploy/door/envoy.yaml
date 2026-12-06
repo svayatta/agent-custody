@@ -26,7 +26,25 @@ static_resources:
                 route: { cluster: origin }
                 # the door's credentials stop here: the grant, the declared name, the passport, the challenge token, the
                 # form report. An Authorization that holds a grant is removed too: the door names it in its answer
-                request_headers_to_remove: [x-agent-custody-grant, x-agent-custody-agent, x-agent-custody-passport, x-agent-custody-challenge, x-agent-custody-form, forwarded]
+                request_headers_to_remove:
+                - x-agent-custody-grant
+                - x-agent-custody-agent
+                - x-agent-custody-passport
+                - x-agent-custody-challenge
+                - x-agent-custody-form
+                # and the client's other address headers, as the door's own relay drops them. Envoy removes a header only
+                # by name: add any other x-forwarded- name that your origin reads
+                - forwarded
+                - x-forwarded-port
+                - x-forwarded-prefix
+                - x-forwarded-ssl
+                - x-forwarded-scheme
+                - x-forwarded-server
+                - true-client-ip
+                - cf-connecting-ip
+                - x-client-ip
+                - x-cluster-client-ip
+                - fastly-client-ip
                 # the forwarded headers say what Envoy saw, never what the client wrote
                 request_headers_to_add:
                 - { header: { key: x-forwarded-for, value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }

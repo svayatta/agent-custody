@@ -26,12 +26,18 @@ docker compose --profile public ps
 
 `log`, `signer`, and `portal` restart on the new image; Postgres and Caddy do not. Roll back by setting the previous version and running the same two commands. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
 
-**Upgrade to a release where `log` cannot read the key.** From this release, the compose file covers `/data/keys` in the `log` container with an empty read-only tmpfs. The key stays where it is, on the `logdata` volume, and the signer keeps it: no key moves, and no new key is made. The upgrade above recreates `log` with the new mount. Then check both sides:
+**Upgrade to a release where `log` cannot read the key.** From this release, the compose file covers `/data/keys` in the `log` container with an empty read-only tmpfs. The key stays where it is, on the `logdata` volume, and the signer keeps it: no key moves, and no new key is made. Before the upgrade, record the key ids that the log publishes:
+
+```bash
+curl -s https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' > keyids-before.txt
+```
+
+The upgrade above recreates `log` with the new mount. Then check both sides:
 
 ```bash
 docker compose exec log ls -A /data/keys       # prints nothing: the log sees no key
 docker compose exec signer ls /data/keys       # log.key, log.pub, and retired/ when you rotated
-curl -s https://log.example.com/.well-known/agent-custody-log.json      # the same keyid as before the upgrade
+curl -s https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' | diff keyids-before.txt -   # prints nothing: the same keys
 ```
 
 **Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and recreates Caddy when the Caddyfile changed; `update-docs.sh` removes a docs container left from before.

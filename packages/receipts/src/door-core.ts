@@ -897,11 +897,11 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       try { recordedBody = JSON.parse(body.toString("utf8")); } catch { recordedBody = undefined; }
     }
     // A policy that reads the body decides only on a body that it is given, whatever the client's Content-Type says: a
-    // body too large for the policy, one that is not JSON, or one the door never sees (a write in authz mode, whose
-    // length the door does not know) would pass a rule on the body as if there were no body.
+    // body too large for the policy, one that is not JSON, or one the door never sees (authz mode, where the door does
+    // not know whether the request has a body) would pass a rule on the body as if there were no body.
     let unreadBody: string | undefined;
-    if (cfg.mode !== "observe" && recordedBody === undefined && readsBody(route)) {
-      if (read === null) unreadBody = SAFE_METHODS.has(method) ? undefined : "in authz mode the door does not see the body of a write";
+    if (recordedBody === undefined && readsBody(route)) {
+      if (read === null) unreadBody = "in authz mode the door does not see the body";
       else if (body && body.length > RECORDED_BODY_BYTES) unreadBody = `the body is larger than ${RECORDED_BODY_BYTES} bytes, the most the door gives the policy`;
       else if (body && body.length > 0) unreadBody = jsonBody ? "the JSON body does not parse" : "the door gives the policy only an application/json body";
     }
@@ -952,6 +952,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const decision: DoorDecision = { receiptId, arrival, method, url, route, ...("relay" in norm ? { relay: norm.relay } : {}), body, head };
     // observe mode records the missing verdict in the arrival fact and relays, as it does a deny
     if (partnerRefusal && cfg.mode === "observe") console.error(`agent-custody door (observe mode): ${partnerRefusal}; not enforced, receipt ${receiptId}`);
+    if (unreadBody && cfg.mode === "observe") console.error(`agent-custody door (observe mode): the policy reads the body, and ${unreadBody}; not enforced, receipt ${receiptId}`);
 
     if (!forward) {
       decision.refused = { status: 403, execution: { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" } };
@@ -961,7 +962,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       decision.refused = { status: 400, execution: { status: "withheld", reason: `the path was not relayed: ${norm.problem}`, provenance: "observed" } };
     } else if (body === null) {
       decision.refused = { status: 413, execution: { status: "withheld", reason: `the request body is larger than ${cfg.maxBodyBytes} bytes and was not relayed`, provenance: "observed" } };
-    } else if (unreadBody) {
+    } else if (unreadBody && cfg.mode !== "observe") {
       decision.refused = { status: body.length > RECORDED_BODY_BYTES ? 413 : 403, execution: { status: "withheld", reason: `the policy reads the body, and ${unreadBody}, so the door did not allow the request`, provenance: "observed" } };
     } else if (!SAFE_METHODS.has(method) || precommit.has("*") || precommit.has(route)) {
       // A request that can change something is committed to the log before it goes on, so that evidence of the side

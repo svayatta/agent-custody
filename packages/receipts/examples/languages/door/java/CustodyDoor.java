@@ -11,6 +11,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -21,6 +22,8 @@ public final class CustodyDoor {
     public static final String RECEIPT = "X-Agent-Custody-Receipt";
     public static final String CLASS = "X-Agent-Custody-Class";
     public static final String LOG_PENDING = "X-Agent-Custody-Log-Pending";
+    /** On an allow, the request headers the door consumed: the grant (also in Authorization), the passport, the challenge token. */
+    public static final String CONSUMED = "X-Envoy-Auth-Headers-To-Remove";
     /** The door's credentials: the door reads them, the application does not get them. */
     public static final List<String> DOOR_ONLY = List.of("X-Agent-Custody-Grant", "X-Agent-Custody-Agent");
     // Hop-by-hop and body fields stay off the check, which is its own GET with no body. The three the door decides on
@@ -28,8 +31,11 @@ public final class CustodyDoor {
     private static final Set<String> NOT_FORWARDED = Set.of("connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding",
             "upgrade", "content-length", "expect", "http2-settings", "x-original-method", "x-original-uri", "x-forwarded-for");
 
-    /** The door's answer. {@code allowed} only on a 200 that carries a receipt; otherwise send status, body, and headers to the client. */
-    public record Verdict(boolean allowed, int status, String contentType, byte[] body, Map<String, String> doorHeaders) {
+    /**
+     * The door's answer. {@code allowed} only on a 200 that carries a receipt; otherwise send status, body, and headers to
+     * the client. On an allow, remove {@code consumed} and {@link CustodyDoor#DOOR_ONLY} from the request before the application.
+     */
+    public record Verdict(boolean allowed, int status, String contentType, byte[] body, Map<String, String> doorHeaders, List<String> consumed) {
         public String receipt() { return doorHeaders.get(RECEIPT); }
         public String arrivalClass() { return doorHeaders.getOrDefault(CLASS, ""); }
     }
@@ -71,7 +77,8 @@ public final class CustodyDoor {
             for (String name : List.of(RECEIPT, CLASS, LOG_PENDING, "Retry-After")) res.headers().firstValue(name).ifPresent(v -> door.put(name, v));
             boolean receipt = door.containsKey(RECEIPT) && !door.get(RECEIPT).isEmpty();
             if (res.statusCode() == 200 && !receipt) return unavailable("the door allowed the request without a receipt");
-            return new Verdict(res.statusCode() == 200, res.statusCode(), res.headers().firstValue("Content-Type").orElse(null), res.body(), door);
+            List<String> consumed = res.headers().firstValue(CONSUMED).stream().flatMap(v -> Arrays.stream(v.split(","))).map(String::trim).filter(n -> !n.isEmpty()).toList();
+            return new Verdict(res.statusCode() == 200, res.statusCode(), res.headers().firstValue("Content-Type").orElse(null), res.body(), door, consumed);
         } catch (IOException | IllegalArgumentException e) { // refused, timed out, reset, or a header value the client will not send
             return unavailable("the door could not be reached");
         } catch (InterruptedException e) {
@@ -82,6 +89,6 @@ public final class CustodyDoor {
 
     private static Verdict unavailable(String reason) {
         byte[] body = ("{\"error\":\"not passed on: " + reason + "\"}").getBytes(StandardCharsets.UTF_8);
-        return new Verdict(false, 503, "application/json", body, Map.of());
+        return new Verdict(false, 503, "application/json", body, Map.of(), List.of());
     }
 }
