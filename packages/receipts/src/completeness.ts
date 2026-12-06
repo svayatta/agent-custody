@@ -4,10 +4,13 @@
 // A provider object with no receipt is an action taken outside the gateway; a receipt with no provider object is an
 // action the provider does not have. A door receipt records the origin's answer by digest only, so it carries no
 // provider id: it is matched by its own receipt id, which the origin copies from the door's receipt header into the
-// provider object. Nothing here writes, retries, or calls the provider for anything but a list.
+// provider object. Only a receipt that the gateway or the door issued shows that a call went through a control point:
+// a receipt the agent's own SDK signs is matched and listed, but it cannot make the report complete. Nothing here
+// writes, retries, or calls the provider for anything but a list.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isCommitment, REST } from "./capture.ts";
+import { canonicalize } from "./crypto.ts";
 import type { AuthorizationBundle, IssuerKind, ReceiptBundle, ReceiptPredicate } from "./receipt.ts";
 import { verifyOrphanAuthorization } from "./simulate.ts";
 import { verifyBundle, type VerifyOptions } from "./verify.ts";
@@ -153,9 +156,9 @@ export interface CompletenessOptions {
   receiptIdPath?: string;
   /** the call argument that holds the amount in minor units; default "amount". For a door receipt, a field of the JSON body */
   amountField?: string;
-  /** the call argument that holds the currency; default "currency", compared case-insensitively when both sides have one */
+  /** the call argument that holds the currency; default "currency", compared case-insensitively; a receipt with no currency, when the provider has one, is a mismatch */
   currencyField?: string;
-  /** call argument → provider field pairs that must be equal, e.g. { charge: "charge" } */
+  /** call argument → provider field pairs that must be equal by canonical JSON, e.g. { charge: "charge" } */
   beneficiary?: Record<string, string>;
   /**
    * provider objects are listed this far either side of the window, so a receipt signed just inside the window still
@@ -171,6 +174,8 @@ export interface CompletenessReport {
   receiptsRead: number;
   /** `kind` is the issuer kind of the receipt: `gateway` matched by the provider id, `door` by the receipt id the object carries */
   matched: { receiptId: string; providerId: string; kind: IssuerKind }[];
+  /** matches whose receipt no gateway or door issued, such as one the agent's own SDK signed: what the agent says, not what a control point saw */
+  selfReported: { receiptId: string; providerId: string; kind: IssuerKind }[];
   /** provider objects in the window with no verified receipt: actions taken outside the gateway */
   providerOnly: { providerId: string; created: string; amount?: number; currency?: string; repeated?: true }[];
   /** executed receipts in the window whose provider object the provider does not have; never a door receipt, which names no provider object */
@@ -188,6 +193,8 @@ export interface CompletenessReport {
 }
 
 const AUTHORIZATION = ".authorization.json";
+/** the issuers that sit between the agent and the provider; every other receipt is the agent's own word */
+const CONTROL_POINTS = new Set<IssuerKind>(["gateway", "door"]);
 const iso = (ms: number) => new Date(ms).toISOString();
 
 function at(value: unknown, path: string): unknown {
@@ -254,6 +261,7 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
     window: { since: iso(o.sinceMs), until: iso(o.untilMs) },
     receiptsRead: 0,
     matched: [],
+    selfReported: [],
     providerOnly: [],
     receiptOnly: [],
     mismatches: [],
@@ -288,7 +296,8 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
       report.unverified.push({ file: name, failing: [`the file name does not match the signed receipt id ${p.receiptId}`] });
       continue;
     }
-    outcomes.add(p.receiptId);
+    // only an outcome the gateway or the door signed closes a call that the gateway committed before it forwarded it
+    if (CONTROL_POINTS.has(p.issuer.kind)) outcomes.add(p.receiptId);
     if (!tools.has(p.tool.name) || p.reconciliation || p.execution.status !== "executed") continue;
     if (p.issuer.kind === "door") {
       // the door records any origin answer below 500 as executed; only a 2xx can have made the object
@@ -344,6 +353,7 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
     if (receipts.length > 1) report.duplicates.push({ providerId: obj.id, receiptIds: receipts.map((p) => p.receiptId) });
     for (const p of receipts) {
       report.matched.push({ receiptId: p.receiptId, providerId: obj.id, kind: p.issuer.kind });
+      if (!CONTROL_POINTS.has(p.issuer.kind)) report.selfReported.push({ receiptId: p.receiptId, providerId: obj.id, kind: p.issuer.kind });
       const args = p.issuer.kind === "door" ? doorArgs(p.request.args) : p.request.args;
       const withheld = (arg: string) => report.unmatchable.push({ receiptId: p.receiptId, reason: `the argument "${arg}" is withheld under a capture rule, so it cannot be compared` });
       const amount = argOf(args, amountField);
@@ -353,7 +363,7 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
       const currency = argOf(args, currencyField);
       if ("withheld" in currency) {
         if (obj.currency !== undefined) withheld(currencyField);
-      } else if (typeof currency.value === "string" && obj.currency !== undefined && currency.value.toLowerCase() !== obj.currency.toLowerCase()) report.mismatches.push({ receiptId: p.receiptId, providerId: obj.id, field: "currency", receipt: currency.value, provider: obj.currency });
+      } else if (obj.currency !== undefined && (typeof currency.value !== "string" || currency.value.toLowerCase() !== obj.currency.toLowerCase())) report.mismatches.push({ receiptId: p.receiptId, providerId: obj.id, field: "currency", receipt: currency.value, provider: obj.currency });
       for (const [arg, field] of Object.entries(o.beneficiary ?? {})) {
         const value = argOf(args, arg);
         if ("withheld" in value || value.value === undefined) {
@@ -361,7 +371,7 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
           continue;
         }
         const provider = at(obj.raw, field);
-        if (String(value.value) !== String(provider)) report.mismatches.push({ receiptId: p.receiptId, providerId: obj.id, field: arg, receipt: value.value, provider });
+        if (canonicalize(value.value) !== canonicalize(provider)) report.mismatches.push({ receiptId: p.receiptId, providerId: obj.id, field: arg, receipt: value.value, provider });
       }
     }
   }
@@ -370,7 +380,8 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
     for (const p of receipts) if (inWindow(Date.parse(p.timestamp))) report.receiptOnly.push({ receiptId: p.receiptId, providerId, timestamp: p.timestamp });
   }
   report.matched.sort((a, b) => a.receiptId.localeCompare(b.receiptId));
-  report.complete = [report.providerOnly, report.receiptOnly, report.mismatches, report.duplicates, report.unverified, report.unmatchable, report.forwardedWithoutOutcome].every((l) => l.length === 0);
+  report.selfReported.sort((a, b) => a.receiptId.localeCompare(b.receiptId));
+  report.complete = [report.selfReported, report.providerOnly, report.receiptOnly, report.mismatches, report.duplicates, report.unverified, report.unmatchable, report.forwardedWithoutOutcome].every((l) => l.length === 0);
   return report;
 }
 
@@ -389,6 +400,7 @@ export function formatCompleteness(r: CompletenessReport): string {
   section("RECEIPTS THE PROVIDER DOES NOT HAVE", r.receiptOnly.map((x) => `${x.receiptId} names ${x.providerId}, signed ${x.timestamp}`));
   section("MISMATCHES", r.mismatches.map((x) => `${x.receiptId} / ${x.providerId}: ${x.field} is ${JSON.stringify(x.receipt)} in the receipt, ${JSON.stringify(x.provider)} at the provider`));
   section("ONE PROVIDER OBJECT, SEVERAL RECEIPTS", r.duplicates.map((x) => `${x.providerId} is named by ${x.receiptIds.join(", ")}`));
+  section("MATCHED ONLY BY A RECEIPT NO GATEWAY OR DOOR ISSUED", r.selfReported.map((x) => `${x.providerId} is named by ${x.receiptId}, a ${x.kind} receipt`));
   section("FORWARDED WITHOUT AN OUTCOME RECEIPT", r.forwardedWithoutOutcome.map((x) => `${x.receiptId} (${x.tool}): committed and forwarded, no receipt of the outcome`));
   section("UNMATCHABLE", r.unmatchable.map((x) => `${x.receiptId}: ${x.reason}`));
   section("NOT VERIFIED, NOT MATCHED", r.unverified.map((x) => `${x.file}: ${x.failing.join("; ")}`));

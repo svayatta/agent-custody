@@ -486,7 +486,7 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
     const d = del.delegation;
     add("delegation binds principal and agent", d.principal === p.principal.id && d.agent === p.agent.id && p.principal.provenance === "attested" && p.principal.keyid === del.keyid);
     const at = Date.parse(p.timestamp);
-    add("delegation valid at receipt time", !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at <= Date.parse(d.expiresAt));
+    add("delegation valid at receipt time", !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at < Date.parse(d.expiresAt));
     add("executed tool within delegated scope", d.scopes.includes(p.tool.name));
   }
   const getAt = (root: any, path: string[]) => path.reduce((v, k) => isObj(v) && Object.hasOwn(v, k) ? v[k] : undefined, root);
@@ -708,9 +708,9 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
       const at = Date.parse(p.timestamp);
       const inScope = d.scopes.includes(p.tool.name);
       const executed = p.execution.status === "executed" || p.execution.status === "failed";
-      // mirrors src/verify.ts: a call refused after the grant ran out is a true record; only an executed call must sit inside the window
-      const valid = !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at <= Date.parse(d.expiresAt);
-      add("delegation valid at receipt time", valid || !executed || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant need not have been in force`);
+      // mirrors src/verify.ts: a call refused after the grant ran out is a true record; only a forwarded call must sit inside the window
+      const valid = !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at < Date.parse(d.expiresAt);
+      add("delegation valid at receipt time", valid || !(executed || p.execution.status === "error") || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant need not have been in force`);
       add("executed tool within delegated scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${d.scopes.join(", ")}]`);
     }
   } else {

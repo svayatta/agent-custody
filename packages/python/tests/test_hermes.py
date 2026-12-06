@@ -83,3 +83,15 @@ def test_credentials_in_the_sidecar_url_never_reach_the_model():
     assert out["action"] == "block"
     for secret in ("user", "pass", "token", "abc", "127.0.0.1"):
         assert secret not in out["message"]
+
+
+def test_a_call_is_decided_once_and_its_receipt_records_that_decision(client, recorded, monkeypatch):
+    decisions = []
+    real = client.decide
+    monkeypatch.setattr(client, "decide", lambda *a, **k: decisions.append(a[0]) or real(*a, **k))
+    hooks = hermes_hooks(client)
+    assert hooks["pre_tool_call"]("stripe.refund", {"amount": 1}, "task-9", tool_call_id="call-9") is None
+    hooks["post_tool_call"]("stripe.refund", {"amount": 1}, '{"ok": true}', "task-9", 5, tool_call_id="call-9")
+    assert decisions == ["stripe.refund"]
+    (p,) = recorded
+    assert p["execution"]["status"] == "executed" and p["policy"]["decision"] == "allow"

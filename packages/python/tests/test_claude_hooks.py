@@ -67,3 +67,16 @@ def test_posttoolusefailure_records_a_failed_receipt_with_the_error(client, reco
     (p,) = recorded
     assert p["request"]["args"] == {"input": "ls -la"}
     assert (p["execution"]["status"], p["execution"]["result"]) == ("failed", "exit 1")
+
+
+def test_a_call_is_decided_once_and_its_receipt_records_that_decision(client, recorded, monkeypatch):
+    decisions = []
+    real = client.decide
+    monkeypatch.setattr(client, "decide", lambda *a, **k: decisions.append(a[0]) or real(*a, **k))
+    hook = claude_hook(client)
+    event = {"session_id": "s1", "tool_use_id": "t9", "tool_name": "stripe.refund", "tool_input": {"amount": 1}}
+    assert asyncio.run(hook({**event, "hook_event_name": "PreToolUse"}, "t9", None)) == {}
+    assert asyncio.run(hook({**event, "hook_event_name": "PostToolUse", "tool_response": {"ok": True}}, "t9", None)) == {}
+    assert decisions == ["stripe.refund"]
+    (p,) = recorded
+    assert p["execution"]["status"] == "executed" and p["policy"]["decision"] == "allow"

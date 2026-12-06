@@ -143,7 +143,6 @@ function verifyChain(env: Envelope, trustedPrincipals: PublicKeyRef[], depth: nu
   return { ok: true, delegation: d, keyid: up.keyid, chain: [...up.chain, d] };
 }
 
-/** True when `at` (ISO) lies inside the grant's validity window. */
 /**
  * What names a grant for revocation: sha256 over the payload its signature covers. Extra signatures or envelope fields
  * leave it unchanged, so an agent cannot get a revoked grant past the list by repacking the envelope.
@@ -166,9 +165,10 @@ export function grantChainAgents(env: Envelope): string[] {
   return out;
 }
 
+/** True when `at` (ISO) lies inside the grant's validity window, `[issuedAt, expiresAt)`, as an approval's window is. */
 export function delegationValidAt(d: Delegation, at: string): boolean {
   const t = Date.parse(at);
-  return t >= Date.parse(d.issuedAt) && t <= Date.parse(d.expiresAt);
+  return t >= Date.parse(d.issuedAt) && t < Date.parse(d.expiresAt);
 }
 
 /** "principal → agent → sub-agent", for reports. */

@@ -4,13 +4,14 @@ A verified receipt proves what went through the gateway. Nothing on the gateway'
 
 ## What it reports
 
-For a window and a set of tools, it lists the provider's objects and matches each to a verified receipt. A gateway receipt matches by the provider's object id, which the receipt's result carries. A door receipt matches by its own receipt id, which the provider object carries (see [Door receipts](#door-receipts)). Each match names the kind of the receipt: `gateway`, `sdk`, or `door`.
+For a window and a set of tools, it lists the provider's objects and matches each to a verified receipt. A gateway receipt matches by the provider's object id, which the receipt's result carries. A door receipt matches by its own receipt id, which the provider object carries (see [Door receipts](#door-receipts)). Each match names the kind of the receipt: `gateway`, `sdk`, or `door`. Only a gateway or a door receipt shows that a control point saw the call. A receipt that the agent's own SDK signs is what the agent says: it is matched, and it is also listed apart, so the report is not complete on it.
 
 | section | meaning | what to do |
 | --- | --- | --- |
+| matched only by a receipt no gateway or door issued | a provider object whose only receipt is one that no gateway or door issued, such as an SDK receipt | the agent reports the action, but no control point saw it; put the tool behind the gateway or the door |
 | provider actions with no receipt | an object the provider created in the window that no verified receipt names, or a second object with an id that a receipt already accounts for | the finding this command exists for: an action taken outside the gateway, or by a gateway whose receipts you were not given |
 | receipts the provider does not have | an executed gateway receipt in the window whose object the provider has no record of; a door receipt is never listed here | a receipt for something that did not happen at the provider, or an object in another account or mode |
-| mismatches | a matched pair whose amount, currency (ignoring case), or a beneficiary field differs | the receipt and the provider disagree about what happened |
+| mismatches | a matched pair whose amount, currency (ignoring case), or a beneficiary field differs; a receipt with no currency, when the provider has one, is a mismatch, and a beneficiary is compared by its canonical JSON | the receipt and the provider disagree about what happened |
 | one provider object, several receipts | more than one verified receipt names the same provider object; each is still compared with it | one action recorded twice, or receipts that contradict each other |
 | forwarded without an outcome receipt | a call committed to the log before it was forwarded (`precommit`) whose outcome receipt is missing | the gateway stopped after forwarding; this explains a provider object that has no receipt, without guessing which one |
 | unmatchable | a verified, executed receipt whose provider id cannot be read, or whose amount, currency, or beneficiary argument cannot be compared, because a capture rule withholds it | match it by hand against the values disclosed with `agent-custody reveal` |

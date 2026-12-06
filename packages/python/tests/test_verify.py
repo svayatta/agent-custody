@@ -58,7 +58,7 @@ def test_vector_keys_match_their_keyids():
 
 @pytest.mark.parametrize("case", load("audit.json")["cases"], ids=lambda c: c["name"])
 def test_audit_vector(case):
-    report = v.audit_extends(case["older"], case["newer"], case["proof"], keys(case["keys"]))
+    report = v.audit_extends(case["older"], case["newer"], case["proof"], keys(case["keys"]), case.get("logId"), keys(case.get("witnessKeys")))
     assert sorted(report.failing) == sorted(case["expected"]["failing"])
     assert report.ok is case["expected"]["ok"]
 
@@ -293,8 +293,8 @@ CHECKS = [
     ("chain-parent-key-not-ed25519", CHAIN, False, "lead's key is not an Ed25519 public key"),
     ("chain-leaf-signed-by-another-key", CHAIN, False, "the grant to support-agent is not signed by lead's key"),
     ("chain-leaf-names-another-principal", CHAIN, False, "the grant to support-agent names another principal"),
-    ("chain-of-4-links", CHAIN, False, "chain deeper than 3 delegations"),
-    ("chain-of-5-links", CHAIN, False, "chain deeper than 3 delegations"),
+    ("chain-of-4-links", CHAIN, True, "support-agent <- lead <- lead <- lead"),
+    ("chain-of-5-links", CHAIN, False, "chain deeper than 4 delegations"),
     ("authorization-tree-head-untrusted", "authorization tree head signature", False, ""),
     ("github-delivery", PROVIDER, True, "attested (shared secret), bound issue.id"),
     ("github-delivery-wrong-hmac", PROVIDER, False, "HMAC does not verify"),
@@ -332,8 +332,6 @@ TS_DIFFERS = {
     "executed-without-result": None,
     "policy-enforced-not-a-boolean": [],
     "policy-errors-not-a-list": [],
-    # TypeScript reads the principal's grant and three delegations below it; Python stops one link sooner
-    "chain-of-4-links": [],
     "bundle-without-tree-head": ["tree head signature"],
     "reconciliation-original-without-tree-head": ["structural parts in clear"],
 }
@@ -368,10 +366,15 @@ def test_a_log_line_that_is_not_a_leaf_fails_the_log_copy():
     assert v.verify_bundle(case["bundle"], trust, log=[7] + case["log"][1:]).failing == ["log file root matches tree head"]
 
 
-@pytest.mark.parametrize("value,error", [(float("nan"), ValueError), (float("inf"), ValueError), ({"a": {1, 2}}, TypeError)])
-def test_canonical_json_refuses_what_json_cannot_hold(value, error):
-    with pytest.raises(error):
-        v.canonical_json(value)
+def test_canonical_json_refuses_what_json_cannot_hold():
+    with pytest.raises(TypeError):
+        v.canonical_json({"a": {1, 2}})
+
+
+# A parser reads 1e400, or an integer too large for a double, as a number that is not finite; JSON.stringify writes it as null
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)])
+def test_canonical_json_writes_a_number_that_is_not_finite_as_null(value):
+    assert v.canonical_json({"a": value}) == '{"a":null}'
 
 
 def test_parse_json_refuses_a_duplicate_key():

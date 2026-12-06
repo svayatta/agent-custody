@@ -74,7 +74,7 @@ def _internal_address(ip: str) -> bool:
         addr = addr.sixtofour
     return any(addr.version == n.version and addr in n for n in _INTERNAL_NETWORKS)
 STATUSES = ("executed", "failed", "denied", "error", "withheld")
-MAX_CHAIN_DEPTH = 3
+MAX_CHAIN_DEPTH = 4
 STRIPE_TOLERANCE_SECONDS = 300
 MAX_SAFE_INTEGER = 2**53 - 1
 
@@ -104,8 +104,9 @@ def _key_order(keys: Iterable[str]) -> list[str]:
 
 
 def _number(value: float) -> str:
+    # JSON.stringify writes a number that is not finite, such as 1e400 as a parser reads it, as null
     if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError("JSON has no NaN or Infinity")
+        return "null"
     if value == 0:
         return "0"
     sign = "-" if value < 0 else ""
@@ -143,7 +144,12 @@ def canonical_json(value: Any) -> str:
     if value is False:
         return "false"
     if isinstance(value, int):
-        return str(value) if abs(value) <= MAX_SAFE_INTEGER else _number(float(value))
+        if abs(value) <= MAX_SAFE_INTEGER:
+            return str(value)
+        try:
+            return _number(float(value))
+        except OverflowError:
+            return "null"
     if isinstance(value, float):
         return _number(value)
     if isinstance(value, str):
@@ -1002,7 +1008,7 @@ def _signed_approval(a: dict, trust: Trust) -> Optional[dict]:
 
 def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withheld: bool, args_withheld: bool) -> None:
     a = p["approval"]
-    signer_ids = set(a["approverKeyids"])
+    ids = a["approverKeyids"]
     if not forwarded:
         add("approval consistent with execution", True, f"a refusal ({p['execution']['status']}) records the approval without endorsing it")
         return
@@ -1016,11 +1022,11 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
         fault = _approval_payload_fault(payload) if payload is not None else "no approval envelope"
         signers = dsse_signers(env, trust.approval) if not fault else []
         enough = len(signers) >= a["requiredApprovers"]
-        add("approval signatures (human keys)", not fault and enough, fault or f"{len(signers)} of {a['requiredApprovers']} trusted approvers")
+        # an approver key id counts only when it names a trusted signature that verified over this approval
+        named = len(set(ids)) >= a["requiredApprovers"] and set(ids) <= set(signers)
+        add("approval signatures (human keys)", not fault and enough and named, fault or (f"{len(signers)} of {a['requiredApprovers']} trusted approvers" if named else "an approver key id names no verified signature"))
         if fault:
             payload = None
-        else:
-            signer_ids = signer_ids if signer_ids == {s["keyid"] for s in env["signatures"]} else None
 
     consumed = parse_instant(a.get("consumedAt"))
     checked = parse_instant(a["checkedAt"])
@@ -1040,8 +1046,7 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
         and checked <= consumed
         and parse_instant(p.get("timestamp")) is not None
         and parse_instant(p["timestamp"]) <= checked
-        and signer_ids is not None
-        and len(signer_ids) == len(a["approverKeyids"]) >= a["requiredApprovers"]
+        and len(set(ids)) == len(ids) >= a["requiredApprovers"]
     )
     add("approval consistent with execution", consistent)
 
@@ -1540,18 +1545,24 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
 # Auditing across receipts
 
 
-def audit_extends(older: Any, newer: Any, proof: Any, keys: list[PublicKey]) -> Report:
+def audit_extends(older: Any, newer: Any, proof: Any, keys: list[PublicKey], log_id: Optional[str] = None, witness_keys: Optional[list[PublicKey]] = None) -> Report:
     report = Report()
     trust = Trust(issuer=[], log=keys)
     old = _tree_head(older, trust, report, "older ")
     new = _tree_head(newer, trust, report, "newer ")
     if old is None or new is None:
         return report
+    if log_id is not None:
+        report.add("both tree heads name the expected log", old.get("log") == log_id and new.get("log") == log_id)
+    elif old.get("log") != new.get("log"):
+        report.add("both tree heads name the same log", False)
     if not report.add("older is not larger than newer", old["treeSize"] <= new["treeSize"], f"{old['treeSize']} <= {new['treeSize']}"):
         return report
     hashes = _hashes(proof)
     ok = hashes is not None and verify_consistency(old["treeSize"], new["treeSize"], bytes.fromhex(old["rootHash"]), bytes.fromhex(new["rootHash"]), hashes)
     report.add("newer log extends older log", ok)
+    if witness_keys:
+        report.add("newer tree head countersigned by a witness", bool(dsse_signers(newer, witness_keys)))
     return report
 
 

@@ -37,7 +37,7 @@ describe("browser verifier against the conformance vectors", () => {
   });
   for (const c of audit.cases as any[]) {
     it(`audit: ${c.name}`, async () => {
-      const r = await auditExtends(c.older, c.newer, c.proof, await all(c.keys));
+      const r = await auditExtends(c.older, c.newer, c.proof, await all(c.keys), c.logId, c.witnessKeys ? { witnessKeys: await all(c.witnessKeys) } : {});
       expect({ ok: r.ok, failing: r.checks.filter((x) => !x.ok).map((x) => x.name) }).toEqual(c.expected);
     });
   }

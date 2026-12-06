@@ -10,13 +10,13 @@ receipt. On allow, or with no policy, return None so Hermes's own guardrails and
 auto-approves. When the sidecar cannot answer, answers without an allow or deny decision, or cannot record the denial,
 the call is blocked all the same, and the message says "no receipt: <why>": nothing runs without evidence. Hermes
 releases before v2026.9.24 skip a hook that raises and run the tool, so this hook never raises. post_tool_call
-records the completed call; Hermes passes the result as the tool's JSON string.
+records the completed call with the decision pre_tool_call made; Hermes passes the result as the tool's JSON string.
 """
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
 
-from . import Client, denies, no_receipt, receipt_id_of
+from . import Client, _Decisions, denies, no_receipt, receipt_id_of
 
 
 def _session(task_id: Optional[str], kwargs: Dict[str, Any]) -> Dict[str, Optional[str]]:
@@ -25,6 +25,7 @@ def _session(task_id: Optional[str], kwargs: Dict[str, Any]) -> Dict[str, Option
 
 def hermes_hooks(client: Client) -> Dict[str, Callable[..., Any]]:
     """The two callbacks, keyed by the hook name Hermes registers them under."""
+    decided = _Decisions()
 
     def pre_tool_call(tool_name: str, args: Optional[Dict[str, Any]] = None, task_id: Optional[str] = None, **kwargs: Any) -> Optional[Dict[str, str]]:
         # Older Hermes releases run the tool when this hook raises, and an answer read as "not a deny" lets it run, so
@@ -35,6 +36,7 @@ def hermes_hooks(client: Client) -> Dict[str, Callable[..., Any]]:
             if policy is not None and (not isinstance(policy, dict) or policy.get("decision") not in ("allow", "deny")):
                 raise ValueError("the sidecar answered without an allow or deny decision")
             if not denies(policy):
+                decided.keep(tool_name, args, session, policy)
                 return None
             reason = "; ".join(str(r) for r in [*(policy.get("reasons") or []), *(policy.get("errors") or [])]) or "no permit policy matched"
         except Exception as e:  # noqa: BLE001
@@ -47,7 +49,7 @@ def hermes_hooks(client: Client) -> Dict[str, Callable[..., Any]]:
 
     def post_tool_call(tool_name: str, args: Optional[Dict[str, Any]] = None, result: Any = None, task_id: Optional[str] = None, duration_ms: Optional[int] = None, **kwargs: Any) -> None:
         session = _session(task_id, kwargs)
-        client.record(tool_name, args, {"status": "executed", "result": result}, client.decide(tool_name, args, session=session), session=session)
+        client.record(tool_name, args, {"status": "executed", "result": result}, decided.take(client, tool_name, args, session), session=session)
 
     return {"pre_tool_call": pre_tool_call, "post_tool_call": post_tool_call}
 

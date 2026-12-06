@@ -74,6 +74,36 @@ def receipt_id_of(bundle: Dict[str, Any]) -> str:
     return payload["predicate"]["receiptId"]
 
 
+_KEPT_MAX = 1000
+_NOTHING = object()
+
+
+class _Decisions:
+    """The decision an adapter made before each tool call, kept for the record after the call: one call gets one
+    decision, and its receipt records that decision. A host that runs each hook event in a new process keeps nothing
+    here, so the record makes the one decision there."""
+
+    def __init__(self) -> None:
+        self._kept: Dict[str, Any] = {}
+
+    @staticmethod
+    def _key(tool: str, args: Any, session: Optional[Dict[str, Optional[str]]]) -> str:
+        # the host's call id when it gives one, else the call itself
+        s = session or {}
+        return json.dumps([s.get("id"), s.get("toolUseId")] if s.get("toolUseId") else [tool, args, s.get("id")], sort_keys=True, default=str)
+
+    def keep(self, tool: str, args: Any, session: Optional[Dict[str, Optional[str]]], policy: Any) -> None:
+        # ponytail: a call whose after-event never comes keeps its entry until _KEPT_MAX newer calls push it out
+        if len(self._kept) >= _KEPT_MAX:
+            self._kept.pop(next(iter(self._kept), None), None)
+        self._kept[self._key(tool, args, session)] = policy
+
+    def take(self, client: "Client", tool: str, args: Any, session: Optional[Dict[str, Optional[str]]]) -> Any:
+        """The decision kept for this call; a new one only when none was kept."""
+        policy = self._kept.pop(self._key(tool, args, session), _NOTHING)
+        return client.decide(tool, args, session=session) if policy is _NOTHING else policy
+
+
 def _event(tool: str, args: Optional[Dict[str, Any]], model: Optional[str], session: Optional[Dict[str, Optional[str]]]) -> Dict[str, Any]:
     ev: Dict[str, Any] = {"tool": tool, "args": args or {}}
     if model is not None:
