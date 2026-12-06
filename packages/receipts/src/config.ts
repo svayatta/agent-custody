@@ -73,6 +73,15 @@ function readConfig<S extends z.ZodType>(schema: S, path: string): z.output<S> {
   return parsed.data;
 }
 
+/** The versions of the config format that this release reads. A config without `version` is version 1. */
+const CONFIG_VERSIONS = [1] as const;
+
+/**
+ * First in every config schema, so that a version this release does not read is named before any key it does not know.
+ * A release that renames or removes a key adds the next version.
+ */
+const ConfigVersionSchema = z.literal(CONFIG_VERSIONS, { error: (iss) => `this release reads config version ${CONFIG_VERSIONS.join(" or ")}, not ${JSON.stringify(iss.input)}` }).optional();
+
 /** Where receipts are logged: a local file, or a log reached over HTTP whose bearer token comes from an environment variable. */
 const LogSchema = strict({ url: z.string().url(), tokenEnv: z.string().min(1).optional(), /** send leaf hashes only; the log never holds the receipt. Use it for any log run by someone else */ hashOnly: z.boolean().optional(), /** milliseconds one append may take before the log counts as unreachable; default 10000 */ timeoutMs: z.number().int().positive().optional(), /** the log's public key files; every append's answer is checked against them before a call is forwarded. Without them the log's key document is fetched from the log itself on first use and pinned, which catches a log that turns dishonest later but not one dishonest from the start; required with precommit. */ keys: z.array(z.string().min(1)).optional(), /** the id the log must write into every tree head; an answer for another log is refused */ logId: z.string().min(1).optional() });
 export const ONE_LOG = "exactly one of logFile or log is required";
@@ -231,6 +240,7 @@ export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOn
 }
 
 export const GatewayConfigSchema = strict({
+  version: ConfigVersionSchema,
   identity: strict({ keyFile: z.string() }),
   /** the upstream: an MCP server to spawn over stdio, an MCP URL to reach over Streamable HTTP with an optional bearer token from the environment, or a REST API described as tools */
   upstream: UpstreamSchema.optional(),
@@ -332,6 +342,7 @@ export type DoorRouteConfig = z.infer<typeof DoorRouteSchema>;
  * way. The origin's credentials, if any, come from the environment through headerEnv, never from the file or the caller.
  */
 export const DoorConfigSchema = strict({
+  version: ConfigVersionSchema,
   identity: strict({ keyFile: z.string() }),
   /** where allowed requests go: the site or API the door stands in front of. The proxy needs it unless `authz` is set; the in-process door (`door-app.ts`) passes the request to the app instead and refuses a config that names one */
   origin: strict({
@@ -471,6 +482,7 @@ export const registryKeyEntry = (e: DoorConfig["trustedRegistryKeys"][number]): 
  * relayed or refused, is receipted. It records where traffic went, never what was sent: there is no TLS interception.
  */
 export const EgressConfigSchema = strict({
+  version: ConfigVersionSchema,
   identity: strict({ keyFile: z.string() }),
   /** the agents the witness knows, each with the environment variable that holds its proxy secret */
   agents: z.array(strict({ id: z.string().min(1).max(200).regex(/^[^:\s]+$/, "an agent id has no colon or whitespace: Basic credentials split at the first colon"), secretEnv: z.string().min(1) })).min(1),
@@ -531,6 +543,7 @@ export function loadDoorConfig(path: string): DoorConfig {
  * Cedar policy's decision, and receipts each decision. The agent ids on the wire are claimed: nothing checks them.
  */
 export const AcsGuardianConfigSchema = strict({
+  version: ConfigVersionSchema,
   identity: strict({ keyFile: z.string() }),
   policyFile: z.string(),
   receiptsDir: z.string(),
@@ -554,6 +567,7 @@ export function loadAcsGuardianConfig(path: string): AcsGuardianConfig {
 }
 
 export const SdkConfigSchema = strict({
+  version: ConfigVersionSchema,
   /** identity the receipts will name; nothing checks it, so it is recorded as claimed */
   agentId: z.string().min(1),
   principalId: z.string().min(1).optional(),

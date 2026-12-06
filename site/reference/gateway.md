@@ -28,6 +28,7 @@ A separate process between the agent and its tools. The agent connects to it as 
 
 | field | type | meaning |
 | --- | --- | --- |
+| `version` | `1`, *optional* | the version of the config format. A config without it is version 1. This release reads version 1 only. It refuses any other at start, and names it before any other problem: `version: this release reads config version 1, not 2`. A later release that renames or removes a key will read a new version |
 | `identity.keyFile` | path | the gateway's Ed25519 private key; signs every receipt. From `agent-custody keygen` |
 | `upstream` | one of four shapes | `{ command, args?, env? }` spawns an MCP server over stdio; `{ url, tokenEnv? }` connects to an MCP server over Streamable HTTP with a bearer token from the environment; `{ rest: {...} }` describes a plain HTTP API as tools; `{ a2a: {...} }` is another agent reached over the A2A protocol, both below |
 | `upstreams` | array of the above, each with `name` | several upstreams behind one gateway; each tool name must belong to exactly one, checked at startup. Exactly one of `upstream` or `upstreams` |

@@ -12,6 +12,7 @@ The agent chooses to ask, and nothing makes it honor the answer. A guardian rece
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
+| `version` | `1` | `1` | the version of the config format, as for the [gateway](./gateway#the-config-file); any other version is refused |
 | `identity.keyFile` | path | required | the Guardian's signing key |
 | `policyFile` | path | required | Cedar; re-read when it changes, and a changed file that does not parse is refused while the policy in force stays; a file that does not parse at start stops the start |
 | `receiptsDir` | path | required | |
