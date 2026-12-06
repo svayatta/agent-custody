@@ -1,20 +1,20 @@
 // The Postgres log must be the same log as the file: same roots, same proofs, for the same leaves. On top of that
 // it must be safe with a second writer, hold tenants and hashed tokens, refuse floods, and take a file log in.
-// Postgres runs in-process through PGlite, the real engine compiled to WebAssembly.
+// Postgres runs in-process through PGlite, the real engine compiled to WebAssembly, or on the server that TEST_DATABASE_URL names (test/pg.ts).
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair } from "../src/crypto.ts";
 import { leafHash, MerkleLog, rootOf, verifyConsistency, verifyInclusion } from "../src/log.ts";
 import { addressKey, httpLog, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { importLogFile, PostgresLog, PostgresTenancy, RateLimiter } from "../src/log-store.ts";
 
-let db: PGlite;
+let db: TestDb;
 // PGlite's first query loads the engine, which can take seconds on a loaded machine; pay it here, not in a test.
 beforeAll(async () => {
-  db = new PGlite();
+  db = await testDb();
   await db.query("SELECT 1");
 }, 60_000);
 afterAll(async () => {

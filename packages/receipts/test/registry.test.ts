@@ -3,14 +3,14 @@
 // agent as verified when the request carries the passport and is signed by the passport's key: no grant, no setup per
 // agent, nothing asked of the registry at request time. A passport is public, so it is worth nothing on its own: under
 // another key's signature, or with no signature, the arrival is claimed. Revoking an agent stops its passports.
-// Postgres runs in-process through PGlite; the portal and the door run on loopback.
+// Postgres runs in-process through PGlite, or on the server that TEST_DATABASE_URL names (test/pg.ts); the portal and the door run on loopback.
 import { createHash, sign as edSign } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { checkDoorConfig } from "../src/check.ts";
 import { generateKeyPair, loadPublicKey, publicKeyFromPem, type Envelope, type KeyPair } from "../src/crypto.ts";
@@ -102,7 +102,7 @@ describe("a passport", () => {
 });
 
 describe("the agent registry on the portal", () => {
-  let db: PGlite;
+  let db: TestDb;
   let tenancy: PostgresTenancy;
   let portal: RunningPortal;
   let plain: RunningPortal;
@@ -129,7 +129,7 @@ describe("the agent registry on the portal", () => {
   };
 
   beforeAll(async () => {
-    db = new PGlite();
+    db = await testDb();
     await db.query("SELECT 1");
     tenancy = new PostgresTenancy(db);
     portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: "https://log.example.test/", portalUrl: PORTAL_URL, registry: { signer, passportSeconds: 3600 }, trustProxy: true, log: () => {} }, { port: 0 });

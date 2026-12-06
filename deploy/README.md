@@ -159,6 +159,17 @@ The line prints only when a check fails. The witness never deletes `ALARM.json`,
 
 Run one witness on a directory. A second run on the same directory (`witness --once` from cron beside the service, for example) signs nothing for a log while the first run holds that log's `.state.lock`, and reports the log as `unavailable`. `witness --once` exits 1 when a log is refused or `unavailable`.
 
+**When the log rotates its key.** The witness pins the log's keys. At the first head that it signs for a log, it writes the keyids of the log's key document to that log's `state.json` (`logKeyids`). After that, it refuses with an alarm a head under any other key, and a key document that does not list every pinned key. A refusal leaves `state.json` as it was and signs nothing. The log's operator tells you the new key id and the time of the switch. Confirm the key id through a second channel. From the switch until you run the pass below, the witness refuses each head under the new key and writes `ALARM.json`. This is expected: the witness fails closed. Run the pass right after the log's key document lists the new key, not before. A pin of a key that the key document does not list yet makes the service refuse every head. Give `--log-key` for each key in the log's key document that you accept (the log keeps its retired keys there), and one `--tenant` for each watched log:
+
+```bash
+curl -s https://log.example.com/.well-known/agent-custody-log.json      # the new keyid must be here
+docker compose cp log-new.pub witness:/data/keys/log-new.pub
+docker compose cp log-old.pub witness:/data/keys/log-old.pub
+docker compose exec witness sh -c 'agent-custody witness --key "$AGENT_CUSTODY_LOG_KEY" --log-url "$WITNESS_LOG_URL" --checkpoints-url "$WITNESS_CHECKPOINTS_URL" --out /witnessed --tenant default --log-key /data/keys/log-new.pub --log-key /data/keys/log-old.pub --once'
+```
+
+The pass writes the new keyids to `state.json`, also when the head did not move, and the service goes on with that pin. A log that the service holds at that moment is `unavailable`: run the pass again. Remove `ALARM.json` when the cause is understood.
+
 **Rotating the witness key.** Run these steps in `deploy/witness/` on the witness host. Keep the `witnessed` volume: it holds `state.json`, the last head the witness signed.
 
 ```bash

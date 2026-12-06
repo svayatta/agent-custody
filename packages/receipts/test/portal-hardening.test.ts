@@ -1,11 +1,11 @@
 // Rules that the portal and the hosted log enforce against a hostile caller: a request never ends the process, a
 // registration never changes a tenant that exists, an account that never verified its address cannot keep the address
 // from a single sign-on member, the page writes user data as text, and a disabled tenant reads its log and gets no
-// new key. Postgres runs in-process through PGlite; the identity provider and Stripe are stand-ins.
+// new key. Postgres runs in-process through PGlite, or on the server that TEST_DATABASE_URL names (test/pg.ts); the identity provider and Stripe are stand-ins.
 import { createHash, createHmac } from "node:crypto";
 import { request } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { generateKeyPair } from "../src/crypto.ts";
 import type { GatewayHost } from "../src/gateway.ts";
 import { serveHttp } from "../src/gateway-http.ts";
@@ -26,7 +26,7 @@ const stripeFetch: typeof fetch = async (url) => {
   return new Response(JSON.stringify({ id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1" }), { status: 200, headers: { "content-type": "application/json" } });
 };
 
-let db: PGlite;
+let db: TestDb;
 let tenancy: PostgresTenancy;
 let store: PortalStore;
 let log: RunningLog;
@@ -35,7 +35,7 @@ let address = 0;
 const logged: string[] = [];
 
 beforeAll(async () => {
-  db = new PGlite();
+  db = await testDb();
   await db.query("SELECT 1");
   tenancy = new PostgresTenancy(db);
   store = new PortalStore(db);
