@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { testDb, type TestDb } from "./pg.ts";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair } from "../src/crypto.ts";
 import { leafHash, MerkleLog, rootOf, verifyConsistency, verifyInclusion } from "../src/log.ts";
-import { httpLog, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
+import { addressKey, httpLog, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { importLogFile, PostgresLog, PostgresTenancy, RateLimiter } from "../src/log-store.ts";
 
 let db: TestDb;
@@ -334,6 +334,30 @@ describe("RateLimiter", () => {
     expect(r.take("k", 5000)).toBe(true);
     expect(r.take("k", 5000)).toBe(false);
     expect(r.take("other", 5000)).toBe(true);
+  });
+
+  it("never refuses a new key, also when more keys come than it keeps", () => {
+    const r = new RateLimiter({ perSecond: 1 / 600, burst: 1 });
+    for (let i = 0; i < 3 * RateLimiter.MAX_KEYS; i++) expect(r.take(`k${i}`, 0)).toBe(true);
+  });
+
+  it("at the key limit keeps a key that must wait, and forgets the fuller keys first", () => {
+    const r = new RateLimiter({ perSecond: 1 / 600, burst: 5 });
+    for (let i = 0; i < 5; i++) r.take("held", 0);
+    expect(r.take("held", 0)).toBe(false);
+    for (let i = 0; i < 3 * RateLimiter.MAX_KEYS; i++) expect(r.take(`k${i}`, 0)).toBe(true);
+    expect(r.take("held", 0)).toBe(false);
+    expect(r.take("held", 600_000)).toBe(true);
+  });
+
+  it("keys an IPv6 client by its /64 and an IPv4 client by its address", () => {
+    expect(addressKey("2001:db8:1:2::9")).toBe(addressKey("2001:0db8:0001:0002:ffff:1:2:3"));
+    expect(addressKey("2001:db8:1:2::9")).not.toBe(addressKey("2001:db8:1:3::9"));
+    expect(addressKey("1.2.3.4")).not.toBe(addressKey("1.2.3.5"));
+    expect(addressKey("::ffff:1.2.3.4")).not.toBe(addressKey("::ffff:1.2.3.5"));
+    // an IPv4 client in IPv6 form, mapped or behind NAT64, counts whole
+    expect(addressKey("::ffff:102:304")).not.toBe(addressKey("::ffff:102:305"));
+    expect(addressKey("64:ff9b::102:304")).not.toBe(addressKey("64:ff9b::102:305"));
   });
 });
 

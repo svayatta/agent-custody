@@ -9,7 +9,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { RateLimiter, type PostgresTenancy, PLANS, type Plan, UnknownTenant } from "./log-store.ts";
 import { APP_HEADER_CSS, DESIGN_CSS, THEME_SCRIPT, appHeader } from "./design.ts";
-import { clientAddress } from "./log-sink.ts";
+import { addressKey, clientAddress } from "./log-sink.ts";
 import type { PortalStore } from "./portal.ts";
 
 export interface AdminOptions {
@@ -126,7 +126,8 @@ export function adminRoutes(opts: AdminOptions): (req: IncomingMessage, res: Ser
     // A refusal is in the trail, under that name, while the name is within the budget above: an attempt is recorded,
     // a flood is not. An operator's own refused request does not use up the budget of the address for guesses.
     const refuse = async (status: number, error: string): Promise<true> => {
-      const counted = failures.take(actor);
+      // the limit counts an IPv6 client by its /64; the trail keeps the full address
+      const counted = failures.take(`admin:${operator ?? "unauthenticated"}@${addressKey(addr)}`);
       if (counted) await opts.tenancy.record(actor, "admin.denied", null, { method: req.method ?? "", path: url.pathname.slice(0, 200), reason: error });
       if (!counted && status === 401) json(429, { error: "too many attempts; wait a minute" }, { "retry-after": "60" });
       else json(status, { error });
