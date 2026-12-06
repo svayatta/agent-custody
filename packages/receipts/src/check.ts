@@ -324,7 +324,7 @@ export function checkEgressConfig(configPath: string): CheckFinding[] {
     else if (!hasPermitRule(text)) add("warn", "policy", `${cfg.policyFile} has no permit rule, so every connection is refused`);
     else add("ok", "policy", "the policy parses");
   }
-  if (cfg.mode === "observe") add("warn", "mode", "observe mode relays every connection from a known agent and records what the policy would have decided; nothing is refused by policy");
+  if (cfg.mode === "observe") add("warn", "mode", "observe mode relays every connection from a known agent and records what the policy would have decided; nothing is refused by policy. An internal address is still dialled only when internalAddresses names it");
   if (cfg.log?.tokenEnv && !process.env[cfg.log.tokenEnv]) add("error", "credentials", `log token variable ${cfg.log.tokenEnv} is not set in this environment`);
   if (cfg.splunk?.tokenEnv && !process.env[cfg.splunk.tokenEnv]) add("error", "credentials", `splunk token variable ${cfg.splunk.tokenEnv} is not set in this environment`);
   for (const v of Object.values(cfg.otel?.headersEnv ?? {})) if (!process.env[v]) add("error", "credentials", `otel header variable ${v} is not set in this environment`);

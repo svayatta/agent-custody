@@ -25,9 +25,10 @@
 #
 # Internal destinations: the witness sits on `default`, so it has a route to the host, the other compose services, the
 # private ranges, and the cloud metadata address, which the agent does not. Compose has no equivalent of the Kubernetes
-# exception list. The witness itself refuses to dial a loopback, private, link-local, or metadata address for a host
-# name, before it connects; an IP literal is dialled only when the policy names that address as the action. Do not
-# permit internal addresses, and on a cloud VM block the metadata address for this container in the host firewall too.
+# exception list. The witness itself refuses to dial a loopback, private, link-local, or metadata address, before it
+# connects: never for a host name, and for an IP literal unless internalAddresses in egress.json names that address, in
+# observe mode as in enforce mode. Name there only what an agent needs, and on a cloud VM block the metadata address for
+# this container in the host firewall too.
 
 services:
   gateway:

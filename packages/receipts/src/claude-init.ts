@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { SdkConfigSchema, loadSdkConfig } from "./config.ts";
 import { generateKeyPair, publicKeyFromPem, writeKeyPair } from "./crypto.ts";
 
@@ -13,7 +13,7 @@ const KEY_NAME = "claude-code";
 const DEFAULT_TOKEN_ENV = "AGENT_CUSTODY_LOG_TOKEN";
 
 export interface ClaudeInitOptions {
-  /** The absolute path of the CLI script that runs now. The hook runs this script. */
+  /** The absolute path of the CLI script that runs now. The hook runs the script `hook` beside it. */
   cliPath: string;
   /** The Node binary that the hook runs. Default: the binary that runs now. */
   nodePath?: string;
@@ -21,7 +21,7 @@ export interface ClaudeInitOptions {
   dir?: string;
   /** Write the hooks to `~/.claude/settings.json`. Default: `.claude/settings.local.json` in `cwd`. */
   user?: boolean;
-  /** Leave out `"mode": "observe"`, so the policy blocks a denied call. */
+  /** Leave out `"mode": "observe"` and write `--enforce` into the hook command, so the policy blocks a denied call. */
   enforce?: boolean;
   logUrl?: string;
   logId?: string;
@@ -71,10 +71,12 @@ export type HookChange = "added" | "updated" | "kept";
 
 /**
  * Registers the hook command for the three events and keeps every other key and hook. A hook of ours is a command
- * that ends with `hook --config <this config>`. It is updated in place when its command differs, and never added twice.
+ * that ends with `--config <this config>` after the hook script, with or without `--enforce`, or after the CLI's
+ * `hook` command, which an earlier release wrote. It is updated in place when its command differs, and never added twice.
  */
 export function mergeHooks(settings: Json, command: string, configFile: string): { settings: Json; changes: Record<string, HookChange> } {
-  const ours = ` hook --config ${shellQuote(configFile)}`;
+  const tail = ` --config ${shellQuote(configFile)}`;
+  const ours = (c: string) => c.endsWith(tail) && /( hook|[\\/]hook\.[jt]s'?( --enforce)?)$/.test(c.slice(0, -tail.length));
   const hooks: Json = { ...(isObject(settings.hooks) ? settings.hooks : {}) };
   const changes: Record<string, HookChange> = {};
   for (const event of HOOK_EVENTS) {
@@ -83,7 +85,7 @@ export function mergeHooks(settings: Json, command: string, configFile: string):
     for (const entry of entries) {
       if (!isObject(entry) || !Array.isArray(entry.hooks)) continue;
       entry.hooks = entry.hooks.map((hook: unknown) => {
-        if (!isObject(hook) || typeof hook.command !== "string" || !hook.command.endsWith(ours)) return hook;
+        if (!isObject(hook) || typeof hook.command !== "string" || !ours(hook.command)) return hook;
         if (hook.command === command) { change ??= "kept"; return hook; }
         change = "updated";
         return { ...hook, command };
@@ -122,6 +124,35 @@ function buildConfig(o: ClaudeInitOptions, user: string): Json {
     config.logFile = "log.jsonl";
   }
   return config;
+}
+
+/**
+ * The rule `init` adds to the starter policy for the directory it writes to: a session the hook governs may not change
+ * the hook's key, config, or policy. It matches the name of the directory in a Bash command, in each spelling of the
+ * home directory, and the path of a file tool. It is a speed bump and not a sandbox.
+ */
+export function ownDirectoryRule(dir: string, home: string): string {
+  // a Cedar string that `like` reads as these characters and nothing else
+  const literal = (s: string) => s.replace(/[\\"*]/g, (c) => `\\${c}`).replaceAll("\n", "\\n");
+  const under = relative(home, dir);
+  const names = [dir, ...(under && !under.startsWith("..") && !isAbsolute(under) ? ["~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"'].map((h) => `${h}/${under}`) : [])];
+  const named = names.map((name) => `context.args.command like "*${literal(name)}*"`).join("\n    || ");
+  const inside = (arg: string) => `context.args has ${arg} && context.args.${arg} like "${literal(dir)}/*"`;
+  return `
+// The files of the hook itself: its key, its config, and this policy. A session that the hook governs may not change
+// them. The rule matches the name of this directory in a Bash command, also one that only reads, and in the path of a
+// file tool. It is a speed bump and not a sandbox: another spelling of the path, a relative path, or a tool the hook
+// does not see goes around it.
+@reason("the directory of the custody hook holds its key, its config, and its policy, and a session that the hook governs may not name it in a command or write into it")
+forbid(principal, action, resource)
+when {
+  (action == Action::"Bash" && context.args has command && (
+    ${named}
+  ))
+  || ((action == Action::"Write" || action == Action::"Edit" || action == Action::"MultiEdit") && ${inside("file_path")})
+  || (action == Action::"NotebookEdit" && ${inside("notebook_path")})
+};
+`;
 }
 
 /** Throws unless the file holds a PUBLIC key in PEM form. A private key is refused too, so that `log.pub` never holds one. */
@@ -181,8 +212,8 @@ export function initClaudeCode(o: ClaudeInitOptions): ClaudeInitResult {
   if (existsSync(policyFile)) {
     print(`2. Policy: kept the existing ${policyFile}`);
   } else {
-    copyFileSync(new URL("../templates/claude-code.cedar", import.meta.url), policyFile);
-    print(`2. Policy: wrote the starter deny set to ${policyFile}. It forbids force push (not --force-with-lease), rm -rf on /, ~, and $HOME, terraform destroy and apply -destroy, and drop database.`);
+    writeFileSync(policyFile, `${readFileSync(new URL("../templates/claude-code.cedar", import.meta.url), "utf8")}${ownDirectoryRule(dir, home)}`);
+    print(`2. Policy: wrote the starter deny set to ${policyFile}. It forbids force push (not --force-with-lease), rm -rf on /, ~, and $HOME, terraform destroy and apply -destroy, drop database, and a change to ${dir} from a session.`);
   }
 
   mkdirSync(join(dir, "receipts"), { recursive: true, mode: 0o700 });
@@ -196,16 +227,20 @@ export function initClaudeCode(o: ClaudeInitOptions): ClaudeInitResult {
     print(`3. Config: wrote ${configFile}, ${o.enforce ? "in enforce mode: a denied call is blocked" : 'with "mode": "observe": the policy records a denied call and blocks nothing'}.`);
     print(o.logUrl ? `   Receipts go to ${o.logUrl} as hashes. The token comes from the environment variable ${o.logTokenEnv ?? DEFAULT_TOKEN_ENV}.` : `   Receipts stay on this machine in ${join(dir, "receipts")}. No log is configured.`);
   }
-  loadSdkConfig(configFile);
+  // The command carries the mode of the config as it is now, so a config that is later changed to observe, or that
+  // cannot be read, does not switch the blocking off.
+  const enforced = loadSdkConfig(configFile).mode !== "observe";
 
   const nodePath = o.nodePath ?? process.execPath;
-  const hookCommand = `${shellQuote(nodePath)} ${shellQuote(o.cliPath)} hook --config ${shellQuote(configFile)}`;
+  const hookPath = join(dirname(o.cliPath), `hook${extname(o.cliPath)}`);
+  const hookCommand = `${shellQuote(nodePath)} ${shellQuote(hookPath)}${enforced ? " --enforce" : ""} --config ${shellQuote(configFile)}`;
   const merged = mergeHooks(settings, hookCommand, configFile);
   mkdirSync(dirname(settingsFile), { recursive: true });
   writeFileSync(settingsFile, `${JSON.stringify(merged.settings, null, 2)}\n`);
   const by = (c: HookChange) => HOOK_EVENTS.filter((e) => merged.changes[e] === c);
   const parts = ([["registered", "added"], ["updated", "updated"], ["found already registered", "kept"]] as const).filter(([, c]) => by(c).length).map(([word, c]) => `${word} ${by(c).join(", ")}`);
   print(`4. Hooks: ${parts.join("; ")} in ${settingsFile}. The command keeps every other key and hook in that file.`);
+  if (enforced) print('   The hook command has --enforce: it blocks a denied call whatever "mode" the config has. For observe mode, add "mode": "observe" to the config and run this command again.');
 
   if (!o.user && notIgnoredByGit(settingsFile)) {
     print("");

@@ -23,7 +23,7 @@ import { connectSigner, fetchLogKeys, localSigner, serveSigner, type RetiredKey,
 import { registrationProof } from "./registry.ts";
 import { createErc8004Resolver } from "./erc8004.ts";
 import { fetchWitnessKeys, Witness } from "./witness.ts";
-import { checkLog, formatLogCheck } from "./log-check.ts";
+import { checkLog, checkStoredHeads, formatLogCheck } from "./log-check.ts";
 import { Anchor, ANCHOR_CHAINS, resolveAnchorChain } from "./anchor.ts";
 import { checkCompleteness, formatCompleteness, githubSource, stripeSource, type GitHubObject, type StripeObject } from "./completeness.ts";
 import { evmChain } from "./anchor-evm.ts";
@@ -56,7 +56,7 @@ import { initClaudeCode } from "./claude-init.ts";
 import { initRefunds, runRefunds, STRIPE_KEY_ENV } from "./refunds-init.ts";
 import { denyReport, formatDenyReport } from "./deny-report.ts";
 import { fileURLToPath } from "node:url";
-import { handleHookEvent, type HookInput } from "./sdk/claude.ts";
+import { runHook } from "./claude-hook.ts";
 import { auditExtends, formatReport, verifyBundle, type VerifyOptions } from "./verify.ts";
 import { CLEAR_WARNING, exportReceipts, formatReceiptExport as formatExportLines } from "./export.ts";
 import { formatSummaryMarkdown, receiptFiles, summarizeReceipts } from "./pr-summary.ts";
@@ -208,7 +208,10 @@ const USAGE = `agent-custody <command>
           a read-only preview: which of your past Claude Code tool calls the policy would have denied, from the transcripts; writes nothing
   report  --config <sdk.json>                      the calls that the policy would have denied, from the receipts: tool, command or path, rule, receipt id;
                                                    a receipt that does not verify is counted apart. Exits 1 when any receipt does not verify
-  hook    [--config <sdk.json>]        Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG)
+  hook    [--config <sdk.json>] [--enforce] [--check]
+                                       Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG). --enforce blocks a
+                                       denied call whatever mode the config has. A hook that cannot decide refuses the call, unless the
+                                       config says observe. --check reads no event: it says whether the hook can decide, and exits 1 if not
   serve   --config <sdk.json> [--port 8788] [--host 127.0.0.1]   the SDK as a local HTTP API for agents in other languages
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
@@ -239,9 +242,10 @@ const USAGE = `agent-custody <command>
                                                  database, to its heads table); serve the key document at /.well-known/agent-custody-log.json
   log     ... [--trust-proxy]                    behind a reverse proxy you run: key per-address limits by the address the proxy appended
   log     ... [--hash-only]                      accept only leaf hashes on append; a log run for other people must never receive a receipt
-  log     ... --db-env NAME --admin-token-env NAME [--public-url <https://log.example.com/>] [--checkpoints-url <https://checkpoints.example.com/>]
-                                                 the operator's admin page at /admin and its API, behind the admin token: tenants, tokens shown once,
-                                                 the welcome sheet; the public URLs fill the sheet in
+  log     ... --db-env NAME --admin-host <admin.example.com> [--public-url <https://log.example.com/>] [--checkpoints-url <https://checkpoints.example.com/>]
+                                                 the operator's admin page at /admin and its API, served for that host name only and to operators
+                                                 with a token of their own (log-admin operator add): tenants, tokens shown once, the welcome sheet;
+                                                 the public URLs fill the sheet in
   log-check --log-url <url> [--checkpoints-url <url>] [--witness-url <url>] [--tenant <name>]... [--max-lag <seconds>]
             [--anchor-url <url> --anchor-address <0x...> --anchor-rpc-env NAME... --anchor-log-id <tenant>=<log id>...
              [--anchor-chain ethereum] [--max-anchor-lag <seconds>]] [--json]
@@ -264,9 +268,16 @@ const USAGE = `agent-custody <command>
   signer  --key <log.key> --port 8790 [--host 127.0.0.1] [--token-env NAME] [--retired-key <pub>]... [--signs treehead|passport]
                                                  the one process that holds the log's key: POST /sign, GET /keys; signs tree heads
                                                  only, or with --signs passport a registry's passports only
-  log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant plan <id> <free|team|enterprise>
+  log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant enable <id> | tenant plan <id> <free|team|enterprise>
+  log-admin --db-env NAME operator add <name> | operator list | operator revoke <name>
+                                                 the people who may use the admin page: each has a name, which the audit trail records, and a
+                                                 token of their own, printed once
   log-admin --db-env NAME token add <tenant> --label <text> | token list <tenant> | token revoke <tenant> <hash-prefix>
   log-admin --db-env NAME audit [--tenant <id>]   who did what to tenants and tokens, newest first
+  log-admin --db-env NAME heads check (--log-url <url> | --log-key <pub>...) [<tenant>]... [--checkpoint-dir <dir>]...
+                                                 the operator's check of the past: every checkpoint in the database, and in each directory
+                                                 given (the published checkpoints, a copy of the witness's), is signed by a key of the log
+                                                 and names the root the log's leaves have at that size; exit status 1 when one fails
   log-admin --db-env NAME sso set <tenant> --domains a.com,b.com [--default-role readonly] [--enforce]
             (--oidc-issuer <url> --oidc-client-id <id> --oidc-secret-env NAME | --saml-entry-point <url> --saml-cert <pem file> [--saml-idp-issuer <id>])
   log-admin --db-env NAME sso show <tenant> | sso remove <tenant>   enterprise sign-in through the tenant's own identity provider
@@ -477,7 +488,7 @@ async function main(argv: string[]): Promise<number> {
         const host = await createGatewayHost(cfg, { autoFlush: true });
         const grant = cfg.grantFile ? (JSON.parse(readFileSync(cfg.grantFile, "utf8")) as Envelope) : undefined;
         const running = await serveA2a(host, a2a, { port: Number(values.port), host: values.host, ...(grant ? { grant } : {}) });
-        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as ${a2a.prefix}.send; card at ${running.url}/.well-known/agent-card.json`);
+        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as the ${a2a.prefix}.* tools; card at ${running.url}/.well-known/agent-card.json`);
         await untilStopped();
         await running.close();
         await host.close();
@@ -666,15 +677,8 @@ async function main(argv: string[]): Promise<number> {
       console.log(formatDenyReport(report));
       return report.unverified.length ? 1 : 0;
     }
-    case "hook": {
-      const { values } = parseArgs({ args: rest, options: { config: { type: "string" } } });
-      const configPath = values.config ?? process.env.AGENT_CUSTODY_CONFIG;
-      if (!configPath) throw new Error("hook needs --config or AGENT_CUSTODY_CONFIG");
-      const input = JSON.parse(readFileSync(0, "utf8")) as HookInput;
-      const out = await handleHookEvent(createSdkIssuer(loadSdkConfig(configPath)), input);
-      console.log(JSON.stringify(out));
-      return 0;
-    }
+    case "hook":
+      return runHook(rest);
     case "serve": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, port: { type: "string", default: "8788" }, host: { type: "string", default: "127.0.0.1" } } });
       if (!values.config) throw new Error("serve needs --config");
@@ -872,7 +876,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "log-admin": {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { "db-env": { type: "string" }, "log-id": { type: "string" }, label: { type: "string" }, file: { type: "string" }, tenant: { type: "string", default: "default" }, domains: { type: "string" }, "default-role": { type: "string", default: "readonly" }, enforce: { type: "boolean", default: false }, "oidc-issuer": { type: "string" }, "oidc-client-id": { type: "string" }, "oidc-secret-env": { type: "string" }, "saml-entry-point": { type: "string" }, "saml-cert": { type: "string" }, "saml-idp-issuer": { type: "string" } } });
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { "db-env": { type: "string" }, "log-id": { type: "string" }, "log-key": { type: "string", multiple: true }, "log-url": { type: "string" }, label: { type: "string" }, file: { type: "string" }, "checkpoint-dir": { type: "string", multiple: true }, tenant: { type: "string", default: "default" }, domains: { type: "string" }, "default-role": { type: "string", default: "readonly" }, enforce: { type: "boolean", default: false }, "oidc-issuer": { type: "string" }, "oidc-client-id": { type: "string" }, "oidc-secret-env": { type: "string" }, "saml-entry-point": { type: "string" }, "saml-cert": { type: "string" }, "saml-idp-issuer": { type: "string" } } });
       if (!values["db-env"]) throw new Error("log-admin needs --db-env NAME");
       const tenancy = new PostgresTenancy(openPostgres(values["db-env"]));
       const [what, verb, ...args] = positionals;
@@ -885,9 +889,19 @@ async function main(argv: string[]): Promise<number> {
       } else if (what === "tenant" && verb === "plan" && args[0] && args[1]) {
         const t = await tenancy.setPlan(args[0], args[1] as Plan, actor);
         console.log(`tenant ${t.id} on plan ${t.plan}`);
-      } else if (what === "tenant" && verb === "disable" && args[0]) {
-        await tenancy.disableTenant(args[0], actor);
-        console.log(`tenant ${args[0]} disabled`);
+      } else if (what === "tenant" && (verb === "disable" || verb === "enable") && args[0]) {
+        if (verb === "disable") await tenancy.disableTenant(args[0], actor);
+        else await tenancy.enableTenant(args[0], actor);
+        console.log(`tenant ${args[0]} ${verb}d`);
+      } else if (what === "operator" && verb === "add" && args[0]) {
+        const { token, tokenHash } = await tenancy.addOperator(args[0], actor);
+        console.error(`token for the operator ${args[0]}; shown once, stored as hash ${tokenHash.slice(0, 12)}…:`);
+        console.log(token);
+      } else if (what === "operator" && verb === "list") {
+        for (const o of await tenancy.listOperators()) console.log(`${o.name.padEnd(32)} ${o.tokenHash.slice(0, 12)}  created ${o.createdAt}${o.revokedAt ? `  REVOKED ${o.revokedAt}` : ""}`);
+      } else if (what === "operator" && verb === "revoke" && args[0]) {
+        if (!(await tenancy.revokeOperator(args[0], actor))) throw new Error(`no operator ${args[0]} with a live token`);
+        console.log(`operator ${args[0]} revoked`);
       } else if (what === "token" && verb === "add" && args[0]) {
         if (!values.label) throw new Error("token add needs --label");
         const { token, tokenHash } = await tenancy.addToken(args[0], values.label, actor);
@@ -935,6 +949,15 @@ async function main(argv: string[]): Promise<number> {
         console.log(`MFA reset for ${args[0]}`);
       } else if (what === "audit") {
         for (const e of await tenancy.audit({ ...(values.tenant !== "default" ? { tenant: values.tenant } : {}), limit: 100 })) console.log(`${e.at}  ${e.actor.padEnd(40)} ${e.action.padEnd(14)} ${(e.tenantId ?? "").padEnd(20)} ${Object.entries(e.detail).map(([k, v]) => `${k}=${v}`).join(" ")}`);
+      } else if (what === "heads" && verb === "check") {
+        for (const id of args) if (!(await tenancy.tenant(id))) throw new Error(`unknown tenant ${id}`);
+        const logKeys = [...(values["log-key"] ?? []).map(loadPublicKey), ...(values["log-url"] ? (await fetchLogKeys(values["log-url"])).keys : [])];
+        if (!logKeys.length) throw new Error("heads check needs --log-url <url> or --log-key <pub>: a stored head counts only when a key of the log signed it");
+        const stores: Record<string, CheckpointStore> = { database: postgresCheckpoints(openPostgres(values["db-env"])) };
+        for (const dir of values["checkpoint-dir"] ?? []) stores[dir] = dirCheckpoints(dir, { strict: true });
+        const r = await checkStoredHeads((id) => tenancy.log(id), args.length ? args : (await tenancy.listTenants()).map((t) => t.id), stores, logKeys);
+        console.log(formatLogCheck(r, ["EVERY STORED HEAD IS IN THE LOG'S HISTORY", "A STORED HEAD IS NOT IN THE LOG'S HISTORY"]));
+        return r.ok ? 0 : 1;
       } else if (what === "import") {
         if (!values.file) throw new Error("import needs --file <log.jsonl>");
         if (!(await tenancy.tenant(values.tenant))) throw new Error(`unknown tenant ${values.tenant}; add it first`);
@@ -958,8 +981,9 @@ async function main(argv: string[]): Promise<number> {
     case "log": {
       const { values } = parseArgs({
         args: rest,
-        options: { file: { type: "string" }, key: { type: "string" }, port: { type: "string", default: "8787" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "log-id": { type: "string" }, tenants: { type: "string" }, "db-env": { type: "string" }, "signer-url": { type: "string" }, "signer-token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, "checkpoint-dir": { type: "string" }, "checkpoint-every": { type: "string", default: "300" }, "checkpoint-heartbeat": { type: "string", default: "21600" }, "admin-token-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "hash-only": { type: "boolean", default: false } },
+        options: { file: { type: "string" }, key: { type: "string" }, port: { type: "string", default: "8787" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "log-id": { type: "string" }, tenants: { type: "string" }, "db-env": { type: "string" }, "signer-url": { type: "string" }, "signer-token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, "checkpoint-dir": { type: "string" }, "checkpoint-every": { type: "string", default: "300" }, "checkpoint-heartbeat": { type: "string", default: "21600" }, "admin-host": { type: "string" }, "admin-token-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "hash-only": { type: "boolean", default: false } },
       });
+      if (values["admin-token-env"]) throw new Error("--admin-token-env is gone: the admin page is served for --admin-host <name>, and each operator signs in with a token of their own (log-admin operator add <name>)");
       if (!values.key === !values["signer-url"]) throw new Error("log needs exactly one of --key or --signer-url");
       const token = values["token-env"] ? process.env[values["token-env"]] : undefined;
       if (values["token-env"] && !token) throw new Error(`log: environment variable ${values["token-env"]} is not set`);
@@ -988,14 +1012,10 @@ async function main(argv: string[]): Promise<number> {
         resolver = postgresResolver(tenancy, { defaultTenant: "default", ...(token ? { staticTokens: [token] } : {}) });
         const table = postgresCheckpoints(client);
         checkpoints = checkpoints ? bothCheckpoints(table, checkpoints) : table;
-        if (values["admin-token-env"]) {
-          const adminToken = process.env[values["admin-token-env"]];
-          if (!adminToken) throw new Error(`log: environment variable ${values["admin-token-env"]} is not set`);
-          admin = { tenancy, token: adminToken, portal: new PortalStore(client), ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}) };
-        }
+        if (values["admin-host"]) admin = { tenancy, host: values["admin-host"], portal: new PortalStore(client), ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}) };
         where = `store=postgres default-log=${(await tenancy.tenant("default"))?.logId} ${token ? "environment token accepted for the default log; " : ""}tokens from the database`;
       } else {
-        if (values["admin-token-env"]) throw new Error("the admin page needs --db-env; tenants live in the database");
+        if (values["admin-host"]) throw new Error("the admin page needs --db-env; tenants live in the database");
         if (!values.file) throw new Error("log needs --file, or --db-env");
         // --tenants names a JSON file { "<tenant>": { "file": "...", "tokenEnv": "NAME", "logId": "..." } }; each is reached at /t/<tenant>/.
         const tenants = values.tenants ? loadTenants(values.tenants) : undefined;

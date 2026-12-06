@@ -48,25 +48,25 @@ The command sets up custody for your own Claude Code sessions. It prints each st
 
 1. It makes an agent key in `~/.config/agent-custody/keys/`.
 2. It writes `sdk.json` in `~/.config/agent-custody/` with `"mode": "observe"` and a `receiptsDir`. No log is configured, so the receipts stay on your machine.
-3. It writes a starter deny set to `policy.cedar`: force push (`--force`, `-f`, and `+refspec`), `rm -rf` on `/`, `~`, and `$HOME`, `terraform destroy`, `terraform apply -destroy`, and `drop database` in both cases. Each rule has a `@reason`, so the denial text says what the rule forbids. The policy permits every other call, and it permits `git push --force-with-lease` (see [The starter deny set](#the-starter-deny-set)).
+3. It writes a starter deny set to `policy.cedar`: force push (`--force`, `-f`, and `+refspec`), `rm -rf` on `/`, `~`, and `$HOME`, `terraform destroy`, `terraform apply -destroy`, and `drop database` in both cases. Each rule has a `@reason`, so the denial text says what the rule forbids. One more rule, at the end, is for this directory itself: a session may not name it in a Bash command or write into it. The policy permits every other call, and it permits `git push --force-with-lease` (see [The starter deny set](#the-starter-deny-set)).
 4. It registers the `PreToolUse`, `PostToolUse`, and `PostToolUseFailure` hooks in `.claude/settings.local.json` of the current directory. Claude Code adds that file to your global git ignore only when Claude Code itself creates it, so `init` does not rely on that. When the project is a git repository and git does not ignore the file, `init` prints a warning with the line to add to `.gitignore`: `.claude/settings.local.json`. The file holds absolute paths of your home directory. `init` never edits `.gitignore`. With `--user`, the hooks go to `~/.claude/settings.json` and apply to every project.
 5. It prints the next step: start a Claude Code session, then run the report.
 
-The hook command in the settings file uses absolute paths: the Node binary, the CLI script that runs now, and the absolute path of `sdk.json`. The command merges into an existing settings file. It keeps every other key and every other hook, and it does not add a hook that is already there. If the settings file is not valid JSON, the command stops with an error and changes nothing.
+The hook command in the settings file uses absolute paths: the Node binary, the script `hook.js` beside the CLI that runs now, and `sdk.json`. `hook.js` is the hook alone, so a tool call does not load the whole CLI. With `--enforce`, the command also carries `--enforce` (see [When the hook cannot decide](#when-the-hook-cannot-decide)). The command merges into an existing settings file. It keeps every other key and every other hook, and it does not add a hook that is already there. If the settings file is not valid JSON, the command stops with an error and changes nothing.
 
 Each hook is its own process, and Claude Code runs hooks at the same time for parallel tool calls, subagents, and several sessions. The local log `log.jsonl` takes the lock file `log.jsonl.lock` for each append, reads the leaves that other processes appended, and then writes its own leaf. The lock file holds an owner token, the process id, and the start time of the process. A lock is stale when its owner on this host is gone: no process has its PID, the process is a zombie, the process with that PID has another start time, or the PID is not valid. The lock of a live process on this host, shown by its start time, is never broken, however long the process holds it. The lock of a process on another host, or of an owner whose start time cannot be compared, is stale when nobody touched it for 60 seconds; a lock file with no readable owner also. To break a stale lock, a writer takes `log.jsonl.lock.break` with an exclusive create, judges the lock again, and removes it only when it is still stale. A holder removes the lock file only when it still holds its own token. While its owner runs, a lock can be judged stale only after 60 seconds, so a holder whose lock is younger than 30 seconds removes it at once; for an older lock, the holder also takes `.break` for the check and the removal. So a holder never removes the lock of the next holder, and two writers that judge one lock stale do not both take it. A lock file that is gone between the create and the judgment is not broken: the writer tries the create again. The outbox of the gateway uses the same lock code. `agent-custody prune` takes the same lock, so a hook that appends during a prune waits and its leaf is kept.
 
 A writer that waits for the lock gives up after 20 seconds. A `PreToolUse` hook that gives up cannot record a denial: in enforce mode the call is still blocked, and the denial text ends with `no receipt: <reason>`. A `PostToolUse` or `PostToolUseFailure` hook that gives up exits with code 1 and prints the error on stderr. That receipt is lost, because the tool call has already run and the hook does not retry. The other receipts are not affected. If a process was killed in the middle of a write, the last line of `log.jsonl` has no newline. The next append moves those bytes to `log.jsonl.torn`, and the log continues after the last whole line. No leaf was returned for those bytes.
 
-The hook command pins the path of the Node binary that runs `init`. With nvm, a removed Node version breaks the hook, and every tool call then prints an error. After you remove a Node version, run `init` again. The second run updates the path.
+The hook command pins the path of the Node binary that runs `init`. With nvm, a removed Node version breaks the hook: every tool call then prints an error, and no call is blocked, because the hook never starts. After you remove a Node version, run `init` again. The second run updates the path.
 
-You can run the command two times. It never overwrites an existing key, `sdk.json`, `policy.cedar`, or `log.pub`, so your edits and your pinned log key stay. When `sdk.json` exists, the command ignores `--enforce` and the log options, and it prints a warning that names each flag that it did not apply. A second run does update the path in a hook of ours. When the first run came from the npx cache (a path with `/_npx/`), the command prints a warning, because npm can clear that cache and the hooks then stop working. Install the package globally with `npm install -g @agent-custody/receipts` and run the command again. The second run replaces the old path.
+You can run the command two times. It never overwrites an existing key, `sdk.json`, `policy.cedar`, or `log.pub`, so your edits and your pinned log key stay. When `sdk.json` exists, the command ignores `--enforce` and the log options, and it prints a warning that names each flag that it did not apply. A second run does update a hook of ours in place: its paths, the `--enforce` in its command, which follows the mode the config has at that moment, and the command an earlier release wrote, which ran the whole CLI (`cli.js hook --config`). When the first run came from the npx cache (a path with `/_npx/`), the command prints a warning, because npm can clear that cache and the hooks then stop working. Install the package globally with `npm install -g @agent-custody/receipts` and run the command again. The second run replaces the old path.
 
 | option | effect |
 | --- | --- |
 | `--dir <dir>` | the directory for the key, the config, the policy, and the receipts. Default: `~/.config/agent-custody` |
 | `--user` | write the hooks to `~/.claude/settings.json` |
-| `--enforce` | leave out `"mode": "observe"`, so a denied call is blocked |
+| `--enforce` | leave out `"mode": "observe"` and write `--enforce` into the hook command, so a denied call is blocked |
 | `--log-url <url>` | send the receipts to a log as hashes (`hashOnly`, a 3 second timeout) instead of a local `log.jsonl`. It needs `--log-key`: without the key of the log, `report` cannot check the tree head of any receipt, so the command stops with an error |
 | `--log-id <id>` | the log id that the tree heads must name |
 | `--log-token-env NAME` | the NAME of the environment variable that holds the log token. Default: `AGENT_CUSTODY_LOG_TOKEN`. The command refuses a value that is not an uppercase variable name, so a token never enters a file |
@@ -90,6 +90,17 @@ Each rule matches the text of a Bash command with the Cedar `like` operator, and
 A force push has `--force`, `-f`, or a refspec that starts with `+`. The push can be `git push` or `git -C <dir> push` (any `git` option before `push`). A flag counts in three cases: it is the first argument after `push`, or no `&`, `|`, `;`, or newline follows `push`, or one of them follows the flag. A flag that comes after an operator belongs to another command, so `git push origin main && npm install --force` passes.
 
 The `rm` rules know the flags `-rf`, `-fr`, `-Rf`, `-fR`, and the separate forms `-r -f`, `-f -r`, `-R -f`, `-f -R`. The home directory can be `~`, `$HOME`, or `${HOME}`, and `$HOME` can be in double quotes.
+
+The last rule of the `policy.cedar` that `init` writes is for the directory it writes to, which holds the hook's key, its config, and the policy itself. With the starter policy alone, a session could move the policy away or rewrite the config with one allowed call. The rule is not in the template, because it names the directory: `init` adds it.
+
+| call | the policy |
+| --- | --- |
+| `mv ~/.config/agent-custody/policy.cedar /tmp/x`, `rm -r $HOME/.config/agent-custody`, `cd ~/.config/agent-custody && rm policy.cedar`, the same with the absolute path, `"$HOME"`, `${HOME}`, or `"${HOME}"` | denied |
+| `cat ~/.config/agent-custody/sdk.json`, `agent-custody report --config ~/.config/agent-custody/sdk.json` | denied: the rule matches the name of the directory, not what the command does with it. Run these in a terminal of your own |
+| `Write`, `Edit`, `MultiEdit`, or `NotebookEdit` with a path inside the directory | denied |
+| `ls ~/.config`, `rm -rf ~/projects/agent-custody/dist`, a `Write` to any other path | allowed |
+
+This rule is a speed bump, not a sandbox. It does not catch a relative path (`cd ~/.config && rm -r agent-custody`), another spelling of the path (a symbolic link, `/private/tmp` for `/tmp`), an MCP tool, or a change to the settings file that registers the hook. `init` does not add the rule to a `policy.cedar` that exists. To add it by hand, take the text from `ownDirectoryRule(dir, home)` and put it at the end of the file.
 
 The rule ids are the place of each rule in `policy.cedar`: the permit rule is `policy0`, the force push rule is `policy1`, and `terraform destroy` is `policy5`. Change a rule in place, and add a new rule at the end of the file, so that an id keeps naming the same rule. Receipts, reports, and pages name rules by id.
 
@@ -167,10 +178,28 @@ agent-custody report --config ~/.config/agent-custody/sdk.json
 
 `node examples/38-incident-replay.ts` runs the hook in enforce mode with scripted events. `terraform plan` runs. `terraform destroy -auto-approve` and `rm -rf ~` are denied before they run, and a reviewer verifies the denial receipts with the public key only. The page [An incident replay](../../../site/guide/incident-replay.md) shows the output and the limit: a credential in the agent's environment goes around the hook.
 
+### When the hook cannot decide
+
+Claude Code blocks a call when its `PreToolUse` hook answers with a deny or exits with code 2. Any other exit code but 0 is a hook that broke: Claude Code shows a notice and runs the call. So a hook that is meant to block must answer when something is wrong with its own files, and the answer is no.
+
+- **In enforce mode**, a hook that cannot read its config, its key, or its policy file, or whose log token variable is not set, answers every `PreToolUse` with a deny that names the kind of failure: `agent-custody refused this call: its hook cannot decide, because the policy file could not be read. No receipt was recorded. "agent-custody hook --check" shows the cause.` It refuses a call the policy would allow as well, since it cannot tell the two apart. The error itself is on stderr and not in the reason, which reaches the model.
+- **`--enforce` in the hook command** is enforce mode whatever `mode` the config has. `init --enforce` writes it, so a config that is later changed to observe does not switch the blocking off. To go back to observe mode, add `"mode": "observe"` to `sdk.json` and run `init` again.
+- **A config that cannot be read** refuses in the same way, also for an install in observe mode: the hook cannot tell that the config says observe.
+- **In observe mode**, with a config it can read, the hook cannot block. It exits with code 1 and says on stderr what failed and `observe mode: the call is not blocked, and no receipt was recorded for it`.
+- **After the call** (`PostToolUse`, `PostToolUseFailure`) there is nothing to block: exit code 1, with the error and `no receipt was recorded for this call` on stderr.
+
+```bash
+agent-custody hook --check --config ~/.config/agent-custody/sdk.json
+```
+
+`hook --check` reads no event and records nothing. It prints the config, the mode, the key, the policy, and the log that the hook would use, then `OK: the hook can decide`, or `FAIL:` with the kind of failure and the error, and exit code 1. Run it after you set up a log token or change the policy. The [reference](../../../site/reference/claude-code.md#when-the-hook-cannot-decide) has the exit code for every case.
+
 ### What the hook does not stop
 
 The hook stops a shell command, a file edit, or an MCP tool call that the agent makes. Read these limits before you rely on it.
 
+- **A hook that never starts does not block.** When the Node binary or the package is gone, or the hook runs longer than Claude Code's timeout, Claude Code runs the call: the hook's own code is not there to refuse. Claude Code 2.1.295 and later take `"onFailure": "block"` on a hook entry for this. `init` does not write that field, because what an earlier Claude Code does with it is not documented.
+- **The rule for the hook's own directory is a speed bump.** See [The starter deny set](#the-starter-deny-set) for what goes around it.
 - **A credential in the agent's environment goes around the hook.** If the shell of the agent holds a cloud key or a database password, a process that the agent starts can use it. The hook does not stop that process.
 - **The starter list matches the text of a command.** It catches the plain form of each command. It is not a sandbox.
 - **Some tools are not seen.** The hook matches `Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and MCP tools. It does not see `Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, or `Task`. The starter deny list has rules for `Bash` only.
@@ -198,9 +227,9 @@ Register the hook command in `.claude/settings.json`. The same command handles a
 }
 ```
 
-`AGENT_CUSTODY_CONFIG` works instead of `--config`. Behaviour per event:
+`AGENT_CUSTODY_CONFIG` works instead of `--config`. The installed package has the hook alone as `dist/hook.js`, which takes the same options without the word `hook`; `init` registers that one. Add `--enforce` to the command to pin enforce mode. Behaviour per event:
 
-- **PreToolUse.** Evaluates the policy. On deny, issues a denial receipt and returns `permissionDecision: "deny"` with a reason that says what the rule forbids: `agent-custody denied this call: terraform destroy deletes infrastructure (rule policy5, receipt <id>)`. See [The denial text](#the-denial-text). If the log does not take the receipt, the hook still denies the call, and the text ends with `no receipt` and why instead of the receipt id. On allow, or with no policy, returns no decision, so Claude Code's own permission prompts still apply. The hook never auto-approves.
+- **PreToolUse.** Evaluates the policy. On deny, issues a denial receipt and returns `permissionDecision: "deny"` with a reason that says what the rule forbids: `agent-custody denied this call: terraform destroy deletes infrastructure (rule policy5, receipt <id>)`. See [The denial text](#the-denial-text). If the log does not take the receipt, the hook still denies the call, and the text ends with `no receipt` and why instead of the receipt id. If the hook cannot decide at all, it denies as well (see [When the hook cannot decide](#when-the-hook-cannot-decide)). On allow, or with no policy, returns no decision, so Claude Code's own permission prompts still apply. The hook never auto-approves.
 - **PostToolUse.** Issues an executed receipt carrying `tool_response`.
 - **PostToolUseFailure.** Issues a failed receipt.
 

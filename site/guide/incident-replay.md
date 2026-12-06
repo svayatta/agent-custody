@@ -12,7 +12,7 @@ cd packages/receipts && node examples/38-incident-replay.ts
 
 The script makes the same setup as the one-command setup, in a temporary home and a temporary project:
 
-1. It calls `initClaudeCode({ enforce: true })`, the function behind `init claude-code --enforce`. The script does not parse the command-line flags. This makes the agent key, the starter deny set, and the three Claude Code hooks. In enforce mode, the policy blocks a denied call.
+1. It calls `initClaudeCode({ enforce: true })`, the function behind `init claude-code --enforce`. The script does not parse the command-line flags. This makes the agent key, the starter deny set, and the three Claude Code hooks. In enforce mode, the policy blocks a denied call, and the hook command carries `--enforce`.
 2. It plays the Claude Code side. For each tool call, it runs the hook command from `settings.json`, with the event on stdin, and reads the answer on stdout.
 3. It does not run the commands of the agent. A stub records which calls the hook lets through.
 

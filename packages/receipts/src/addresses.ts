@@ -98,3 +98,40 @@ export function sameAddress(a: string, b: string): boolean {
 export function isAddressLiteral(host: string): boolean {
   return canonicalAddress(host) !== null;
 }
+
+/** True when `host` is an IP address, not a name, and that address is internal. */
+export function internalLiteral(host: string): boolean {
+  return isAddressLiteral(host) && internalAddress(host);
+}
+
+/**
+ * True when `ip` is the address `range`, or is inside the CIDR range `range` (`10.20.0.5`, `10.20.0.0/16`, `fd00::/8`).
+ * An IPv4-mapped IPv6 address is the IPv4 address it carries. False when either of the two does not read.
+ */
+export function inRange(ip: string, range: string): boolean {
+  const [base = "", prefix, ...more] = range.split("/");
+  const a = canonicalAddress(ip);
+  const b = canonicalAddress(base);
+  if (a === null || b === null || more.length || (prefix !== undefined && !/^(0|[1-9]\d{0,2})$/.test(prefix))) return false;
+  const [x, y] = [v4(a), v4(b)];
+  if (x !== null && y !== null) {
+    const bits = prefix === undefined ? 32 : Number(prefix);
+    return bits <= 32 && Math.floor(x / 2 ** (32 - bits)) === Math.floor(y / 2 ** (32 - bits));
+  }
+  const bits = prefix === undefined ? 128 : Number(prefix);
+  return x === null && y === null && bits <= 128 && inV6(v6(a)!, v6(b)!, bits);
+}
+
+/** True when `range` is an IP address or a CIDR range. */
+export function isAddressRange(range: string): boolean {
+  return inRange(range.split("/")[0]!, range);
+}
+
+/**
+ * Whether `address` may be dialled on someone else's word. A public address may; an internal one only when `allowed`
+ * names it, by itself or by a range around it. This is the one decision, for an address that a name resolved to and for
+ * an address that was written as a literal: a literal is never looked up, so a filter in the resolver never sees it.
+ */
+export function mayDial(address: string, allowed: readonly string[] = []): boolean {
+  return !internalAddress(address) || allowed.some((range) => inRange(address, range));
+}
