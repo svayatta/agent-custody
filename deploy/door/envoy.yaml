@@ -2,6 +2,8 @@
 # answers 200 (allow) or 403 (deny) and writes a receipt either way; Envoy relays an allowed request to the origin
 # itself, so the door never sees the body or the origin's answer, and its receipts record the decision, not the result.
 # Rename the clusters to your own; the door runs with "authz": true and "trustProxy": true (door.json here).
+# The door never sees the body, so a passport cannot admit a write here: the passport needs a Content-Digest that the
+# door checks against the body. A passport admits reads; for writes, use a grant, or a door that relays.
 static_resources:
   listeners:
   - name: site
@@ -12,7 +14,8 @@ static_resources:
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: site
-          # the arrival's address is the peer's, not whatever the client wrote in X-Forwarded-For
+          # the arrival's address is the peer's, not whatever the client wrote in X-Forwarded-For; with no trusted hops,
+          # Envoy also sets X-Forwarded-Proto itself and replaces the client's
           use_remote_address: true
           route_config:
             virtual_hosts:
@@ -21,8 +24,14 @@ static_resources:
               routes:
               - match: { prefix: "/" }
                 route: { cluster: origin }
-                # the grant and the declared name are for the door, not the origin
-                request_headers_to_remove: [x-agent-custody-grant, x-agent-custody-agent]
+                # the door's credentials stop here: the grant, the declared name, the passport, the challenge token, the
+                # form report. An Authorization that carried the grant is removed too: the door names it in its answer
+                request_headers_to_remove: [x-agent-custody-grant, x-agent-custody-agent, x-agent-custody-passport, x-agent-custody-challenge, x-agent-custody-form, forwarded]
+                # the forwarded headers say what Envoy saw, never what the client wrote
+                request_headers_to_add:
+                - { header: { key: x-forwarded-for, value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }
+                - { header: { key: x-forwarded-host, value: "%REQ(:AUTHORITY)%" }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }
+                - { header: { key: x-real-ip, value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }
           http_filters:
           - name: envoy.filters.http.ext_authz
             typed_config:
@@ -63,7 +72,8 @@ static_resources:
                   - { key: x-original-uri, value: "%REQ(:PATH)%" }
                   - { key: x-forwarded-for, value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }
                 authorization_response:
-                  # on an allow, the origin gets the door's receipt id and class, replacing anything the client sent
+                  # on an allow, Envoy also removes the request headers that the door names in x-envoy-auth-headers-to-remove;
+                  # the origin gets the door's receipt id and class, replacing anything the client sent
                   allowed_upstream_headers:
                     patterns: [{ exact: x-agent-custody-receipt }, { exact: x-agent-custody-class }]
                   # and the client is told which receipt recorded the decision (a refusal carries the door's whole answer)

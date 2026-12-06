@@ -44,6 +44,14 @@ jobs:
           POSTGRES_PASSWORD: ci
           SIGNER_TOKEN: ci
         run: docker compose -f deploy/docker-compose.yaml --profile public --profile file config -q
+      - name: only the signer can read the signing key
+        env:
+          POSTGRES_PASSWORD: ci
+          SIGNER_TOKEN: ci
+        # every other service that mounts the key's volume covers the key's directory with an empty read-only tmpfs
+        run: |
+          bad=$(docker compose -f deploy/docker-compose.yaml --profile public config --format json | jq -c '[.services | to_entries[] | select(.key != "signer") | select(any(.value.volumes[]?; .source == "logdata")) | select(any(.value.volumes[]?; .type == "tmpfs" and .target == "/data/keys" and .read_only) | not) | .key]')
+          [ "$bad" = "[]" ] || { echo "these services mount the signing key's volume and can read the key: $bad" >&2; exit 1; }
       - name: the witness compose file is valid with its required settings set
         env:
           WITNESS_LOG_URL: https://log.example.com/

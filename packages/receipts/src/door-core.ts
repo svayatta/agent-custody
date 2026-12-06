@@ -336,6 +336,8 @@ const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "p
 const RECORDED_HEADERS = ["user-agent", "content-type", "accept", "host"];
 /** a JSON body up to this size is recorded in the receipt's arguments; a larger or non-JSON body is recorded by digest and size only */
 const RECORDED_BODY_BYTES = 64 * 1024;
+/** a policy that names `body` anywhere reads the body; a name in a comment or a string counts too, which refuses more, never less */
+const POLICY_READS_BODY = /\bbody\b/;
 /**
  * Headers that name the client's address or the scheme and host it used. Without trustProxy the client wrote them, and an
  * origin that reads one (an allowlist on `X-Real-IP`, a rate limit on `Forwarded`) would trust the client's word: they
@@ -726,6 +728,8 @@ export interface DoorIO {
   timers: boolean;
   /** where Web Bot Auth nonces are kept; this process's memory when absent */
   nonceStore?: NonceStore;
+  /** true where the platform, not the client, sets the socket's address to the client's (a Worker: `CF-Connecting-IP`); the door then sends it to the challenge provider */
+  clientAddress?: boolean;
 }
 
 /** The decision loop for a door config over the given I/O; `framework` is the receipt's `issuer.framework`. Throws when the config cannot be served. */
@@ -864,7 +868,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
         challengesInFlight++;
         try {
           // without trustProxy the socket's address may be a proxy's, and the provider would refuse the client's token on it
-          arrival.challenge = await verifyChallengeToken({ provider: c.provider, secret: challengeSecret!, token: token.trim(), ...(cfg.trustProxy ? { remoteIp: arrival.remote } : {}), hostnames: c.hostnames, ...(c.action ? { action: c.action } : {}), siteKey: c.siteKey, timeoutMs: c.timeoutMs }, f);
+          const remoteIp = (cfg.trustProxy || io.clientAddress) && arrival.remote !== "unknown" ? arrival.remote : undefined;
+          arrival.challenge = await verifyChallengeToken({ provider: c.provider, secret: challengeSecret!, token: token.trim(), ...(remoteIp ? { remoteIp } : {}), hostnames: c.hostnames, ...(c.action ? { action: c.action } : {}), siteKey: c.siteKey, timeoutMs: c.timeoutMs }, f);
         } finally {
           challengesInFlight--;
         }
@@ -888,9 +893,18 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       else if (cfg.partner.onFailure === "deny") partnerRefusal = `the partner engine ${cfg.partner.engine} gave no verified verdict (${asked.check.outcome}: ${asked.check.error ?? "no detail"}), and partner.onFailure is deny`;
     }
     const contentType = req.headers["content-type"] ?? "";
+    const jsonBody = /^application\/json\b/i.test(contentType);
     let recordedBody: unknown;
-    if (body && body.length > 0 && body.length <= RECORDED_BODY_BYTES && /^application\/json\b/i.test(contentType)) {
+    if (body && body.length > 0 && body.length <= RECORDED_BODY_BYTES && jsonBody) {
       try { recordedBody = JSON.parse(body.toString("utf8")); } catch { recordedBody = undefined; }
+    }
+    // A policy that reads the body is not given a JSON request without it: a body too large for the policy, one that
+    // does not parse, or one the door never sees (authz mode) would pass a rule on the body as if there were no body.
+    let unreadBody: string | undefined;
+    if (cfg.mode !== "observe" && jsonBody && recordedBody === undefined && POLICY_READS_BODY.test(policyText)) {
+      if (read === null) unreadBody = SAFE_METHODS.has(method) ? undefined : "in authz mode the door does not see the body";
+      else if (body && body.length > RECORDED_BODY_BYTES) unreadBody = `the JSON body is larger than ${RECORDED_BODY_BYTES} bytes, the most the door gives the policy`;
+      else if (body && body.length > 0) unreadBody = "the JSON body does not parse";
     }
     // An oversized body is dropped before anything is decided: the receipt records how far it was read and that there
     // is no digest of it, rather than a digest of nothing.
@@ -948,6 +962,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       decision.refused = { status: 400, execution: { status: "withheld", reason: `the path was not relayed: ${norm.problem}`, provenance: "observed" } };
     } else if (body === null) {
       decision.refused = { status: 413, execution: { status: "withheld", reason: `the request body is larger than ${cfg.maxBodyBytes} bytes and was not relayed`, provenance: "observed" } };
+    } else if (unreadBody) {
+      decision.refused = { status: body.length > RECORDED_BODY_BYTES ? 413 : 403, execution: { status: "withheld", reason: `the policy reads the body, and ${unreadBody}, so the door did not allow the request`, provenance: "observed" } };
     } else if (!SAFE_METHODS.has(method) || precommit.has("*") || precommit.has(route)) {
       // A request that can change something is committed to the log before it goes on, so that evidence of the side
       // effect exists before the side effect does. If the log will not take it, the request does not go on; in observe

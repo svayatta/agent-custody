@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs stock nginx and stock Envoy, each in front of a stand-in origin, with the agent-custody door answering their
 # authz checks. For each: an allowed read reaches the origin, an unknown arrival's refund is refused 403 and never
-# reaches it, a verified agent's refund reaches it with its body, and every receipt verifies with public keys.
+# reaches it, a verified agent's refund reaches it with its body, and every receipt verifies with public keys. The
+# origin never gets the door's credentials or a forwarded header that the client wrote.
 # Usage: deploy/door/demo.sh [nginx] [envoy]   (both when none is named). Needs docker, node 22 or later, and
 # `bun install` at the repository root. The proxy listens on 127.0.0.1:${DOOR_PROXY_PORT:-8088}.
 set -euo pipefail
@@ -62,10 +63,15 @@ for proxy in "$@"; do
   done
   [ "$code" = 200 ] || { compose logs >&2; fail "$proxy did not answer 200 through the door within 60 s (last status $code)"; }
 
-  echo "   1. anyone reads the catalogue: allowed, and the origin gets the receipt id"
-  { read -r status; read -r id; body=$(cat); } < <(call "http://127.0.0.1:$port/catalogue/shoes?colour=red")
+  echo "   1. anyone reads the catalogue: allowed, and the origin gets the receipt id, its own Authorization, and the proxy's forwarded headers"
+  { read -r status; read -r id; body=$(cat); } < <(call -H 'authorization: Bearer site-session' -H 'x-agent-custody-passport: e30' -H 'x-forwarded-for: 192.0.2.66' -H 'x-forwarded-proto: https' -H 'x-forwarded-host: elsewhere.example' "http://127.0.0.1:$port/catalogue/shoes?colour=red")
   [ "$status" = 200 ] || fail "the catalogue read answered $status: $body"
   echo "$body" | grep -q "\"receipt\":\"$id\"" || fail "the origin did not get receipt $id: $body"
+  grep -q '"authorization":"Bearer site-session"' <<< "$body" || fail "the origin's own Authorization did not reach it: $body"
+  grep -q '"passport":null' <<< "$body" || fail "the passport reached the origin: $body"
+  if grep -q '192.0.2.66' <<< "$body"; then fail "the client's X-Forwarded-For reached the origin: $body"; fi
+  grep -q '"forwardedProto":"http"' <<< "$body" || fail "the origin did not get the proxy's X-Forwarded-Proto: $body"
+  grep -q "\"forwardedHost\":\"127.0.0.1:$port\"" <<< "$body" || fail "the origin did not get the proxy's X-Forwarded-Host: $body"
   echo "      HTTP $status, receipt $id; origin: $body"
   verify "$id"
 
@@ -82,6 +88,14 @@ for proxy in "$@"; do
   echo "$body" | grep -q '"class":"verified"' || fail "the origin did not get class verified: $body"
   echo "$body" | grep -q '"grantHeader":null' || fail "the grant reached the origin: $body"
   [ -f "$work/receipts/$id.authorization.json" ] || fail "no authorization was committed before the refund was allowed"
+  echo "      HTTP $status, receipt $id; origin: $body"
+  verify "$id"
+
+  echo "   3b. the same agent sends its grant in Authorization: relayed, and the grant stops at $proxy"
+  { read -r status; read -r id; body=$(cat); } < <(call -X POST -H 'content-type: application/json' -H "authorization: Bearer $grant" --data '{"order":"o_3","amount":4500}' "http://127.0.0.1:$port/refunds")
+  [ "$status" = 200 ] || fail "the refund with the grant in Authorization answered $status: $body"
+  grep -q '"class":"verified"' <<< "$body" || fail "the origin did not get class verified: $body"
+  grep -q '"authorization":null' <<< "$body" || fail "the grant in Authorization reached the origin: $body"
   echo "      HTTP $status, receipt $id; origin: $body"
   verify "$id"
 

@@ -108,6 +108,16 @@ describe("the door answering authz checks", () => {
     expect(origin.seen).toHaveLength(0);
   });
 
+  it("an allow names the door's credentials for the proxy to remove before the origin: a grant in Authorization, never the origin's own Authorization", async () => {
+    const granted = await check(door.url, fx.receiptsDir, "/authz/refunds", { method: "POST", uri: "/refunds" }, { authorization: `Bearer ${grantHeader(grant(["refund"]))}`, "x-agent-custody-agent": "shopping-agent" }, "POST");
+    expect(granted.res.status).toBe(200);
+    // Envoy's ext_authz removes the headers named here; the stock nginx config reads the same header
+    expect(granted.res.headers.get("x-envoy-auth-headers-to-remove")?.split(", ").sort()).toEqual(["authorization", "x-agent-custody-agent"]);
+    const own = await check(door.url, fx.receiptsDir, "/_custody", { method: "GET", uri: "/catalogue/shoes" }, { authorization: "Bearer the-site-session" });
+    expect(own.res.status).toBe(200);
+    expect(own.res.headers.get("x-envoy-auth-headers-to-remove")).toBeNull();
+  });
+
   it("a check that does not name the original request is refused 400 with no receipt, never decided on the check request itself", async () => {
     const before = readdirSync(fx.receiptsDir).length;
     const incomplete: Record<string, string>[] = [{}, { [ORIGINAL_METHOD_HEADER]: "GET" }, { [ORIGINAL_URI_HEADER]: "/catalogue/shoes" }, { [ORIGINAL_METHOD_HEADER]: "GET", [ORIGINAL_URI_HEADER]: "http://elsewhere/catalogue" }];

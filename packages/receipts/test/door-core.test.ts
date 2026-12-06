@@ -120,6 +120,42 @@ describe("the door core over a DoorIO", () => {
   });
 });
 
+describe("a policy that reads the body", () => {
+  // a refund above the limit is forbidden: a rule that holds only when the policy is given the body
+  const BODY_POLICY = `permit(principal, action == Action::"refund", resource);
+forbid(principal, action == Action::"refund", resource) when { context.args has body && context.args.body.amount > 5000 };`;
+  const json = { "content-type": "application/json" };
+  const refund = (amount: number, padding = 0) => JSON.stringify({ order: "o-1", amount, note: "x".repeat(padding) });
+
+  it("refuses a JSON body that the policy is not given, too large or not JSON, rather than deciding as if there were no body", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000))).answer.status).toBe(403);
+    const large = await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024));
+    expect(large.answer.status).toBe(413);
+    expect(large.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/the policy reads the body, and the JSON body is larger than 65536 bytes/) });
+    const broken = await arrive(s, request("POST", "/refunds", json), `${refund(9000)}}`);
+    expect(broken.answer.status).toBe(403);
+    expect(broken.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/does not parse/) });
+    expect(s.reached).toEqual([]);
+    // a body the policy reads in full is decided on it, and a request with no body is decided as before
+    expect((await arrive(s, request("POST", "/refunds", json), refund(500))).answer.status).toBe(200);
+    expect((await arrive(s, request("POST", "/refunds"))).answer.status).toBe(200);
+  });
+
+  it("in authz mode refuses a JSON write, whose body the door never sees", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) });
+    const core = createDoorCoreWith(s.cfg, s.io, "test");
+    const d = await core.decide(request("POST", "/refunds", json), crypto.randomUUID(), null);
+    core.close();
+    expect(d.refused).toMatchObject({ status: 403, execution: { status: "withheld", reason: expect.stringMatching(/in authz mode the door does not see the body/) } });
+  });
+
+  it("leaves a large JSON body alone when the policy does not read the body", async () => {
+    const s = setup({ readPolicy: () => ({ text: `permit(principal, action == Action::"refund", resource);`, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024))).answer.status).toBe(200);
+  });
+});
+
 describe("a delegated grant at the door", () => {
   const window = () => ({ issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 3600_000).toISOString() });
   const rootGrant = (principal: KeyPair, agent: string, agentKey?: KeyPair) => createDelegation(principal, { version: "0.1", principal: "shop-owner", agent, scopes: ["refund"], ...window(), ...(agentKey ? { agentKey: publicKeyToPem(agentKey.publicKey) } : {}) });
