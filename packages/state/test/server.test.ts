@@ -1087,6 +1087,41 @@ describe("repair: store entries whose ledger append failed", () => {
     await client.close();
   });
 
+  it("a second forget whose delete fails again is an error, also when a search for the text that has no value finds nothing", async () => {
+    const { ledger } = flakyLedger();
+    // A store without a listing, whose search finds an entry only by its exact text and still serves a deleted entry.
+    const index = new Map<string, string>();
+    const queries: string[] = [];
+    const down = { on: true };
+    const search: Store = {
+      name: "search",
+      async put(fact) {
+        index.set(fact.factId, `${fact.subject} ${fact.predicate}: ${fact.value}`);
+        return fact.factId;
+      },
+      async delete() {
+        if (down.on) throw new Error("503");
+      },
+      async verifyDeleted(e) {
+        queries.push(e.text);
+        return index.get(e.externalId) !== e.text;
+      },
+    };
+    const client = await connect(ledger, [search]);
+    const fact = value((await client.callTool(write("acct:15"))) as CallToolResult).fact;
+    const forget = () => client.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    expect((await forget()).isError).toBe(true);
+    // Without a listing, the first forget checks the entry after its failed delete, while the ledger still has the text.
+    expect(new Set(queries)).toEqual(new Set(["acct:15 plan: pro"]));
+    queries.length = 0;
+    // The store is still down: the entry and its value stay, and the search for the text that has no value finds nothing.
+    const second = await forget();
+    expect(queries).toEqual(["acct:15 plan: null"]);
+    expect(second.isError).toBe(true);
+    expect(index.get(fact.factId)).toBe("acct:15 plan: pro");
+    await client.close();
+  });
+
   it("a second forget removes the entry that a failed delete left, by the store's own text; a forgotten fact that no store holds stays refused", async () => {
     const { ledger } = flakyLedger();
     const vec = memoryStore("vec");
@@ -1193,7 +1228,7 @@ describe("stores hold only the facts that the ledger believes now, at the level 
     const [claimed, now, future] = [cw.fact, nw.fact, fw.fact];
     // The result names each store that the write skipped, and why.
     const below = (level: string, provenance: string) => `the store holds ${level} facts, and this fact is ${provenance}`;
-    const notYet = "validFrom is later than now, and the store does not take a fact when it becomes valid";
+    const notYet = "validFrom is more than a minute later than now, and the store does not take a fact when it becomes valid";
     expect(cw.skipped).toEqual({ attested: below("attested", "claimed"), verified: below("verified", "claimed") });
     expect(nw.skipped).toEqual({ verified: below("verified", "attested") });
     expect(fw.skipped).toEqual({ attested: notYet, all: notYet, verified: below("verified", "attested") });
@@ -1262,6 +1297,26 @@ describe("stores hold only the facts that the ledger believes now, at the level 
     vec.delete = async () => Promise.reject(new Error("503"));
     const w = await write(gateway, { subject: "acct:2", value: "free", supersedes: b.factId });
     expect((w.content[0] as { text: string }).text).toBe("written to the ledger, but the fact that it supersedes is still held by vec: 503; memory.repair cannot remove it from vec, which cannot list its entries");
+  });
+
+  it("the error after a supersession says which stores memory.repair reaches, when a store with a listing and one without both keep the fact", async () => {
+    const { list: _, ...plain } = mapStore("plain");
+    const vec = mapStore("vec");
+    const { gateway } = await serve([vec, plain]);
+    const b = value(await write(gateway, { subject: "acct:2" })).fact;
+    vec.delete = plain.delete = async () => Promise.reject(new Error("503"));
+    const w = await write(gateway, { subject: "acct:2", value: "free", supersedes: b.factId });
+    expect((w.content[0] as { text: string }).text).toBe("written to the ledger, but the fact that it supersedes is still held by vec: 503; plain: 503; memory.repair removes it from vec, and cannot remove it from plain, which cannot list its entries");
+  });
+
+  it("a validFrom a little later than now, from the clock skew of the caller, reaches the stores; one ten minutes later does not", async () => {
+    const vec = mapStore("vec");
+    const { gateway } = await serve([vec]);
+    const soon = value(await write(gateway, { subject: "acct:1", validFrom: new Date(Date.now() + 2_000).toISOString() }));
+    const late = value(await write(gateway, { subject: "acct:2", validFrom: new Date(Date.now() + 600_000).toISOString() }));
+    expect(soon.skipped).toBeUndefined();
+    expect(late.skipped).toEqual({ vec: "validFrom is more than a minute later than now, and the store does not take a fact when it becomes valid" });
+    expect([...vec.rows.keys()]).toEqual([soon.fact.factId]);
   });
 });
 
