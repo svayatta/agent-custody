@@ -11,7 +11,7 @@ export { ledgerUnderTest, overwriteStoreUnderTest } from "./evals-ledger.ts";
 export { EVAL_REPORT_TYPE, ScenarioFileSchema, loadScenarios, signReport, verifyReport } from "./evals-file.ts";
 export type { EvalReportPredicate, ReportCheck, ScenarioFile } from "./evals-file.ts";
 export { cogneeStore, entryOf, factMetadata, factText, langgraphStore, lettaStore, mem0Store, pgvectorStore, zepStore } from "./stores.ts";
-export { blastRadius, formatBlastRadius, loadReceipts } from "./blast.ts";
+export { CLOCK_SKEW_MS, blastRadius, formatBlastRadius, loadReceipts } from "./blast.ts";
 export { memoryHttpHandler, serveMemoryHttp } from "./http.ts";
 export { PACK_TYPE, buildPack, formatPack, signPack, verifyPack } from "./pack.ts";
 export { ACTION_PACK_TYPE, buildActionPack, decodeStatement, formatExplain, signActionPack, verifyActionPack } from "./explain.ts";
