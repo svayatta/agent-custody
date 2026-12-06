@@ -1,23 +1,29 @@
 // Revoked grants: digests of grant envelopes (`grantDigest` in delegation.ts), in a JSON array the operator edits or
 // `agent-custody revoke` appends to. The gateway and the door read the same file the same way: re-read whenever it
 // changes, so revocation takes effect on the next call or arrival without a restart or a key rotation.
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { withLock } from "./lock.ts";
 
-const locked = <T>(path: string, fn: () => T): T => withLock(`${path}.lock`, { staleMs: 60_000, waitMs: 20_000 }, fn);
+// The work under the lock takes milliseconds, so a wait or a stale age of ten seconds is ample.
+const locked = <T>(path: string, fn: () => T): T => withLock(`${path}.lock`, { staleMs: 10_000, waitMs: 10_000 }, fn);
 
 /** Writes the list to a new file, synchronized to the disk, and renames it into place, so a reader never sees half a list. */
 function replaceList(path: string, digests: unknown[]): void {
   const tmp = `${path}.${process.pid}.tmp`;
-  const fd = openSync(tmp, "w");
   try {
-    writeSync(fd, JSON.stringify(digests, null, 2) + "\n");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    const fd = openSync(tmp, "w");
+    try {
+      writeFileSync(fd, JSON.stringify(digests, null, 2) + "\n");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
   }
-  renameSync(tmp, path);
   const dir = openSync(dirname(path), "r");
   try {
     fsyncSync(dir);
@@ -33,7 +39,10 @@ function readList(path: string): unknown[] {
   return list;
 }
 
-/** Replaces the revocation file under `<path>.lock`, the lock that `revokeGrant` holds. */
+/**
+ * Replaces the whole list in the revocation file with `digests`, under `<path>.lock`, the lock that `revokeGrant`
+ * holds. A digest that is in the file and not in `digests` is no longer revoked. To revoke one grant, use `revokeGrant`.
+ */
 export function writeRevokedGrants(path: string, digests: string[]): void {
   locked(path, () => replaceList(path, digests));
 }

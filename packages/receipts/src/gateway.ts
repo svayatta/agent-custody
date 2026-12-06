@@ -27,7 +27,7 @@ import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy
 import { createOpaServerPolicy } from "./opa-server.ts";
 import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
-export { writeRevokedGrants } from "./revocation.ts";
+export { revokeGrant, writeRevokedGrants } from "./revocation.ts";
 import { OPERATION_META_KEY, OperationClosed, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
 
 export const GATEWAY_VERSION = "0.1.0";
