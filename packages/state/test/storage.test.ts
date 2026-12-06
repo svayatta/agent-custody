@@ -44,7 +44,7 @@ describe("storage backends", () => {
         const l = new Ledger(f);
         const secret = await l.assert({ subject: "p:1", predicate: "ssn", value: "SSN-987-65-4321", space: "org", actor: "x" });
         await l.assert({ subject: "p:1", predicate: "plan", value: "pro", space: "org", actor: "x" });
-        await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request" });
+        await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
         await l.close();
         const bytes = readFileSync(f, "latin1");
         expect(bytes).not.toContain("SSN-987-65-4321");
@@ -178,7 +178,7 @@ describe("postgres", () => {
     const l = new Ledger(new PostgresStore(db, { table: "custody" }));
     const secret = await l.assert({ subject: "p:1", predicate: "ssn", value: "SSN-987-65-4321", space: "org", actor: "x" });
     await l.assert({ subject: "p:1", predicate: "plan", value: "pro", space: "org", actor: "x" });
-    await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request" });
+    await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
     expect((await l.facts()).find((x) => x.factId === secret.fact.factId)?.forgotten?.digestKind).toBe("sha256");
     expect((await l.export()).map((e) => e.kind)).toEqual(["assert", "assert", "forget"]);
     await db.query("CHECKPOINT");

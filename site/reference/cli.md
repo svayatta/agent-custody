@@ -61,14 +61,14 @@ Two commands, one per package. Both run on plain Node 22 or later. Exit code 0 o
 
 | command | what it does | page |
 | --- | --- | --- |
-| `serve --ledger <path> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--retention '<space>=<ISO duration>,…']` | the memory server over stdio | [memory](./memory#running-the-server) |
+| `serve --ledger <path> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--allow-plain-digest] [--retention '<space>=<ISO duration>,…']` | the memory server over stdio | [memory](./memory#running-the-server) |
 | `serve --ledger <path> --http [--port 8790] [--host] --token-env NAME [--allow-direct --direct-token-env NAME]` | the same over HTTP, shared; the gateways' token and the direct writers' token are different | [memory](./memory#running-the-server) |
 | `sweep --via <gateway.json> --reason <text> [--before <ISO>] [--space <space>] [--no-digest]` | retention as a receipted call | [state tools](./state-tools#sweep-repair-and-export) |
 | `sweep --ledger <path> --before <ISO> --reason <text> [--space] [--actor] [--forget-key-env NAME] [--no-digest]` | retention on the ledger alone | [state tools](./state-tools#sweep-repair-and-export) |
 | `repair --via <gateway.json> --reason <text> [--before <ISO instant>]` | remove the store entries that the ledger has no fact for, as a receipted call | [state tools](./state-tools#sweep-repair-and-export) |
 | `check --ledger <path> [--json]` | what in a ledger an operator should review; exit 1 when it lists anything | [state tools](./state-tools#check) |
 | `eval [--scenarios <file>] [--baseline] [--json] [--sign <key> --out <report>]`, `eval --verify <report> --key <pub>` | the memory-mutation evals | [state tools](./state-tools#eval) |
-| `pack --ledger <path> --receipts <dir> --fact <factId> --out <pack.json> --sign <key>`, `pack --verify <pack.json> --key <pub> [--issuer-key] [--principal-key]` | one fact's custody pack | [state tools](./state-tools#pack) |
+| `pack --ledger <path> --receipts <dir> --fact <factId> --out <pack.json> --sign <key>`, `pack --verify <pack.json> --key <pub> [--issuer-key] [--gateway-key] [--principal-key]` | one fact's custody pack | [state tools](./state-tools#pack) |
 | `explain --receipts <dir> --receipt <id> [--ledger <path>] [--issuer-key] [--principal-key] [--log-key] [--json]`, `explain … --out <file> --sign <key>`, `explain --verify <file> --key <pub>` | one action explained | [state tools](./state-tools#explain) |
 | `review --receipts <dir> [--ledger <path>] [--issuer-key <pub>] [--principal-key <pub>] [--approval-key <pub>] [--log-key <pub>] [--upstream-key <pub>] [--log-id <id>] [--transaction <id>] [--customer <id>] [--agent <id>] [--from <ISO>] [--to <ISO>] [--port 8791] [--host] [--title <text>]`, `review … --out <dir>` | searchable review pages; exact public identifiers and inclusive time bounds; static search covers the exported set | [state tools](./state-tools#review) |
 | `review --receipts <dir> --case <receiptId> --out <case.html\|case.json> [--ledger <path>] [--issuer-key <pub>] [--principal-key <pub>] [--approval-key <pub>] [--log-key <pub>] [--upstream-key <pub>] [--log-id <id>]` | one portable offline case, with receipts, authorizations, proofs, public keys and the ten answers | [state tools](./state-tools#review) |

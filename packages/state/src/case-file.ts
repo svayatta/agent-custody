@@ -31,7 +31,7 @@ export interface CaseFileVerification {
   trust: "bundled" | "independent" | "none";
   checks: ActionPackCheck[];
   receipts: Record<string, VerifyResult>;
-  /** The ten answers rebuilt from the signed receipt and the file's ledger snapshot. A reader trusts these, never a saved copy. */
+  /** The ten answers rebuilt from the signed receipt and the file's ledger snapshot. A reader trusts these, never a saved copy. Their verdict comes only from the keys given to the check; without them it is "not checked here". */
   answers?: string;
 }
 export interface CaseFile {
@@ -157,7 +157,8 @@ export function verifyCaseFile(file: CaseFile, trustedKeys?: CaseFileOptions["ke
     let answers: string | null = null;
     try { answers = formatExplain(file.pack, own ?? null, file.withLedger); }
     catch { /* a receipt that cannot be decoded has no answers to compare */ }
-    if (answers !== null) rebuilt = answers;
+    // The answers that a reader trusts take their verdict only from the keys that the reader supplied, never from the keys in the file.
+    if (answers !== null) rebuilt = formatExplain(file.pack, trustedKeys ? (receipts[file.receiptId] ?? null) : null, file.withLedger);
     // The belief, dependency and reversal answers come from the pack's ledger snapshot, which nobody signs. Say so in the name.
     add("ten answers match the signed receipt and the unsigned ledger snapshot", answers !== null && answers === file.explanation, answers === null ? "the receipt cannot be read" : answers === file.explanation ? "the lines on beliefs, dependencies and reversals come from the unsigned ledger snapshot in this file and are not attested" : "the saved answers differ from the answers that the signed receipt and the snapshot give");
     const missing = citedIds(file.pack).filter((id) => id !== file.receiptId && !Object.hasOwn(file.pack.receipts, id));
