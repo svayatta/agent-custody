@@ -6,7 +6,7 @@
 // rows it is made of, so a second instance, or a second process such as `log-admin import`, is safe.
 import { sha256Hex } from "./crypto.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { leafHash, logLocked, MerkleLog, SubtreeCache, type InclusionProof } from "./log.ts";
 
 export interface AppendResult extends InclusionProof {
@@ -791,18 +791,22 @@ export class PostgresTenancy {
 
 /**
  * Copies a JSONL log file into a backend as hashes: leaf strings are hashed, {pruned} and {hash} lines are taken as
- * they are. Skips the leaves the backend already has, so it can be re-run. Returns how many were added.
+ * they are. Skips the leaves the backend already has, so it can be re-run. Returns how many were added. The file is
+ * read as the file log reads it, a line at a time, so a log too large for one string is copied too.
  */
 export async function importLogFile(file: string, into: LogBackend): Promise<{ added: number; total: number }> {
-  const lines = readFileSync(file, "utf8").split("\n").filter((l) => l.trim());
+  // a file that is not there is an error, not an empty log
+  statSync(file);
+  const log = new MerkleLog(file);
   const have = await into.size();
   let added = 0;
-  for (let i = have; i < lines.length; i++) {
-    const parsed = JSON.parse(lines[i]!) as string | { pruned?: string; hash?: string };
-    await into.appendHash(typeof parsed === "string" ? leafHash(parsed).toString("hex") : (parsed.pruned ?? parsed.hash)!);
-    added++;
+  for (let from = have; from < log.size; from += 10_000) {
+    for (const hex of log.leafHashes(from, from + 10_000)) {
+      await into.appendHash(hex);
+      added++;
+    }
   }
-  return { added, total: lines.length };
+  return { added, total: log.size };
 }
 
 export interface RateLimitOptions {

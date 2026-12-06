@@ -16,12 +16,12 @@ This runs `scripts/hot-path-bench.ts` (`node scripts/hot-path-bench.ts [iteratio
 | --- | --- |
 | cedar evaluate | `evaluate()` on the fixture's Cedar policy. The requests vary by tool, amount, customer, and verification, so a decision cache could not answer them from one entry. |
 | receipt signature | `dsseSign` over a receipt statement |
-| log append (all) | `MerkleLog.append` on a local file: the lock, reading what other writers appended, the torn-tail check, the write, and the Merkle push, inclusion proof, and root |
+| log append (all) | `MerkleLog.append` on a local file: the lock, reading what other writers appended, the torn-tail check, the write and its fsync, and the Merkle push, inclusion proof, and root |
 | of which Merkle | the push, proof, and root alone, on an in-memory copy of the tree |
 | tree-head signature | `dsseSign` over the new tree head |
 | rego evaluate (alternative) | the same requests decided by the same policy in Rego, compiled once with `opa build`. The script checks that both engines give the same decision for each request. It is skipped when `opa` is not on `PATH`. |
 
-The reference rows time a bare `appendFileSync`, a bare write on a descriptor held open, and the lock owner stamp (see below). There is no network and no fsync. The script writes to a temporary directory and removes it. The site's three numbers (a decision, a gateway call, a verification) come from `scripts/bench.ts`.
+The reference rows time a bare `appendFileSync`, a bare write on a descriptor held open, and the lock owner stamp (see below), with no fsync. There is no network. The script writes to a temporary directory and removes it. The site's three numbers (a decision, a gateway call, a verification) come from `scripts/bench.ts`.
 
 ## On one machine
 
@@ -66,14 +66,26 @@ The same machine and day, interleaved again, before and after this change alone 
 
 A second pair agreed: the log append went from a mean of 1350.9 µs to 159.9 µs. The reference row still times one read of the stamp, which a process now pays once. This change touches only the lock, so the lower Cedar and Rego numbers in the "after" runs are most likely the machine with one `ps` fewer per receipt, not anything in the evaluators. The site's gateway call (`scripts/bench.ts`) went from 2.1 ms to 0.7 ms.
 
+### The append fsyncs its line
+
+An append now fsyncs its line before it returns, so no tree head is signed over a leaf that a power loss can take back (see [what is on disk when an append returns](#what-is-on-disk-when-an-append-returns)). The same machine, 6 December 2026, 2,000 receipts per run, two interleaved pairs, means and medians in microseconds (load average between 5 and 23):
+
+| step | before, mean | before, p50 | after, mean | after, p50 |
+| --- | --- | --- | --- | --- |
+| log append (all), first pair | 170.5 | 156.0 | 3387.9 | 3336.6 |
+| log append (all), second pair | 171.0 | 142.2 | 3642.2 | 3704.0 |
+| of which Merkle, second pair | 7.4 | 6.7 | 12.6 | 10.5 |
+
+On macOS, Node's fsync is `F_FULLFSYNC`, which also flushes the drive's own cache, and it is most of the append: about 3.3 ms. Writers to one log file take turns under its lock, each with its fsync, so one log file takes at most about 300 appends a second here. Elsewhere the cost depends on the disk and the file system. The site's gateway call (`scripts/bench.ts`) went from 0.6 ms to 5.9 ms on this machine.
+
 ## Where the rest of the time goes
 
-The rest of a log append, about 140 µs at the median, is the lock file itself (an exclusive create, the owner record written and read back, and a remove), reading what other writers appended, and the torn-tail check. A gateway on Linux never paid the `ps` cost.
+Most of a log append is now its fsync. The rest, about 140 µs at the median, is the lock file itself (an exclusive create, the owner record written and read back, and a remove), reading what other writers appended, and the torn-tail check. A gateway on Linux never paid the `ps` cost.
 
 No decision is cached, only the parsed policy. Receipts are signed and appended before the call returns, never after: `authorize` never defers, strict mode defers nothing, and a financial operation's receipt does not defer (see the security invariants in `CONTRIBUTING.md`).
 
 ## What is on disk when an append returns
 
-The log line has been written to the file with `O_APPEND`, so it is in the operating system's page cache. Nothing fsyncs the log: neither `appendFileSync` before nor the held descriptor now. A process crash loses nothing that was acknowledged. A power failure or a kernel crash can lose the last appends. A line cut short by a writer that died during its write is moved to `<log>.torn` by the next append, and that leaf was never acknowledged.
+The log line is on the disk: the append fsyncs it before it returns, so before the head over it is signed and handed out. When the log opens its descriptor for appends, it also syncs the file's directory, and each directory that it made for the file, so a new log keeps its name. A process crash, a power failure, or a kernel crash loses no leaf that was acknowledged. A line cut short by a writer that died during its write is moved to `<log>.torn` by the next append, and that leaf was never acknowledged. A whole line whose writer died between its write and its fsync is synced by the next process that reads the file, before it takes the leaf, so no head is signed over it while it is only in memory.
 
-Some other files are fsynced: the issuer writes a receipt it keeps in the outbox with `fsync` on the file and its directory, and an approval's single-use record is synced the same way. A receipt bundle, its authorization file, its salts, and the log are not.
+Other files are fsynced too, each with its directory: a receipt that the issuer keeps in the outbox, a salts file, an authorization file, and an approval's single-use record. A receipt bundle is not.
