@@ -85,7 +85,7 @@ describe("Ed25519 keys whose signatures anyone can forge", () => {
     const did = didOf(NEUTRAL);
     // the constant is what made a registration proof pass without any private key; the key itself is now refused
     expect(() => publicKeyFromDidKey(did)).toThrow();
-    expect(registrationMessage(REGISTRY, "acme", did).length).toBeGreaterThan(0);
+    expect(registrationMessage(REGISTRY, "acme", did, new Date().toISOString()).length).toBeGreaterThan(0);
     const registry = generateKeyPair();
     const env = await passportFor(registry, did);
     expect(verifyPassport(env, [registry], new Date().toISOString())).toMatchObject({ ok: false, error: expect.stringMatching(/agent key does not decode/) });
