@@ -32,6 +32,7 @@ let store: PortalStore;
 let log: RunningLog;
 let portal: RunningPortal;
 let address = 0;
+const logged: string[] = [];
 
 beforeAll(async () => {
   db = new PGlite();
@@ -40,7 +41,7 @@ beforeAll(async () => {
   store = new PortalStore(db);
   await tenancy.addTenant("default", "log.example.test");
   log = await serveLog(postgresResolver(tenancy), generateKeyPair(), { port: 0, admin: { tenancy, host: ADMIN_HOST, portal: store, publicUrl: "https://log.example.test/" } });
-  portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, mail: { apiKey: "re_test", from: "hello@example.test", fetch: async () => new Response("{}", { status: 200 }) }, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: () => {} }, { port: 0 });
+  portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, mail: { apiKey: "re_test", from: "hello@example.test", fetch: async () => new Response("{}", { status: 200 }) }, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: (line) => void logged.push(line) }, { port: 0 });
 }, 60_000);
 
 afterAll(async () => {
@@ -416,7 +417,17 @@ describe("a session ends on the server", () => {
     expect((await get("api/me", session)).status).toBe(200);
     expect((await post("api/logout", {}, session)).status).toBe(200);
     expect((await get("api/me", session)).status).toBe(401);
+    // the signed part names the session: a cookie with more parts is not another session
+    expect((await get("api/me", `${session}.x`)).status).toBe(401);
+    expect((await get("api/me", `${session}.`)).status).toBe(401);
     expect((await get("api/me", other)).status).toBe(200);
+  });
+
+  it("turning on two-step sign-in ends the sessions of the account in the same write", async () => {
+    const u = await account("mfa-store@example.com", { verified: true });
+    expect((await get("api/me", u.cookie)).status).toBe(200);
+    await store.enableMfa(u.id);
+    expect((await get("api/me", u.cookie)).status).toBe(401);
   });
 
   it("a change of two-step sign-in ends the other sessions of the account and goes in the audit; the session that made the change goes on", async () => {
@@ -463,6 +474,14 @@ describe("members", () => {
     ]);
   });
 
+  it("a tenant that must sign in through its identity provider invites only addresses in the provider's domains", async () => {
+    await tenancy.addTenant("only-co", "only-co", "test");
+    await store.setSso({ tenant: "only-co", protocol: "oidc", config: { issuer: "https://idp.only.example", clientId: "c", clientSecret: "s" }, domains: ["only.example"], defaultRole: "readonly", enforced: true });
+    const owner = `custody_session=${signSession(SECRET, (await account("owner@only.example", { verified: true, tenant: "only-co" })).id, undefined, "sso:only-co")}`;
+    expect((await post("api/members", { email: "out@elsewhere.example", role: "readonly" }, owner)).status).toBe(400);
+    expect((await post("api/members", { email: "in@only.example", role: "readonly" }, owner)).status).toBe(200);
+  });
+
   it("invites and verification mails have a limit per address and per account", async () => {
     await tenancy.addTenant("mail-co", "mail-co", "test");
     const owner = await account("owner@mail.example", { verified: true, tenant: "mail-co" });
@@ -501,6 +520,7 @@ describe("a Stripe webhook changes a plan only as payment and the operator allow
     await tenancy.setPlan("comp-co", "team", "operator");
     await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_comp-co", status: "canceled" });
     expect(await state("comp-co")).toEqual(["team", "canceled"]);
+    expect(logged.some((l) => l.includes("left tenant comp-co on team: an operator set the plan last (operator)"))).toBe(true);
   });
 
   it("a checkout that is not paid yet changes no plan; the payment that follows decides", async () => {
@@ -518,8 +538,22 @@ describe("a Stripe webhook changes a plan only as payment and the operator allow
     await hook(t0 + 5, "customer.subscription.deleted", { id: "sub_quick-co", status: "canceled", metadata: { tenant: "quick-co" } });
     await hook(t0 + 5, "checkout.session.completed", checkout("quick-co", "paid"));
     expect(await state("quick-co")).toEqual(["free", "canceled"]);
-    // once a subscription is on record, the metadata of another subscription does not replace it
-    await hook(t0 + 6, "customer.subscription.updated", { id: "sub_other", status: "active", metadata: { tenant: "quick-co" } });
-    expect([...(await state("quick-co")), (await store.billing("quick-co"))?.subscriptionId]).toEqual(["free", "canceled", "sub_quick-co"]);
+  });
+
+  it("a cancellation that arrives before the checkout of a second subscription holds", async () => {
+    await tenancy.addTenant("again-co", "again-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("again-co", "paid"));
+    await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_again-co", status: "canceled" });
+    expect(await state("again-co")).toEqual(["free", "canceled"]);
+    await hook(t0 + 2, "customer.subscription.deleted", { id: "sub_again-2", status: "canceled", metadata: { tenant: "again-co" } });
+    await hook(t0 + 2, "checkout.session.completed", { ...checkout("again-co", "paid"), id: "cs_again-2", subscription: "sub_again-2" });
+    expect([...(await state("again-co")), (await store.billing("again-co"))?.subscriptionId]).toEqual(["free", "canceled", "sub_again-2"]);
+  });
+
+  it("while a subscription is live, the metadata of another subscription does not replace it", async () => {
+    await tenancy.addTenant("live-co", "live-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("live-co", "paid"));
+    await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_other", status: "canceled", metadata: { tenant: "live-co" } });
+    expect([...(await state("live-co")), (await store.billing("live-co"))?.subscriptionId]).toEqual(["team", "active", "sub_live-co"]);
   });
 });

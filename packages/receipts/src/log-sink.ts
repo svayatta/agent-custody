@@ -5,7 +5,7 @@
 // logHandler and serveLog are the other side: a reference log server over node:http, the same code a hosted log runs.
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIPv6, type AddressInfo } from "node:net";
 import { dsseSign, loadPublicKey, type Envelope, type KeyPair } from "./crypto.ts";
 import { createHash } from "node:crypto";
 import { MerkleLog, verifyConsistency } from "./log.ts";
@@ -140,6 +140,19 @@ export function clientAddress(req: IncomingMessage, trustProxy = false): string 
     if (last) return last;
   }
   return req.socket.remoteAddress ?? "?";
+}
+
+/**
+ * The key of a client address for a rate limit. An IPv6 address counts by its /64, because one subscriber usually
+ * holds a whole /64. An IPv4 address, and an IPv6 address that holds an IPv4 address, count whole.
+ */
+export function addressKey(addr: string): string {
+  const a = addr.split("%")[0]!;
+  if (!isIPv6(a) || a.includes(".")) return addr;
+  const [head = "", tail = ""] = a.split("::");
+  const h = head ? head.split(":") : [];
+  const t = a.includes("::") && tail ? tail.split(":") : [];
+  return [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t].slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":") + "::/64";
 }
 
 /** One log as the handler sees it, whatever stands behind it. */
@@ -375,7 +388,7 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
             return json(429, { error: `monthly quota reached: ${q.used} of ${q.quota} appends on the ${q.plan} plan; it resets at the start of next month, or move to a larger plan` }, { "retry-after": String(Math.max(1, Math.ceil((monthEnd - now.getTime()) / 1000))) });
           }
         }
-        const limitKey = token ? createHash("sha256").update(token).digest("hex").slice(0, 16) : `addr:${clientAddress(req, opts.trustProxy)}`;
+        const limitKey = token ? createHash("sha256").update(token).digest("hex").slice(0, 16) : `addr:${addressKey(clientAddress(req, opts.trustProxy))}`;
         if (!limiter.take(limitKey)) return json(429, { error: "too many appends; retry shortly" }, { "retry-after": "1" });
         let body = "";
         for await (const chunk of req) {

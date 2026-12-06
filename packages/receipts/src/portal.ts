@@ -14,7 +14,7 @@ import type { AddressInfo } from "node:net";
 import { postgresCheckpoints, type CheckpointStore } from "./checkpoints.ts";
 import { DESIGN_CSS, LOGO_MARK as MARK } from "./design.ts";
 import { welcomeSheet } from "./log-admin.ts";
-import { clientAddress } from "./log-sink.ts";
+import { addressKey, clientAddress } from "./log-sink.ts";
 import { SITE_NAV, siteUrl } from "./site-links.ts";
 import { PLAN_QUOTAS, RateLimiter, transaction, type AuditEntry, type Plan, type PostgresLike, type PostgresTenancy } from "./log-store.ts";
 import type { Erc8004Resolver } from "./erc8004.ts";
@@ -366,6 +366,7 @@ export class PortalStore {
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}resets (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES ${p}users(id), expires_at TIMESTAMPTZ NOT NULL)`);
         // values that work once: a signed-out session, a SAML assertion, and the request it answers. A row goes when its value would have expired anyway
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}spent (id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL)`);
+        await this.client.query(`CREATE INDEX IF NOT EXISTS ${p}spent_expires ON ${p}spent (expires_at)`);
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}sso (tenant_id TEXT PRIMARY KEY, protocol TEXT NOT NULL, config TEXT NOT NULL, domains TEXT[] NOT NULL, default_role TEXT NOT NULL, enforced BOOLEAN NOT NULL DEFAULT false, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
       })();
     }
@@ -507,11 +508,6 @@ export class PortalStore {
     const rows = (await this.client.query(`SELECT id, email, created_at, email_verified_at, sessions_after FROM ${this.p}users WHERE id = $1 AND ($2::text IS NULL OR NOT EXISTS (SELECT 1 FROM ${this.p}spent WHERE id = $2))`, [id, session ? sessionKey(session) : null])).rows as Record<string, unknown>[];
     return rows[0] ? PortalStore.asUser(rows[0]) : null;
   }
-  /** Ends every session and MFA cookie of the account signed before `at`. */
-  async endSessions(userId: string, at = Date.now()): Promise<void> {
-    await this.init();
-    await this.client.query(`UPDATE ${this.p}users SET sessions_after = $2 WHERE id = $1`, [userId, at]);
-  }
   /** Marks each value used until `until` (ms). False when one of them was used already. */
   async spend(ids: string[], until: number): Promise<boolean> {
     await this.init();
@@ -613,9 +609,10 @@ export class PortalStore {
     await this.init();
     return (await this.client.query(`UPDATE ${this.p}users SET mfa_last_step = $2 WHERE id = $1 AND (mfa_last_step IS NULL OR mfa_last_step < $2) RETURNING id`, [userId, step])).rows.length > 0;
   }
+  /** Turns MFA on and ends every session of the account, in one statement. */
   async enableMfa(userId: string): Promise<void> {
     await this.init();
-    await this.client.query(`UPDATE ${this.p}users SET mfa_enabled_at = now() WHERE id = $1`, [userId]);
+    await this.client.query(`UPDATE ${this.p}users SET mfa_enabled_at = now(), sessions_after = $2 WHERE id = $1`, [userId, Date.now()]);
   }
   /** Turns MFA off and ends every session of the account. */
   async resetMfa(email: string): Promise<boolean> {
@@ -630,6 +627,10 @@ export class PortalStore {
     if (!ROLES.includes(s.defaultRole) || s.defaultRole === "owner") throw new Error("the default role of an SSO member is readonly, reviewer, or admin");
     const held = (await this.client.query(`SELECT tenant_id, domains FROM ${this.p}sso WHERE tenant_id <> $1 AND domains && $2::text[]`, [s.tenant, domains])).rows as { tenant_id: string; domains: string[] }[];
     if (held[0]) throw new Error(`the domain ${domains.find((d) => held[0]!.domains.includes(d))} belongs to tenant ${held[0].tenant_id} already`);
+    // another IdP, or another protocol, names each member with a new subject: the old subjects go with the old IdP
+    const idp = (x: SsoSetting) => `${x.protocol} ${x.protocol === "oidc" ? (x.config as OidcConfig).issuer : ((x.config as SamlConfig).idpIssuer ?? (x.config as SamlConfig).entryPoint)}`;
+    const before = await this.ssoOf(s.tenant);
+    if (before && idp(before) !== idp(s)) await this.client.query(`DELETE FROM ${this.p}identities WHERE provider = $1`, [`sso:${s.tenant}`]);
     await this.client.query(
       `INSERT INTO ${this.p}sso (tenant_id, protocol, config, domains, default_role, enforced, updated_at) VALUES ($1, $2, $3, $4::text[], $5, $6, now())
        ON CONFLICT (tenant_id) DO UPDATE SET protocol = EXCLUDED.protocol, config = EXCLUDED.config, domains = EXCLUDED.domains, default_role = EXCLUDED.default_role, enforced = EXCLUDED.enforced, updated_at = now()`,
@@ -649,6 +650,7 @@ export class PortalStore {
   }
   async removeSso(tenant: string): Promise<boolean> {
     await this.init();
+    await this.client.query(`DELETE FROM ${this.p}identities WHERE provider = $1`, [`sso:${tenant}`]);
     return (await this.client.query(`DELETE FROM ${this.p}sso WHERE tenant_id = $1 RETURNING tenant_id`, [tenant])).rows.length > 0;
   }
   /**
@@ -660,14 +662,17 @@ export class PortalStore {
    * unverified member of another tenant that has other members, who is refused. An account with
    * no tenant joins with the role of an invite to the address, or else the default role. A member that an admin
    * removed joins again only through a new invite. An account that the IdP knows under another subject is refused:
-   * the IdP can give an address to another person. A transient subject is new at each sign-in, so it is not checked. `joined` is the role when the account joined the tenant now.
+   * the IdP can give an address to another person. A transient subject is new at each sign-in, so it is stored as
+   * `transient:<email>`, and only a persistent subject refuses another. `joined` is the role when the account joined the tenant now.
    */
   async findOrCreateSsoUser(s: SsoSetting, id: SsoIdentity, closed = false): Promise<PortalUser & { joined?: Role }> {
     await this.init();
     const provider = `sso:${s.tenant}`;
     const parts = id.email.split("@");
     if (parts.length !== 2 || !s.domains.includes(parts[1]!)) throw new SsoRefusedError(`the address ${id.email} is not in a domain that signs in to ${s.tenant} through single sign-on`);
-    const linked = (await this.client.query(`SELECT user_id FROM ${this.p}identities WHERE provider = $1 AND subject = $2`, [provider, id.subject])).rows as { user_id: string }[];
+    // a transient subject is new at each sign-in, so the address stands for it, in one row per account
+    const subject = id.transient ? `transient:${id.email}` : id.subject;
+    const linked = (await this.client.query(`SELECT user_id FROM ${this.p}identities WHERE provider = $1 AND subject = $2`, [provider, subject])).rows as { user_id: string }[];
     let user = linked[0] ? await this.user(linked[0].user_id) : null;
     const known = !!user;
     user ??= await this.userByEmail(id.email);
@@ -678,7 +683,7 @@ export class PortalStore {
     if (closed && home !== s.tenant) throw new SsoRefusedError(`${s.tenant} is disabled; it takes no new member`);
     // deleting an unverified account would strand the other members of the tenant that it belongs to
     if (home && home !== s.tenant && (!unverified || (await this.client.query(`SELECT 1 FROM ${this.p}members WHERE tenant_id = $1 AND user_id <> $2 LIMIT 1`, [home, user!.id])).rows.length)) throw new SsoRefusedError(`the account ${id.email} belongs to another tenant`);
-    if (user && !known && !unverified && !id.transient && (await this.identities(user.id)).includes(provider)) throw new SsoRefusedError(`the address ${id.email} belongs to a member who signs in with another identity at this identity provider; an admin must remove that member first`);
+    if (user && !known && !unverified && (await this.client.query(`SELECT 1 FROM ${this.p}identities WHERE user_id = $1 AND provider = $2 AND subject NOT LIKE 'transient:%' LIMIT 1`, [user.id, provider])).rows.length) throw new SsoRefusedError(`the address ${id.email} belongs to a member who signs in with another identity at this identity provider; an admin must remove that member first`);
     let role = s.defaultRole;
     if (home !== s.tenant) {
       const invited = await this.takeInvite(s.tenant, id.email);
@@ -696,7 +701,7 @@ export class PortalStore {
       user = await this.createUser(id.email, randomBytes(32).toString("hex"));
       await this.markEmailVerified(user.id);
     }
-    if (!known && !(await this.linkIdentity(provider, id.subject, id.email, user.id))) throw new SsoRefusedError("this identity was linked to another account at the same moment; try again");
+    if (!known && !(await this.linkIdentity(provider, subject, id.email, user.id))) throw new SsoRefusedError("this identity was linked to another account at the same moment; try again");
     if (home) return user;
     await this.addMember(user.id, s.tenant, role);
     return { ...user, joined: role };
@@ -747,8 +752,8 @@ export class PortalStore {
 
 // ---- sessions ----
 const b64u = (b: Buffer) => b.toString("base64url");
-/** The key of a signed-out session in the spent table: the cookie's hash, never the cookie. */
-const sessionKey = (cookie: string) => `session:${sha256(cookie)}`;
+/** The key of a signed-out session in the spent table: the hash of the cookie's signed body, never the cookie. */
+const sessionKey = (cookie: string) => `session:${sha256(cookie.split(".")[0]!)}`;
 /** `via` records how the user signed in, for example `sso:acme`. */
 export function signSession(secret: string, userId: string, ttlMs = 14 * 86_400_000, via?: string): string {
   const body = b64u(Buffer.from(JSON.stringify({ u: userId, e: Date.now() + ttlMs, i: Date.now(), ...(via ? { a: via } : {}) })));
@@ -756,7 +761,10 @@ export function signSession(secret: string, userId: string, ttlMs = 14 * 86_400_
 }
 function readClaims(secret: string, cookie: string | undefined): { u: string; a?: string; i: number; e: number } | null {
   if (!cookie) return null;
-  const [body, mac] = cookie.split(".");
+  // exactly the signed body and its MAC: an added part would make another cookie for the same session
+  const parts = cookie.split(".");
+  if (parts.length !== 2) return null;
+  const [body, mac] = parts as [string, string];
   if (!body || !mac) return null;
   // compared as bytes: timingSafeEqual throws on two strings of equal length whose byte lengths differ
   const expected = Buffer.from(createHmac("sha256", secret).update(body).digest("base64url"));
@@ -1051,7 +1059,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
       return void res.end(JSON.stringify({ error: "the request target is not a path" }));
     }
-    const addr = clientAddress(req, o.trustProxy);
+    const addr = addressKey(clientAddress(req, o.trustProxy));
     const json = (status: number, body: unknown, headers: Record<string, string | string[]> = {}) => {
       res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
       res.end(JSON.stringify(body));
@@ -1161,11 +1169,11 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
         const obj = event.data.object;
         // A checkout's events name the tenant as the client reference. A subscription's events carry the subscription
         // id that the billing record holds, or, when they arrive before the checkout's, the tenant in the metadata that
-        // the checkout gave the subscription. The metadata counts only while the tenant has no subscription on record.
+        // the checkout gave the subscription. The metadata counts only while the tenant has no live subscription on record.
         const checkout = ["checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed"].includes(event.type);
         const subscription = event.type === "customer.subscription.deleted" || event.type === "customer.subscription.updated";
         const known = async (id: unknown) => (typeof id === "string" && id && (await o.tenancy.tenant(id)) ? id : null);
-        const early = async (id: unknown) => { const t = await known(id); return t && !(await store.billing(t))?.subscriptionId ? t : null; };
+        const early = async (id: unknown) => { const t = await known(id); const b = t ? await store.billing(t) : null; return t && (!b?.subscriptionId || b.status === "canceled") ? t : null; };
         const tenant = checkout ? await known(obj.client_reference_id) : subscription ? ((await store.tenantBySubscription(String(obj.id ?? ""))) ?? (await early((obj.metadata as Record<string, unknown> | undefined)?.tenant))) : null;
         const prior = tenant ? await store.billing(tenant) : null;
         const customerId = obj.customer ? String(obj.customer) : null;
@@ -1177,19 +1185,22 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
           // the plan moves only on a paid payment: a bank debit completes the checkout unpaid, and pays or fails later
           const paid = obj.payment_status === "paid";
           await store.setBilling(tenant, { customerId, subscriptionId: obj.subscription ? String(obj.subscription) : null, status: paid ? "active" : event.type === "checkout.session.async_payment_failed" ? "payment_failed" : "incomplete", eventCreated: event.created });
-          // a checkout raises the free plan only, so a plan that the operator set higher stays
-          if (paid && (await o.tenancy.tenant(tenant))?.plan === "free") {
-            await o.tenancy.setPlan(tenant, "team", "stripe:checkout");
-            log(`agent-custody portal: tenant ${tenant} moved to team by checkout ${String(obj.id ?? "")}`);
-          }
+          // a checkout raises the free plan only, so a plan that the operator set higher stays; checked under the tenant's lock
+          if (paid) await o.tenancy.setPlan(tenant, "team", "stripe:checkout", (current) => {
+            log(current === "free" ? `agent-custody portal: tenant ${tenant} moved to team by checkout ${String(obj.id ?? "")}` : `agent-custody portal: checkout ${String(obj.id ?? "")} left tenant ${tenant} on ${current}: a checkout raises only the free plan`);
+            return current === "free";
+          });
         } else if (tenant) {
           const status = event.type === "customer.subscription.deleted" ? "canceled" : String(obj.status ?? "unknown");
           await store.setBilling(tenant, { customerId, subscriptionId: String(obj.id), status, eventCreated: event.created });
           const plan: Plan = status === "active" || status === "trialing" || status === "past_due" ? "team" : "free";
-          const current = (await o.tenancy.tenant(tenant))?.plan;
           // a webhook moves a tenant between free and team only, and never undoes the operator's last change of the plan
-          const lastChange = (await o.tenancy.audit({ tenant, action: "tenant.plan", limit: 1 }))[0];
-          if ((current === "free" || current === "team") && current !== plan && (!lastChange || lastChange.actor.startsWith("stripe:"))) await o.tenancy.setPlan(tenant, plan, `stripe:${event.type}`);
+          await o.tenancy.setPlan(tenant, plan, `stripe:${event.type}`, (current, lastBy) => {
+            if (current === plan || (current !== "free" && current !== "team")) return false;
+            if (!lastBy || lastBy.startsWith("stripe:")) return true;
+            log(`agent-custody portal: ${event.type} ${event.id} left tenant ${tenant} on ${current}: an operator set the plan last (${lastBy})`);
+            return false;
+          });
         }
         await store.noteStripeEvent(event.id);
         return json(200, { received: true });
@@ -1357,7 +1368,7 @@ fetch("/api/verify-email", { method: "POST", headers: { "content-type": "applica
             if (kind !== "saml" || flowTenant !== t || !samlResponse) return refuse(400, "The sign-in did not start here, or took too long. Go back and try again.");
             const saml = await samlValidate(conf.config as SamlConfig, { ...sp, samlResponse, requestId: requestId! });
             // an assertion signs in once, and so does the request that it answers
-            if (!(await store.spend([`saml:${t}:${saml.assertionId}`, `saml-request:${requestId}`], Math.max(saml.validUntil, Date.now() + 600_000)))) throw new Error("the SAML assertion was used already");
+            if (!(await store.spend([`saml:${t}:${saml.assertionId}`, `saml-request:${requestId}`], Math.min(Math.max(saml.validUntil, Date.now() + 600_000), Date.now() + 86_400_000)))) throw new Error("the SAML assertion was used already");
             id = saml;
           } else {
             return refuse(404, "Not found.");
@@ -1572,7 +1583,6 @@ document.getElementById("f").onsubmit = async (e) => {
         if (refused) return json(refused.status, refused.body);
         // a change of MFA ends every other session of the account
         if (on) await store.resetMfa(user.email);
-        else await store.endSessions(user.id);
         await record(on ? "user.mfa-off" : "user.mfa-on", { email: user.email });
         log(`agent-custody portal: ${user.email} turned MFA ${on ? "off" : "on"}`);
         return json(200, { mfa: !on, ...(on ? {} : { recoveryCodes: await store.newRecoveryCodes(user.id) }) }, renewed());
@@ -1671,6 +1681,8 @@ document.getElementById("f").onsubmit = async (e) => {
         const role = String(b.role ?? "");
         if (!isEmail(email)) return json(400, { error: "a valid email address is needed" });
         if (!(ROLES as readonly string[]).includes(role)) return json(400, { error: `role must be one of ${ROLES.join(", ")}` });
+        // in an enforced tenant the invitee joins through the IdP, which signs in only the tenant's domains
+        if (ssoConf?.enforced && !ssoConf.domains.includes(email.split("@")[1]!)) return json(400, { error: `this tenant signs in through its identity provider, which covers ${ssoConf.domains.join(", ")}; invite an address in one of those domains` });
         // A tenant gets a second member only from an account that proved its address. An account that did not prove it
         // stays the only member of its tenant, so findOrCreateSsoUser can give the address to the person the IdP names.
         if (!user.emailVerifiedAt) return json(403, { error: "verify your email address first, then invite members" });

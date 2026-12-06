@@ -1255,6 +1255,7 @@ describe("enterprise sign-in", () => {
     store = new PortalStore(db);
     await tenancy.addTenant("sso-co", "sso-co", "test");
     await tenancy.addTenant("other-co", "other-co", "test");
+    await tenancy.addTenant("move-co", "move-co", "test");
   }, 60_000);
   afterAll(async () => { await p3?.close(); });
 
@@ -1436,11 +1437,30 @@ describe("enterprise sign-in", () => {
     const recycled = await signIn("sso-co", { email: "kim@sso.example", sub: "kim-2" });
     expect([recycled.status, sessionOf(recycled)]).toEqual([403, undefined]);
     expect(await me(sessionOf(await signIn("sso-co", { email: "kim@sso.example", sub: "kim-1" }))!)).toMatchObject({ email: "kim@sso.example", tenant: "sso-co" });
-    // a SAML transient subject is new at each sign-in, so the address names the person
+    // a SAML transient subject is new at each sign-in: the address names the person, in one link, and a person
+    // with a persistent subject at the provider does not sign in through a transient one
     const conf = (await store.ssoOf("sso-co"))!;
-    const kim = await store.userByEmail("kim@sso.example");
-    expect((await store.findOrCreateSsoUser(conf, { subject: "_t1", email: "kim@sso.example", transient: true })).id).toBe(kim!.id);
-    expect((await store.findOrCreateSsoUser(conf, { subject: "_t2", email: "kim@sso.example", transient: true })).id).toBe(kim!.id);
+    await expect(store.findOrCreateSsoUser(conf, { subject: "_t0", email: "kim@sso.example", transient: true })).rejects.toThrow(/another identity/);
+    const tia = await store.findOrCreateSsoUser(conf, { subject: "_t1", email: "tia@sso.example", transient: true });
+    expect((await store.findOrCreateSsoUser(conf, { subject: "_t2", email: "tia@sso.example", transient: true })).id).toBe(tia.id);
+    expect((await db.query("SELECT subject FROM portal_identities WHERE user_id = $1", [tia.id])).rows).toEqual([{ subject: "transient:tia@sso.example" }]);
+  });
+
+  it("a change of the provider or the protocol unlinks the members, so each signs in with the new subject; a removal unlinks too", async () => {
+    const at = (issuer: string, protocol: "oidc" | "saml" = "oidc") => ({ tenant: "move-co", protocol, config: protocol === "oidc" ? { ...oidc, issuer } : { entryPoint: `${issuer}/sso`, idpCert: "unused", idpIssuer: issuer }, domains: ["move.example"], defaultRole: "readonly" as Role, enforced: false });
+    const lee = (conf: Awaited<ReturnType<typeof store.ssoOf>>, subject: string) => store.findOrCreateSsoUser(conf!, { subject, email: "lee@move.example" });
+    await store.setSso(at("https://old.move.example"));
+    const first = await lee(await store.ssoOf("move-co"), "lee-1");
+    // the same provider with other settings keeps the links
+    await store.setSso({ ...at("https://old.move.example"), defaultRole: "reviewer" });
+    await expect(lee(await store.ssoOf("move-co"), "lee-x")).rejects.toThrow(/another identity/);
+    await store.setSso(at("https://new.move.example"));
+    expect((await lee(await store.ssoOf("move-co"), "lee-2")).id).toBe(first.id);
+    await store.setSso(at("https://new.move.example", "saml"));
+    expect((await lee(await store.ssoOf("move-co"), "lee-3")).id).toBe(first.id);
+    expect(await store.removeSso("move-co")).toBe(true);
+    await store.setSso(at("https://new.move.example", "saml"));
+    expect((await lee(await store.ssoOf("move-co"), "lee-4")).id).toBe(first.id);
   });
 
   it("a removal holds by address after the account is made again under a new id", async () => {

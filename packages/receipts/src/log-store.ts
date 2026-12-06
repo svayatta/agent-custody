@@ -487,11 +487,11 @@ export class PostgresTenancy {
     await q(`INSERT INTO ${this.prefix}audit (actor, action, tenant_id, detail) VALUES ($1, $2, $3, $4)`, [actor ?? "unattributed", action, tenantId, JSON.stringify(detail)]);
   }
 
-  /** Administrative actions, newest first; for one tenant, one action, and only entries older than the id `before`, when given. What the admin page shows and a tenant's export carries. */
-  async audit(opts: { tenant?: string; limit?: number; before?: number; action?: AuditEntry["action"] } = {}): Promise<AuditEntry[]> {
+  /** Administrative actions, newest first; for one tenant when given, and only entries older than the id `before` when given. What the admin page shows and a tenant's export carries. */
+  async audit(opts: { tenant?: string; limit?: number; before?: number } = {}): Promise<AuditEntry[]> {
     await this.init();
     const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? 200)), 1000);
-    const rows = (await this.client.query(`SELECT id, at, actor, action, tenant_id, detail FROM ${this.prefix}audit WHERE ($1::text IS NULL OR tenant_id = $1) AND ($2::bigint IS NULL OR id < $2) AND ($3::text IS NULL OR action = $3) ORDER BY id DESC LIMIT ${limit}`, [opts.tenant ?? null, opts.before ?? null, opts.action ?? null])).rows as Record<string, unknown>[];
+    const rows = (await this.client.query(`SELECT id, at, actor, action, tenant_id, detail FROM ${this.prefix}audit WHERE ($1::text IS NULL OR tenant_id = $1) AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT ${limit}`, [opts.tenant ?? null, opts.before ?? null])).rows as Record<string, unknown>[];
     return rows.map((r) => ({ id: Number(r.id), at: new Date(r.at as string).toISOString(), actor: String(r.actor), action: r.action as AuditEntry["action"], tenantId: r.tenant_id === null || r.tenant_id === undefined ? null : String(r.tenant_id), detail: (typeof r.detail === "string" ? JSON.parse(r.detail) : r.detail) as Record<string, unknown> }));
   }
 
@@ -570,15 +570,27 @@ export class PostgresTenancy {
     return this.row(rows[0]!);
   }
 
-  /** Moves a tenant to a plan; the quota applies from the next append. */
-  async setPlan(id: string, plan: Plan, by?: string): Promise<Tenant> {
+  /**
+   * Moves a tenant to a plan; the quota applies from the next append. Sets the plan and writes its audit row, in one transaction that locks the tenant's row. `allow`, when given, gets
+   * the current plan and the actor of the last plan change under that lock, and can refuse the change: the tenant
+   * then comes back as it is.
+   */
+  async setPlan(id: string, plan: Plan, by?: string, allow?: (current: Plan, lastBy: string | null) => boolean): Promise<Tenant> {
     if (!PLANS.includes(plan)) throw new Error(`unknown plan ${plan}; one of ${PLANS.join(", ")}`);
     await this.init();
-    const rows = (await this.client.query(`UPDATE ${this.prefix}tenants SET plan = $2 WHERE id = $1 RETURNING id, log_id, plan, created_at, disabled_at`, [id, plan])).rows as Record<string, unknown>[];
-    if (!rows[0]) throw new Error(`unknown tenant ${id}`);
+    const row = await transaction(this.client, async (q) => {
+      const current = (await q(`SELECT id, log_id, plan, created_at, disabled_at FROM ${this.prefix}tenants WHERE id = $1 FOR UPDATE`, [id])).rows[0] as Record<string, unknown> | undefined;
+      if (!current) throw new Error(`unknown tenant ${id}`);
+      if (allow) {
+        const last = (await q(`SELECT actor FROM ${this.prefix}audit WHERE tenant_id = $1 AND action = 'tenant.plan' ORDER BY id DESC LIMIT 1`, [id])).rows[0] as { actor: string } | undefined;
+        if (!allow(current.plan as Plan, last?.actor ?? null)) return current;
+      }
+      const rows = (await q(`UPDATE ${this.prefix}tenants SET plan = $2 WHERE id = $1 RETURNING id, log_id, plan, created_at, disabled_at`, [id, plan])).rows as Record<string, unknown>[];
+      await this.record(by, "tenant.plan", id, { plan }, q);
+      return rows[0]!;
+    });
     this.tenantCache.delete(id);
-    await this.record(by, "tenant.plan", id, { plan });
-    return this.row(rows[0]);
+    return this.row(row);
   }
 
   /** The tenant's plan, appends this month, and the plan's quota. Cached ten seconds, so a burst may overshoot slightly. */
@@ -801,16 +813,18 @@ export class RateLimiter {
     return Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
   }
   /**
-   * Takes one unit for the key; false when the key must wait. At most 10,000 keys are kept. A key is forgotten only
-   * when its allowance is full again, so a key that must wait is never forgotten. While every kept key still has a
-   * spent allowance, a new key is refused.
+   * Takes one unit for the key; false when the key must wait. A new key always gets its allowance. At most 10,000
+   * keys are kept: at the limit, the tenth of the keys whose allowance is nearest to full is forgotten, so a key that
+   * must wait goes only after the keys that are fuller.
    */
   take(key: string, now = Date.now()): boolean {
     let b = this.buckets.get(key);
     if (!b) {
-      // ponytail: a full scan per new key at the limit; a queue ordered by refill time if the scan shows in a profile
-      if (this.buckets.size >= RateLimiter.MAX_KEYS) for (const [k, v] of this.buckets) if (this.level(v, now) >= this.burst) this.buckets.delete(k);
-      if (this.buckets.size >= RateLimiter.MAX_KEYS) return false;
+      // ponytail: one sort of the kept keys per thousand new keys at the limit; a heap ordered by refill time if it shows in a profile
+      if (this.buckets.size >= RateLimiter.MAX_KEYS) {
+        const fullest = [...this.buckets].map(([k, v]) => [k, this.level(v, now)] as const).sort((x, y) => y[1] - x[1]);
+        for (const [k] of fullest.slice(0, RateLimiter.MAX_KEYS / 10)) this.buckets.delete(k);
+      }
       b = { tokens: this.burst, at: now };
       this.buckets.set(key, b);
     }
