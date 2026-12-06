@@ -17,6 +17,8 @@ The agent configures none of them. It connects to the gateway as an MCP server, 
 
 A complete, usable layout, one config directory with a policy, is in [deploy/gateway/example](https://github.com/svayatta/agent-custody/tree/main/deploy/gateway/example).
 
+**The config's version.** A config can name the version of its format: `"version": 1`. A config without it is version 1. This release reads version 1 only, so every config that loaded before still loads. It refuses any other version at start, and the error says which versions it reads: `version: this release reads config version 1, not 2`. A later release that renames or removes a key will read a new version, so that a config written for one release is never read as another's. The door, egress witness, ACS guardian, and SDK configs work the same way.
+
 ## How a call is decided
 
 For each call, in this order, and a refusal at any step is a signed receipt:
@@ -196,6 +198,7 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | it checks | an error or a warning |
 | --- | --- |
 | the config parses, with each problem and its path | **error** |
+| a `version` that this release does not read (it reads 1; a config without `version` is 1) | **error**, named before any other problem in the config |
 | a key that is not in the schema, at any depth (a typo such as `precomit` or `log.hashonly`), which the gateway refuses at start | **error**, with its path and the key it nearly is; the other checks run once the config loads |
 | the gateway key loads, and is not readable by other users | error, and a warning |
 | every trusted principal key loads | error |
@@ -218,6 +221,7 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `environment variable X is not set` | a `tokenEnv`, `headerEnv`, `log.tokenEnv`, or `captureKeyEnv` names a variable the process does not have | set it where the gateway runs |
 | `tool "t" is offered by both upstream "a" and upstream "b"` | two upstreams offer one name | rename one (give REST and A2A tools a prefix) |
 | `unknown key "k" (did you mean "key"?)` | a key that the schema does not know, at any depth, after the path of the object that holds it. Earlier releases dropped such a key, and the setting it was meant for kept its default | correct the spelling or remove the key, then see what the corrected setting does |
+| `version: this release reads config version 1, not 2` | the config names a version of the format that this release does not read, such as a config written for a later release | run a release that reads that version, or write the config for this release and set `version` to 1 |
 | `exactly one of upstream or upstreams is required` | both, or neither | use `upstream` for one source and `upstreams` for several |
 | `exactly one of logFile or log is required` | both, or neither | a local file, or a remote log |
 | `precommit with a remote log needs log.keys` | a remote log gating consequential calls without a pinned key | add the log's public key file to `log.keys` |

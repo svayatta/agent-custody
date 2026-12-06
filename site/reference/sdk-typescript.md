@@ -26,6 +26,7 @@ const issuer = createSdkIssuer(loadSdkConfig("sdk.json"));
 
 | field | meaning |
 | --- | --- |
+| `version` | *optional* `1`, the version of the config format, as for the [gateway config](./gateway#the-config-file); any other version is refused |
 | `agentId` | recorded on every receipt as the agent, `claimed` |
 | `principalId` | *optional*, recorded as the principal, `claimed` |
 | `identity.keyFile` | the application's Ed25519 key; signs receipts |

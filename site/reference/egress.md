@@ -12,6 +12,7 @@ It sees the destination, the times, and the byte counts. It never sees payloads.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
+| `version` | `1` | `1` | the version of the config format, as for the [gateway](./gateway#the-config-file); any other version is refused |
 | `identity.keyFile` | path | required | the witness's signing key |
 | `agents` | `{ id, secretEnv }[]` | required, at least one | each agent and the environment variable holding its proxy secret; ids are unique, with no colon or whitespace. Only the witness and that agent hold a secret, never the gateway, which could otherwise connect through the witness as that agent. In the docker compose lockdown each agent's secret is in `lockdown/agents/<agent>.env`, and the gateway image runs no command but `egress` with an `EGRESS_SECRET_*` variable in its environment ([credential custody](/guide/credential-custody)) |
 | `policyFile` | path | required | Cedar, or Rego when the name ends in `.rego` (compiled by `opa build`, which must be on `PATH` when it loads); re-read when it changes, and a file that does not parse or compile leaves the policy in force. A changed Rego file is compiled on the first connection after the change, synchronously: the whole witness waits for `opa build`, typically a few hundred milliseconds, so every other connection waits too. The compile has no deadline, so an `opa` that hangs stalls the witness until it exits or the process is killed. A file that does not compile is compiled once, not again until it changes |

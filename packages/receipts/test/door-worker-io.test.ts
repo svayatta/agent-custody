@@ -227,6 +227,11 @@ describe("the Worker's config", () => {
     for (const [extra, why] of cases) expect(() => workerDoorConfig(baseEnv({ DOOR_CONFIG: JSON.stringify({ routes: [], ...extra }) }))).toThrow(why);
   });
 
+  it("reads config version 1, or no version, and refuses any other, as a Node door does", () => {
+    expect(workerDoorConfig(baseEnv({ DOOR_CONFIG: JSON.stringify({ version: 1, routes: [] }) })).version).toBe(1);
+    expect(() => workerDoorConfig(baseEnv({ DOOR_CONFIG: JSON.stringify({ version: 2, routes: [] }) }))).toThrow("DOOR_CONFIG is not a valid door config: version: this release reads config version 1, not 2");
+  });
+
   it("names a missing binding", () => {
     expect(() => workerDoorConfig(baseEnv({ DOOR_POLICY: "" }))).toThrow(/needs DOOR_POLICY/);
     expect(() => workerDoorConfig({ ...baseEnv(), RECEIPTS: undefined as unknown as R2BucketLike })).toThrow(/RECEIPTS bucket/);

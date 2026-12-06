@@ -36,6 +36,7 @@ A reverse proxy in front of your own website, API, or forms. Where the [gateway]
 
 | field | type | meaning |
 | --- | --- | --- |
+| `version` | `1`, optional | the version of the config format, as for the [gateway](./gateway#the-config-file): a config without it is version 1, and any other version is refused, in `DOOR_CONFIG` too |
 | `identity.keyFile` | path | the door's Ed25519 private key; signs every receipt |
 | `origin.url` | URL | where allowed arrivals are relayed; a path in it is kept as the prefix of every relayed path. Required by the proxy unless `authz`; absent for the [in-process door](#in-process) |
 | `authz` | boolean, optional | answer nginx `auth_request` and Envoy `ext_authz` checks instead of relaying ([authz mode](#authz-mode)); `origin` is then not needed and not used. Requires `trustProxy: true` |

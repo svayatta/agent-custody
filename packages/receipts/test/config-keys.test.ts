@@ -113,6 +113,28 @@ describe("a config key that the schema does not know", () => {
   });
 });
 
+// A config may say which version of the format it is written in. A later release that renames a key reads a new
+// version, so this release refuses a config written for that one by its version, before its keys. A config without a
+// version is version 1, so every config that loaded before still loads.
+describe("a config's version", () => {
+  it.each(CONFIGS)("$kind: version 1 or no version loads, and any other version is refused with the versions this release reads", ({ load, config }) => {
+    expect(load(write(config(), (c) => { c.version = 1; })).version).toBe(1);
+    expect(() => load(write(config(), (c) => { delete c.version; }))).not.toThrow();
+    expect(() => load(write(config(), (c) => { c.version = 2; }))).toThrow("is not a valid config: version: this release reads config version 1, not 2");
+    expect(() => load(write(config(), (c) => { c.version = "1"; }))).toThrow('version: this release reads config version 1, not "1"');
+  });
+
+  it("a config of a later version is told its version first, before the keys this release does not know", () => {
+    const message = thrown(() => loadConfig(write(gatewayExample(), (c) => { c.version = 2; c.stict = true; })));
+    expect(message).toMatch(/is not a valid config: version: this release reads config version 1, not 2; unknown key "stict"/);
+  });
+
+  it("check refuses a version this release does not read", async () => {
+    const f = buildFixture(tmp("check-version"));
+    expect(await checkConfig(write(read(f.configFile), (c) => { c.version = 2; }))).toContainEqual({ level: "error", check: "config", message: "version: this release reads config version 1, not 2" });
+  });
+});
+
 type Def = { type: string; shape?: Record<string, z.core.$ZodType>; catchall?: z.core.$ZodType; innerType?: z.core.$ZodType; element?: z.core.$ZodType; options?: z.core.$ZodType[]; valueType?: z.core.$ZodType; in?: z.core.$ZodType; out?: z.core.$ZodType };
 
 /** The path of every object under `schema` that drops a key it does not know. A type the walk does not know fails the test. */
