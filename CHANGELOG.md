@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Tests: two slow tests in `packages/receipts` get their own time budget.** Both ran close to vitest's 30-second budget for one test, or past it: one failed the 0.17.0 release gate once, and the other fails a local `bun run ci` on a Mac. `completeness.test.ts` ("the CLI takes the key from the environment and refuses what it cannot check") starts the CLI nine times, once for each refusal, and each start loads the whole CLI: on a loaded CI runner the nine took 22.6 and 33.3 seconds. `door-error-rates.test.ts` ("the published page holds the numbers and kinds the door produces now") builds the published set, 200 arrivals of each kind: 2,600 door receipts. Since 0.17.0 each receipt fsyncs its salts file and the salts directory, and on macOS an fsync flushes the drive's cache, so the set takes about 30 seconds to build there. Each test now has 120 seconds, and the budget for the others stays at 30. The tests check what they checked before: the page's numbers are for 200 arrivals of each kind, and each refusal is its own rule. The fsync stays, so a receipt on disk always has the salts that open its withheld values.
+
 ## 0.17.0 — 2026-12-06
 
 ### Breaking changes and operator steps

@@ -469,6 +469,8 @@ describe("completeness from the provider's side", () => {
     await expect(report).rejects.toThrow(/HTTP 401/);
   });
 
+  // nine CLI processes, one for each refusal, and each one loads the whole CLI: on a loaded CI runner that has taken
+  // over 30 s in all
   it("the CLI takes the key from the environment and refuses what it cannot check", () => {
     const cli = join(import.meta.dirname, "..", "src", "cli.ts");
     const base = ["--import", "tsx", cli, "completeness", "--receipts", fx.receiptsDir, "--control-point-key", fx.gatewayPub, "--tool", "stripe.refund", "--since", new Date(sinceMs).toISOString(), "--until", new Date(untilMs).toISOString()];
@@ -485,7 +487,7 @@ describe("completeness from the provider's side", () => {
     expect(run(["--provider", "stripe", "--repo", "acme/shop", "--key-env", "K"], { K: KEY }).stderr).toMatch(/--repo is for --provider github/);
     expect(run(["--provider", "github", "--repo", "acme/shop", "--key-env", "COMPLETENESS_TEST_KEY"]).stderr).toMatch(/COMPLETENESS_TEST_KEY is not set/);
     expect(run(["--provider", "github", "--repo", "acme/shop", "--key-env", "K", "--object", "refunds"], { K: KEY }).stderr).toMatch(/--object is one of pushes, merges, releases/);
-  });
+  }, 120_000);
 });
 
 /** Answers the activity and releases lists the way GitHub does: an array, one entry a page, the next page in a Link header. */

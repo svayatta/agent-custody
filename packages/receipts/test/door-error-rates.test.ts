@@ -104,12 +104,14 @@ describe("door error rates", () => {
     expect(new Set(set.labels.map((l) => l.kind))).toEqual(new Set(DOOR_TEST_KINDS.map((k) => k.kind)));
   });
 
+  // the published set is 2,600 door receipts, and each one fsyncs its salts file and the salts directory: on macOS an
+  // fsync flushes the drive's cache, so the set takes about 30 s to build there
   it("the published page holds the numbers and kinds the door produces now (node scripts/door-error-rates-page.ts writes them)", async () => {
     const page = readFileSync(PAGE, "utf8");
     const now = await measuredBlocks();
     expect(block(page, "error-rates")).toBe(now["error-rates"]);
     expect(block(page, "error-rates-kinds")).toBe(now["error-rates-kinds"]);
-  });
+  }, 120_000);
 
   it("the command scores a receipts directory against a labels file, and reports receipts it skipped", () => {
     const keys = join(dir, "keys");
