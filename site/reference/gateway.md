@@ -6,7 +6,7 @@ A separate process between the agent and its tools. The agent connects to it as 
 
 ## The config file
 
-`gateway.json`, paths relative to the file. Loaded with `loadConfig(path)`.
+`gateway.json`, paths relative to the file. Loaded with `loadConfig(path)`. A key that the schema does not know, at any depth, is refused before the gateway starts: the error names its path and the known key nearest to it. Every loader throws an `Error` with one line, `<file> is not a valid config: <path>: <problem>; …`, and `configIssues(error.issues)` makes the same lines from a failed `safeParse` of any config schema.
 
 ```json
 {

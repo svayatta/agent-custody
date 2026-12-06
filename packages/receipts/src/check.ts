@@ -8,7 +8,7 @@ import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { DoorConfigSchema, EgressConfigSchema, GatewayConfigSchema, loadConfig, loadDoorConfig, loadEgressConfig, ONE_LOG, registryKeyEntry, strictRefusals, type GatewayConfig } from "./config.ts";
+import { configIssues, DoorConfigSchema, EgressConfigSchema, GatewayConfigSchema, loadConfig, loadDoorConfig, loadEgressConfig, ONE_LOG, registryKeyEntry, strictRefusals, type GatewayConfig } from "./config.ts";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { delegationValidAt, verifyDelegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
@@ -35,20 +35,6 @@ export interface CheckOptions {
   /** cancels --connect while it is starting the upstreams; whatever was started is closed */
   signal?: AbortSignal;
 }
-
-const distance = (a: string, b: string): number => {
-  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    let prev = row[0]!;
-    row[0] = i;
-    for (let j = 1; j <= b.length; j++) {
-      const keep = row[j]!;
-      row[j] = Math.min(row[j]! + 1, row[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
-      prev = keep;
-    }
-  }
-  return row[b.length]!;
-};
 
 /** the nearest existing directory above a path, to ask whether something can be created there */
 function writableAncestor(path: string): string | null {
@@ -115,17 +101,9 @@ export function checkDoorConfig(configPath: string): CheckFinding[] {
     add("error", "config", `${configPath} is not readable JSON: ${e instanceof Error ? e.message : String(e)}`);
     return out;
   }
-  const known = Object.keys(DoorConfigSchema.shape);
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const key of Object.keys(raw)) {
-      if (known.includes(key)) continue;
-      const near = known.find((k) => distance(k.toLowerCase(), key.toLowerCase()) <= 2);
-      add("error", "config", `unknown key "${key}" is ignored by the door${near ? `; did you mean "${near}"?` : ""} A mistyped key leaves the setting it was meant for at its default`);
-    }
-  }
   const parsed = DoorConfigSchema.safeParse(raw);
   if (!parsed.success) {
-    for (const issue of parsed.error.issues) add("error", "config", `${issue.path.join(".") || "(root)"}: ${issue.message}`);
+    for (const line of configIssues(parsed.error.issues)) add("error", "config", line);
     return out;
   }
   add("ok", "config", "the config parses");
@@ -283,17 +261,9 @@ export function checkEgressConfig(configPath: string): CheckFinding[] {
     add("error", "config", `${configPath} is not readable JSON: ${e instanceof Error ? e.message : String(e)}`);
     return out;
   }
-  const known = Object.keys(EgressConfigSchema.shape);
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const key of Object.keys(raw)) {
-      if (known.includes(key)) continue;
-      const near = known.find((k) => distance(k.toLowerCase(), key.toLowerCase()) <= 2);
-      add("error", "config", `unknown key "${key}" is ignored by the egress witness${near ? `; did you mean "${near}"?` : ""} A mistyped key leaves the setting it was meant for at its default`);
-    }
-  }
   const parsed = EgressConfigSchema.safeParse(raw);
   if (!parsed.success) {
-    for (const issue of parsed.error.issues) add("error", issue.message === ONE_LOG ? "log" : "config", `${issue.path.join(".") || "(root)"}: ${issue.message}`);
+    for (const line of configIssues(parsed.error.issues)) add("error", line === ONE_LOG ? "log" : "config", line);
     return out;
   }
   add("ok", "config", "the config parses");
@@ -344,18 +314,9 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     return out;
   }
 
-  const known = Object.keys(GatewayConfigSchema.shape);
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const key of Object.keys(raw)) {
-      if (known.includes(key)) continue;
-      const near = known.find((k) => distance(k.toLowerCase(), key.toLowerCase()) <= 2);
-      add("error", "config", `unknown key "${key}" is ignored by the gateway${near ? `; did you mean "${near}"?` : ""} A mistyped key leaves the setting it was meant for at its default`);
-    }
-  }
-
   const parsed = GatewayConfigSchema.safeParse(raw);
   if (!parsed.success) {
-    for (const issue of parsed.error.issues) add("error", "config", `${issue.path.join(".") || "(root)"}: ${issue.message}`);
+    for (const line of configIssues(parsed.error.issues)) add("error", "config", line);
     return out;
   }
   add("ok", "config", "the config parses");

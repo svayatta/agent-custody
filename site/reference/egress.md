@@ -8,7 +8,7 @@ It sees the destination, the times, and the byte counts. It never sees payloads.
 
 ## Config
 
-`egress.json`, paths relative to the file. `loadEgressConfig(path)`; schema `EgressConfigSchema`.
+`egress.json`, paths relative to the file. `loadEgressConfig(path)`; schema `EgressConfigSchema`. A key that the schema does not know, at any depth, is refused before the witness starts: the error names its path and the known key nearest to it.
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |

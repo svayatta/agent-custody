@@ -871,11 +871,13 @@ describe("the door", () => {
     const good = checkDoorConfig(fx.configFile);
     expect(good.filter((f) => f.level === "error")).toEqual([]);
     expect(good.map((f) => f.check)).toEqual(expect.arrayContaining(["config", "key", "principal keys", "policy", "routes", "origin", "paths"]));
-    const broken = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-check-")), origin.url, { routs: [], trustedPrincipalKeys: [], origin: { url: "http://shop.example", headerEnv: { "x-secret": "DOOR_TEST_UNSET_VARIABLE" } }, splunk: { url: "https://splunk.example:8088", tokenEnv: "DOOR_TEST_UNSET_SPLUNK" }, otel: { url: "https://otel.example", headersEnv: { authorization: "DOOR_TEST_UNSET_OTEL" } } });
+    // a mistyped key is a config the door refuses, so check names it and stops there, as for any other config error
+    const typo = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-check-typo-")), origin.url, { routs: [] });
+    expect(checkDoorConfig(typo.configFile).filter((f) => f.level === "error")).toEqual([{ level: "error", check: "config", message: 'unknown key "routs" (did you mean "routes"?)' }]);
+    const broken = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-check-")), origin.url, { trustedPrincipalKeys: [], origin: { url: "http://shop.example", headerEnv: { "x-secret": "DOOR_TEST_UNSET_VARIABLE" } }, splunk: { url: "https://splunk.example:8088", tokenEnv: "DOOR_TEST_UNSET_SPLUNK" }, otel: { url: "https://otel.example", headersEnv: { authorization: "DOOR_TEST_UNSET_OTEL" } } });
     writeFileSync(join(broken.dir, "policy.cedar"), "permit(principal, action, resource");
     const findings = checkDoorConfig(broken.configFile);
     const messages = findings.filter((f) => f.level === "error").map((f) => `${f.check}: ${f.message}`);
-    expect(messages.some((m) => m.startsWith("config: unknown key \"routs\"") && m.includes("routes"))).toBe(true);
     expect(messages.some((m) => m.startsWith("policy:"))).toBe(true);
     expect(messages.some((m) => m.startsWith("credentials:") && m.includes("DOOR_TEST_UNSET_VARIABLE"))).toBe(true);
     expect(messages.some((m) => m.startsWith("credentials:") && m.includes("DOOR_TEST_UNSET_SPLUNK"))).toBe(true);
