@@ -18,7 +18,7 @@ import { clientAddress } from "./log-sink.ts";
 import { SITE_NAV, siteUrl } from "./site-links.ts";
 import { PLAN_QUOTAS, RateLimiter, type Plan, type PostgresLike, type PostgresTenancy } from "./log-store.ts";
 import type { Erc8004Resolver } from "./erc8004.ts";
-import { agentStatus, closedEntry, freshErc8004, issuePassport, publicEntry, type AgentEntry, type PublishedStatus, registryDocument, RegistryInputError, RegistryStore, DEFAULT_PASSPORT_SECONDS, MAX_PASSPORT_SECONDS, REGISTRY_DOCUMENT_PATH } from "./registry.ts";
+import { agentStatus, closedEntry, freshErc8004, issuePassport, OwnerDisabled, publicEntry, type AgentEntry, type PublishedStatus, registryDocument, RegistryConflict, RegistryInputError, RegistryStore, DEFAULT_PASSPORT_SECONDS, MAX_PASSPORT_SECONDS, REGISTRY_DOCUMENT_PATH } from "./registry.ts";
 import type { Signer } from "./signer.ts";
 import { oidcAuthorizeUrl, oidcExchange, pkce, samlAuthorizeUrl, samlValidate, type OidcConfig, type SamlConfig, type SsoIdentity } from "./sso.ts";
 
@@ -903,6 +903,10 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
   const recheckSeconds = o.registry?.erc8004RecheckSeconds ?? 3600;
   if (!Number.isInteger(recheckSeconds) || recheckSeconds < 60 || recheckSeconds > 86_400) throw new Error(`an ERC-8004 link is rechecked every 60 to 86400 seconds; got ${recheckSeconds}`);
   const resolver = o.registry?.erc8004;
+  // the trust list decides which links a passport or an entry shows as good: a resolver without one is refused
+  if (resolver && !Array.isArray(resolver.registries)) throw new Error("the ERC-8004 resolver names no trusted Identity Registry contracts (registries); make it with createErc8004Resolver");
+  const trusted = resolver?.registries ?? [];
+  const entryOf = (e: AgentEntry) => publicEntry(e, Date.now(), trusted);
   const checker = resolver ? (link: Parameters<Erc8004Resolver["check"]>[0], didKey: string) => resolver.check(link, didKey) : undefined;
   // a stale link is checked again at most once a minute per agent, so anonymous passport requests cannot drive the chain
   const lastRecheck = new Map<string, number>();
@@ -912,9 +916,19 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
       lastRecheck.set(e.id, Date.now());
       if (lastRecheck.size > 10_000) lastRecheck.delete(lastRecheck.keys().next().value!);
       const checked = { agent: e.agent, link: { agentRegistry: e.erc8004.agentRegistry, agentId: e.erc8004.agentId } };
-      e = (await agents.recordErc8004(e.id, checked, await resolver.check(checked.link, checked.agent))) ?? e;
+      // the result is stored with the time the check started, so it never replaces the result of a later check
+      const started = Date.now();
+      e = (await agents.recordErc8004(e.id, checked, await resolver.check(checked.link, checked.agent, new Date(started)), started)) ?? e;
     }
-    return issuePassport(o.registry!.signer, portalBase, e, passportSeconds, Date.now(), freshErc8004(e, recheckSeconds));
+    // a link to a contract that the operator does not trust stays out, whenever it was checked
+    const link = freshErc8004(e, recheckSeconds);
+    const passport = await issuePassport(o.registry!.signer, portalBase, e, passportSeconds, Date.now(), link && trusted.includes(link.agentRegistry) ? link : null);
+    // the owner and the agent are read again from the database after the last wait, so an owner disabled or an agent
+    // revoked while the link was checked or the passport was signed gets no passport
+    const [enabled, after] = await Promise.all([o.tenancy.enabled(e.owner), agents!.get(e.id)]);
+    if (!enabled) throw new OwnerDisabled("the agent's owner is disabled; the registry issues it no passport");
+    if (!after || agentStatus(after) !== "active" || after.agent !== e.agent) throw new RegistryConflict("the agent changed while its passport was signed; ask again");
+    return passport;
   };
   // A disabled tenant's agents are out of the registry. The tenant is read from the tenancy's cache, so an operator's
   // disable reaches every instance within ten seconds; a tenant that cannot be found counts as disabled.
@@ -1072,7 +1086,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
           const owners = (await o.tenancy.listTenants()).filter((t) => !t.disabledAt).map((t) => t.id);
           const page = await agents.search({ ...(q("capability") !== undefined ? { capability: q("capability")! } : {}), ...(q("owner") !== undefined ? { owner: q("owner")! } : {}), owners, ...(q("after") !== undefined ? { after: q("after")! } : {}), ...(limit !== undefined ? { limit: Number(limit) } : {}) });
           // a search finds agents; it is not a directory of contacts, nor of each agent's history, which each agent's own entry carries
-          return json(200, { registry: portalBase, agents: page.agents.map((e) => { const { contact: _contact, history: _history, ...listed } = publicEntry(e); return listed; }), next: page.next });
+          return json(200, { registry: portalBase, agents: page.agents.map((e) => { const { contact: _contact, history: _history, ...listed } = entryOf(e); return listed; }), next: page.next });
         } catch (e) {
           if (e instanceof RegistryInputError) return json(400, { error: e.message });
           throw e;
@@ -1082,13 +1096,14 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
         const entry = await agents.get(agentPath[1]!);
         if (!entry) return json(404, { error: "no agent with this id is registered" });
         const status = await publishedStatus(entry);
-        if (!agentPath[2]) return json(200, status === "active" ? publicEntry(entry) : closedEntry(entry, status));
+        if (!agentPath[2]) return json(200, status === "active" ? entryOf(entry) : closedEntry(entry, status));
         if (status === "disabled") return json(410, { error: "the agent's owner is disabled; the registry issues it no passport", status });
         if (status !== "active") return json(410, { error: `the agent is ${status}; the registry issues it no passport`, status });
         try {
           return json(200, await passportFor(entry));
         } catch (e) {
-          if (e instanceof RegistryInputError) return json(400, { error: e.message });
+          if (e instanceof OwnerDisabled) return json(410, { error: e.message, status: "disabled" });
+          if (e instanceof RegistryInputError) return json(e instanceof RegistryConflict ? 409 : 400, { error: e.message });
           throw e;
         }
       }
@@ -1645,13 +1660,29 @@ document.getElementById("f").onsubmit = async (e) => {
         if (!o.registry || !agents) return json(404, { error: "this portal runs no agent registry" });
         const [, id, revokeAgent] = agentRoute;
         const actor = `portal:${user.email}`;
+        const disabled = { error: "this tenant is disabled; its agents cannot be registered, changed, or revoked" };
+        // the tenant is read again in the transaction of the write, after the link check: its row stays locked to the
+        // commit, so a disable that lands during the check stops the write
+        const stillEnabled = async (q: PostgresLike["query"]) => {
+          if (!(await o.tenancy.enabled(tenantId, q))) throw new OwnerDisabled(disabled.error);
+        };
+        // the write has committed: a passport refused after it (a disable, or another change, while it was signed) leaves
+        // the answer without a passport, never an error for a write that was done
+        const withPassport = async (entry: AgentEntry) => {
+          try {
+            return { passport: await passportFor(entry) };
+          } catch (e) {
+            if (e instanceof OwnerDisabled || e instanceof RegistryConflict) return {};
+            throw e;
+          }
+        };
         try {
-          if (req.method === "GET" && !id) return json(200, { agents: (await agents.list(tenantId)).map((e) => publicEntry(e)) });
-          if (req.method === "POST" && tenant.disabledAt) return json(403, { error: "this tenant is disabled; its agents cannot be registered, changed, or revoked" });
+          if (req.method === "GET" && !id) return json(200, { agents: (await agents.list(tenantId)).map((e) => entryOf(e)) });
+          if (req.method === "POST" && tenant.disabledAt) return json(403, disabled);
           // each audit row is written in the transaction of the change it records
           if (req.method === "POST" && !id) {
-            const entry = await agents.register(tenantId, await jsonBody(), Date.now(), checker, (q, e) => o.tenancy.record(actor, "agent.register", tenantId, { agent: e.id, key: e.agent, capabilities: e.capabilities, expiresAt: e.expiresAt, ...(e.version ? { version: e.version } : {}), ...(e.erc8004 ? { erc8004: `${e.erc8004.agentRegistry}:${e.erc8004.agentId}` } : {}) }, q));
-            return json(200, { agent: publicEntry(entry), passport: await passportFor(entry) });
+            const entry = await agents.register(tenantId, await jsonBody(), Date.now(), checker, async (q, e) => { await stillEnabled(q); await o.tenancy.record(actor, "agent.register", tenantId, { agent: e.id, key: e.agent, capabilities: e.capabilities, expiresAt: e.expiresAt, ...(e.version ? { version: e.version } : {}), ...(e.erc8004 ? { erc8004: `${e.erc8004.agentRegistry}:${e.erc8004.agentId}` } : {}) }, q); });
+            return json(200, { agent: entryOf(entry), ...(await withPassport(entry)) });
           }
           if (req.method === "POST" && id && revokeAgent) {
             await jsonBody();
@@ -1660,12 +1691,13 @@ document.getElementById("f").onsubmit = async (e) => {
           }
           if (req.method === "POST" && id) {
             const b = await jsonBody();
-            const entry = await agents.update(tenantId, id, b, Date.now(), checker, (q, e) => o.tenancy.record(actor, "agent.update", tenantId, { agent: e.id, changed: Object.keys(b).sort(), key: e.agent, capabilities: e.capabilities, ...(e.version ? { version: e.version } : {}), expiresAt: e.expiresAt, erc8004: e.erc8004 ? `${e.erc8004.agentRegistry}:${e.erc8004.agentId}` : null }, q));
+            const entry = await agents.update(tenantId, id, b, Date.now(), checker, async (q, e) => { await stillEnabled(q); await o.tenancy.record(actor, "agent.update", tenantId, { agent: e.id, changed: Object.keys(b).sort(), key: e.agent, capabilities: e.capabilities, ...(e.version ? { version: e.version } : {}), expiresAt: e.expiresAt, erc8004: e.erc8004 ? `${e.erc8004.agentRegistry}:${e.erc8004.agentId}` : null }, q); });
             if (!entry) return json(404, { error: "no active agent with this id belongs to this tenant" });
-            return json(200, { agent: publicEntry(entry), ...(agentStatus(entry) === "active" ? { passport: await passportFor(entry) } : {}) });
+            return json(200, { agent: entryOf(entry), ...(agentStatus(entry) === "active" ? await withPassport(entry) : {}) });
           }
         } catch (e) {
-          if (e instanceof RegistryInputError) return json(400, { error: e.message });
+          if (e instanceof OwnerDisabled) return json(403, disabled);
+          if (e instanceof RegistryInputError) return json(e instanceof RegistryConflict ? 409 : 400, { error: e.message });
           throw e;
         }
         return json(404, { error: "not found" });

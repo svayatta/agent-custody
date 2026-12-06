@@ -10,7 +10,10 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkCompleteness, formatCompleteness, githubSource, stripeSource, type CompletenessOptions } from "../src/completeness.ts";
 import { loadConfig, loadDoorConfig, loadSdkConfig } from "../src/config.ts";
-import { loadPublicKey } from "../src/crypto.ts";
+import { canonicalize, digestOf, dsseSign, generateKeyPair, loadPublicKey } from "../src/crypto.ts";
+import { createIssuer } from "../src/issue.ts";
+import { MerkleLog } from "../src/log.ts";
+import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type ReceiptPredicate } from "../src/receipt.ts";
 import { createGateway, RECEIPT_META_KEY } from "../src/gateway.ts";
 import { createSdkIssuer, receiptIdOf } from "../src/sdk/index.ts";
 import { buildFixture, buildSdkFixture, type Fixture, type SdkFixture } from "../scripts/fixture.ts";
@@ -55,6 +58,7 @@ describe("completeness from the provider's side", () => {
   const opts = (objects: StubObject[], extra: Partial<CompletenessOptions> = {}) => ({
     receiptsDir: fx.receiptsDir,
     verify: { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile },
+    controlPointKeys: [loadPublicKey(fx.gatewayPub)],
     source: stripeSource({ secretKey: KEY, object: "refunds", fetch: stripeStub(objects).f }),
     tools: ["stripe.refund"],
     sinceMs,
@@ -188,7 +192,7 @@ describe("completeness from the provider's side", () => {
     } finally {
       await gw.close();
     }
-    const report = await checkCompleteness({ ...opts([]), receiptsDir: priv.receiptsDir, verify: { issuerKeys: [loadPublicKey(priv.gatewayPub)], principalKeys: [loadPublicKey(priv.principalPub)], logFile: priv.logFile } });
+    const report = await checkCompleteness({ ...opts([]), receiptsDir: priv.receiptsDir, verify: { issuerKeys: [], principalKeys: [loadPublicKey(priv.principalPub)], logFile: priv.logFile }, controlPointKeys: [loadPublicKey(priv.gatewayPub)] });
     expect(report.unmatchable).toEqual([{ receiptId, reason: expect.stringMatching(/withheld under a capture rule/) }]);
     expect(report.receiptOnly).toEqual([]);
     expect(report.complete).toBe(false);
@@ -209,9 +213,28 @@ describe("completeness from the provider's side", () => {
     }
     // the gateway died after forwarding: the authorization was committed, the outcome receipt never written
     rmSync(join(pre.receiptsDir, `${receiptId}.json`));
-    const report = await checkCompleteness({ ...opts([]), receiptsDir: pre.receiptsDir, verify: { issuerKeys: [loadPublicKey(pre.gatewayPub)], principalKeys: [loadPublicKey(pre.principalPub)], logFile: pre.logFile } });
+    const report = await checkCompleteness({ ...opts([]), receiptsDir: pre.receiptsDir, verify: { issuerKeys: [], principalKeys: [loadPublicKey(pre.principalPub)], logFile: pre.logFile }, controlPointKeys: [loadPublicKey(pre.gatewayPub)] });
     expect(report.forwardedWithoutOutcome).toEqual([{ receiptId, tool: "stripe.refund" }]);
     expect(report.complete).toBe(false);
+    // a receipt that the agent's own SDK signs under the same id is not the gateway's outcome
+    const sdk = generateKeyPair();
+    await createIssuer(sdk, pre.receiptsDir, pre.logFile).issue({
+      receiptId,
+      timestamp: new Date().toISOString(),
+      issuer: { kind: "sdk", keyid: sdk.keyid, version: "0" },
+      principal: { id: null, provenance: "claimed" },
+      agent: { id: "support-agent", provenance: "claimed" },
+      session: { id: null, toolUseId: null, provenance: "claimed" },
+      model: { id: null, provenance: "claimed" },
+      tool: { name: "stripe.refund", provenance: "claimed" },
+      request: { args: {}, argsDigest: digestOf({}), provenance: "claimed" },
+      facts: {},
+      policy: null,
+      execution: { status: "error", error: "timed out", provenance: "claimed" },
+    });
+    const claimed = await checkCompleteness({ ...opts([]), receiptsDir: pre.receiptsDir, verify: { issuerKeys: [sdk], principalKeys: [loadPublicKey(pre.principalPub)], logFile: pre.logFile }, controlPointKeys: [loadPublicKey(pre.gatewayPub)] });
+    expect(claimed.unverified).toEqual([]);
+    expect(claimed.forwardedWithoutOutcome).toEqual([{ receiptId, tool: "stripe.refund" }]);
     rmSync(pre.dir, { recursive: true, force: true });
   });
 
@@ -232,7 +255,7 @@ describe("completeness from the provider's side", () => {
       await gw.close();
     }
     const verify = { issuerKeys: [loadPublicKey(g.gatewayPub)], principalKeys: [loadPublicKey(g.principalPub)], logFile: g.logFile };
-    return { g, made, with: (objects: StubObject[], extra: Partial<CompletenessOptions> = {}) => ({ ...opts(objects), receiptsDir: g.receiptsDir, verify, ...extra }) };
+    return { g, made, with: (objects: StubObject[], extra: Partial<CompletenessOptions> = {}) => ({ ...opts(objects), receiptsDir: g.receiptsDir, verify, controlPointKeys: verify.issuerKeys, ...extra }) };
   };
 
   it("keeps every receipt that names one provider object, so a contradicting receipt cannot be dropped", async () => {
@@ -349,6 +372,75 @@ describe("completeness from the provider's side", () => {
     rmSync(copy, { recursive: true, force: true });
   });
 
+  it("counts a receipt as control-point evidence only when a control-point key signed it, whatever kind it names", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "completeness-kind-"));
+    const agent = generateKeyPair();
+    // a real gateway receipt's statement, re-signed with the agent's key: it names the kind "gateway" and carries the grant
+    const real = readFileSync(join(fx.receiptsDir, `${refunds[0]!.receiptId}.json`), "utf8");
+    const predicate = (JSON.parse(Buffer.from((JSON.parse(real) as { envelope: { payload: string } }).envelope.payload, "base64").toString()) as { predicate: ReceiptPredicate }).predicate;
+    const result = { content: [{ type: "text", text: JSON.stringify({ refund_id: "re_claimed" }) }] };
+    await createIssuer(agent, dir, join(dir, "log.jsonl")).issue({
+      ...predicate,
+      receiptId: "11111111-2222-4333-8444-555555555555",
+      issuer: { ...predicate.issuer, keyid: agent.keyid },
+      execution: { status: "executed", result, resultDigest: digestOf(result), provenance: "observed" },
+    });
+    // the agent's key is trusted to sign receipts, but it is not a control-point key
+    const report = await checkCompleteness({ ...opts([{ id: "re_claimed", created: Math.floor(Date.now() / 1000), amount: 5000, currency: "gbp" }]), receiptsDir: dir, verify: { issuerKeys: [agent], principalKeys: [loadPublicKey(fx.principalPub)] } });
+    expect(report.unverified).toEqual([]);
+    expect(report.matched).toEqual([{ receiptId: "11111111-2222-4333-8444-555555555555", providerId: "re_claimed", kind: "gateway" }]);
+    expect(report.selfReported).toEqual(report.matched);
+    expect(report.complete).toBe(false);
+    // with no control-point key at all, nothing is control-point evidence
+    const none = await checkCompleteness({ ...opts(theProvider()), controlPointKeys: [] });
+    expect(none.selfReported).toHaveLength(2);
+    expect(none.complete).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is never complete with no control-point key, even over a window with no provider object and no receipt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "completeness-empty-"));
+    const empty = { ...opts([]), receiptsDir: dir };
+    expect((await checkCompleteness({ ...empty, controlPointKeys: [] })).complete).toBe(false);
+    expect((await checkCompleteness(empty)).complete).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("puts a signed and logged authorization that names no tool in unverified, and goes on", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "completeness-orphan-"));
+    const key = generateKeyPair();
+    const envelope = dsseSign(RECEIPT_TYPE, { _type: "https://in-toto.io/Statement/v1", subject: [], predicateType: AUTHORIZATION_PREDICATE_TYPE, predicate: { receiptId: "orphan" } }, key);
+    const { rootHash, ...inclusion } = new MerkleLog(join(dir, "log.jsonl")).append(canonicalize(envelope));
+    writeFileSync(join(dir, "orphan.authorization.json"), JSON.stringify({ envelope, treeHead: dsseSign(TREEHEAD_TYPE, { treeSize: inclusion.treeSize, rootHash }, key), inclusion }));
+    const report = await checkCompleteness({ ...opts([]), receiptsDir: dir, verify: { issuerKeys: [key], principalKeys: [] } });
+    expect(report.unverified).toEqual([{ file: "orphan.authorization.json", failing: ["authorization predicate has no receipt id, tool name, or timestamp"] }]);
+    expect(report.complete).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("reports a receipt with no currency as a currency mismatch when the provider has one", async () => {
+    const { g, made, with: w } = await gatewayWith(() => {}, [{ customer_id: "cust_123", amount: 300 }]);
+    const { refund_id } = JSON.parse(made[0]!.text) as { refund_id: string };
+    const report = await checkCompleteness(w([{ id: refund_id, created: Math.floor(Date.now() / 1000), amount: 300, currency: "usd" }]));
+    expect(report.mismatches).toEqual([{ receiptId: made[0]!.receiptId, providerId: refund_id, field: "currency", receipt: undefined, provider: "usd" }]);
+    expect(report.complete).toBe(false);
+    rmSync(g.dir, { recursive: true, force: true });
+  });
+
+  it("compares an object beneficiary by its canonical JSON, so two different objects do not match", async () => {
+    const destination = { account: "acct_1", country: "GB" };
+    const { g, made, with: w } = await gatewayWith(() => {}, [{ customer_id: "cust_123", amount: 300, currency: "gbp", destination }]);
+    const { refund_id } = JSON.parse(made[0]!.text) as { refund_id: string };
+    const object = (dest: unknown) => [{ id: refund_id, created: Math.floor(Date.now() / 1000), amount: 300, currency: "gbp", destination: dest } as StubObject];
+    // the same object with its keys in another order matches
+    const same = await checkCompleteness(w(object({ country: "GB", account: "acct_1" }), { beneficiary: { destination: "destination" } }));
+    expect(same.mismatches).toEqual([]);
+    const other = await checkCompleteness(w(object({ account: "acct_2", country: "GB" }), { beneficiary: { destination: "destination" } }));
+    expect(other.mismatches).toEqual([{ receiptId: made[0]!.receiptId, providerId: refund_id, field: "destination", receipt: destination, provider: { account: "acct_2", country: "GB" } }]);
+    expect(other.complete).toBe(false);
+    rmSync(g.dir, { recursive: true, force: true });
+  });
+
   it("calls an amount withheld under a capture rule unmatchable, instead of skipping the comparison", async () => {
     const { g, made, with: w } = await gatewayWith((cfg) => (cfg.capture = { "stripe.refund": { args: { mode: "digest", clear: ["customer_id"] }, result: { mode: "clear" } } }), [{ customer_id: "cust_123", amount: 300 }]);
     const { refund_id } = JSON.parse(made[0]!.text) as { refund_id: string };
@@ -379,9 +471,13 @@ describe("completeness from the provider's side", () => {
 
   it("the CLI takes the key from the environment and refuses what it cannot check", () => {
     const cli = join(import.meta.dirname, "..", "src", "cli.ts");
-    const base = ["--import", "tsx", cli, "completeness", "--receipts", fx.receiptsDir, "--issuer-key", fx.gatewayPub, "--tool", "stripe.refund", "--since", new Date(sinceMs).toISOString(), "--until", new Date(untilMs).toISOString()];
+    const base = ["--import", "tsx", cli, "completeness", "--receipts", fx.receiptsDir, "--control-point-key", fx.gatewayPub, "--tool", "stripe.refund", "--since", new Date(sinceMs).toISOString(), "--until", new Date(untilMs).toISOString()];
     const run = (extra: string[], env: Record<string, string> = {}) => spawnSync(process.execPath, [...base, ...extra], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } });
     expect(run(["--provider", "stripe", "--key-env", "COMPLETENESS_TEST_KEY"]).stderr).toMatch(/COMPLETENESS_TEST_KEY is not set/);
+    // an issuer key alone verifies receipts, but none of them counts toward complete
+    const issuerOnly = spawnSync(process.execPath, [...base.map((a) => (a === "--control-point-key" ? "--issuer-key" : a)), "--provider", "stripe", "--key-env", "K"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, K: KEY } });
+    expect(issuerOnly.status).not.toBe(0);
+    expect(issuerOnly.stderr).toMatch(/completeness needs --control-point-key/);
     expect(run(["--provider", "paypal", "--key-env", "K"], { K: KEY }).stderr).toMatch(/supports --provider stripe/);
     expect(run(["--provider", "stripe", "--key-env", "K", "--object", "charges"], { K: KEY }).stderr).toMatch(/--object is one of refunds, payouts, transfers/);
     expect(run(["--provider", "stripe", "--key-env", "K", "--beneficiary", "charge"], { K: KEY }).stderr).toMatch(/--beneficiary takes/);
@@ -446,7 +542,11 @@ describe("completeness against GitHub", () => {
     const stub = githubStub({ activity: [entry("branch_deletion", sha("0")), entry("push", sha("b")), entry("pr_merge", sha("a")), entry("pr_merge", sha("c"), old), entry("pr_merge", sha("d"), old)] });
     const report = await checkCompleteness(opts("merges", "github.merge", stub, { idPath: "sha" }));
     expect(report.matched).toEqual([{ receiptId: receipts["github.merge"], providerId: sha("a"), kind: "sdk" }]);
-    expect(report.complete).toBe(true);
+    // the agent's own SDK signed the receipt: it is matched, but no control point saw the merge
+    expect(report.selfReported).toEqual(report.matched);
+    expect(report.providerOnly).toEqual([]);
+    expect(report.complete).toBe(false);
+    expect(formatCompleteness(report)).toMatch(/MATCHED ONLY BY A RECEIPT NO CONTROL-POINT KEY SIGNED \(1\)\n {2}a{40} is named by .*, a sdk receipt that no gateway or door key signed/);
     expect(report.provider).toBe("github merges in acme/shop");
     expect(stub.calls[0]!.pathname).toBe("/repos/acme/shop/activity");
     // five entries, one a page: the fourth is older than the window, so the fifth page is never asked for
@@ -471,7 +571,7 @@ describe("completeness against GitHub", () => {
   it("reports a second move to a commit that has a receipt, and reads a push that GitHub records twice as one", async () => {
     const twice = await checkCompleteness(opts("pushes", "github.push", githubStub({ activity: [entry("push", sha("b")), entry("push", sha("b"))] }), { idPath: "object.sha" }));
     expect(twice.matched).toHaveLength(1);
-    expect(twice.complete).toBe(true);
+    expect(twice.providerOnly).toEqual([]);
     // the gated commit goes to a second branch with another token, and a later force push resets main to it
     const later = new Date(Date.parse(now) + 1000).toISOString();
     const stub = githubStub({ activity: [entry("force_push", sha("b"), later), entry("branch_creation", sha("b"), now, "refs/heads/release"), entry("push", sha("b"))] });
@@ -517,7 +617,8 @@ describe("completeness against door receipts as well as gateway receipts", () =>
   const run = (objects: StubObject[], marginMs?: number) =>
     checkCompleteness({
       receiptsDir: fx.receiptsDir,
-      verify: { issuerKeys: [loadPublicKey(fx.gatewayPub), loadPublicKey(doorPub)], principalKeys: [loadPublicKey(fx.principalPub), loadPublicKey(doorPrincipalPub)], logFile: fx.logFile },
+      verify: { issuerKeys: [], principalKeys: [loadPublicKey(fx.principalPub), loadPublicKey(doorPrincipalPub)], logFile: fx.logFile },
+      controlPointKeys: [loadPublicKey(fx.gatewayPub), loadPublicKey(doorPub)],
       source: stripeSource({ secretKey: KEY, object: "refunds", fetch: stripeStub(objects).f }),
       tools: ["stripe.refund", "refund", "api"],
       sinceMs,
@@ -545,7 +646,7 @@ describe("completeness against door receipts as well as gateway receipts", () =>
     const running = await serveDoor(host, { port: 0, log: () => {} });
     try {
       const grant = createDelegation(dfx.principalKey, { version: "0.1", principal: "shop-owner", agent: "refund-agent", scopes: ["refund", "api"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 3600_000).toISOString() });
-      const res = await fetch(`${running.url}/refunds`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${grantHeader(grant)}` }, body: JSON.stringify({ order: "ord_1", amount: 1200 }) });
+      const res = await fetch(`${running.url}/refunds`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${grantHeader(grant)}` }, body: JSON.stringify({ order: "ord_1", amount: 1200, currency: "gbp" }) });
       await res.text();
       expect(res.status).toBe(200);
       doorReceiptId = res.headers.get(RECEIPT_HEADER)!;

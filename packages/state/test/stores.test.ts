@@ -99,7 +99,7 @@ describe("write-through stores", () => {
     ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "stores-")), "ledger.jsonl"));
     const stores = [mem0Store(new MemoryClient({ apiKey: "test-key", host: mem0.url }), { userId: "user_42" }), zepStore(new ZepClient({ apiKey: "test-key", baseUrl: zep.url }), { userId: "user_42" })];
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
+    await createMemoryServer(ledger, { stores, requireGateway: true, allowPlainDigest: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
     client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(b);
   });
@@ -167,7 +167,7 @@ describe("write-through stores", () => {
 
   it("forgetting erases the value from the ledger and removes it from both stores; the result is the certificate", async () => {
     const w = value((await client.callTool({ name: "memory.write", arguments: { subject: "person:9", predicate: "email", value: "dana@example.com", space: "team:support" } })) as CallToolResult);
-    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "deletion request" } })) as CallToolResult);
+    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "deletion request", keepDigest: true } })) as CallToolResult);
     expect(r).toMatchObject({ factId: w.fact.factId, erasedFromLedger: true, stillHeld: [] });
     expect(r.removedFrom.sort()).toEqual(["mem0", "zep"]);
     expect(r.valueDigest).toMatch(/^[0-9a-f]{64}$/);
