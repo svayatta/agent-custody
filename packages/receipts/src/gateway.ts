@@ -16,6 +16,7 @@ import { DID_KEY_PREFIX } from "./did-key.ts";
 import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, consumeApproval, verifyApproval, verifyApprovalStatement } from "./approval.ts";
 import { APPROVAL_REQUEST_META_KEY, pickupApproval, type ApprovalPickup } from "./approval-requests.ts";
 import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } from "./issue.ts";
+import { refusedLines } from "./receipt-pending.ts";
 import { openLog, type LogSink } from "./log-sink.ts";
 import { openExporter, type ReceiptExporter } from "./otel.ts";
 import { upstreamEvidenceOf } from "./upstream.ts";
@@ -154,6 +155,8 @@ export interface GatewayHost {
   flushOutbox(): Promise<FlushResult>;
   /** the receipts in the outbox */
   pendingReceipts(): number;
+  /** the receipts set aside because the log refused them; they are not in the log */
+  refusedReceipts(): number;
   /** closes the upstreams; every session opened from this host is finished with */
   close(): Promise<void>;
 }
@@ -814,6 +817,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     const r = await issuer.flushOutbox();
     if (r.setAside) console.error(`agent-custody gateway: ${r.setAside} outbox entr${r.setAside === 1 ? "y is" : "ies are"} damaged, or not signed under its file name; renamed to .bad and not appended`);
     if (r.foreign) console.error(`agent-custody gateway: ${r.foreign} outbox entr${r.foreign === 1 ? "y is" : "ies are"} signed by a key other than ${issuer.keyid.slice(0, 12)}; left in the outbox and not appended. Restore the key that signed them, or move them away`);
+    for (const line of refusedLines(r)) console.error(`agent-custody gateway: ${line}`);
     if (r.error) console.error(`agent-custody gateway: ${r.pending} receipt(s) wait in the outbox: ${r.error}`);
     return r;
   })().finally(() => { flushing = undefined; });
@@ -885,6 +889,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     },
     flushOutbox,
     pendingReceipts: () => issuer.pending(),
+    refusedReceipts: () => issuer.refused(),
     async close() {
       if (outboxTimer) clearInterval(outboxTimer);
       await flushing?.catch(() => {});

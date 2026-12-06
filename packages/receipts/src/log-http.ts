@@ -18,6 +18,23 @@ export interface LogSink {
   append(leaf: string): Promise<LogAppend>;
 }
 
+/**
+ * The log read the receipt and refused it. Sending the same receipt again gets the same answer, so an outbox flush
+ * sets it aside instead of waiting on it. `httpLog` throws it for a 400, 413, or 422; any other failure, a 401, 403,
+ * 404, or 429 included, is a plain `Error`, about the client or the log, and may pass once its cause is fixed.
+ */
+export class LogRefused extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "LogRefused";
+    this.status = status;
+  }
+}
+
+/** the statuses that refuse the receipt itself, never the client that sent it */
+const REFUSES_RECEIPT = new Set([400, 413, 422]);
+
 export interface HttpLogOptions {
   /** sent as a bearer token; the log decides what it is worth */
   token?: string;
@@ -36,7 +53,8 @@ export interface HttpLogOptions {
 
 /**
  * A log reached over HTTP: POST <url>/append with {leaf} or {leafHash}, expecting a LogAppend back. A 429 or a 5xx
- * is retried a few times with backoff, honouring Retry-After; anything else, or the last failure, is the caller's.
+ * is retried a few times with backoff, honouring Retry-After; anything else, or the last failure, is the caller's. A
+ * refusal of the receipt itself is a `LogRefused`.
  *
  * The answer is not taken on trust. Before it is returned, and so before a pre-committed call is forwarded, the tree
  * head must verify against the log's pinned keys, name the expected log, match the proof's size, and the inclusion
@@ -84,6 +102,7 @@ export function httpLog(url: string, opts: HttpLogOptions = {}): LogSink {
           return checked(body as LogAppend, leaf);
         }
         last = `log ${shown} refused the append: ${res.status} ${(await res.text()).slice(0, 200)}`;
+        if (REFUSES_RECEIPT.has(res.status)) throw new LogRefused(last, res.status);
         if (res.status !== 429 && res.status < 500) break;
         if (i + 1 < attempts) {
           const after = Number(res.headers.get("retry-after"));

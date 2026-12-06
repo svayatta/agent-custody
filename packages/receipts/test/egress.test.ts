@@ -217,6 +217,7 @@ describe("the witness, enforcing", () => {
   it("answers for itself in origin form and refuses https:// in a plain request", async () => {
     const wk = await fetch(`${w.running.url}/.well-known/agent-custody-egress`).then((r) => r.json()) as { keyid: string };
     expect(wk.keyid).toBe(w.host.keyid);
+    expect(wk).toMatchObject({ pendingReceipts: w.host.pendingReceipts(), refusedReceipts: 0 });
     const status = await new Promise<number>((resolve) => {
       request({ host: "127.0.0.1", port: w.port, path: "https://api.stripe.com/v1/charges", headers: { "proxy-authorization": good } }, (res) => { res.resume(); resolve(res.statusCode!); }).end();
     });
