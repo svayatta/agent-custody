@@ -82,6 +82,35 @@ describe("storage backends", () => {
     }
   });
 
+  // A second server can start on the ledger while the first holds the write lock inside a step. The open takes the
+  // planner's statistics when the ledger has none, as every new or still empty ledger has none, and that needs the
+  // lock. The statistics can wait for the next open, but the server must start.
+  it("sqlite: a ledger without statistics opens while another connection holds the write lock, and the next open takes them", async () => {
+    const f = join(dir(), "opening.sqlite");
+    const l = new Ledger(f);
+    await l.assert({ subject: "s", predicate: "p", value: 1, space: "org", actor: "x" });
+    await l.close();
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as { DatabaseSync: new (p: string) => { exec(sql: string): void; prepare(sql: string): { all(): unknown[] }; close(): void } };
+    const other = new DatabaseSync(f);
+    other.exec("DELETE FROM sqlite_stat1");
+    other.exec("BEGIN IMMEDIATE");
+    let store: SqliteStore;
+    try {
+      store = new SqliteStore(f);
+      expect(await store.count()).toBe(1);
+    } finally {
+      other.exec("ROLLBACK");
+      other.close();
+    }
+    // Opened before either store closes, so the statistics come from this open and not from a close.
+    const next = new SqliteStore(f);
+    const check = new DatabaseSync(f);
+    expect(check.prepare("SELECT tbl FROM sqlite_stat1 WHERE tbl = 'events'").all()).not.toEqual([]);
+    check.close();
+    await next.close();
+    await store.close();
+  });
+
   it("sqlite: a forget whose checkpoint another connection blocks fails, and compact completes it later", async () => {
     const f = join(dir(), "busy.sqlite");
     const l = new Ledger(f);

@@ -338,7 +338,14 @@ export class SqliteStore implements EventStore {
     // Without statistics the planner guesses which index to use and can pick a wide one; analyze once, then let
     // close() refresh the statistics when the table has grown enough to matter.
     const stats = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'").get() && this.db.prepare("SELECT 1 FROM sqlite_stat1 WHERE tbl = 'events' LIMIT 1").get();
-    if (!stats) this.db.exec("ANALYZE");
+    if (!stats) {
+      try {
+        // ANALYZE takes the write lock. While another connection holds it, a later open or close takes the statistics.
+        this.db.exec("ANALYZE");
+      } catch (e) {
+        if (!busy(e)) throw e;
+      }
+    }
   }
   private rows(sql: string, params: unknown[] = []): LedgerEvent[] {
     return (this.db.prepare(sql).all(...params) as { json: string }[]).map((r) => JSON.parse(r.json) as LedgerEvent);
