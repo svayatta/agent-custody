@@ -10,7 +10,7 @@ import { request as httpRequest } from "node:http";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadDoorConfig } from "../src/config.ts";
 import { generateKeyPair, loadPublicKey, publicKeyToPem, writeKeyPair, type Envelope, type KeyPair } from "../src/crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "../src/delegation.ts";
@@ -247,6 +247,19 @@ describe("a did:key grant at the door", () => {
       const headers = signedBy(agent);
       expect((await send(headers, sfxGrant(did))).arrival.signature).toBe("verified");
       expect((await send(headers, sfxGrant(did))).arrival.signatureError).toBe("sig1 repeats a nonce already used");
+    });
+
+    it("a grant whose window ends at the request's time is out of force, so its signature keeps no nonce", async () => {
+      const at = Date.now();
+      vi.useFakeTimers({ toFake: ["Date"], now: at });
+      try {
+        const ending = createDelegation(sfx.principalKey, { version: "0.1", principal: "shop-owner", agent: did, scopes: ["refund"], issuedAt: new Date(at - 3600_000).toISOString(), expiresAt: new Date(at).toISOString() });
+        const headers = signedBy(agent);
+        expect((await send(headers, ending)).arrival).toMatchObject({ class: "claimed", grant: "invalid" });
+        expect((await send(headers, ending)).arrival.signatureError).not.toMatch(/repeats a nonce/);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("a did:key signature keeps its nonce only for the agent of a trusted grant, so a stranger's keys cannot fill the nonce store", async () => {

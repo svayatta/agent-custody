@@ -710,7 +710,8 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
       const executed = p.execution.status === "executed" || p.execution.status === "failed";
       // mirrors src/verify.ts: a call refused after the grant ran out is a true record; only a forwarded call must sit inside the window
       const valid = !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at < Date.parse(d.expiresAt);
-      add("delegation valid at receipt time", valid || !(executed || p.execution.status === "error") || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant need not have been in force`);
+      const forwarded = executed || p.execution.status === "error";
+      add("delegation valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant ${forwarded ? "had to be" : "need not have been"} in force`);
       add("executed tool within delegated scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${d.scopes.join(", ")}]`);
     }
   } else {

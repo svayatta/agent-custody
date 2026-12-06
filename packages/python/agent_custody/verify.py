@@ -178,8 +178,13 @@ def _strict_object(pairs: list) -> dict:
     return out
 
 
+def _not_json(literal: str) -> Any:
+    # json.loads reads NaN, Infinity and -Infinity; JSON.parse refuses them, and so does every verifier
+    raise ValueError(f"{literal} is not JSON")
+
+
 def parse_json(data: bytes | str) -> Any:
-    return json.loads(data, object_pairs_hook=_strict_object)
+    return json.loads(data, object_pairs_hook=_strict_object, parse_constant=_not_json)
 
 
 # Keys and DSSE
@@ -814,9 +819,10 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
 
     env = bundle.get("envelope") if isinstance(bundle, dict) else None
     signers = dsse_signers(env, trust.issuer)
-    if not add("receipt signature (issuer key)", bool(signers), f"signed by {signers[0][:12]}" if signers else "no trusted issuer key signed this envelope"):
+    # as dsseVerify does, a signed payload that is not JSON fails the signature check
+    statement = dsse_payload(env) if signers else None
+    if not add("receipt signature (issuer key)", statement is not None, f"signed by {signers[0][:12]}" if statement is not None else "payload is not JSON" if signers else "no trusted issuer key signed this envelope"):
         return
-    statement = dsse_payload(env)
     typed = env["payloadType"] == IN_TOTO and isinstance(statement, dict) and statement.get("_type") == STATEMENT_TYPE and statement.get("predicateType") == RECEIPT_PREDICATE
     if not add("receipt payload type", typed, "" if typed else "not an in-toto statement with the receipt predicate type"):
         return

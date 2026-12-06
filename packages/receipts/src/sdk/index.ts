@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { captureKeyFrom } from "../capture.ts";
 import { readFileSync } from "node:fs";
 import type { SdkConfig } from "../config.ts";
-import { digestOf, loadPrivateKey } from "../crypto.ts";
+import { canonicalize, digestOf, loadPrivateKey, sha256Hex } from "../crypto.ts";
 import { createIssuer } from "../issue.ts";
 import { openExporter } from "../otel.ts";
 import { openLog, type LogSink } from "../log-sink.ts";
@@ -147,6 +147,32 @@ export function createSdkIssuer(cfg: SdkConfig): SdkIssuer {
  * names the failure class only; the error itself, which can carry a log URL with credentials or the text of the log's
  * answer, goes to stderr.
  */
+/**
+ * The decision an adapter made before each tool call, kept for the record after the call: one call gets one decision,
+ * and its receipt records that decision. The decision holds only for the tool and arguments it was made on; when the
+ * call that ran differs, the record decides again on what ran. A host that runs each hook event in a new process keeps
+ * nothing here, so the record makes the one decision there.
+ */
+export function keptDecisions(issuer: Pick<SdkIssuer, "decide">) {
+  const kept = new Map<string, { call: string; policy: PolicyDecision | null }>();
+  // the host's call id when it gives one, else the call itself
+  const key = (ev: ToolEvent) => sha256Hex(canonicalize(ev.session?.toolUseId ? [ev.session.id ?? null, ev.session.toolUseId] : [ev.tool, ev.args, ev.session?.id ?? null]));
+  const call = (ev: ToolEvent) => sha256Hex(canonicalize([ev.tool, ev.args]));
+  return {
+    keep(ev: ToolEvent, policy: PolicyDecision | null): void {
+      // ponytail: a call whose after-event never comes keeps its entry until 1000 newer calls push it out
+      if (kept.size >= 1000) kept.delete(kept.keys().next().value!);
+      kept.set(key(ev), { call: call(ev), policy });
+    },
+    take(ev: ToolEvent): PolicyDecision | null {
+      const k = key(ev);
+      const found = kept.get(k);
+      kept.delete(k);
+      return found && found.call === call(ev) ? found.policy : issuer.decide(ev);
+    },
+  };
+}
+
 export function noReceipt(e: unknown): string {
   console.error(`agent-custody: no receipt: ${e instanceof Error ? e.message : String(e)}`);
   return "no receipt: the receipt could not be recorded";

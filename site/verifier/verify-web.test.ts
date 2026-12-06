@@ -35,6 +35,18 @@ describe("browser verifier against the conformance vectors", () => {
       expect(line(formatReport(web)), c.name).toBe(line(cliFormatReport(cli)));
     }
   });
+  it("gives the grant window check the same detail as the CLI verifier, and a failing one says the grant had to be in force", async () => {
+    const window = (r: { checks: { name: string; ok: boolean; detail?: string }[] }) => r.checks.find((x) => x.name === "delegation valid at receipt time");
+    const cliKey = (name: string) => cliKeyFromPem(receipts.keys[name].publicKeyPem);
+    let failing = 0;
+    for (const c of receipts.cases as any[]) {
+      const web = window(await verifyBundle(c.bundle, { issuerKeys: await all(c.issuerKeys), principalKeys: await all(c.principalKeys), logKeys: await all(c.logKeys) }));
+      const cli = window(cliVerifyBundle(c.bundle, { issuerKeys: c.issuerKeys.map(cliKey), principalKeys: c.principalKeys.map(cliKey), logKeys: c.logKeys.map(cliKey) }));
+      expect(web, c.name).toEqual(cli);
+      if (cli && !cli.ok) failing++, expect(cli.detail, c.name).toMatch(/so the grant had to be in force$/);
+    }
+    expect(failing).toBeGreaterThan(0);
+  });
   for (const c of audit.cases as any[]) {
     it(`audit: ${c.name}`, async () => {
       const r = await auditExtends(c.older, c.newer, c.proof, await all(c.keys), c.logId, c.witnessKeys ? { witnessKeys: await all(c.witnessKeys) } : {});

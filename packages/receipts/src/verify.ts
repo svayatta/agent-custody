@@ -362,7 +362,8 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
       // a call the gateway refused after the grant ran out is still a true record; only a forwarded call (executed,
       // failed, or error) has to sit inside the window
       const valid = delegationValidAt(d, p.timestamp);
-      add("delegation valid at receipt time", valid || !(executed || p.execution.status === "error") || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant need not have been in force`);
+      const forwarded = executed || p.execution.status === "error";
+      add("delegation valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant ${forwarded ? "had to be" : "need not have been"} in force`);
       add("executed tool within delegated scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${d.scopes.join(", ")}]`);
     }
   } else {

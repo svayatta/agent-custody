@@ -46,7 +46,7 @@ def adk_callbacks(client: Client) -> Dict[str, Callable[..., Any]]:
     decided = _Decisions()
 
     def skip(tool: Any, args: Dict[str, Any], tool_context: Any, answer: Dict[str, Any]) -> Dict[str, Any]:
-        decided.keep(tool.name, args, _session(tool_context), _SKIPPED)
+        decided.keep(tool.name, args, _session(tool_context), _SKIPPED, any_args=True)
         return answer
 
     def before_tool_callback(tool: Any, args: Dict[str, Any], tool_context: Any) -> Optional[Dict[str, Any]]:

@@ -223,14 +223,15 @@ const USAGE = `agent-custody <command>
                                                    copies the verified receipt bundles that keep their values private into a directory for a pull request, byte for byte.
                                                    Reads only <id>.json at the top level; never salts/, outbox/, or *.authorization.json. Exits 1 when it refuses a receipt, and when it copies none
   policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--json] [--out <file>]
-  completeness --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
+  completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
                [--id-path id] [--receipt-id-path metadata.agent_custody_receipt] [--amount-field amount] [--currency-field currency] [--beneficiary <arg>=<field>]... [--json]
                                                  for an auditor: lists the provider's objects in the window with a read-only key, and
                                                  matches each to a verified receipt: a gateway receipt by the provider's object id, a door
                                                  receipt by the receipt id the object carries; reports actions with no
-                                                 receipt, receipts the provider does not have, and mismatched amounts; exits 1 unless complete
+                                                 receipt, receipts the provider does not have, and mismatched amounts. Only a receipt a
+                                                 --control-point-key (a gateway or door key) signed counts toward complete; exits 1 unless complete
                                                    replay verified local receipts against a proposed policy using their recorded inputs;
                                                    --out saves the full JSON report. Exits 1 when any call could not be evaluated.
   log     ... --db-env NAME                     the same server over Postgres: tenants and tokens from the database, one writer per tenant,
@@ -1139,6 +1140,7 @@ async function main(argv: string[]): Promise<number> {
         options: {
           receipts: { type: "string" },
           "issuer-key": { type: "string", multiple: true },
+          "control-point-key": { type: "string", multiple: true },
           "principal-key": { type: "string", multiple: true },
           "approval-key": { type: "string", multiple: true },
           "log-key": { type: "string", multiple: true },
@@ -1159,7 +1161,7 @@ async function main(argv: string[]): Promise<number> {
           json: { type: "boolean", default: false },
         },
       });
-      if (!values.receipts || !values["issuer-key"]?.length || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --issuer-key, --provider, --key-env, --tool, --since and --until");
+      if (!values.receipts || !(values["issuer-key"]?.length || values["control-point-key"]?.length) || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --control-point-key or --issuer-key, --provider, --key-env, --tool, --since and --until");
       if (values.provider !== "stripe" && values.provider !== "github") throw new Error(`completeness supports --provider stripe or github; got "${values.provider ?? ""}"`);
       const github = values.provider === "github";
       if (github && !values.repo) throw new Error("--provider github needs --repo <owner>/<name>");
@@ -1179,13 +1181,14 @@ async function main(argv: string[]): Promise<number> {
       const report = await checkCompleteness({
         receiptsDir: values.receipts,
         verify: {
-          issuerKeys: values["issuer-key"].map(loadPublicKey),
+          issuerKeys: (values["issuer-key"] ?? []).map(loadPublicKey),
           principalKeys: (values["principal-key"] ?? []).map(loadPublicKey),
           ...(values["approval-key"] ? { approvalKeys: values["approval-key"].map(loadPublicKey) } : {}),
           ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}),
           ...(values.log ? { logFile: values.log } : {}),
           ...(values["log-id"] ? { logId: values["log-id"] } : {}),
         },
+        controlPointKeys: (values["control-point-key"] ?? []).map(loadPublicKey),
         source: github ? githubSource({ token: secretFrom(values["key-env"]), repo: values.repo!, object: object as GitHubObject }) : stripeSource({ secretKey: secretFrom(values["key-env"]), object: object as StripeObject }),
         tools: values.tool,
         sinceMs,

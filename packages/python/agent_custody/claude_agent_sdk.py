@@ -67,6 +67,8 @@ def claude_hook(client: Client) -> Callable[[Dict[str, Any], Optional[str], Any]
     decided = _Decisions()
 
     async def hook(input_data: Dict[str, Any], tool_use_id: Optional[str], context: Any) -> Dict[str, Any]:
-        return handle_hook_event(client, input_data, decided)
+        # the SDK passes the call id beside the event as well; an event without one takes it from there
+        event = input_data if input_data.get("tool_use_id") or not tool_use_id else {**input_data, "tool_use_id": tool_use_id}
+        return handle_hook_event(client, event, decided)
 
     return hook

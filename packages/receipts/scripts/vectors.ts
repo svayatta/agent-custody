@@ -471,6 +471,11 @@ addCase({ name: "resigned-result-digest", description: "Execution result edited 
   if (!text.includes("1e400")) throw new Error("vectors: the number out of range is not in the statement");
   const envelope: Envelope = { payloadType: RECEIPT_TYPE, payload: text.toString("base64"), signatures: [{ keyid: gatewayKey.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, text), gatewayKey.privateKey).toString("base64") }] };
   addCase({ name: "resigned-number-out-of-range", description: "The executed receipt re-signed with an argument written as 1e400 and a result field written as an integer of 401 digits. A JSON parser reads both as a number that is not finite, and canonical JSON writes such a number as null, as JSON.stringify does. The digests were computed that way, so they hold, and no verifier throws; the re-signed receipt loses its inclusion.", bundle: { ...executed, envelope }, ...G, log: glog });
+  // NaN, Infinity and -Infinity are not JSON: every verifier refuses a payload that holds them, as JSON.parse does
+  const literal = Buffer.from(canonicalize(st).replace('"count":null', '"count":NaN').replace('"total":null', '"total":Infinity').replace('"amount":', '"amount":-Infinity,"was":'));
+  if (!literal.includes("-Infinity")) throw new Error("vectors: the literal is not in the statement");
+  const literalEnvelope: Envelope = { payloadType: RECEIPT_TYPE, payload: literal.toString("base64"), signatures: [{ keyid: gatewayKey.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, literal), gatewayKey.privateKey).toString("base64") }] };
+  addCase({ name: "resigned-number-literal-not-json", description: "The executed receipt re-signed with NaN, Infinity and -Infinity written as literals. They are not JSON, so every verifier refuses the payload, as JSON.parse does.", bundle: { ...executed, envelope: literalEnvelope }, ...G, log: glog });
 }
 addCase({ name: "inclusion-proof-wrong-index", description: "The inclusion proof's leaf index changed. The tree head still verifies; the proof does not.", bundle: { ...executed, inclusion: { ...executed.inclusion, leafIndex: executed.inclusion.leafIndex + 1 } }, ...G, log: glog });
 addCase({ name: "log-copy-from-another-log", description: "Verified against a copy of a different log. Everything passes except the recomputed root.", bundle: executed, ...G, log: ["not-the-same-leaf"] });
