@@ -24,18 +24,25 @@ const didKeyOfKey = (k: KeyPair) => didKeyOf(k.publicKey);
 export const MAX_REGISTRATION_DAYS = 366;
 export const MAX_AGENTS_PER_OWNER = 100;
 
+/** how long after its `proofIssuedAt` the registry takes a registration proof */
+export const REGISTRATION_PROOF_SECONDS = 600;
+/** how far ahead of the registry's clock a proof's `proofIssuedAt` may be */
+export const MAX_PROOF_CLOCK_SKEW_SECONDS = 60;
+
 /**
- * What an agent's key signs to show that whoever registers it holds it: the registry, the owner, and the key. Without
- * it, a tenant could register a did:key it saw in a grant or a signature, and choose that agent's capabilities.
+ * What an agent's key signs to show that whoever registers it holds it: the registry, the owner, the key, and when the
+ * proof was made. Without it, a tenant could register a did:key it saw in a grant or a signature, and choose that
+ * agent's capabilities. The time limits the proof to `REGISTRATION_PROOF_SECONDS`.
  */
-export function registrationMessage(registryUrl: string, owner: string, didKey: string): Buffer {
-  return Buffer.from(`agent-custody registry registration v1\n${registryUrl}\n${owner}\n${didKey}`, "utf8");
+export function registrationMessage(registryUrl: string, owner: string, didKey: string, issuedAt: string): Buffer {
+  return Buffer.from(`agent-custody registry registration v2\n${registryUrl}\n${owner}\n${didKey}\n${issuedAt}`, "utf8");
 }
 
-/** The proof a registration carries: the agent's key's Ed25519 signature over `registrationMessage`, base64url. */
-export function registrationProof(agentKey: KeyPair, registryUrl: string, owner: string): { agent: string; proof: string } {
+/** The proof a registration carries: the agent's key's Ed25519 signature over `registrationMessage`, base64url, and the time it signs. */
+export function registrationProof(agentKey: KeyPair, registryUrl: string, owner: string, now = Date.now()): { agent: string; proof: string; proofIssuedAt: string } {
   const agent = didKeyOfKey(agentKey);
-  return { agent, proof: edSign(null, registrationMessage(registryUrl, owner, agent), agentKey.privateKey).toString("base64url") };
+  const proofIssuedAt = new Date(now).toISOString();
+  return { agent, proof: edSign(null, registrationMessage(registryUrl, owner, agent, proofIssuedAt), agentKey.privateKey).toString("base64url"), proofIssuedAt };
 }
 
 /** One registered agent, as the registry keeps it. */
@@ -124,6 +131,8 @@ export const AgentInputSchema = z.object({
   agent: z.string().regex(DID_KEY, { message: "the agent's key is an Ed25519 did:key (did:key:z6Mk...)" }),
   /** the agent key's signature over `registrationMessage`, base64url: needed to register a key, and to change to a new one */
   proof: z.string().regex(/^[A-Za-z0-9_-]{86}$/, { message: "proof is the agent key's Ed25519 signature over the registration message, base64url" }).optional(),
+  /** when the proof was made, in UTC: the proof signs it, and the registry takes the proof for `REGISTRATION_PROOF_SECONDS` */
+  proofIssuedAt: z.iso.datetime().optional(),
   expiresAt: z.iso.datetime({ offset: true }),
   /** the agent's version, MAJOR.MINOR.PATCH, or null for none; a change is recorded in the entry's history */
   version: z.string().regex(AGENT_VERSION, { message: "version is MAJOR.MINOR.PATCH, numbers only" }).nullable().optional(),
@@ -135,6 +144,10 @@ export const AgentInputSchema = z.object({
 export type AgentInput = z.infer<typeof AgentInputSchema>;
 
 export class RegistryInputError extends Error {}
+/** Another write changed the entry after this change read it. Nothing is written: read the entry again and retry. */
+export class RegistryConflict extends RegistryInputError {}
+/** The agent's owner is disabled: the registry writes none of its agents and issues them no passport. */
+export class OwnerDisabled extends RegistryInputError {}
 
 /** Checks an ERC-8004 link against the chain for a did:key; absent when the registry reads no chain. */
 export type Erc8004Checker = (link: Erc8004Link, didKey: string) => Promise<Erc8004Check>;
@@ -146,9 +159,13 @@ async function checkedLink(checker: Erc8004Checker | undefined, link: Erc8004Lin
   return r.link;
 }
 
-function checkProof(registryUrl: string, owner: string, didKey: string, proof: string | undefined): void {
+function checkProof(registryUrl: string, owner: string, didKey: string, proof: string | undefined, issuedAt: string | undefined, now: number): void {
   if (!proof) throw new RegistryInputError("proof: a key is registered with its proof, the agent key's signature over the registration message (registrationProof, or agent-custody registry proof)");
-  if (!edVerify(null, registrationMessage(registryUrl, owner, didKey), publicKeyFromDidKey(didKey).publicKey, Buffer.from(proof, "base64url"))) throw new RegistryInputError(`proof: the signature does not verify with ${didKey} over the registration message for this registry and owner`);
+  if (!issuedAt) throw new RegistryInputError("proofIssuedAt: a proof names the time it was made; make a new proof (registrationProof, or agent-custody registry proof)");
+  const t = Date.parse(issuedAt);
+  if (t < now - REGISTRATION_PROOF_SECONDS * 1000) throw new RegistryInputError(`proofIssuedAt: the registry takes a proof for ${REGISTRATION_PROOF_SECONDS / 60} minutes after it was made; make a new proof`);
+  if (t > now + MAX_PROOF_CLOCK_SKEW_SECONDS * 1000) throw new RegistryInputError(`proofIssuedAt: the time is more than ${MAX_PROOF_CLOCK_SKEW_SECONDS} seconds ahead of the registry's clock`);
+  if (!edVerify(null, registrationMessage(registryUrl, owner, didKey, issuedAt), publicKeyFromDidKey(didKey).publicKey, Buffer.from(proof, "base64url"))) throw new RegistryInputError(`proof: the signature does not verify with ${didKey} over the registration message for this registry and owner`);
 }
 
 /** Runs inside the transaction of an agent write, with its query function: the caller's audit row commits or rolls back with the write. */
@@ -204,8 +221,7 @@ export class RegistryStore {
       await this.client.query(`ALTER TABLE ${this.t} ADD COLUMN IF NOT EXISTS version_since TIMESTAMPTZ`);
       await this.client.query(`ALTER TABLE ${this.t} ADD COLUMN IF NOT EXISTS endpoints TEXT[] NOT NULL DEFAULT '{}'`);
       await this.client.query(`ALTER TABLE ${this.t} ADD COLUMN IF NOT EXISTS history TEXT`);
-      // a row from before these columns starts its first stretch at its registration, to the millisecond, as the entry
-      // reads it: the guard in update compares the stored value with the one it read, and NULL would never match
+      // a row from before these columns starts its first stretch at its registration, to the millisecond, as the entry reads it
       await this.client.query(`UPDATE ${this.t} SET version_since = date_trunc('milliseconds', created_at) WHERE version_since IS NULL`);
     })();
     return this.ready;
@@ -217,7 +233,7 @@ export class RegistryStore {
   async register(owner: string, raw: unknown, now = Date.now(), erc8004?: Erc8004Checker, inWrite?: InWrite<AgentEntry>): Promise<AgentEntry> {
     await this.init();
     const v = checkInput(raw, false, now) as AgentInput;
-    checkProof(this.registryUrl, owner, v.agent, v.proof);
+    checkProof(this.registryUrl, owner, v.agent, v.proof, v.proofIssuedAt, now);
     const link = v.erc8004 ? await checkedLink(erc8004, v.erc8004, v.agent) : null;
     const capabilities = v.capabilities ?? [];
     const id = `agt_${randomBytes(8).toString("hex")}`;
@@ -238,10 +254,15 @@ export class RegistryStore {
     }
   }
   async get(id: string): Promise<AgentEntry | null> {
+    return (await this.read(id))?.entry ?? null;
+  }
+  /** The entry and the version of its row: Postgres's `xmin`, which every write of the row changes, whatever column it writes. */
+  private async read(id: string): Promise<{ entry: AgentEntry; xmin: string } | null> {
     if (!AGENT_ID.test(id)) return null;
     await this.init();
-    const { rows } = await this.client.query(`SELECT * FROM ${this.t} WHERE id = $1`, [id]);
-    return rows[0] ? RegistryStore.row(rows[0] as Record<string, unknown>) : null;
+    const { rows } = await this.client.query(`SELECT *, xmin::text AS row_xmin FROM ${this.t} WHERE id = $1`, [id]);
+    const r = rows[0] as Record<string, unknown> | undefined;
+    return r ? { entry: RegistryStore.row(r), xmin: String(r.row_xmin) } : null;
   }
   async list(owner: string): Promise<AgentEntry[]> {
     await this.init();
@@ -252,11 +273,12 @@ export class RegistryStore {
   async update(owner: string, id: string, raw: unknown, now = Date.now(), erc8004?: Erc8004Checker, inWrite?: InWrite<AgentEntry>): Promise<AgentEntry | null> {
     await this.init();
     const v = checkInput(raw, true, now);
-    if (Object.keys(v).filter((k) => k !== "proof").length === 0) throw new RegistryInputError("nothing to change: give name, contact, capabilities, agent, expiresAt, version, endpoints, or erc8004");
-    const current = await this.get(id);
-    if (!current || current.owner !== owner || agentStatus(current, now) === "revoked") return null;
-    if (v.agent && v.agent !== current.agent) checkProof(this.registryUrl, owner, v.agent, v.proof);
-    const { proof: _proof, erc8004: wanted, ...fields } = v;
+    if (Object.keys(v).filter((k) => k !== "proof" && k !== "proofIssuedAt").length === 0) throw new RegistryInputError("nothing to change: give name, contact, capabilities, agent, expiresAt, version, endpoints, or erc8004");
+    const read = await this.read(id);
+    if (!read || read.entry.owner !== owner || agentStatus(read.entry, now) === "revoked") return null;
+    const current = read.entry;
+    if (v.agent && v.agent !== current.agent) checkProof(this.registryUrl, owner, v.agent, v.proof, v.proofIssuedAt, now);
+    const { proof: _proof, proofIssuedAt: _proofIssuedAt, erc8004: wanted, ...fields } = v;
     const next = { ...current, ...fields };
     // a new version or a new key starts a new stretch of the entry's history; the one it replaces is kept, with its dates
     const moved = (v.version !== undefined && v.version !== current.version) || next.agent !== current.agent;
@@ -267,18 +289,19 @@ export class RegistryStore {
     const target = wanted === undefined ? (current.erc8004 && next.agent !== current.agent ? current.erc8004 : undefined) : wanted;
     const link = target === undefined ? current.erc8004 : target === null ? null : await checkedLink(erc8004, target, next.agent);
     try {
-      // the version and key read above must still be the row's, so two changes at once cannot both write one stretch of history
+      // the row must still be the one read above: the write sets every column from that read, so a write in between
+      // (of a field, of the link, or of a recheck of the link) would be undone
       const written = await transaction(this.client, async (q) => {
-        const { rows } = await q(`UPDATE ${this.t} SET name = $3, contact = $4, capabilities = $5, agent = $6, expires_at = $7, erc8004 = $8, agent_version = $9, version_since = $10, endpoints = $11, history = $12 WHERE id = $1 AND owner = $2 AND revoked_at IS NULL AND agent = $13 AND agent_version IS NOT DISTINCT FROM $14 AND version_since IS NOT DISTINCT FROM $15 RETURNING *`, [id, owner, next.name, next.contact, next.capabilities, next.agent, next.expiresAt, link ? JSON.stringify(link) : null, next.version ?? null, since, next.endpoints ?? [], JSON.stringify(history), current.agent, current.version ?? null, current.versionSince ?? null]);
+        const { rows } = await q(`UPDATE ${this.t} SET name = $3, contact = $4, capabilities = $5, agent = $6, expires_at = $7, erc8004 = $8, agent_version = $9, version_since = $10, endpoints = $11, history = $12 WHERE id = $1 AND owner = $2 AND revoked_at IS NULL AND xmin::text = $13 RETURNING *`, [id, owner, next.name, next.contact, next.capabilities, next.agent, next.expiresAt, link ? JSON.stringify(link) : null, next.version ?? null, since, next.endpoints ?? [], JSON.stringify(history), read.xmin]);
         if (!rows[0]) return null;
         const entry = RegistryStore.row(rows[0] as Record<string, unknown>);
         await inWrite?.(q, entry);
         return entry;
       });
       if (written) return written;
-      // the row was there when read: if it still is, another change moved its version or key in between, and this one, which read the old ones, is not written
+      // the row was there when read: if it still is, another write changed it in between, and this one is not written
       const after = await this.get(id);
-      if (after && after.owner === owner && agentStatus(after, now) !== "revoked") throw new RegistryInputError("the agent's version or key changed while this change was made; read the entry again and retry");
+      if (after && after.owner === owner && agentStatus(after, now) !== "revoked") throw new RegistryConflict("the agent changed while this change was made; read the entry again and retry");
       return null;
     } catch (e) {
       if (keyTaken(e)) throw new RegistryInputError(TAKEN);

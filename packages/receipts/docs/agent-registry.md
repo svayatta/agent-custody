@@ -50,23 +50,23 @@ An admin of a tenant registers an agent with the agent's did:key, a proof that w
 
 ```bash
 agent-custody registry proof --key agent.key --registry https://app.example/ --tenant carted
-# {"agent":"did:key:z6Mk…","proof":"…"}
+# {"agent":"did:key:z6Mk…","proof":"…","proofIssuedAt":"2026-12-06T10:00:00.000Z"}
 curl -b session.txt -H 'content-type: application/json' https://app.example/api/agents \
   -d '{ "name": "Carted shopper", "contact": "agents@carted.example", "capabilities": ["refunds"],
-        "agent": "did:key:z6Mk…", "proof": "…", "expiresAt": "2027-02-21T00:00:00Z" }'
+        "agent": "did:key:z6Mk…", "proof": "…", "proofIssuedAt": "2026-12-06T10:00:00.000Z", "expiresAt": "2027-02-21T00:00:00Z" }'
 ```
 
-The proof is the key's Ed25519 signature over the registry's URL, the tenant, and the did:key (`registrationProof` in code), so it registers that key with that tenant at that registry only. Without it, a tenant could register a did:key it saw in a grant or a signature and choose that agent's capabilities. A key rotation needs the new key's proof.
+The proof is the key's Ed25519 signature over the registry's URL, the tenant, the did:key, and the time it was made, `proofIssuedAt` (`registrationProof` in code), so it registers that key with that tenant at that registry only. Without it, a tenant could register a did:key it saw in a grant or a signature and choose that agent's capabilities. The registry takes a proof for 10 minutes after its `proofIssuedAt`, and refuses a `proofIssuedAt` more than 60 seconds ahead of its own clock. Make the proof just before you register the key. A key rotation needs the new key's proof.
 
 The answer has the registry entry and a first passport. Every key belongs to one live agent, which the database enforces, and a tenant has at most 100 agents that are not revoked. An expired agent counts until it is revoked. `POST /api/agents/<id>` changes the name, contact, capabilities, key, or expiry, and `POST /api/agents/<id>/revoke` revokes the agent for good. Each is in the tenant's audit trail, written in the same transaction as the change, so neither lands without the other.
 
-When the operator disables the tenant (`log-admin tenant disable`), its agents leave the registry: no passports (`410`, `status: "disabled"`), no place in the search, and each entry shows only its id, owner, `status: "disabled"`, `revokedAt`, and `expiresAt`. The tenant's admins can no longer register, change, or revoke an agent (`403`); they can still list them. The registry reads the tenant through the tenancy's ten-second cache, so a disable reaches every portal instance within ten seconds, and a tenant that no longer exists counts as disabled. A passport issued before the disable works until it expires, as after a revocation. The [hosted reference](../../../site/reference/hosted.md) lists every route.
+When the operator disables the tenant (`log-admin tenant disable`), its agents leave the registry: no passports (`410`, `status: "disabled"`), no place in the search, and each entry shows only its id, owner, `status: "disabled"`, `revokedAt`, and `expiresAt`. The tenant's admins can no longer register, change, or revoke an agent (`403`); they can still list them. The registry reads the tenant through the tenancy's ten-second cache, so a disable reaches every portal instance within ten seconds, and a tenant that no longer exists counts as disabled. The registry also reads the tenant from the database in the transaction that writes an agent, and after it signs a passport: a disable that lands while a registration or a passport waits for the chain stops it. A passport issued before the disable works until it expires, as after a revocation. The [hosted reference](../../../site/reference/hosted.md) lists every route.
 
 In code, `didKeyOf(publicKey)` gives a key's did:key.
 
 ### Versions and declared endpoints
 
-A registration, and a change to one, may carry `version` (`MAJOR.MINOR.PATCH`, or `null` for none) and `endpoints` (the tool endpoints the agent says it calls: at most 32, and at most 1,024 characters together, so that a passport with the largest of every other field still fits the 8,192 characters a door reads; a URL is stored as its `href`, and white space and control characters are refused). The entry keeps the agent's history: each change of version, and each key rotation, closes the stretch the agent was in, and the entry records it, newest first, as `{ version, agent, from, to }`. `replaces` is the version the current one replaced. A change of name, contact, capabilities, or expiry leaves the history alone. The entry keeps the last 100 stretches. Two changes made at once to one agent do not both land: the one that reads a version or key that another has just replaced is refused with "read the entry again and retry".
+A registration, and a change to one, may carry `version` (`MAJOR.MINOR.PATCH`, or `null` for none) and `endpoints` (the tool endpoints the agent says it calls: at most 32, and at most 1,024 characters together, so that a passport with the largest of every other field still fits the 8,192 characters a door reads; a URL is stored as its `href`, and white space and control characters are refused). The entry keeps the agent's history: each change of version, and each key rotation, closes the stretch the agent was in, and the entry records it, newest first, as `{ version, agent, from, to }`. `replaces` is the version the current one replaced. A change of name, contact, capabilities, or expiry leaves the history alone. The entry keeps the last 100 stretches. Two changes made at once to one agent do not both land: a change that read the entry before another write changed it is refused (`409`, "read the entry again and retry"), so it cannot put back a field, a capability, or an ERC-8004 link that the other change removed.
 
 ```bash
 curl -b session.txt -H 'content-type: application/json' https://app.example/api/agents/agt_5325ae63b111bdcb -d '{ "version": "1.5.0" }'
@@ -79,12 +79,15 @@ A site that admits one version of an agent names it in its [admission list](admi
 
 An agent that already has a token in an [ERC-8004](https://eips.ethereum.org/EIPS/eip-8004) Identity Registry can carry it in its passport. The registry vouches for the agent, as before; the link adds the agent's portable on-chain identity, so a site can require one. ERC-8004 is still a draft, and only its `registration-v1` file is read.
 
-The portal reads a chain only with an RPC URL for it, from the environment:
+The portal reads a chain only with an RPC URL for it, from the environment, and links only to the Identity Registry contracts that the operator trusts, each named as `eip155:<chain id>:<address>`:
 
 ```bash
 export BASE_RPC="https://…"   # a provider's URL often carries its key
-agent-custody portal … --registry-key-env REGISTRY_KEY --erc8004-rpc-env 8453=BASE_RPC [--ipfs-gateway https://ipfs.io]
+agent-custody portal … --registry-key-env REGISTRY_KEY --erc8004-rpc-env 8453=BASE_RPC \
+  --erc8004-registry eip155:8453:0x… [--ipfs-gateway https://ipfs.io]
 ```
+
+Any contract can answer the Identity Registry's calls, so the registry refuses a link to a contract that `--erc8004-registry` does not name, and asks the chain nothing about it. A chain with an RPC URL and no trusted contract links nothing; the portal writes a line about it to its log at start. A contract on a chain with no RPC URL stops the portal at start. A passport carries a stored link only while its contract is trusted. In code, `createErc8004Resolver` takes the list as `registries`.
 
 The portal refuses to start on an RPC URL with a user name or password (`https://:secret@…`), because a failed request names such a URL whole. Put the provider's key in the path, as most providers' URLs do. When the RPC cannot be reached, the owner is told only "the chain's RPC could not be reached"; the detail goes to the portal's log, with the URL cut to its origin. The portal follows no redirect of the RPC, and reads an answer only up to a size cap (three times the file limit, about 194 KiB by default).
 
@@ -117,10 +120,10 @@ What the link does not do: it reads the ERC-8004 Identity Registry only, not its
 
 | path | what |
 | --- | --- |
-| `GET /.well-known/agent-custody-registry.json` | the registry's key document: its URL, the passport type and header, how long a passport lives, the chain ids whose ERC-8004 registries it reads (`erc8004Chains`), and its keys (`keyid`, `alg`, `publicKeyPem`, `validFrom`) |
+| `GET /.well-known/agent-custody-registry.json` | the registry's key document: its URL, the passport type and header, how long a passport lives, the chain ids of the ERC-8004 Identity Registry contracts it trusts (`erc8004Chains`), and its keys (`keyid`, `alg`, `publicKeyPem`, `validFrom`) |
 | `GET /registry/agents/<id>` | for an active agent, its entry: name, owner, contact, capabilities, its key as a did:key and as an Ed25519 JWK (`kid` is the did:key, `exp` the registration's expiry), `status: "active"`, its version, history, and declared endpoints, and `erc8004`, the linked identity as last checked (with `error` when the last check failed) or null. For any other agent, only `id`, `owner`, `status` (`revoked`, `expired`, or `disabled` when the operator disabled its owner), `revokedAt`, and `expiresAt`: no contact, keys, history, endpoints, or ERC-8004 link |
 | `GET /registry/agents?capability=&owner=&limit=&after=` | the active agents that hold a capability (or belong to an owner), never one of a disabled owner, by id, a page of up to 100 at a time; see [admission lists](admission-lists.md#find-agents-in-the-registry) |
-| `GET /registry/agents/<id>/passport` | a fresh passport for an active agent; `410` with its `status` for a revoked, expired, or disabled one |
+| `GET /registry/agents/<id>/passport` | a fresh passport for an active agent; `410` with its `status` for a revoked, expired, or disabled one; `409` when the agent's key changed or the agent stopped while the passport was signed (ask again) |
 
 These reads need no session. Each address gets a burst of 120 of them (search, entries, and passports together) and then one every 2 seconds; past that the registry answers `429` with `Retry-After`.
 
