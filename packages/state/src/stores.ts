@@ -39,6 +39,11 @@ function freshIds(store: string, seen: Set<string>, ids: string[]): Set<string> 
 export interface Store {
   /** the key under which the store's id is recorded on the fact */
   readonly name: string;
+  /**
+   * The least provenance of a fact that the store holds, as `Ledger.asOf` takes it: "attested" (the default) keeps
+   * quarantined facts out, "verified" keeps out every fact that the gateway did not check, "all" takes claimed facts too.
+   */
+  include?: "attested" | "verified" | "all";
   /** writes the fact and returns the store's own id for it */
   put(fact: Fact): Promise<string>;
   /**
@@ -48,9 +53,11 @@ export interface Store {
   delete(entry: StoreEntry): Promise<void>;
   /**
    * Checks the store's own search no longer surfaces the entry: a delete by id and a search index catching up are
-   * different moments. Optional; a store without it is reported as unverified, never as verified.
+   * different moments. True only when the check proves that the store holds no copy of the value; false while it still
+   * serves one; "unverified" when the check cannot prove either. Optional; a store without it is reported as
+   * unverified, never as verified.
    */
-  verifyDeleted?(entry: StoreEntry): Promise<boolean>;
+  verifyDeleted?(entry: StoreEntry): Promise<boolean | "unverified">;
   /**
    * Every entry the store holds that carries custody metadata. The repair sweep compares them with the ledger.
    * Optional; the sweep reports a store without it as unlisted.
@@ -109,7 +116,10 @@ export function mem0Store(client: Mem0Like, opts: Mem0Options): Store {
           async verifyDeleted({ externalId, text }) {
             // Mem0's search scopes by filters, not by top-level entity parameters; the real client refuses the latter.
             const { results } = await client.search!(text, { filters: { user_id: opts.userId } });
-            return !results.some((r) => r.id === externalId || r.memory === text);
+            if (results.some((r) => r.id === externalId || r.memory === text)) return false;
+            // With infer, Mem0 can extract several memories from the text, or rewrite another memory with it, and the store
+            // keeps the first id only. A copy in other words can stay, so the check cannot prove the value gone.
+            return opts.infer ? "unverified" : true;
           },
         }
       : {}),
@@ -145,7 +155,8 @@ export interface ZepLike {
       listByUserId?(userId: string, request: { cursor?: string; limit?: number }): { withRawResponse(): Promise<{ data: { uuid: string; content: string; createdAt?: string }[]; rawResponse: { headers: { get(name: string): string | null } } }> };
       listByGraphId?(graphId: string, request: { cursor?: string; limit?: number }): { withRawResponse(): Promise<{ data: { uuid: string; content: string; createdAt?: string }[]; rawResponse: { headers: { get(name: string): string | null } } }> };
     };
-    search?(request: { userId?: string; graphId?: string; query: string; limit?: number }): Promise<{ edges?: { uuid: string; fact: string; episodes?: string[] }[]; episodes?: { uuid: string; content: string }[] }>;
+    /** Zep searches edges unless `scope` says otherwise */
+    search?(request: { userId?: string; graphId?: string; query: string; limit?: number; scope?: "edges" | "nodes" | "episodes" }): Promise<{ edges?: { uuid: string; fact: string; episodes?: string[] }[]; episodes?: { uuid: string; content: string }[]; nodes?: { uuid: string }[] }>;
   };
 }
 
@@ -168,10 +179,14 @@ export function zepStore(client: ZepLike, opts: ZepOptions): Store {
       ? {
           async verifyDeleted({ externalId, text }) {
             const target = opts.graphId ? { graphId: opts.graphId } : { userId: opts.userId! };
-            const r = await client.graph.search!({ ...target, query: text, limit: 20 });
-            const episodeHit = (r.episodes ?? []).some((e) => e.uuid === externalId);
-            const edgeHit = (r.edges ?? []).some((e) => (e.episodes ?? []).includes(externalId));
-            return !episodeHit && !edgeHit;
+            // One search covers one scope, and edges are the default, so each scope is asked by name.
+            const ask = (scope: "episodes" | "edges" | "nodes") => client.graph.search!({ ...target, query: text, limit: 20, scope });
+            const [episodes, edges, nodes] = await Promise.all([ask("episodes"), ask("edges"), ask("nodes")]);
+            const cites = (r: typeof episodes) => (r.episodes ?? []).some((e) => e.uuid === externalId) || (r.edges ?? []).some((e) => (e.episodes ?? []).includes(externalId));
+            if (cites(episodes) || cites(edges)) return false;
+            // An entity node does not name its episodes, and the delete of an episode keeps the summary of a node that
+            // other episodes share. So a node that the search finds can hold the value, and the check cannot say.
+            return (nodes.nodes ?? []).length > 0 ? "unverified" : true;
           },
         }
       : {}),
@@ -254,6 +269,8 @@ export function pgvectorStore(client: PgLike, opts: PgvectorOptions): Store {
     },
     async verifyDeleted({ externalId, text }) {
       await init();
+      // The row by its key first: a nearest-neighbour query returns only the closest rows, and can miss it.
+      if ((await client.query(`SELECT 1 FROM ${table} WHERE id = $1`, [externalId])).rows.length > 0) return false;
       const rows = (await client.query(`SELECT id FROM ${table} ORDER BY embedding <=> $1 LIMIT $2`, [literal(await opts.embed(text)), opts.topK ?? 10])).rows as { id: string }[];
       return !rows.some((r) => r.id === externalId);
     },
@@ -273,7 +290,7 @@ export interface LettaLike {
     passages: {
       create(agentId: string, body: { text: string; tags?: string[] | null }): Promise<{ id?: string | undefined }[]>;
       delete(memoryId: string, params: { agent_id: string }): Promise<unknown>;
-      search?(agentId: string, query: { query: string; tags?: string[] | null; tag_match_mode?: "any" | "all" }): Promise<{ results: { id: string; content: string }[] }>;
+      search?(agentId: string, query: { query: string; tags?: string[] | null; tag_match_mode?: "any" | "all" }): Promise<{ results: { id: string; content: string; tags?: string[] }[] }>;
       /** cursor pages: `after` is the id of the last passage of the previous page; oldest first by default */
       list?(agentId: string, query?: { after?: string | null; limit?: number | null }): Promise<{ id?: string; text: string; tags?: string[] | null; created_at?: string | null }[]>;
     };
@@ -292,6 +309,8 @@ const lettaCustodyTag = (t: string) => t === "agent-custody" || /^(fact|space|st
 /**
  * Letta keeps archival memory as passages with text and tags, no free metadata. Custody travels as tags
  * (`agent-custody`, `fact:<id>`, `space:<name>`, `receipt:<id>`) so a passage always leads back to its fact.
+ * Letta can split a long text into several passages. The store's id for the fact is then the ids of all of them,
+ * joined by commas, and a delete removes each one.
  */
 export function lettaStore(client: LettaLike, opts: LettaOptions): Store {
   const reserved = opts.tags?.find(lettaCustodyTag);
@@ -301,18 +320,22 @@ export function lettaStore(client: LettaLike, opts: LettaOptions): Store {
     name: "letta",
     async put(fact) {
       const passages = await client.agents.passages.create(opts.agentId, { text: factText(fact), tags: tagsFor(fact) });
-      const id = passages.find((p) => typeof p.id === "string")?.id;
-      if (!id) throw new Error("letta returned no passage id");
-      return id;
+      const ids = passages.flatMap((p) => (typeof p.id === "string" ? [p.id] : []));
+      if (ids.length === 0 || ids.length < passages.length) throw new Error("letta returned a passage without an id");
+      return ids.join(",");
     },
     async delete({ externalId }) {
-      await client.agents.passages.delete(externalId, { agent_id: opts.agentId });
+      // Every passage gets its delete, also when an earlier one fails, so a retry finds less to remove.
+      const failed = (await Promise.allSettled(externalId.split(",").map((id) => client.agents.passages.delete(id, { agent_id: opts.agentId })))).find((r) => r.status === "rejected");
+      if (failed) throw failed.reason;
     },
     ...(client.agents.passages.search
       ? {
           async verifyDeleted({ externalId, factId, text }) {
             const { results } = await client.agents.passages.search!(opts.agentId, { query: text, tags: [`fact:${factId}`], tag_match_mode: "any" });
-            return !results.some((r) => r.id === externalId || r.content === text);
+            // A passage of the fact can hold only a part of the text, so a passage with the fact's tag is a copy too.
+            const ids = externalId.split(",");
+            return !results.some((r) => ids.includes(r.id) || r.content === text || r.tags?.includes(`fact:${factId}`));
           },
         }
       : {}),
@@ -432,6 +455,12 @@ export function cogneeStore(opts: CogneeOptions): Store {
     headers.authorization = `Bearer ${v}`;
   }
   const base = opts.url.endsWith("/") ? opts.url : `${opts.url}/`;
+  /** One path segment: encoded, and never a dot segment, which the URL parser would resolve to another path. */
+  const segment = (s: string) => {
+    if (s === "" || s === "." || s === "..") throw new Error(`cognee: ${JSON.stringify(s)} is not an id`);
+    return encodeURIComponent(s);
+  };
+  const dataset = segment(opts.datasetId);
   const call = async (method: string, path: string, body?: BodyInit): Promise<unknown> => {
     const res = await f(new URL(path, base), { method, headers, ...(body ? { body } : {}), signal: AbortSignal.timeout(30_000) });
     if (!res.ok) throw new Error(`cognee ${method} ${path}: ${res.status} ${(await res.text()).slice(0, 200)}`);
@@ -439,7 +468,7 @@ export function cogneeStore(opts: CogneeOptions): Store {
     return text ? JSON.parse(text) : null;
   };
   interface Item { id: string; external_metadata?: unknown; name?: string; created_at?: unknown; createdAt?: unknown }
-  const list = async (): Promise<Item[]> => (await call("GET", `api/v1/datasets/${opts.datasetId}/data`)) as Item[];
+  const list = async (): Promise<Item[]> => (await call("GET", `api/v1/datasets/${dataset}/data`)) as Item[];
   const metadataOf = (item: Item): Record<string, unknown> => {
     const m = item.external_metadata;
     if (typeof m === "string") {
@@ -465,10 +494,13 @@ export function cogneeStore(opts: CogneeOptions): Store {
       return item.id;
     },
     async delete({ externalId }) {
-      await call("DELETE", `api/v1/datasets/${opts.datasetId}/data/${externalId}`);
+      await call("DELETE", `api/v1/datasets/${dataset}/data/${segment(externalId)}`);
     },
     async verifyDeleted({ externalId, factId }) {
-      return !(await list()).some((i) => i.id === externalId || metadataOf(i).factId === factId);
+      if ((await list()).some((i) => i.id === externalId || metadataOf(i).factId === factId)) return false;
+      // The listing shows data items only. The chunks and graph nodes that cognify made from the item are not in it, and
+      // the delete of an item can keep an entity node that other items share. So the check cannot prove the value gone.
+      return "unverified";
     },
     async list() {
       // The data listing carries no text; the repair sweep needs the id and the fact id only, and this store verifies by them.
