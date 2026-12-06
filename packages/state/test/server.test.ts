@@ -382,13 +382,14 @@ describe("memory server behind the receipts gateway, under a delegated grant", (
   let direct: Gateway;
   let gatewayPub: string;
   let principalPub: string;
-  // A rule that gives a right by the actor of a fact: only a fact that finance-agent wrote can be retracted.
+  // A rule that gives a right by the actor of a fact, as the docs say: with `has source`, only a fact that finance-agent wrote through the gateway can be retracted.
   const POLICY = `permit(principal, action in [Action::"memory.write", Action::"memory.get", Action::"memory.history", Action::"memory.confirm", Action::"memory.forget", Action::"memory.hold", Action::"memory.release", Action::"memory.sweep"], resource);
-permit(principal, action == Action::"memory.retract", resource) when { context.facts.target.actor == "finance-agent" || context.facts.target.space == "scratch" };
+permit(principal, action == Action::"memory.retract", resource) when { (context.facts.target has source && context.facts.target.actor == "finance-agent") || context.facts.target.space == "scratch" };
 // The unsafe rule: an id after the first in actorChain is a name that the agent before it chose.
 permit(principal, action == Action::"memory.retract", resource) when { context.facts.target.space == "probe" && context.facts.target has actorChain && context.facts.target.actorChain.contains("finance-agent") };
 `;
   let seeded: string;
+  let named: string;
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "memory-delegated-"));
     gatewayPub = writeKeyPair(generateKeyPair(), join(dir, "keys"), "gateway").pubFile;
@@ -405,6 +406,8 @@ permit(principal, action == Action::"memory.retract", resource) when { context.f
     ledgerFile = join(dir, "ledger.jsonl");
     // a claimed fact for the confirmation, in the ledger before the gateway starts
     seeded = (await new Ledger(ledgerFile).assert({ subject: "acct:9", predicate: "owner", value: "dana", space: "scratch", actor: "sdk-bot" })).fact.factId;
+    // a direct write that names finance-agent as its actor, with no receipt
+    named = (await new Ledger(ledgerFile).assert({ subject: "acct:46", predicate: "limit", value: 1, space: "org", actor: "finance-agent" })).fact.factId;
     writeFileSync(join(dir, "gateway.json"), JSON.stringify({
       identity: { keyFile: "keys/gateway.key" },
       upstream: { command: process.execPath, args: [join(import.meta.dirname, "..", "src", "cli.ts"), "serve", "--ledger", ledgerFile] },
@@ -477,6 +480,17 @@ permit(principal, action == Action::"memory.retract", resource) when { context.f
     // A fact that a principal-signed grant wrote has no actorChain, and the rule tests `has actorChain` first, so it gives nothing there.
     const own = value(await direct.handleCall({ name: "memory.write", arguments: { subject: "acct:45", predicate: "limit", value: 1, space: "probe" } })).fact.factId;
     expect((await direct.handleCall({ name: "memory.retract", arguments: { factId: own, reason: "no chain, no right" } })).isError).toBe(true);
+  });
+
+  it("a confirmation attests the fact, not its writer: a rule on actor that tests `has source` gives nothing for a direct write that names finance-agent", async () => {
+    expect((await delegated.handleCall({ name: "memory.confirm", arguments: { factId: named } })).isError).toBeFalsy();
+    // The record that the policy reads: the actor that the direct writer gave, attested after the confirmation, and no source.
+    const target = value(await delegated.handleCall({ name: "memory.get", arguments: { factId: named } }));
+    expect(target).toMatchObject({ actor: "finance-agent", provenance: "attested" });
+    expect(target).not.toHaveProperty("source");
+    const retract = await delegated.handleCall({ name: "memory.retract", arguments: { factId: named, reason: "no receipt, no right" } });
+    expect((retract.content[0] as any).text).toMatch(/Denied by policy/);
+    expect((await new Ledger(ledgerFile).history(named)).map((e) => e.kind)).toEqual(["assert", "confirm"]);
   });
 
   it("a call under a grant that the principal signed records the grant's agent and no chain, as before", async () => {
