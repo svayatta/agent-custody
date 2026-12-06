@@ -13,10 +13,10 @@ import { leafHash, logLocked } from "./log.ts";
 export const SALTS_DIR = "salts";
 /** a receipt id as the issuer mints it; anything else never becomes part of a path */
 export const RECEIPT_ID = /^[A-Za-z0-9-]{1,64}$/;
-/** the salts file of a receipt, or a throw when the id (which may come from a bundle or a log line) is not one */
-export function saltsFileFor(receiptsDir: string, receiptId: string): string {
+/** the salts file of a receipt, or of the authorization committed before it, or a throw when the id (which may come from a bundle or a log line) is not one */
+export function saltsFileFor(receiptsDir: string, receiptId: string, authorization = false): string {
   if (!RECEIPT_ID.test(receiptId)) throw new Error(`receipt id ${JSON.stringify(receiptId)} is not a valid id`);
-  return join(receiptsDir, SALTS_DIR, `${receiptId}.json`);
+  return join(receiptsDir, SALTS_DIR, `${receiptId}${authorization ? ".authorization" : ""}.json`);
 }
 
 export interface PruneResult {
@@ -124,8 +124,8 @@ function pruneLocked(logFile: string, before: string, receiptsDir?: string): Pru
   // it, and the pending file stays, so the next prune tries again.
   const left: string[] = [];
   for (const id of ids) {
-    // the bundle, the salts, and the authorization committed before the call, which carries the same call
-    [join(receiptsDir, `${id}.json`), saltsFileFor(receiptsDir, id), join(receiptsDir, `${id}.authorization.json`)].forEach((file, n) => {
+    // the bundle, the salts, and the authorization committed before the call, which carries the same call, with its salts
+    [join(receiptsDir, `${id}.json`), saltsFileFor(receiptsDir, id), join(receiptsDir, `${id}.authorization.json`), saltsFileFor(receiptsDir, id, true)].forEach((file, n) => {
       try {
         if (!existsSync(file)) return;
         unlinkSync(file);
