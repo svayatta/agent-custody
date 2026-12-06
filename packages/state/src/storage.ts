@@ -328,12 +328,7 @@ export class SqliteStore implements EventStore {
     // secure_delete overwrites removed content with zeros, so a forgotten value does not linger in freed page space.
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;");
     this.db.exec("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, tx_time TEXT NOT NULL, fact_id TEXT NOT NULL, space TEXT, subject TEXT, predicate TEXT, supersedes TEXT, json TEXT NOT NULL)");
-    // A ledger written before the query columns existed gets them filled from its JSON, once.
-    const have = new Set((this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name));
-    if (!have.has("space")) {
-      for (const c of ["space", "subject", "predicate", "supersedes"]) this.db.exec(`ALTER TABLE events ADD COLUMN ${c} TEXT`);
-      this.db.exec("UPDATE events SET space = json_extract(json, '$.fact.space'), subject = json_extract(json, '$.fact.subject'), predicate = json_extract(json, '$.fact.predicate'), supersedes = json_extract(json, '$.supersedes') WHERE kind = 'assert'");
-    }
+    this.migrate();
     for (const [name, cols] of INDEXES) this.db.exec(`CREATE INDEX IF NOT EXISTS events_${name} ON events ${cols}`);
     // Without statistics the planner guesses which index to use and can pick a wide one; analyze once, then let
     // close() refresh the statistics when the table has grown enough to matter.
@@ -415,6 +410,31 @@ export class SqliteStore implements EventStore {
         throw e;
       }
     });
+  }
+  /**
+   * A ledger written before the query columns existed gets them, filled from its JSON, in one transaction: an open
+   * that stops part-way changes nothing. The transaction takes the write lock at its start, and while another
+   * connection holds the lock the open fails, because the store cannot answer without the columns.
+   */
+  private migrate(): void {
+    const migrated = (): boolean => (this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).some((c) => c.name === "space");
+    if (migrated()) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Another process can have migrated the ledger since the first look.
+      if (!migrated()) {
+        for (const c of ["space", "subject", "predicate", "supersedes"]) this.db.exec(`ALTER TABLE events ADD COLUMN ${c} TEXT`);
+        this.db.exec("UPDATE events SET space = json_extract(json, '$.fact.space'), subject = json_extract(json, '$.fact.subject'), predicate = json_extract(json, '$.fact.predicate'), supersedes = json_extract(json, '$.supersedes') WHERE kind = 'assert'");
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // the transaction has ended already
+      }
+      throw e;
+    }
   }
   /** Waits for the write lock of another connection without blocking the process, which SQLite's own wait does. */
   private async begin(): Promise<void> {
