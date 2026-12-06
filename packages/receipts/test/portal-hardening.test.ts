@@ -3,6 +3,7 @@
 // from a single sign-on member, the page writes user data as text, and a disabled tenant reads its log and gets no
 // new key. Postgres runs in-process through PGlite; the identity provider and Stripe are stand-ins.
 import { createHmac } from "node:crypto";
+import { request } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { generateKeyPair } from "../src/crypto.ts";
@@ -17,7 +18,7 @@ import { standInIdp } from "../scripts/idp-standin.ts";
 const SECRET = "portal-secret-for-tests-at-least-32-chars-long";
 const WHSEC = "whsec_test_secret";
 const PASSWORD = "a-long-enough-password";
-const ADMIN = "admin-token-for-tests";
+const ADMIN_HOST = "admin.example.test";
 const idp = standInIdp("https://idp.corp.example", "client-1", "s3cret");
 const stripeCalls: string[] = [];
 const stripeFetch: typeof fetch = async (url) => {
@@ -38,7 +39,7 @@ beforeAll(async () => {
   tenancy = new PostgresTenancy(db);
   store = new PortalStore(db);
   await tenancy.addTenant("default", "log.example.test");
-  log = await serveLog(postgresResolver(tenancy), generateKeyPair(), { port: 0, admin: { tenancy, token: ADMIN, portal: store, publicUrl: "https://log.example.test/" } });
+  log = await serveLog(postgresResolver(tenancy), generateKeyPair(), { port: 0, admin: { tenancy, host: ADMIN_HOST, portal: store, publicUrl: "https://log.example.test/" } });
   portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, mail: { apiKey: "re_test", from: "hello@example.test", fetch: async () => new Response("{}", { status: 200 }) }, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: () => {} }, { port: 0 });
 }, 60_000);
 
@@ -269,7 +270,16 @@ describe("user data in the page", () => {
 
   it("the pages escape an apostrophe, and the admin page's mail link holds the address only", async () => {
     const page = (await get("")).text;
-    const admin = (await send(log.url, "GET", "admin", { token: ADMIN })).text;
+    // the admin page answers on its own host only, and fetch always names the socket's address
+    const admin = await new Promise<string>((resolve, reject) => {
+      const req = request(new URL("admin", log.url), { headers: { host: ADMIN_HOST } }, (res) => {
+        let body = "";
+        res.on("data", (c) => (body += c));
+        res.on("end", () => resolve(body));
+      });
+      req.on("error", reject);
+      req.end();
+    });
     for (const html of [page, admin]) {
       const esc = new Function(`return ${fromPage(html, "esc")};`)() as (s: string) => string;
       expect(esc(`o'brien "<&>`)).toBe("o&#39;brien &quot;&lt;&amp;&gt;");

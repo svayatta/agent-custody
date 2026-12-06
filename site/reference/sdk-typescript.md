@@ -56,7 +56,7 @@ interface PolicyDecision { decision: "allow" | "deny"; reasons: string[]; errors
 
 ### `decide(event)`
 
-Evaluates the policy for a call, records nothing. `null` when no policy is configured.
+Evaluates the policy for a call, records nothing. `null` when no policy is configured. It does not throw: a call the evaluator throws on, such as one with a `BigInt` argument, is a `deny` with the error in `errors`, as at the gateway.
 
 ```ts
 issuer.decide({ tool: "stripe.refund", args: { customer_id: "cust_123", amount: 5_000_000 } });
@@ -138,8 +138,8 @@ Exported from `@agent-custody/receipts` beside the gateway. They belong to the g
 
 | export | signature | what it does |
 | --- | --- | --- |
-| `a2aUpstream` | `(name, cfg: A2aUpstreamConfig, { fetch?, env? }?)` → upstream client with `resolved(): Promise<ResolvedCard>` | a remote agent as an upstream: `<prefix>.send` delegates a task, `<prefix>.card` reads its card |
-| `fetchAgentCard` | `(url, headers, fetch, timeoutMs): Promise<ResolvedCard>` | fetches the card from a base URL or a card URL; `ResolvedCard` is `{ card: AgentCard, cardUrl, endpoint, legacy }`, `legacy` true for a 0.3 card |
+| `a2aUpstream` | `(name, cfg: A2aUpstreamConfig, { fetch?, env? }?)` → upstream client with `resolved(): Promise<ResolvedCard>` | a remote agent as an upstream: `<prefix>.send` delegates a task, `<prefix>.card` reads its card, and each other A2A method is a tool of its own (`<prefix>.get`, `<prefix>.cancel`, `<prefix>.push.set`, …) |
+| `fetchAgentCard` | `(url, headers, fetch, timeoutMs, endpointOrigins?: string[]): Promise<ResolvedCard>` | fetches the card from a base URL or a card URL, and rejects one whose endpoint is on another origin than `url` and the ones listed; `ResolvedCard` is `{ card: AgentCard, cardUrl, endpoint, legacy }`, `legacy` true for a 0.3 card |
 | `serveA2a` | `(host: GatewayHost, cfg: A2aUpstreamConfig, { port, host?, grant?, log? }: A2aServerOptions): Promise<RunningA2aServer>` | the gateway as an A2A agent; `RunningA2aServer` is `{ url, close() }` |
 | `textOf` | `(message) => string` | a message's text parts joined, what a policy reads as `context.args.text` |
 | `A2A_CARD_PATH`, `A2A_RECEIPT_METADATA_KEY`, `A2A_STREAM_META_KEY` | `"/.well-known/agent-card.json"`, `"agent-custody/receipt"`, `"agent-custody/a2a-stream"` | the card path, the metadata key an answered task or message names its receipt under, and the `_meta` key a `.send` result carries a relayed stream's events under |

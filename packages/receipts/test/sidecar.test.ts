@@ -3,7 +3,7 @@
 import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadSdkConfig } from "../src/config.ts";
 import { loadPublicKey } from "../src/crypto.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
@@ -53,5 +53,31 @@ describe("sidecar", () => {
     expect((await post("record", { event: { tool: "t" }, outcome: { status: "maybe" } })).status).toBe(400);
     expect((await post("record", { event: { tool: "t" }, outcome: { status: "executed" }, policy: { decision: "allow" } })).status).toBe(400);
     expect(readdirSync(fx.receiptsDir)).toHaveLength(1);
+  });
+
+  // Node ends a process on a rejection that nothing handles. Every agent that records through the sidecar loses it then, so no request may leave one.
+  it("answers a request target that is not a path with 400, and stays up", async () => {
+    const res = await fetch(`${side.url}/`, { signal: AbortSignal.timeout(10_000) });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "the request target is not a path" });
+    expect((await fetch(new URL("health", side.url))).status).toBe(200);
+  });
+
+  it("answers 500 when its handler rejects, tells the operator, and stays up", async () => {
+    // the handler's own catch reads the error's message, so an error whose message cannot be read makes the handler reject
+    const unreadable = Object.defineProperty(new Error(), "message", { get: () => { throw new Error("the message could not be read"); } });
+    const issuer = Object.create(createSdkIssuer(loadSdkConfig(fx.configFile)), { decide: { value: () => { throw unreadable; } } });
+    const failing = await serveSidecar(issuer, { port: 0 });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await fetch(new URL("decide", failing.url), { method: "POST", body: JSON.stringify({ tool: "stripe.refund", args: { amount: 500 } }), signal: AbortSignal.timeout(10_000) });
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "internal error" });
+      expect(errors.mock.calls.flat().join("\n")).toContain("agent-custody sidecar: POST request failed: Error: the message could not be read");
+      expect((await fetch(new URL("health", failing.url))).status).toBe(200);
+    } finally {
+      errors.mockRestore();
+      await failing.close();
+    }
   });
 });

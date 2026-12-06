@@ -51,17 +51,24 @@ function split(n: number): number {
 export class SubtreeCache {
   private readonly perfect = new Map<string, Buffer>();
   private readonly leaves: Buffer[];
-  constructor(leaves: Buffer[]) {
+  private readonly stored: ((lo: number, hi: number) => Buffer | undefined) | undefined;
+  /**
+   * `stored` answers for the perfect subtrees kept somewhere else, such as a table: it is asked for every aligned
+   * power-of-two range, a single leaf included, before anything is computed. A tree that no process holds whole is
+   * hashed this way from the few subtrees a root or a proof reads.
+   */
+  constructor(leaves: Buffer[], stored?: (lo: number, hi: number) => Buffer | undefined) {
     this.leaves = leaves;
+    this.stored = stored;
   }
   mth(lo: number, hi: number): Buffer {
     const n = hi - lo;
     if (n === 0) return createHash("sha256").digest();
-    if (n === 1) return this.leaves[lo]!;
+    if (n === 1) return this.stored?.(lo, hi) ?? this.leaves[lo]!;
     const aligned = (n & (n - 1)) === 0 && lo % n === 0;
     const key = aligned ? `${lo}:${hi}` : "";
     if (aligned) {
-      const hit = this.perfect.get(key);
+      const hit = this.perfect.get(key) ?? this.stored?.(lo, hi);
       if (hit) return hit;
     }
     const k = split(n);
