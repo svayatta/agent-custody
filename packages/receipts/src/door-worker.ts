@@ -261,6 +261,8 @@ export function workerDoorIO(env: DoorWorkerEnv, f: typeof fetch): DoorIO {
     issuer: (capture) => createObjectIssuer(key, store, sink, { capture }),
     fetch: f,
     timers: false,
+    // doorRequestOf takes the socket's address from CF-Connecting-IP, which Cloudflare sets and the client cannot
+    clientAddress: true,
     ...(env.NONCES ? { nonceStore: durableNonceStore(env.NONCES) } : {}),
   };
 }

@@ -1164,12 +1164,13 @@ describe("the door", () => {
   it("with trustProxy the arrival's address is the last one the proxy appended, and the proxy's chain and scheme are kept on the relay; without it the client's headers are replaced", async () => {
     const headers = { "x-forwarded-for": "6.6.6.6, 203.0.113.9", "x-forwarded-proto": "https", "x-forwarded-host": "shop.example" };
     // an origin that reads the client's address from any of these would otherwise trust what the client wrote
-    const spoofed = { forwarded: "for=10.0.0.5", "x-real-ip": "10.0.0.5", "true-client-ip": "10.0.0.5", "cf-connecting-ip": "10.0.0.5", "x-forwarded-port": "443", "x-forwarded-prefix": "/admin" };
-    const direct = await call("GET", "/catalogue/x", { headers: { ...headers, ...spoofed } });
+    // and the same under `_` names, which Rack and PHP read as `-`
+    const spoofed = { forwarded: "for=10.0.0.5", "x-real-ip": "10.0.0.5", "true-client-ip": "10.0.0.5", "cf-connecting-ip": "10.0.0.5", "x-forwarded-port": "443", "x-forwarded-prefix": "/admin", true_client_ip: "10.0.0.5", x_forwarded_port: "443" };
+    const direct = await call("GET", "/catalogue/x", { headers: { ...headers, ...spoofed, x_agent_custody_class: "verified" } });
     expect(direct.arrival.remote).toBe("127.0.0.1");
     const seenDirect = origin.seen.at(-1)!.headers;
     expect(seenDirect).toMatchObject({ "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http", "x-forwarded-host": `127.0.0.1:${new URL(door.url).port}`, "x-real-ip": "127.0.0.1" });
-    for (const name of ["forwarded", "true-client-ip", "cf-connecting-ip", "x-forwarded-port", "x-forwarded-prefix"]) expect(seenDirect[name]).toBeUndefined();
+    for (const name of ["forwarded", "true-client-ip", "cf-connecting-ip", "x-forwarded-port", "x-forwarded-prefix", "true_client_ip", "x_forwarded_port", "x_agent_custody_class"]) expect(seenDirect[name]).toBeUndefined();
 
     const behind = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-proxied-")), origin.url, { trustProxy: true });
     const h = await createDoorHost(loadDoorConfig(behind.configFile));

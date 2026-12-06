@@ -60,7 +60,7 @@ Then:
 
 | the door | the middleware |
 | --- | --- |
-| 200 with `X-Agent-Custody-Receipt` | runs your code. The request has the door's `X-Agent-Custody-Receipt` and `X-Agent-Custody-Class` in place of any the client sent, and no `X-Agent-Custody-Grant` or `X-Agent-Custody-Agent`. The response gets the receipt and class headers, and `X-Agent-Custody-Log-Pending` when the door sent it |
+| 200 with `X-Agent-Custody-Receipt` | runs your code. The request has the door's `X-Agent-Custody-Receipt` and `X-Agent-Custody-Class` in place of any the client sent, and no `X-Agent-Custody-Grant` or `X-Agent-Custody-Agent`, and no header that the door names in `X-Envoy-Auth-Headers-To-Remove` (a grant in `Authorization`, the passport, the challenge token, the form report). The response gets the receipt and class headers, and `X-Agent-Custody-Log-Pending` when the door sent it |
 | any other status: 403 refused, 400, 503 when the log would not commit a POST, 500 | answers with the door's status, body, `Content-Type`, `Retry-After`, and receipt headers. Your code does not run |
 | cannot be reached, no answer within the timeout (5 seconds by default), or a 200 without a receipt | answers 503 `{"error": "not passed on: ..."}`. Your code does not run, and there is no receipt: nothing was decided |
 
@@ -133,6 +133,7 @@ public class CustodyDoorSpringFilter extends OncePerRequestFilter {
         TreeMap<String, List<String>> admitted = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         admitted.putAll(headers);
         CustodyDoor.DOOR_ONLY.forEach(admitted::remove);
+        v.consumed().forEach(admitted::remove);
         admitted.put(CustodyDoor.RECEIPT, List.of(v.receipt()));
         admitted.put(CustodyDoor.CLASS, List.of(v.arrivalClass()));
         chain.doFilter(new HttpServletRequestWrapper(req) {
@@ -161,7 +162,7 @@ The frameworks are not installed in the test suite and there is no network to in
 
 ## What the receipts record, and what they do not
 
-Everything that [authz mode](door.md#behind-nginx-or-envoy-authz-mode) records, and nothing more: `issuer.framework` is `authz`, an allow is `withheld` (the door decided, and the middleware, not the door, ran your code), a refusal is `denied`, and no receipt carries the body or your app's answer. A policy rule on `context.args.body` errors and denies, so a rule on an amount belongs in your code.
+Everything that [authz mode](door.md#behind-nginx-or-envoy-authz-mode) records, and nothing more: `issuer.framework` is `authz`, an allow is `withheld` (the door decided, and the middleware, not the door, ran your code), a refusal is `denied`, and no receipt carries the body or your app's answer. A rule that names `body` refuses every request to its routes, since the door does not see the body, so a rule on an amount belongs in your code.
 
 - **The address is the one the framework reports.** Behind a load balancer it is the balancer's, and the door's `rate` signal counts every arrival through it as one source. Pass the client's address yourself (the value your framework trusts after its own proxy settings) if that matters to a policy.
 - **The behaviour signals are those of authz mode.** With `behaviour` in the door config, the door records no header order and no header count, and `fingerprint.headers.mismatch` is always false, because a check is not the client's own request. The timing, navigation, and form signals work, with the address that the framework reports as the source. The history behind them is the memory of one door process.
