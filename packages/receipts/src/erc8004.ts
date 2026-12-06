@@ -2,7 +2,8 @@
 // Registry only when the chain and the token's registration file agree with the registry's own entry: the token
 // exists, its registration file is a v1 file that is active, names that very token among its registrations, and lists
 // the agent's did:key as a DID service. The check runs on the registry, never at the door: a door reads the link from
-// the passport the registry signed. The chain is read through JSON-RPC (eth_call at one block), and the file is
+// the passport the registry signed. The registry reads only the Identity Registry contracts that its operator trusts,
+// and refuses a link to any other contract. The chain is read through JSON-RPC (eth_call at one block), and the file is
 // fetched once, over https or through a configured IPFS gateway, with a timeout and a size cap, never from an internal
 // address. ERC-8004 is a draft, so only the registration-v1 file type is accepted.
 import { request as httpsRequest } from "node:https";
@@ -17,6 +18,11 @@ import { readCapped } from "./web-bot-auth.ts";
 export interface Erc8004ResolverOptions {
   /** a JSON-RPC URL for each chain id the registry reads; from the environment, since a provider's URL often carries its key */
   rpc: Record<string, string>;
+  /**
+   * the Identity Registry contracts it trusts, each as `eip155:<chain id>:<address>`, on chains that have an RPC URL. A
+   * link to a contract that is not in this list is refused, so a chain with no contract in it links nothing
+   */
+  registries?: string[];
   /** an https IPFS gateway (`https://ipfs.io`); without one an `ipfs://` registration file is refused */
   ipfsGateway?: string;
   timeoutMs?: number;
@@ -30,8 +36,10 @@ export interface Erc8004ResolverOptions {
 }
 
 export interface Erc8004Resolver {
-  /** the chain ids it has an RPC URL for */
+  /** the chain ids of the contracts it trusts */
   chains: string[];
+  /** the Identity Registry contracts it trusts, as `eip155:<chain id>:<address>` in lowercase */
+  registries: string[];
   check(link: Erc8004Link, didKey: string, now?: Date): Promise<Erc8004Check>;
 }
 
@@ -96,6 +104,7 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
   const maxRpcBytes = maxFileBytes * 3 + 2048;
   const f = o.fetch ?? fetch;
   const fetchFile = o.fetchFile ?? httpsFile;
+  const log = o.log ?? ((m: string) => console.error(m));
   // `timeout` on node:https is the socket's idle time, so a host that sends a byte now and then would never trip it;
   // the whole fetch ends at the deadline, whatever the fetcher does with the signal
   const fileWithin = (url: string): Promise<Buffer> => {
@@ -107,7 +116,6 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     });
     return Promise.race([fetchFile(url, { timeoutMs, maxBytes: maxFileBytes, signal }), late]);
   };
-  const log = o.log ?? ((m: string) => console.error(m));
   for (const [chain, url] of Object.entries(o.rpc)) {
     if (!/^[1-9][0-9]{0,11}$/.test(chain)) throw new Error(`ERC-8004: "${chain}" is not a chain id`);
     if (!/^https?:\/\//.test(url) || !URL.canParse(url)) throw new Error(`ERC-8004: the RPC URL for chain ${chain} is not an http(s) URL`);
@@ -115,6 +123,15 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     const u = new URL(url);
     if (u.username || u.password) throw new Error(`ERC-8004: the RPC URL for chain ${chain} carries a user name or password; use a URL without them`);
   }
+  const trusted = new Set<string>();
+  for (const r of o.registries ?? []) {
+    const m = ERC8004_REGISTRY.exec(r);
+    if (!m) throw new Error(`ERC-8004: "${r}" is not eip155:<chain id>:<registry address>`);
+    if (!o.rpc[m[1]!]) throw new Error(`ERC-8004: the registry ${r} is on chain ${m[1]}, which has no RPC URL`);
+    trusted.add(r.toLowerCase());
+  }
+  const chains = [...new Set([...trusted].map((r) => r.split(":")[1]!))];
+  for (const chain of Object.keys(o.rpc)) if (!chains.includes(chain)) log(`agent-custody ERC-8004: chain ${chain} has an RPC URL and no trusted Identity Registry; the registry refuses every link on it`);
   if (o.ipfsGateway && !o.ipfsGateway.startsWith("https://")) throw new Error("ERC-8004: the IPFS gateway must be https");
   const gateway = o.ipfsGateway?.replace(/\/+$/, "");
 
@@ -174,8 +191,9 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     const m = ERC8004_REGISTRY.exec(link.agentRegistry);
     if (!m) return { ok: false, error: "agentRegistry is not eip155:<chain id>:<registry address>" };
     const [, chain, registry] = m;
-    const url = o.rpc[chain!];
-    if (!url) return { ok: false, error: `this registry reads no ERC-8004 registry on chain ${chain}; it reads chains ${Object.keys(o.rpc).join(", ") || "none"}` };
+    if (!trusted.has(link.agentRegistry.toLowerCase())) return { ok: false, error: `${link.agentRegistry} is not an Identity Registry that this registry trusts; it trusts ${[...trusted].join(", ") || "none"}` };
+    // a trusted contract's chain has an RPC URL: the resolver refuses to start otherwise
+    const url = o.rpc[chain!]!;
     const token = word(BigInt(link.agentId));
     try {
       const blockHex = await rpc(url, "eth_blockNumber", []);
@@ -216,5 +234,5 @@ export function createErc8004Resolver(o: Erc8004ResolverOptions): Erc8004Resolve
     }
   }
 
-  return { chains: Object.keys(o.rpc), check };
+  return { chains, registries: [...trusted], check };
 }
