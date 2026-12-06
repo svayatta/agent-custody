@@ -518,7 +518,10 @@ key("principal-observe-precommit", opFx.principalPub);
 const opGw = await createGateway(loadConfig(opFx.configFile));
 const observedPrecommit = await opGw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000000 } });
 await opGw.close();
-addCase({ name: "gateway-observe-denied-precommitted", description: "The over-limit refund through a gateway in observe mode, where the refund tool is consequential. The policy says deny and the gateway forwarded the call, so it committed the authorization to the log first, with `decision: \"deny\"` and `enforced: false`. Every verifier accepts that authorization as one that names this call.", bundle: bundleFile(opFx.receiptsDir, String(observedPrecommit._meta?.[RECEIPT_META_KEY])), issuerKeys: ["gateway-observe-precommit"], principalKeys: ["principal-observe-precommit"], logKeys: [], log: logLines(opFx.logFile) });
+const observedPrecommitBundle = bundleFile(opFx.receiptsDir, String(observedPrecommit._meta?.[RECEIPT_META_KEY]));
+const OP = { issuerKeys: ["gateway-observe-precommit"], principalKeys: ["principal-observe-precommit"], logKeys: [] as string[], log: logLines(opFx.logFile) };
+addCase({ name: "gateway-observe-denied-precommitted", description: "The over-limit refund through a gateway in observe mode, where the refund tool is consequential. The policy says deny and the gateway forwarded the call, so it committed the authorization to the log first, with `decision: \"deny\"` and `enforced: false`. Every verifier accepts that authorization as one that names this call.", bundle: observedPrecommitBundle, ...OP });
+addCase({ name: "resigned-precommit-deny-enforced", description: "The same receipt, with `enforced: false` removed from its authorization and both statements re-signed with the gateway key. An enforced deny never authorizes a forwarded call, so `authorization names this call` fails in all three verifiers.", bundle: resignedPrecommit(observedPrecommitBundle, loadPrivateKey(join(opFx.dir, "keys", "gateway.key")), (ap) => { delete ap.policy!.enforced; }), ...OP });
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----
 const cfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-precommit-")));
