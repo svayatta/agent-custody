@@ -139,6 +139,23 @@ describe("a precommit route when the bucket is unavailable", () => {
   });
 });
 
+describe("the Worker's challenge check", () => {
+  it("sends the provider the client's address that Cloudflare gives, without trustProxy", async () => {
+    const asked: URLSearchParams[] = [];
+    const f: typeof fetch = async (_u, init) => (asked.push(new URLSearchParams(String(init?.body))), Response.json({ success: true, hostname: "shop.test" }));
+    const env = baseEnv({
+      DOOR_CONFIG: JSON.stringify({ routes: [{ name: "page", path: "/page", methods: ["GET"] }], challenge: { provider: "turnstile", siteKey: "site-1", secretEnv: "TURNSTILE_SECRET", hostnames: ["shop.test"] } }),
+      DOOR_KEY: generateKeyPair().privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      TURNSTILE_SECRET: "secret-1",
+    });
+    const core = createDoorCoreWith(workerDoorConfig(env), workerDoorIO(env, f), "cloudflare-worker");
+    const d = await core.decide(doorRequestOf(new Request("https://shop.test/page", { headers: { "cf-connecting-ip": "198.51.100.7", "x-agent-custody-challenge": "token" } })), crypto.randomUUID(), async () => ({ body: Buffer.alloc(0) }));
+    core.close();
+    expect(d.arrival.challenge).toMatchObject({ outcome: "passed" });
+    expect(asked[0]!.get("remoteip")).toBe("198.51.100.7");
+  });
+});
+
 function baseEnv(over: Partial<DoorWorkerEnv> = {}): DoorWorkerEnv {
   return {
     DOOR_CONFIG: JSON.stringify({ routes: [] }),

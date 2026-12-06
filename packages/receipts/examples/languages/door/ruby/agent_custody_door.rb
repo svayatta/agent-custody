@@ -10,6 +10,8 @@ module AgentCustody
     RECEIPT = "x-agent-custody-receipt"
     CLASS = "x-agent-custody-class"
     LOG_PENDING = "x-agent-custody-log-pending"
+    # on an allow, the request headers the door consumed: the grant (also in Authorization), the passport, the challenge token
+    CONSUMED = "x-envoy-auth-headers-to-remove"
     # Hop-by-hop and body fields stay off the check, which is its own GET with no body. The three the door decides on
     # are set here, never copied from the client.
     NOT_FORWARDED = %w[connection keep-alive proxy-connection te trailer transfer-encoding upgrade content-length expect
@@ -36,6 +38,7 @@ module AgentCustody
         return [res.code.to_i, door_headers, [res.body.to_s]]
       end
       DOOR_ONLY.each { |k| env.delete(k) }
+      res[CONSUMED].to_s.split(",").map(&:strip).reject(&:empty?).each { |n| env.delete("HTTP_#{n.upcase.tr('-', '_')}") }
       env["HTTP_X_AGENT_CUSTODY_RECEIPT"] = receipt
       env["HTTP_X_AGENT_CUSTODY_CLASS"] = res[CLASS].to_s
       status, headers, body = @app.call(env)
