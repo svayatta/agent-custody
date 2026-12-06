@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Ledger } from "../src/ledger.ts";
 import { PGlite } from "@electric-sql/pglite";
 import { testDb } from "../../receipts/test/pg.ts";
@@ -193,6 +193,92 @@ describe("sqlite: a ledger written before the query columns existed", () => {
     const check = new DatabaseSync(f);
     expect(check.prepare("SELECT space, subject, predicate, supersedes FROM events ORDER BY seq").all()).toEqual([{ space: "org", subject: "acct:1", predicate: "plan", supersedes: null }, { space: "org", subject: "acct:1", predicate: "plan", supersedes: "f1" }]);
     check.close();
+  });
+
+  // The migration adds four columns and fills them from the JSON. An open can stop part-way: a crash, a row that the
+  // fill cannot read, or another process that takes the write lock between two statements. Unless the migration is
+  // one transaction, that leaves a ledger that no later open repairs: one where every open fails, or one whose old
+  // facts are missing from every indexed query while the store opens without a word.
+  type Db = { exec(sql: string): void; prepare(sql: string): { run(...a: unknown[]): unknown; all(): unknown[] }; close(): void };
+  const { DatabaseSync: Sqlite } = createRequire(import.meta.url)("node:sqlite") as { DatabaseSync: { new (p: string): Db; prototype: Db } };
+  const OLD_COLUMNS = ["seq", "event_id", "kind", "tx_time", "fact_id", "json"];
+  const old = (): string => {
+    const f = join(dir(), "old.sqlite");
+    const db = new Sqlite(f);
+    db.exec("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, tx_time TEXT NOT NULL, fact_id TEXT NOT NULL, json TEXT NOT NULL)");
+    const assert = { eventId: "e1", kind: "assert", txTime: "2026-09-01T00:00:00.000Z", fact: { factId: "f1", subject: "acct:1", predicate: "plan", value: "pro", space: "org", actor: "x", source: { receiptId: null }, provenance: "attested", validFrom: "2026-09-01T00:00:00.000Z", validTo: null, confidence: null }, supersedes: null };
+    const replacement = { ...assert, eventId: "e2", txTime: "2026-09-02T00:00:00.000Z", fact: { ...assert.fact, factId: "f2", value: "enterprise", validFrom: "2026-09-02T00:00:00.000Z" }, supersedes: "f1" };
+    for (const e of [assert, replacement]) db.prepare("INSERT INTO events (event_id, kind, tx_time, fact_id, json) VALUES (?, ?, ?, ?, ?)").run(e.eventId, e.kind, e.txTime, e.fact.factId, JSON.stringify(e));
+    db.close();
+    return f;
+  };
+  const columnsOf = (f: string): string[] => {
+    const db = new Sqlite(f);
+    const names = (db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map((c) => c.name);
+    db.close();
+    return names;
+  };
+  /** Each indexed query finds the old facts: by subject and predicate, by time, by what a fact supersedes, by space. */
+  const answers = async (l: Ledger): Promise<void> => {
+    expect((await l.asOf({ subject: "acct:1", predicate: "plan" })).map((x) => x.value)).toEqual(["enterprise"]);
+    expect((await l.asOf({ validAt: "2026-09-01T12:00:00.000Z" })).map((x) => x.value)).toEqual(["pro"]);
+    expect((await l.history("f1")).map((e) => e.eventId)).toEqual(["e1", "e2"]);
+    expect(await l.spaces()).toEqual(["org"]);
+    await l.close();
+  };
+
+  const stops: [string, RegExp, (f: string) => () => void][] = [
+    ["a row that the fill cannot read", /malformed JSON/, (f) => {
+      const db = new Sqlite(f);
+      db.exec(`INSERT INTO events (event_id, kind, tx_time, fact_id, json) VALUES ('bad', 'assert', '2026-09-03T00:00:00.000Z', 'f3', '{')`);
+      return () => {
+        db.exec("DELETE FROM events WHERE event_id = 'bad'");
+        db.close();
+      };
+    }],
+    // A lock held from the start stops the open before it changes anything; the store cannot work without the columns.
+    ["another connection that holds the write lock", /database is locked/, (f) => {
+      const db = new Sqlite(f);
+      db.exec("BEGIN IMMEDIATE");
+      return () => {
+        db.exec("ROLLBACK");
+        db.close();
+      };
+    }],
+  ];
+  for (const [what, error, stop] of stops) {
+    it(`an open stopped by ${what} throws, leaves the ledger as it was, and the next open migrates it`, async () => {
+      const f = old();
+      const resume = stop(f);
+      expect(() => new SqliteStore(f)).toThrow(error);
+      expect(columnsOf(f)).toEqual(OLD_COLUMNS);
+      resume();
+      await answers(new Ledger(f));
+    });
+  }
+
+  it("an open that another open overtakes, after it looked at the columns and before it migrates, opens the ledger", async () => {
+    // Two servers that start at once on an old ledger: the second migrates it between the first one's look at the
+    // columns and its transaction. The first must see that under the lock, and not add a column twice.
+    const f = old();
+    const prepare = Sqlite.prototype.prepare;
+    let overtaken = false;
+    const spy = vi.spyOn(Sqlite.prototype, "prepare").mockImplementation(function (this: Db, sql: string) {
+      const statement = prepare.call(this, sql);
+      if (overtaken || sql !== "PRAGMA table_info(events)") return statement;
+      overtaken = true;
+      const look = statement.all();
+      void new SqliteStore(f).close();
+      return Object.assign(statement, { all: () => look });
+    });
+    let store: SqliteStore;
+    try {
+      store = new SqliteStore(f);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(overtaken).toBe(true);
+    await answers(new Ledger(store));
   });
 });
 
