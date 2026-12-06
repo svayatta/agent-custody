@@ -205,7 +205,7 @@ describe("agent-custody check", () => {
     expect(r.find((f) => f.check === "upstreams")?.message).toContain("customer.lookup");
   });
 
-  it("a mistyped key is an error naming the key it nearly is, because the schema ignores unknown keys and the setting stays at its default", async () => {
+  it("a mistyped key is an error naming the key it nearly is, because the gateway refuses to start with it", async () => {
     const fx = fresh();
     edit(fx.configFile, (c) => { c.precomit = ["stripe.refund"]; });
     const e = errors(await checkConfig(fx.configFile)).find((f) => f.check === "config");

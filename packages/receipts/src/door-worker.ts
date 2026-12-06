@@ -4,7 +4,7 @@
 // deployed from deploy/door/cloudflare-worker/.
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { z } from "zod";
-import { DoorConfigSchema, type DoorConfig } from "./config.ts";
+import { configIssues, DoorConfigSchema, type DoorConfig } from "./config.ts";
 import { keyidOf, publicKeyFromPem, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 import { createDoorCoreWith, registryKeysOf, DOOR_VERSION, jsonAnswer, readStream, RECEIPT_HEADER, relayedAnswer, relayToOrigin, type DoorAnswer, type DoorCore, type DoorIO, type DoorRequest, type ObservedFact, type OriginTarget } from "./door-core.ts";
 import { FORM_SCRIPT_PATH, formScript } from "./door-form.ts";
@@ -150,7 +150,7 @@ export function workerDoorConfig(env: DoorWorkerEnv): DoorConfig {
   if (Object.hasOwn(origin, "url")) throw new Error("DOOR_CONFIG has origin.url: the origin is the ORIGIN_URL variable");
   if (raw.behaviour && typeof raw.behaviour === "object" && Object.hasOwn(raw.behaviour, "tlsHeader")) throw new Error("DOOR_CONFIG has behaviour.tlsHeader, which a Worker does not take: the Worker reads the TLS fingerprint from Cloudflare (request.cf)");
   if (raw.webBotAuth && !env.NONCES) throw new Error("DOOR_CONFIG has webBotAuth, which needs the NONCES Durable Object binding: one isolate's memory cannot refuse a signature replayed to another");
-  return DoorConfigSchema.parse({
+  const parsed = DoorConfigSchema.safeParse({
     ...raw,
     identity: { keyFile: "(the DOOR_KEY secret)" },
     policyFile: "(the DOOR_POLICY variable)",
@@ -158,6 +158,8 @@ export function workerDoorConfig(env: DoorWorkerEnv): DoorConfig {
     log: { url: env.LOG_URL, keys: ["(the LOG_KEYS variable)"], ...(env.LOG_ID ? { logId: env.LOG_ID } : {}) },
     origin: { ...origin, url: env.ORIGIN_URL },
   });
+  if (!parsed.success) throw new Error(`DOOR_CONFIG is not a valid door config: ${configIssues(parsed.error.issues).join("; ")}`);
+  return parsed.data;
 }
 
 /** An R2 bucket as the object store the issuer writes to; a listing follows the bucket's cursor to the end. */
