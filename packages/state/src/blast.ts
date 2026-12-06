@@ -55,7 +55,13 @@ export interface BlastRadius {
   withheld: ReceiptSummary[];
 }
 
-export async function blastRadius(ledger: Ledger, receipts: ReceiptSummary[], factId: string): Promise<BlastRadius> {
+/**
+ * How far the clock of a gateway can be behind the clock of the memory server: a receipt's timestamp comes from the
+ * one, and the transaction time of an assert from the other.
+ */
+export const CLOCK_SKEW_MS = 5 * 60_000;
+
+export async function blastRadius(ledger: Ledger, receipts: ReceiptSummary[], factId: string, opts: { clockSkewMs?: number } = {}): Promise<BlastRadius> {
   const all = await ledger.facts();
   const byId = new Map(all.map((f) => [f.factId, f]));
   const believed = new Set((await ledger.asOf()).map((f) => f.factId));
@@ -83,9 +89,11 @@ export async function blastRadius(ledger: Ledger, receipts: ReceiptSummary[], fa
   const fact = byId.get(factId) ?? null;
   // What the query cannot see: a call whose consumed ids are withheld, made once the ledger knew the fact, may have
   // relied on it. The bound is the assert's transaction time, never validFrom: a fact valid from tomorrow is readable
-  // today (memory.read with validAt), so a call today may already have consumed it. Unknown, no bound at all.
+  // today (memory.read with validAt), so a call today may already have consumed it. Unknown, no bound at all. The
+  // bound compares instants, not text, and moves earlier by the clock skew; a timestamp that does not parse is inside it.
   const known = history.find((e) => e.kind === "assert")?.txTime;
-  const withheld = receipts.filter((r) => r.consumedWithheld && !hit.has(r.receiptId) && (!known || r.timestamp >= known));
+  const bound = known ? Date.parse(known) - (opts.clockSkewMs ?? CLOCK_SKEW_MS) : -Infinity;
+  const withheld = receipts.filter((r) => r.consumedWithheld && !hit.has(r.receiptId) && !(Date.parse(r.timestamp) < bound));
   return { fact, receipts: [...hit.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp)), derivedFacts, retraction, stillBelieved: derivedFacts.filter((f) => believed.has(f.factId)), withheld };
 }
 

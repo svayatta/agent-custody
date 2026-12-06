@@ -345,8 +345,36 @@ describe("verifyDeleted and listing edges, against plain fake clients", () => {
     expect(await store.verifyDeleted!(entry)).toBe(false);
     passages = [{ id: "id-9", content: entry.text, tags: ["fact:fact-1"] }];
     expect(await store.verifyDeleted!(entry)).toBe(false);
+    // A passage with the fact's tag is a part of the fact that Letta split off, so the fact is not gone.
     passages = [{ id: "id-9", content: "other", tags: ["fact:fact-1"] }, { id: "id-1", content: entry.text, tags: ["fact:fact-2"] }];
+    expect(await store.verifyDeleted!(entry)).toBe(false);
+    passages = [{ id: "id-1", content: entry.text, tags: ["fact:fact-2"] }];
     expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("letta keeps every passage of a fact that it split, deletes each one also when another delete fails, and verifies none is left", async () => {
+    const stored = new Map<string, { content: string; tags: string[] }>();
+    const failing = new Set<string>();
+    const store = lettaStore(letta({
+      // Letta splits the text in two passages.
+      create: async (_agent, body) => ["p1", "p2"].map((id, i) => (stored.set(id, { content: body.text.slice(i * 6, i * 6 + 6), tags: body.tags ?? [] }), { id })),
+      delete: async (id) => {
+        if (failing.has(id) || !stored.delete(id)) throw new Error(`cannot delete ${id}`);
+        return {};
+      },
+      search: async (_agent, q) => ({ results: [...stored].filter(([, p]) => q.tags!.some((t) => p.tags.includes(t))).map(([id, p]) => ({ id, ...p })) }),
+    }), { agentId: "a" });
+    const e = { externalId: await store.put(aFact(1)), factId: "fact-1", text: "acct:1 plan: pro" };
+    expect(e.externalId).toBe("p1,p2");
+    failing.add("p2");
+    await expect(store.delete(e)).rejects.toThrow("cannot delete p2");
+    expect(await store.verifyDeleted!(e)).toBe(false);
+    failing.clear();
+    // p1 is gone already, so its delete fails; the delete of p2 still runs.
+    await expect(store.delete(e)).rejects.toThrow("cannot delete p1");
+    expect(stored.size).toBe(0);
+    expect(await store.verifyDeleted!(e)).toBe(true);
+    await expect(lettaStore(letta({ create: async () => [{ id: "p1" }, {}] }), { agentId: "a" }).put(aFact(1))).rejects.toThrow("letta returned a passage without an id");
   });
 
   const custody = (id: string | undefined) => ({ ...(id ? { id } : {}), text: `t ${id}`, tags: ["agent-custody", `fact:f-${id}`] });
@@ -406,6 +434,16 @@ describe("verifyDeleted and listing edges, against plain fake clients", () => {
     expect(await store.verifyDeleted!(entry)).toBe(false);
     items.length = 0;
     expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("cognee puts each id in the path as one encoded segment, and refuses an id that is a dot segment", async () => {
+    const paths: string[] = [];
+    const fetch = (async (url: URL) => (paths.push(url.pathname), new Response(""))) as typeof globalThis.fetch;
+    await cogneeStore({ url: "http://cognee.invalid", datasetId: "team a/b", fetch }).delete({ externalId: "x/../y?z", factId: "f", text: "" });
+    expect(paths).toEqual(["/api/v1/datasets/team%20a%2Fb/data/x%2F..%2Fy%3Fz"]);
+    await expect(cogneeStore({ url: "http://cognee.invalid", datasetId: "ds-1", fetch }).delete({ externalId: "..", factId: "f", text: "" })).rejects.toThrow('cognee: ".." is not an id');
+    expect(() => cogneeStore({ url: "http://cognee.invalid", datasetId: ".", fetch })).toThrow('cognee: "." is not an id');
+    expect(paths).toHaveLength(1);
   });
 
   it("cognee throws when the add succeeds but the dataset lists no item for the fact", async () => {

@@ -121,3 +121,19 @@ describe("blast radius and quarantine", () => {
     expect((await ledger.asOf({ include: "attested" })).map((f) => f.factId)).toContain(derived.fact.factId);
   });
 });
+
+describe("blast radius and the clocks of two hosts", () => {
+  it("lists a withheld call whose timestamp is a little before the ledger learned the fact, and compares instants, not text", async () => {
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "blast-skew-")), "ledger.jsonl"));
+    const root = await ledger.assert({ subject: "acct:42", predicate: "plan", value: "pro", space: "org", actor: "crm" });
+    const known = Date.parse(root.txTime);
+    const call = (receiptId: string, timestamp: string) => ({ receiptId, timestamp, tool: "memory.read", status: "executed", consumed: [], consumedWithheld: true });
+    const at = (ms: number) => new Date(known + ms).toISOString();
+    // The gateway's clock is one minute behind the memory server's; a call an hour earlier cannot have seen the fact.
+    const r = await blastRadius(ledger, [call("skewed", at(-60_000)), call("before", at(-3_600_000))], root.fact.factId);
+    expect(r.withheld.map((x) => x.receiptId)).toEqual(["skewed"]);
+    // One hour after the fact, written with a UTC offset of -06:00: as text it sorts before the transaction time.
+    const offset = call("offset", at(3_600_000 - 6 * 3_600_000).replace("Z", "-06:00"));
+    expect((await blastRadius(ledger, [offset], root.fact.factId, { clockSkewMs: 0 })).withheld.map((x) => x.receiptId)).toEqual(["offset"]);
+  });
+});
