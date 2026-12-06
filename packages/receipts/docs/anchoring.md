@@ -34,9 +34,9 @@ JSON-RPC endpoints are trusted to report the chain. With several `--anchor-rpc-e
 
 Each run, for each watched log, the anchor:
 
-1. fetches `latest.json` from the checkpoints host and verifies it against the log's published keys;
+1. fetches `latest.json` from the checkpoints host and verifies it against the log's pinned keys;
 2. proves, with the log's `GET /consistency`, that it extends the last checkpoint this anchor committed;
-3. refuses, and writes `<dir>/<tenant>/ALARM.json` and `ALARM-<time>.json`, when it does not, when a second root appears at the same size, when an unpublished key signed it, or when the signed head is malformed (its size is not a count, for example).
+3. refuses, and writes `<dir>/<tenant>/ALARM.json` and `ALARM-<time>.json`, when it does not, when a second root appears at the same size, when a key that is not pinned signed it, or when the signed head is malformed (its size is not a count, for example).
 
 When any log has moved, the checkpoint of each log that the run verified becomes a leaf of one Merkle tree: the new one for a log that moved, and the one anchored for a log that did not. A log that was refused, or that could not be read, is not in the tree. Each leaf is the RFC 9162 leaf hash of the checkpoint's canonical envelope. The anchor sends one zero-value transaction from its address to itself, with calldata `0x` + hex(`agent-custody/anchor/1:`) + the 32-byte root. Once the transaction is in a block, each log gets `<dir>/<tenant>/<treeSize>.json` and `latest.json`: its own checkpoint, the transaction, the block, the root, and its inclusion proof. A log's record names no other log.
 
@@ -53,6 +53,15 @@ While a transaction is pending, the service checks it every minute, so a record 
 
 The anchor keeps the transaction in flight and the anchored checkpoints in `<dir>/state.json`. Only a missing file means that nothing is anchored yet. If the file is there and the anchor cannot read a state from it, the anchor sends nothing until the file is restored. The anchor writes the state, each record, and each alarm as a whole copy that is on the disk before its name points at it.
 
+The pinned keys are the `--log-key` files when they are given; the anchor then does not read the log's key document. Without `--log-key`, the first key document that the anchor reads pins its keyids in `state.json` (`logKeyids`). The anchor writes the pin before it checks the logs. After that, a checkpoint verifies only under a pinned key, and a key document that does not list every pinned key gets an alarm for each log and no transaction. A refusal changes no anchored checkpoint, record, or transaction. A `state.json` from an earlier version has no `logKeyids`, and the next run pins the key document of that run.
+
+**When the log rotates its key.** The log's operator tells you the new key id and the time of the switch. Confirm the key id through a second channel. From the switch until step 4, the anchor refuses each checkpoint under the new key with an alarm. This is expected: the anchor fails closed. Do the steps right after the log's key document lists the new key, not before. A pin of a key that the key document does not list yet makes the service refuse every log. The anchor has no lock between two processes, so stop the service first:
+
+1. Stop the anchor service.
+2. Run `agent-custody anchor` with the flags of the service, `--once`, and one `--log-key` for each key in the log's key document that you accept (the log keeps its retired keys there).
+3. Check that `logKeyids` in `<dir>/state.json` lists the keyids of those keys. When a transaction was in flight, the pass only follows it, writes no pin, and prints `no log checked`: run the pass again.
+4. Start the anchor service. Remove `ALARM.json` when the cause is understood.
+
 ## Running it
 
 ```bash
@@ -67,6 +76,7 @@ agent-custody anchor --log-url https://log.example.com/ --checkpoints-url https:
 | --- | --- | --- |
 | `--rpc-url-env NAME` | | the environment variable holding the JSON-RPC URL |
 | `--key-env NAME` | | the environment variable holding the private key, 0x-prefixed hex |
+| `--log-key <pub>` | the key document's keys, pinned at the first run | a log public key to trust; repeat it for each key. The anchor then does not read the log's key document, and writes these keyids to `state.json` as the pin |
 | `--chain` | `ethereum` | `ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, or any EVM chain id; the endpoint must report the same chain |
 | `--max-fee-gwei` | per chain, below | a run whose fee per gas would exceed this is skipped, not sent; required for a chain given by id alone |
 | `--every` | `21600` | seconds between runs |

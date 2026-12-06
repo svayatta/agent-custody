@@ -9,12 +9,18 @@ import { dirname, join } from "node:path";
 import { dsseCountersign, dsseVerify, publicKeyFromPem, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 import { takeLock } from "./lock.ts";
 import { verifyConsistency } from "./log.ts";
-import { isSizeAndRoot, TREEHEAD_TYPE, treeHeadOf, type TreeHead } from "./receipt.ts";
+import { isSizeAndRoot, TREEHEAD_TYPE, treeHeadOf } from "./receipt.ts";
 import { fetchLogKeys, type KeyDocument } from "./signer.ts";
 
 export interface WitnessOptions {
   /** the log's API base, e.g. https://log.example.com/; the key document and consistency proofs come from here */
   logUrl: string;
+  /**
+   * the log's public keys: a head verifies only under one of them, and the key document is not read. Without them,
+   * the first head signed for a log pins the keyids of the key document in that log's state, and later heads verify
+   * only under those keys, which the key document must still list.
+   */
+  logKeys?: PublicKeyRef[];
   /** where the log publishes checkpoints, e.g. https://checkpoints.example.com/ */
   checkpointsUrl: string;
   /** which logs to watch: "default" for the root paths, else tenant names */
@@ -46,6 +52,8 @@ interface State {
   treeSize: number;
   rootHash: string;
   logId: string | undefined;
+  /** the log's keys that heads of this log verify under; absent in a state written before keys were pinned */
+  logKeyids?: string[];
 }
 
 const slash = (u: string) => (u.endsWith("/") ? u : `${u}/`);
@@ -98,7 +106,8 @@ function headIn(file: string): State | null {
   } catch {
     /* not JSON: refused below */
   }
-  if (!h || typeof h !== "object" || !isSizeAndRoot(h.treeSize, h.rootHash) || (h.logId !== undefined && typeof h.logId !== "string")) throw new Error(`${file} does not hold a head; nothing is signed until it is restored`);
+  const ids = h?.logKeyids;
+  if (!h || typeof h !== "object" || !isSizeAndRoot(h.treeSize, h.rootHash) || (h.logId !== undefined && typeof h.logId !== "string") || (ids !== undefined && !(Array.isArray(ids) && ids.length > 0 && ids.every((k) => typeof k === "string")))) throw new Error(`${file} does not hold a head; nothing is signed until it is restored`);
   return h;
 }
 
@@ -185,7 +194,7 @@ export class Witness {
     let keys: PublicKeyRef[];
     try {
       // each listed key must be the key its keyid names, as for every other reader of the log's key document
-      keys = (await fetchLogKeys(slash(this.o.logUrl), this.f)).keys;
+      keys = this.o.logKeys?.length ? this.o.logKeys : (await fetchLogKeys(slash(this.o.logUrl), this.f)).keys;
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       this.warn(`agent-custody witness: ${reason}`);
@@ -206,31 +215,42 @@ export class Witness {
   private async witnessOne(tenant: string, keys: PublicKeyRef[]): Promise<WitnessOutcome> {
     const cp = await this.latest(tenant);
     if (!cp) return { tenant, outcome: "unavailable", reason: "no checkpoint published yet" };
-    const v = dsseVerify(cp.envelope, keys);
-    if (!v.ok || cp.envelope.payloadType !== TREEHEAD_TYPE) return this.refuse(tenant, `checkpoint does not verify against the log's published keys: ${v.ok ? "not a tree head" : v.error}`, cp.envelope);
-    const head = treeHeadOf(v.payload);
-    if (!head) return this.refuse(tenant, "the log signed a checkpoint that is not a tree head: its size, root, time, or log id is malformed", cp.envelope);
     const dir = this.folder(tenant);
     // From the read of the state to the last file, one run at a time. Two runs that each read the state and then each
     // signed could sign two roots at one size.
     const release = takeLock(join(dir, ".state.lock"), LOCK_STALE_MS);
     if (!release) throw new Error(`another witness run holds ${join(dir, ".state.lock")}; this run signs nothing for ${tenant}`);
     try {
-      return await this.sign(tenant, dir, head, cp.envelope);
+      return await this.sign(tenant, dir, keys, cp.envelope);
     } finally {
       release();
     }
   }
 
-  private async sign(tenant: string, dir: string, head: TreeHead, checkpoint: Envelope): Promise<WitnessOutcome> {
+  private async sign(tenant: string, dir: string, keys: PublicKeyRef[], checkpoint: Envelope): Promise<WitnessOutcome> {
     const { prev, published } = this.state(tenant);
+    // Configured keys replace the pin. Otherwise the key document must still list every pinned key, and a key that it
+    // lists beside them signs nothing that this witness accepts: a new log key needs the operator (--log-key).
+    const pin = this.o.logKeys?.length ? undefined : prev?.logKeyids;
+    const missing = pin?.filter((id) => !keys.some((k) => k.keyid === id)) ?? [];
+    if (missing.length) return this.refuse(tenant, `the log's key document does not list the pinned key(s) ${missing.map((id) => id.slice(0, 12)).join(", ")}; nothing is signed until the operator pins the log's keys again (--log-key)`, checkpoint);
+    const trusted = pin ? keys.filter((k) => pin.includes(k.keyid)) : keys;
+    const logKeyids = trusted.map((k) => k.keyid).sort();
+    const v = dsseVerify(checkpoint, trusted);
+    if (!v.ok || checkpoint.payloadType !== TREEHEAD_TYPE) return this.refuse(tenant, `checkpoint does not verify against the log's pinned keys: ${v.ok ? "not a tree head" : v.error}`, checkpoint);
+    const head = treeHeadOf(v.payload);
+    if (!head) return this.refuse(tenant, "the log signed a checkpoint that is not a tree head: its size, root, time, or log id is malformed", checkpoint);
     if (prev) {
       if (prev.logId !== head.log) return this.refuse(tenant, `checkpoint names log ${head.log ?? "none"}, the last one signed named ${prev.logId ?? "none"}`, checkpoint);
       if (head.treeSize < prev.treeSize) return this.refuse(tenant, `checkpoint at size ${head.treeSize} is smaller than the last one signed at ${prev.treeSize}`, checkpoint);
       if (head.treeSize === prev.treeSize) {
         if (head.rootHash !== prev.rootHash) return this.refuse(tenant, `a different root at the same size ${head.treeSize}: the log shows two histories`, checkpoint);
         // A stop between the state and the files leaves this head signed and not published. It is published now.
-        if (published === head.treeSize) return { tenant, outcome: "unchanged", treeSize: head.treeSize };
+        if (published === head.treeSize) {
+          // a state from before the pin, or keys that the operator configured, pins the keys this head verified under
+          if (String(prev.logKeyids) !== String(logKeyids)) replaceFile(join(dir, "state.json"), JSON.stringify({ ...prev, logKeyids } satisfies State));
+          return { tenant, outcome: "unchanged", treeSize: head.treeSize };
+        }
       } else {
         const proof = await this.proof(tenant, prev.treeSize, head.treeSize);
         if (!verifyConsistency(prev.treeSize, prev.rootHash, head.treeSize, head.rootHash, proof)) return this.refuse(tenant, `the log at ${head.treeSize} does not extend the head signed at ${prev.treeSize}: history was rewritten`, checkpoint);
@@ -245,7 +265,7 @@ export class Witness {
     const text = JSON.stringify(record, null, 2);
     // The state goes first, and is on the disk before a signature is published. A witness that published first and
     // then stopped would start again from the older head, and could sign a second history at this size.
-    replaceFile(join(dir, "state.json"), JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash, logId: head.log } satisfies State));
+    replaceFile(join(dir, "state.json"), JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash, logId: head.log, logKeyids } satisfies State));
     replaceFile(join(dir, `${head.treeSize}.json`), text);
     // written last: while it is not at this size, the next run publishes this head again
     replaceFile(join(dir, "latest.json"), text);

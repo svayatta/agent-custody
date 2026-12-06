@@ -1,17 +1,17 @@
 // Rules that the portal and the hosted log enforce against a hostile caller: a request never ends the process, a
 // registration never changes a tenant that exists, an account that never verified its address cannot keep the address
 // from a single sign-on member, the page writes user data as text, and a disabled tenant reads its log and gets no
-// new key. Postgres runs in-process through PGlite; the identity provider and Stripe are stand-ins.
-import { createHmac } from "node:crypto";
+// new key. Postgres runs in-process through PGlite, or on the server that TEST_DATABASE_URL names (test/pg.ts); the identity provider and Stripe are stand-ins.
+import { createHash, createHmac } from "node:crypto";
 import { request } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { generateKeyPair } from "../src/crypto.ts";
 import type { GatewayHost } from "../src/gateway.ts";
 import { serveHttp } from "../src/gateway-http.ts";
 import { postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { PostgresTenancy, type LogBackend } from "../src/log-store.ts";
-import { PortalStore, readSession, servePortal, signSession, verifyStripeSignature, type RunningPortal } from "../src/portal.ts";
+import { PortalStore, readSession, servePortal, signSession, totp, verifyStripeSignature, type RunningPortal } from "../src/portal.ts";
 import { serveSigner } from "../src/signer.ts";
 import { standInIdp } from "../scripts/idp-standin.ts";
 
@@ -26,21 +26,22 @@ const stripeFetch: typeof fetch = async (url) => {
   return new Response(JSON.stringify({ id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1" }), { status: 200, headers: { "content-type": "application/json" } });
 };
 
-let db: PGlite;
+let db: TestDb;
 let tenancy: PostgresTenancy;
 let store: PortalStore;
 let log: RunningLog;
 let portal: RunningPortal;
 let address = 0;
+const logged: string[] = [];
 
 beforeAll(async () => {
-  db = new PGlite();
+  db = await testDb();
   await db.query("SELECT 1");
   tenancy = new PostgresTenancy(db);
   store = new PortalStore(db);
   await tenancy.addTenant("default", "log.example.test");
   log = await serveLog(postgresResolver(tenancy), generateKeyPair(), { port: 0, admin: { tenancy, host: ADMIN_HOST, portal: store, publicUrl: "https://log.example.test/" } });
-  portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, mail: { apiKey: "re_test", from: "hello@example.test", fetch: async () => new Response("{}", { status: 200 }) }, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: () => {} }, { port: 0 });
+  portal = await servePortal({ tenancy, client: db, secret: SECRET, publicUrl: log.url, portalUrl: "https://app.example.test/", trustProxy: true, ssoFetch: idp.fetch, mail: { apiKey: "re_test", from: "hello@example.test", fetch: async () => new Response("{}", { status: 200 }) }, stripe: { secretKey: "sk_test_x", webhookSecret: WHSEC, priceTeam: "price_team", fetch: stripeFetch }, log: (line) => void logged.push(line) }, { port: 0 });
 }, 60_000);
 
 afterAll(async () => {
@@ -384,6 +385,7 @@ describe("a disabled tenant", () => {
       return get(back.pathname.slice(1) + back.search, start.res.headers.get("set-cookie")!.split(";")[0]!);
     };
     expect((await ssoAs("newbie-1", "newbie@late.example")).status).toBe(403);
+    expect(logged).toContain("agent-custody portal: single sign-on for late-co refused: late-co is disabled; it takes no new member");
     expect((await store.members("late-co")).map((m) => m.email)).toEqual(["owner@late.example"]);
     // a member signs in as before
     expect((await ssoAs("owner-1", "owner@late.example")).status).toBe(200);
@@ -401,5 +403,170 @@ describe("a disabled tenant", () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe("a session ends on the server", () => {
+  const login = async (email: string) => sessionOf(await post("api/login", { email, password: PASSWORD }))!;
+  const b32decode = (t: string) => Buffer.from([...t].map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((b) => parseInt(b, 2)));
+
+  it("a sign-out ends the session that it signs out, and needs a JSON request like every other write", async () => {
+    await account("leave@example.com", { verified: true });
+    const session = await login("leave@example.com");
+    const other = await login("leave@example.com");
+    expect((await send(portal.url, "POST", "api/logout", { cookie: session })).status).toBe(415);
+    expect((await get("api/me", session)).status).toBe(200);
+    expect((await post("api/logout", {}, session)).status).toBe(200);
+    expect((await get("api/me", session)).status).toBe(401);
+    // the signed part names the session: a cookie with more parts is not another session
+    expect((await get("api/me", `${session}.x`)).status).toBe(401);
+    expect((await get("api/me", `${session}.`)).status).toBe(401);
+    expect((await get("api/me", other)).status).toBe(200);
+    // the record stays an hour past the cookie's end, for a database clock that is behind
+    const body = session.split("=")[1]!.split(".")[0]!;
+    const spent = (await db.query("SELECT expires_at FROM portal_spent WHERE id = $1", [`session:${createHash("sha256").update(body).digest("hex")}`])).rows as { expires_at: string }[];
+    expect(new Date(spent[0]!.expires_at).getTime()).toBe(JSON.parse(Buffer.from(body, "base64url").toString()).e + 3_600_000);
+  });
+
+  it("turning on two-step sign-in ends the sessions of the account in the same write", async () => {
+    const u = await account("mfa-store@example.com", { verified: true });
+    expect((await get("api/me", u.cookie)).status).toBe(200);
+    await store.enableMfa(u.id);
+    expect((await get("api/me", u.cookie)).status).toBe(401);
+  });
+
+  it("a change of two-step sign-in ends the other sessions of the account and goes in the audit; the session that made the change goes on", async () => {
+    const u = await account("twostep@example.com", { verified: true });
+    const other = await login("twostep@example.com");
+    const key = b32decode((await post("api/mfa/setup", {}, u.cookie)).json.secret);
+    // each code is one step after the last, so none is a used code
+    const code = (k: number) => totp(key, Math.floor(Date.now() / 30_000) + k);
+    const on = await post("api/mfa/enable", { code: code(-1) }, u.cookie);
+    expect(on.json.mfa).toBe(true);
+    expect((await get("api/me", other)).status).toBe(401);
+    expect((await get("api/me", u.cookie)).status).toBe(401);
+    const current = sessionOf(on)!;
+    expect((await get("api/me", current)).json).toMatchObject({ mfa: true });
+    expect((await post("api/mfa/recovery", { code: code(0) }, current)).json.recoveryCodes).toHaveLength(10);
+    const off = await post("api/mfa/disable", { code: code(1) }, current);
+    expect(off.json).toEqual({ mfa: false });
+    expect((await get("api/me", current)).status).toBe(401);
+    expect((await get("api/me", sessionOf(off)!)).json).toMatchObject({ mfa: false });
+    const audit = (await tenancy.audit({})).filter((e) => e.detail.email === "twostep@example.com").reverse();
+    expect(audit.map((e) => [e.action, e.actor])).toEqual([["user.mfa-on", "portal:twostep@example.com"], ["user.mfa-recovery", "portal:twostep@example.com"], ["user.mfa-off", "portal:twostep@example.com"]]);
+  });
+});
+
+describe("members", () => {
+  it("each change of a member or a role goes in the audit, with the actor, the member, and the change", async () => {
+    await tenancy.addTenant("audit-co", "audit-co", "test");
+    const owner = await account("owner@audit.example", { verified: true, tenant: "audit-co" });
+    expect((await post("api/members", { email: "pia@audit.example", role: "admin" }, owner.cookie)).status).toBe(200);
+    expect((await post("api/invites/remove", { email: "pia@audit.example" }, owner.cookie)).json).toEqual({ removed: true });
+    expect((await post("api/members", { email: "pia@audit.example", role: "reviewer" }, owner.cookie)).status).toBe(200);
+    const pia = await account("pia@audit.example", { verified: true });
+    expect((await post("api/invites/accept", { tenant: "audit-co" }, pia.cookie)).status).toBe(200);
+    expect((await post(`api/members/${pia.id}/role`, { role: "admin" }, owner.cookie)).status).toBe(200);
+    expect((await post(`api/members/${pia.id}/remove`, {}, owner.cookie)).status).toBe(200);
+    const by = "portal:owner@audit.example";
+    expect((await tenancy.audit({ tenant: "audit-co" })).reverse().slice(1).map((e) => [e.action, e.actor, e.detail])).toEqual([
+      ["member.invite", by, { email: "pia@audit.example", role: "admin" }],
+      ["member.uninvite", by, { email: "pia@audit.example" }],
+      ["member.invite", by, { email: "pia@audit.example", role: "reviewer" }],
+      ["member.join", "portal:pia@audit.example", { email: "pia@audit.example", role: "reviewer", by: "invite" }],
+      ["member.role", by, { member: pia.id, email: "pia@audit.example", from: "reviewer", to: "admin" }],
+      ["member.remove", by, { member: pia.id, email: "pia@audit.example", role: "admin" }],
+    ]);
+  });
+
+  it("a tenant that must sign in through its identity provider invites only addresses in the provider's domains", async () => {
+    await tenancy.addTenant("only-co", "only-co", "test");
+    await store.setSso({ tenant: "only-co", protocol: "oidc", config: { issuer: "https://idp.only.example", clientId: "c", clientSecret: "s" }, domains: ["only.example"], defaultRole: "readonly", enforced: true });
+    const owner = `custody_session=${signSession(SECRET, (await account("owner@only.example", { verified: true, tenant: "only-co" })).id, undefined, "sso:only-co")}`;
+    expect((await post("api/members", { email: "out@elsewhere.example", role: "readonly" }, owner)).status).toBe(400);
+    expect((await post("api/members", { email: "in@only.example", role: "readonly" }, owner)).status).toBe(200);
+  });
+
+  it("invites and verification mails have a limit per address and per account", async () => {
+    await tenancy.addTenant("mail-co", "mail-co", "test");
+    const owner = await account("owner@mail.example", { verified: true, tenant: "mail-co" });
+    for (let i = 0; i < 20; i++) expect((await post("api/members", { email: `n${i}@mail.example`, role: "readonly" }, owner.cookie)).status).toBe(200);
+    expect((await post("api/members", { email: "n20@mail.example", role: "readonly" }, owner.cookie)).status).toBe(429);
+    const admin = await account("admin@mail.example", { verified: true, tenant: "mail-co" });
+    for (let i = 0; i < 3; i++) expect((await post("api/members", { email: "often@mail.example", role: "readonly" }, admin.cookie)).status).toBe(200);
+    expect((await post("api/members", { email: "often@mail.example", role: "readonly" }, admin.cookie)).status).toBe(429);
+    const unverified = await account("unsure@mail.example");
+    for (let i = 0; i < 3; i++) expect((await post("api/verify-email/resend", {}, unverified.cookie)).status).toBe(200);
+    expect((await post("api/verify-email/resend", {}, unverified.cookie)).status).toBe(429);
+  });
+});
+
+describe("a Stripe webhook changes a plan only as payment and the operator allow", () => {
+  const t0 = Math.floor(Date.now() / 1000);
+  let n = 0;
+  const hook = async (created: number, type: string, object: Record<string, unknown>) => {
+    const payload = JSON.stringify({ id: `evt_rule_${n++}`, created, type, data: { object } });
+    const t = Math.floor(Date.now() / 1000);
+    const signature = `t=${t},v1=${createHmac("sha256", WHSEC).update(`${t}.${payload}`).digest("hex")}`;
+    expect((await fetch(`${portal.url}stripe/webhook`, { method: "POST", headers: { "content-type": "application/json", "stripe-signature": signature }, body: payload })).status).toBe(200);
+  };
+  const checkout = (tenant: string, payment_status: string) => ({ id: `cs_${tenant}`, client_reference_id: tenant, customer: `cus_${tenant}`, subscription: `sub_${tenant}`, payment_status });
+  const state = async (tenant: string) => [(await tenancy.tenant(tenant))!.plan, (await store.billing(tenant))?.status];
+
+  it("a paid checkout raises the free plan only, and a subscription event leaves the plan that the operator set last", async () => {
+    await tenancy.addTenant("ent-co", "ent-co", "test");
+    await tenancy.setPlan("ent-co", "enterprise", "operator");
+    await hook(t0, "checkout.session.completed", checkout("ent-co", "paid"));
+    expect(await state("ent-co")).toEqual(["enterprise", "active"]);
+
+    await tenancy.addTenant("comp-co", "comp-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("comp-co", "paid"));
+    expect(await state("comp-co")).toEqual(["team", "active"]);
+    await tenancy.setPlan("comp-co", "team", "operator");
+    await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_comp-co", status: "canceled" });
+    expect(await state("comp-co")).toEqual(["team", "canceled"]);
+    expect(logged.some((l) => l.includes("left tenant comp-co on team: an operator set the plan last (operator)"))).toBe(true);
+  });
+
+  it("a checkout that is not paid yet changes no plan; the payment that follows decides", async () => {
+    await tenancy.addTenant("bank-co", "bank-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("bank-co", "unpaid"));
+    expect(await state("bank-co")).toEqual(["free", "incomplete"]);
+    await hook(t0 + 1, "checkout.session.async_payment_failed", checkout("bank-co", "unpaid"));
+    expect(await state("bank-co")).toEqual(["free", "payment_failed"]);
+    await hook(t0 + 2, "checkout.session.async_payment_succeeded", checkout("bank-co", "paid"));
+    expect(await state("bank-co")).toEqual(["team", "active"]);
+  });
+
+  it("a cancellation that arrives before its checkout holds, also in the same second", async () => {
+    await tenancy.addTenant("quick-co", "quick-co", "test");
+    await hook(t0 + 5, "customer.subscription.deleted", { id: "sub_quick-co", status: "canceled", metadata: { tenant: "quick-co" } });
+    await hook(t0 + 5, "checkout.session.completed", checkout("quick-co", "paid"));
+    expect(await state("quick-co")).toEqual(["free", "canceled"]);
+  });
+
+  it("a cancellation that arrives before the checkout of a second subscription holds", async () => {
+    await tenancy.addTenant("again-co", "again-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("again-co", "paid"));
+    await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_again-co", status: "canceled" });
+    expect(await state("again-co")).toEqual(["free", "canceled"]);
+    await hook(t0 + 2, "customer.subscription.deleted", { id: "sub_again-2", status: "canceled", metadata: { tenant: "again-co" } });
+    await hook(t0 + 2, "checkout.session.completed", { ...checkout("again-co", "paid"), id: "cs_again-2", subscription: "sub_again-2" });
+    expect([...(await state("again-co")), (await store.billing("again-co"))?.subscriptionId]).toEqual(["free", "canceled", "sub_again-2"]);
+  });
+
+  it("after a checkout that did not pay, the subscription of a new checkout counts before its checkout arrives", async () => {
+    await tenancy.addTenant("retry-co", "retry-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("retry-co", "unpaid"));
+    await hook(t0 + 1, "checkout.session.async_payment_failed", checkout("retry-co", "unpaid"));
+    await hook(t0 + 2, "customer.subscription.updated", { id: "sub_retry-2", status: "active", metadata: { tenant: "retry-co" } });
+    expect([...(await state("retry-co")), (await store.billing("retry-co"))?.subscriptionId]).toEqual(["team", "active", "sub_retry-2"]);
+  });
+
+  it("while a subscription is live, the metadata of another subscription does not replace it", async () => {
+    await tenancy.addTenant("live-co", "live-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("live-co", "paid"));
+    await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_other", status: "canceled", metadata: { tenant: "live-co" } });
+    expect([...(await state("live-co")), (await store.billing("live-co"))?.subscriptionId]).toEqual(["team", "active", "sub_live-co"]);
   });
 });

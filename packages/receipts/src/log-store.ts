@@ -418,7 +418,7 @@ export interface TokenRecord {
 
 const sha256hex = (s: string) => createHash("sha256").update(s).digest("hex");
 
-export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.enable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "agent.register", "agent.update", "agent.revoke", "operator.add", "operator.revoke", "admin.denied"] as const;
+export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.enable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "user.mfa-on", "user.mfa-off", "user.mfa-recovery", "member.invite", "member.uninvite", "member.join", "member.role", "member.remove", "agent.register", "agent.update", "agent.revoke", "operator.add", "operator.revoke", "admin.denied"] as const;
 
 /** One administrative action: who did what to which tenant, when. Written by every mutation and never deleted. */
 export interface AuditEntry {
@@ -582,15 +582,27 @@ export class PostgresTenancy {
     return this.row(rows[0]!);
   }
 
-  /** Moves a tenant to a plan; the quota applies from the next append. */
-  async setPlan(id: string, plan: Plan, by?: string): Promise<Tenant> {
+  /**
+   * Moves a tenant to a plan; the quota applies from the next append. Sets the plan and writes its audit row, in one transaction that locks the tenant's row. `allow`, when given, gets
+   * the current plan and the actor of the last plan change under that lock, and can refuse the change: the tenant
+   * then comes back as it is.
+   */
+  async setPlan(id: string, plan: Plan, by?: string, allow?: (current: Plan, lastBy: string | null) => boolean): Promise<Tenant> {
     if (!PLANS.includes(plan)) throw new Error(`unknown plan ${plan}; one of ${PLANS.join(", ")}`);
     await this.init();
-    const rows = (await this.client.query(`UPDATE ${this.prefix}tenants SET plan = $2 WHERE id = $1 RETURNING id, log_id, plan, created_at, disabled_at`, [id, plan])).rows as Record<string, unknown>[];
-    if (!rows[0]) throw new Error(`unknown tenant ${id}`);
+    const row = await transaction(this.client, async (q) => {
+      const current = (await q(`SELECT id, log_id, plan, created_at, disabled_at FROM ${this.prefix}tenants WHERE id = $1 FOR UPDATE`, [id])).rows[0] as Record<string, unknown> | undefined;
+      if (!current) throw new Error(`unknown tenant ${id}`);
+      if (allow) {
+        const last = (await q(`SELECT actor FROM ${this.prefix}audit WHERE tenant_id = $1 AND action = 'tenant.plan' ORDER BY id DESC LIMIT 1`, [id])).rows[0] as { actor: string } | undefined;
+        if (!allow(current.plan as Plan, last?.actor ?? null)) return current;
+      }
+      const rows = (await q(`UPDATE ${this.prefix}tenants SET plan = $2 WHERE id = $1 RETURNING id, log_id, plan, created_at, disabled_at`, [id, plan])).rows as Record<string, unknown>[];
+      await this.record(by, "tenant.plan", id, { plan }, q);
+      return rows[0]!;
+    });
     this.tenantCache.delete(id);
-    await this.record(by, "tenant.plan", id, { plan });
-    return this.row(rows[0]);
+    return this.row(row);
   }
 
   /** The tenant's plan, appends this month, and the plan's quota. Cached ten seconds, so a burst may overshoot slightly. */
@@ -809,18 +821,30 @@ export class RateLimiter {
     this.perSecond = opts.perSecond ?? 50;
     this.burst = opts.burst ?? 100;
   }
-  /** Takes one unit for the key; false when the key must wait. */
+  private level(b: { tokens: number; at: number }, now: number): number {
+    return Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
+  }
+  /**
+   * Takes one unit for the key; false when the key must wait. A new key always gets its allowance. At most 10,000
+   * keys are kept: at the limit, the tenth of the keys whose allowance is nearest to full is forgotten, so a key that
+   * must wait goes only after the keys that are fuller.
+   */
   take(key: string, now = Date.now()): boolean {
-    const b = this.buckets.get(key) ?? { tokens: this.burst, at: now };
-    b.tokens = Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
-    b.at = now;
-    if (b.tokens < 1) {
+    let b = this.buckets.get(key);
+    if (!b) {
+      // ponytail: one sort of the kept keys per thousand new keys at the limit; a heap ordered by refill time if it shows in a profile
+      if (this.buckets.size >= RateLimiter.MAX_KEYS) {
+        const fullest = [...this.buckets].map(([k, v]) => [k, this.level(v, now)] as const).sort((x, y) => y[1] - x[1]);
+        for (const [k] of fullest.slice(0, RateLimiter.MAX_KEYS / 10)) this.buckets.delete(k);
+      }
+      b = { tokens: this.burst, at: now };
       this.buckets.set(key, b);
-      return false;
     }
+    b.tokens = this.level(b, now);
+    b.at = now;
+    if (b.tokens < 1) return false;
     b.tokens -= 1;
-    this.buckets.set(key, b);
-    if (this.buckets.size > 10_000) for (const [k, v] of this.buckets) if (now - v.at > 60_000) this.buckets.delete(k);
     return true;
   }
+  static readonly MAX_KEYS = 10_000;
 }

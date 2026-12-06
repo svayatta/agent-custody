@@ -2,20 +2,20 @@
 // must hold whatever a browser does: nothing but the page answers without an operator's own token, a request that
 // another site starts cannot change anything, and the audit trail names the account that acted, never a name the
 // caller typed. It exists on its own host only. A minted tenant token works on the tenant's path and stops working
-// when revoked, and the page ships with no outside requests. Postgres runs in-process through PGlite.
+// when revoked, and the page ships with no outside requests. Postgres runs in-process through PGlite, or on the server that TEST_DATABASE_URL names (test/pg.ts).
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import { Script } from "node:vm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { generateKeyPair } from "../src/crypto.ts";
 import { postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { PostgresTenancy, type AuditEntry } from "../src/log-store.ts";
 import { csvCell, welcomeSheet } from "../src/log-admin.ts";
 import { PortalStore } from "../src/portal.ts";
 
-let db: PGlite;
+let db: TestDb;
 let log: RunningLog;
 let tenancy: PostgresTenancy;
 let portal: PortalStore;
@@ -46,7 +46,7 @@ const basic = (user: string, password: string) => `Basic ${Buffer.from(`${user}:
 
 /** A log of its own with one tenant and one operator, behind a proxy it trusts, so a test can name the address a request comes from. */
 async function fresh(): Promise<{ t: PostgresTenancy; url: string; token: string; denied(): Promise<AuditEntry[]>; close(): Promise<void> }> {
-  const d = new PGlite();
+  const d = await testDb();
   await d.query("SELECT 1");
   const t = new PostgresTenancy(d);
   await t.addTenant("default", "x");
@@ -56,7 +56,7 @@ async function fresh(): Promise<{ t: PostgresTenancy; url: string; token: string
 }
 
 beforeAll(async () => {
-  db = new PGlite();
+  db = await testDb();
   await db.query("SELECT 1");
   tenancy = new PostgresTenancy(db);
   await tenancy.addTenant("default", "log.example.test");
@@ -111,6 +111,20 @@ describe("the admin surface", () => {
     const info = await call("GET", "admin/info");
     expect(info.status).toBe(200);
     expect(await info.json()).toMatchObject({ operator: "ada" });
+  });
+
+  it("the throttle counts an IPv6 client by its /64, and the audit trail keeps the full address", async () => {
+    const f = await fresh();
+    try {
+      const attempt = (ip: string) => send(f.url, "GET", "admin/info", { authorization: "Bearer wrong", "x-forwarded-for": ip });
+      let last = 0;
+      for (let i = 1; i <= 8; i++) last = (await attempt(`2001:db8:5:6::${i}`)).status;
+      expect(last).toBe(429);
+      expect((await attempt("2001:db8:5:7::1")).status).toBe(401);
+      expect((await f.denied()).map((e) => e.actor)).toContain("admin:unauthenticated@2001:db8:5:6::2");
+    } finally {
+      await f.close();
+    }
   });
 
   it("behind a trusted proxy the throttle keys on the address the proxy appended, the rightmost, so one client's failures do not lock out another and a forged leftmost entry does not escape", async () => {
@@ -346,7 +360,7 @@ describe("the audit trail", () => {
 // back, and a disable aimed at a name that is no tenant must say so and leave no entry that reads as if it had worked.
 describe("disabling a tenant and enabling it again", () => {
   it("disables a tenant that another instance made a moment ago: the answer comes from the database, not from this instance's cache of lookups", async () => {
-    const d = new PGlite();
+    const d = await testDb();
     await d.query("SELECT 1");
     const [here, other] = [new PostgresTenancy(d), new PostgresTenancy(d)];
     await here.addTenant("default", "x");
@@ -368,7 +382,7 @@ describe("disabling a tenant and enabling it again", () => {
   // "Disabled" is an answer that an operator acts on. A tenant that did not exist when the statement ran was not
   // disabled by it, even when another instance makes it a moment later.
   it("does not answer a disable as done for a tenant that another instance made right after the statement ran", async () => {
-    const d = new PGlite();
+    const d = await testDb();
     await d.query("SELECT 1");
     const other = new PostgresTenancy(d);
     await other.addTenant("default", "x");
@@ -428,7 +442,7 @@ describe("disabling a tenant and enabling it again", () => {
 
 describe("plans and quotas", () => {
   it("a tenant starts on free, the operator moves it, the move is audited, and an append past the plan's monthly allowance is refused with the numbers until the plan grows", async () => {
-    const db2 = new PGlite();
+    const db2 = await testDb();
     await db2.query("SELECT 1");
     // quotas overridden so the test does not need ten thousand appends
     const t2 = new PostgresTenancy(db2, { prefix: "plan_", quotas: { free: 2, team: 5 } });
