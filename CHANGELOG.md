@@ -4,6 +4,9 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **State: closing a SQLite ledger lets go of the database, and does not fail, while another process writes to it.** `SqliteStore.close()`, which `Ledger.close()` calls, refreshes the planner's statistics with `PRAGMA optimize` and then closes the database. When the table has grown since its last statistics, the refresh needs the database's write lock. The connection does not wait for a lock inside SQLite, because that wait would block the process. So while another process held the lock, `close()` threw `database is locked` after the caller's writes had committed, and the database stayed open. Now, while another connection holds the write lock, the refresh is left to a later close. The database is closed in every case, and any other error of the refresh still reaches the caller. Since 0.17.0 a writer holds the lock for the whole of its check and append, so two processes on one ledger could run into this: the Node 24 test job on main failed now and then in `ledger-processes.test.ts`, when the other process closed its ledger just as the test's own process took the lock. JSONL and Postgres stores are not affected.
+  - New test in `packages/state/test/storage.test.ts`: while a second connection holds `BEGIN IMMEDIATE`, the store's `close()` resolves, and the store refuses any call after it. On main the test fails with `database is locked`.
+
 ## 0.18.0 — 2026-12-06
 
 ### Breaking changes and operator steps
