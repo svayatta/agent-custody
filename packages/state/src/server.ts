@@ -71,7 +71,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "memory.forget",
-    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key; none when keepDigest is false), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value, or while the ledger's own store could not reclaim it (erasedFromLedger is then false); a second forget of that fact asks the stores again, runs the reclaim again, and adds no second event.",
+    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key, none without one, and none when keepDigest is false; without a forget key, keepDigest true is refused unless the operator started the server with --allow-plain-digest, and then keeps the plain SHA-256), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value, or while the ledger's own store could not reclaim it (erasedFromLedger is then false); a second forget of that fact asks the stores again, runs the reclaim again, and adds no second event.",
     inputSchema: { type: "object", properties: { factId: str, reason: str, keepDigest: { type: "boolean" } }, required: ["factId", "reason"] },
   },
   {
@@ -86,7 +86,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "memory.sweep",
-    description: "Retention: forget every fact the ledger learned of before an instant, in one space or all, skipping held facts, and remove each from every store. Without `before`, the server's configured retention windows decide per space. The receipt is the record of the sweep. The result is an error when the ledger's own store could not reclaim the erased values (erasedFromLedger is then false); the next sweep runs the reclaim again.",
+    description: "Retention: forget every fact the ledger learned of before an instant, in one space or all, skipping held facts, and remove each from every store. Each forget keeps a digest as memory.forget does: without a forget key, keepDigest true is refused unless the operator started the server with --allow-plain-digest. Without `before`, the server's configured retention windows decide per space. The receipt is the record of the sweep. The result is an error when the ledger's own store could not reclaim the erased values (erasedFromLedger is then false); the next sweep runs the reclaim again.",
     inputSchema: { type: "object", properties: { before: isoStr, space: str, reason: str, keepDigest: { type: "boolean" } }, required: ["reason"] },
   },
   {
@@ -144,6 +144,8 @@ export interface MemoryServerOptions {
   identity?: KeyPair;
   /** Retention windows by space pattern, ISO 8601 durations: { "org": "P365D", "team:*": "P90D" }. memory.sweep without `before` uses them. */
   retention?: Record<string, string>;
+  /** Accept keepDigest true on memory.forget and memory.sweep when the ledger has no forget key. It then keeps a plain SHA-256, which anyone can test a guess against, so only the operator turns it on. Default false: without a forget key the call is refused. With a forget key the call is accepted and keeps an HMAC. */
+  allowPlainDigest?: boolean;
   /** After a removal, how many times to ask a store's search whether the value is gone, and the first wait between asks (doubling). Default 3 and 200 ms. */
   verify?: { attempts?: number; delayMs?: number };
 }
@@ -200,6 +202,7 @@ const levelOf = (store: Store) => store.include ?? "attested";
 /** Whether a fact of this provenance is at or above the store's level. */
 const atLevel = (store: Store, provenance: Fact["provenance"]) => levelOf(store) === "all" || provenance === "verified" || provenance === levelOf(store);
 const fail = (msg: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: msg }] });
+const PLAIN_DIGEST_REFUSED = "keepDigest true is refused: this server has no forget key, and it does not allow a caller to ask for a plain digest. Leave keepDigest out, or ask the operator to set a forget key (--forget-key-env) or to start the server with --allow-plain-digest";
 
 export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {}): Server {
   const server = new Server({ name: "agent-custody-memory", version: SERVER_VERSION }, { capabilities: { tools: {} } });
@@ -470,6 +473,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         }
         case "memory.forget": {
           const a = Forget.parse(args);
+          if (a.keepDigest === true && !opts.allowPlainDigest && !ledger.hasForgetKey) return fail(PLAIN_DIGEST_REFUSED);
           const out = await forgetOne(a.factId, a.reason, who, a.keepDigest);
           if (out.stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `${out.erasedFromLedger ? "erased from the ledger, but" : "the forget is recorded, but the value is"} still held by ${out.stillHeld.join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };
           return json(out);
@@ -484,6 +488,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         }
         case "memory.sweep": {
           const a = Sweep.parse(args);
+          if (a.keepDigest === true && !opts.allowPlainDigest && !ledger.hasForgetKey) return fail(PLAIN_DIGEST_REFUSED);
           if (!a.before && !opts.retention) return fail("sweep needs `before`, or a server started with retention windows");
           // One query per space, each answered by the store's index: the facts learned before that space's cutoff.
           const now = new Date();

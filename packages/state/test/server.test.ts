@@ -576,9 +576,9 @@ describe("repair: store entries whose ledger append failed", () => {
     const store = new Proxy(events, { get: (t, k) => (k === "append" ? async (e: any) => (fail.next ? ((fail.next = false), Promise.reject(new Error("disk full"))) : t.append(e)) : Reflect.get(t, k)) });
     return { ledger: new Ledger(store), fail };
   }
-  async function connect(ledger: Ledger, stores: Store[]) {
+  async function connect(ledger: Ledger, stores: Store[], allowPlainDigest = true) {
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 1 } }).connect(a);
+    await createMemoryServer(ledger, { stores, requireGateway: true, allowPlainDigest, verify: { attempts: 1 } }).connect(a);
     const client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(b);
     return client;
@@ -933,12 +933,35 @@ describe("repair: store entries whose ledger append failed", () => {
     return { ledger: new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) })), blocked };
   }
 
+  it("without a forget key, refuses keepDigest true on a forget or a sweep unless the operator allows a plain digest, and then keeps the plain sha256; with a forget key, keeps an HMAC", async () => {
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "memory-plain-")), "ledger.jsonl"));
+    const refusing = await connect(ledger, [], false);
+    const fact = value((await refusing.callTool(write("acct:30"))) as CallToolResult).fact;
+    for (const call of [{ name: "memory.forget", arguments: { factId: fact.factId, reason: "request", keepDigest: true } }, { name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString(), keepDigest: true } }]) {
+      const r = (await refusing.callTool(call)) as CallToolResult;
+      expect(r.isError).toBe(true);
+      expect((r.content[0] as { text: string }).text).toMatch(/keepDigest true is refused.*--allow-plain-digest/);
+    }
+    expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert"]);
+    const allowing = await connect(ledger, []);
+    expect(value((await allowing.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request", keepDigest: true } })) as CallToolResult)).toMatchObject({ digestKind: "sha256", valueDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    // A server with a forget key keeps an HMAC, so it accepts keepDigest true without the flag.
+    const keyed = await connect(new Ledger(join(mkdtempSync(join(tmpdir(), "memory-keyed-")), "ledger.jsonl"), { forgetKey: "a forget key" }), [], false);
+    const one = value((await keyed.callTool(write("acct:31"))) as CallToolResult).fact;
+    expect(value((await keyed.callTool({ name: "memory.forget", arguments: { factId: one.factId, reason: "request", keepDigest: true } })) as CallToolResult)).toMatchObject({ digestKind: "hmac-sha256" });
+    value((await keyed.callTool(write("acct:32"))) as CallToolResult);
+    expect(value((await keyed.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString(), keepDigest: true } })) as CallToolResult).forgotten).toMatchObject([{ digestKind: "hmac-sha256" }]);
+    await refusing.close();
+    await allowing.close();
+    await keyed.close();
+  });
+
   it("a forget whose ledger store cannot reclaim still removes the fact from the stores and does not report the erasure as complete; a second forget completes it", async () => {
     const { ledger, blocked } = blockedLedger();
     const vec = memoryStore("vec");
     const client = await connect(ledger, [vec]);
     const fact = value((await client.callTool(write("acct:20"))) as CallToolResult).fact;
-    const forget = (factId: string) => client.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } }) as Promise<CallToolResult>;
+    const forget = (factId: string) => client.callTool({ name: "memory.forget", arguments: { factId, reason: "request", keepDigest: true } }) as Promise<CallToolResult>;
     const first = await forget(fact.factId);
     expect(first.isError).toBe(true);
     expect((first.content[0] as { text: string }).text).toMatch(/the forget is recorded, but the value is still held by ledger: the checkpoint did not complete/);
@@ -967,7 +990,7 @@ describe("repair: store entries whose ledger append failed", () => {
     const vec = memoryStore("vec");
     const client = await connect(ledger, [vec]);
     const fact = value((await client.callTool(write("acct:22"))) as CallToolResult).fact;
-    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString() } }) as Promise<CallToolResult>;
+    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString(), keepDigest: true } }) as Promise<CallToolResult>;
     const first = await sweep();
     expect(first.isError).toBe(true);
     expect((first.content[0] as { text: string }).text).toMatch(/swept the ledger, but some values are still held: ledger: the checkpoint did not complete/);
