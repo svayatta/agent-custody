@@ -2,10 +2,10 @@
 // (the issuer's view of the whole statement), the digests and signatures are over the whole call, salted, and the
 // verifier recomputes them when the values are in clear, disclosed, or revealed with the customer's key, and says
 // "committed, not recomputed" when they are not.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { aadFor, captureKeyFrom, checkCommitment, digestSalt, effectiveRule, getAt, isCommitment, pathKey, privateView, REST, restorePaths, reveal, ruleFor, setAt, withhold, type CaptureNote, type Path } from "../src/capture.ts";
@@ -16,7 +16,7 @@ import { pruneLog, SALTS_DIR } from "../src/retention.ts";
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { digestOf, loadPublicKey } from "../src/crypto.ts";
 import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
-import { createIssuer } from "../src/issue.ts";
+import { createIssuer, OUTBOX_DIR } from "../src/issue.ts";
 import { RECEIPT_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
@@ -983,6 +983,73 @@ describe("private evidence through the gateway", () => {
     expect(check("authorization names this call", v).ok).toBe(true);
     expect(authorizationSaltsOf(fx10.receiptsDir, p.receiptId)).toEqual(kept);
     expect(saltsOf(fx10.receiptsDir, p.receiptId)).toMatchObject(kept);
+  });
+
+  it("a receipt reads the committed view from the authorization it carries; without one, a cut-short authorization file counts as absent, and a file that is not this issuer's authorization for the id is refused", async () => {
+    const fx11 = buildFixture(mkdtempSync(join(tmpdir(), "capture-precommit-file-")));
+    const gatewayKey = loadPrivateKey(join(fx11.dir, "keys", "gateway.key"));
+    const rules = { "*": { args: { mode: "digest" as const } } };
+    const issuer = (k = gatewayKey) => createIssuer(k, fx11.receiptsDir, fx11.logFile, { capture: { rules } });
+    const authorized = async () => {
+      const p = predicate({ receiptId: randomUUID() });
+      const { execution, session, model, ...head } = p;
+      return { p, authorization: await issuer().authorize(head), file: join(fx11.receiptsDir, `${p.receiptId}.authorization.json`) };
+    };
+    // as a power loss leaves a file that was not written whole
+    const cut = (file: string) => writeFileSync(file, readFileSync(file, "utf8").slice(0, 40));
+    const withheld = { status: "withheld" as const, reason: "the call was not forwarded", provenance: "observed" as const };
+    const a = await authorized();
+    cut(a.file);
+    const v = verifyBundle(await issuer().issue({ ...a.p, authorization: a.authorization }), { issuerKeys: [gatewayKey], principalKeys: [], logFile: fx11.logFile });
+    expect(check("authorization names this call", v).ok).toBe(true);
+    // a call that never went out: its receipt names no authorization, so no check links the two
+    const b = await authorized();
+    cut(b.file);
+    await expect(issuer().issue({ ...b.p, execution: withheld })).resolves.toHaveProperty("envelope");
+    // another receipt's authorization, or one another key signed, is refused: from the file and from the receipt
+    const c = await authorized();
+    writeFileSync(c.file, JSON.stringify(a.authorization));
+    await expect(issuer().issue({ ...c.p, execution: withheld })).rejects.toThrow(`${c.file} is not this issuer's authorization for it`);
+    await expect(issuer().issue({ ...c.p, authorization: a.authorization })).rejects.toThrow("the receipt's authorization is not this issuer's authorization for it");
+    const d = await authorized();
+    await expect(issuer(generateKeyPair()).issue({ ...d.p, execution: withheld })).rejects.toThrow(`${d.file} is not this issuer's authorization for it`);
+  });
+
+  it("a receipt's salts file is never replaced, two issues of one prepared receipt both pass, and an upgrade moves only salts that are the authorization's", async () => {
+    const fx12 = buildFixture(mkdtempSync(join(tmpdir(), "capture-salts-once-")));
+    const gatewayKey = loadPrivateKey(join(fx12.dir, "keys", "gateway.key"));
+    const issuer = createIssuer(gatewayKey, fx12.receiptsDir, fx12.logFile, { capture: { rules: { "*": { args: { mode: "digest" }, result: { mode: "digest" } } } } });
+    const leaves = () => readFileSync(fx12.logFile, "utf8").trim().split("\n").length;
+    const saltsFile = (id: string, authorization = false) => join(fx12.receiptsDir, SALTS_DIR, `${id}${authorization ? ".authorization" : ""}.json`);
+    // two closings of one operation: both pass the check before either writes, and the second finds the same salts
+    const p = predicate({ receiptId: randomUUID() });
+    let first: unknown;
+    const retain = <T,>(prepared: T): T => (first ??= prepared) as T;
+    const [x, y] = await Promise.all([issuer.issue(p, undefined, retain), issuer.issue(p, undefined, retain)]);
+    expect(y.envelope).toEqual(x.envelope);
+    // a receipt with other salts under that id is refused before the log takes it
+    const before = leaves();
+    await expect(issuer.issue(p)).rejects.toThrow(/a salts file is never replaced/);
+    expect(leaves()).toBe(before);
+    // The process stopped after the receipt's salts and before its bundle, and the authorization kept no salts file:
+    // the receipt's salts keep their name, since one of them is for a path the authorization did not withhold.
+    const q = predicate({ receiptId: randomUUID() });
+    const { execution, session, model, ...head } = q;
+    const authorization = await issuer.authorize(head);
+    await issuer.issue({ ...q, authorization });
+    rmSync(join(fx12.receiptsDir, `${q.receiptId}.json`));
+    rmSync(saltsFile(q.receiptId, true));
+    await expect(issuer.issue({ ...q, authorization })).rejects.toThrow(/a salts file is never replaced/);
+    expect(existsSync(saltsFile(q.receiptId, true))).toBe(false);
+    // nor are salts moved while an outbox entry has the receipt's name
+    const r = predicate({ receiptId: randomUUID() });
+    const { execution: _e, session: _s, model: _m, ...rhead } = r;
+    const rauthorization = await issuer.authorize(rhead);
+    renameSync(saltsFile(r.receiptId, true), saltsFile(r.receiptId));
+    mkdirSync(join(fx12.receiptsDir, OUTBOX_DIR), { recursive: true });
+    writeFileSync(join(fx12.receiptsDir, OUTBOX_DIR, `${r.receiptId}.json`), "{}");
+    await expect(issuer.issue({ ...r, authorization: rauthorization })).rejects.toThrow(/a salts file is never replaced/);
+    expect(existsSync(saltsFile(r.receiptId, true))).toBe(false);
   });
 
   it("reveal writes the salts of values it cannot reveal only when asked, a file carrying a salt without its value does not verify, and a bundle not the issuer's reveals nothing", async () => {

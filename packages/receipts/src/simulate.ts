@@ -78,6 +78,8 @@ function gateProblem(p: ReceiptPredicate): string | null {
   }
   // The decision is the baseline. A grant revoked after Cedar ran can withhold execution, but does not invalidate
   // the recorded policy inputs or turn that allow into an early gate denial.
+  // A Rego deny rule puts its own strings in errors, and its reason names the rule: the policy ran, whatever the strings say.
+  if (p.policy?.reasons.some((r) => /^data\..+\.deny$/.test(r))) return null;
   const messages = Array.isArray(p.policy?.errors) ? p.policy.errors : [];
   const gate = messages.find((s) => /^delegation grant /s.test(s)
     || /^tool ".*" is not in the delegation scopes$/s.test(s)

@@ -1,5 +1,6 @@
 // Signing, logging and writing a receipt. Shared by every producer: the gateway and the SDK.
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { RECEIPT_ID, SALTS_DIR, saltsFileFor } from "./retention.ts";
 import { dirname, join } from "node:path";
 import { effectiveRule, getAt, privateView, type CaptureConfig, type CaptureContext, type PrivateView } from "./capture.ts";
@@ -139,32 +140,80 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
     const salts = Object.fromEntries((v.predicate.capture?.withheld ?? []).filter((w) => (getAt(v.predicate, w) as { $custody?: string } | undefined)?.$custody === "withheld" && Object.hasOwn(v.salts, JSON.stringify(w))).map((w) => [JSON.stringify(w), v.salts[JSON.stringify(w)]!]));
     if (!Object.keys(salts).length) return;
     const file = saltsFileFor(receiptsDir, id, authorization);
-    if (existsSync(file)) {
+    const same = () => {
       if (canonicalize(keptSalts(file)) !== canonicalize(salts)) throw new Error(`${file} already keeps other salts for receipt ${id}; a salts file is never replaced, so the statement is not issued`);
-      return;
-    }
-    if (write) writeFileSync(file, JSON.stringify({ receiptId: id, salts }, null, 2), { mode: 0o600, flag: "wx" });
+    };
+    if (existsSync(file)) return same();
+    // another statement of this id can keep its salts between the check and the write: equal salts are kept already
+    if (write && !createOnce(file, JSON.stringify({ receiptId: id, salts }, null, 2))) same();
   };
-  const keptSalts = (file: string) => (JSON.parse(readFileSync(file, "utf8")) as { salts: Record<string, string> }).salts;
+  /** Writes the file whole, under a name no other writer uses, and links it into place: false when the file is there already. */
+  const createOnce = (file: string, text: string): boolean => {
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(tmp, file);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw e;
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+    syncDir(dirname(file));
+    return true;
+  };
+  const keptSalts = (file: string): Record<string, string> => {
+    try {
+      return (JSON.parse(readFileSync(file, "utf8")) as { salts: Record<string, string> }).salts;
+    } catch (e) {
+      throw new Error(`${file} cannot be read (${e instanceof Error ? e.message : String(e)}); a salts file is never replaced, so the statement is not issued. Move the file aside only if no statement in the log uses its salts`, { cause: e });
+    }
+  };
   /**
-   * The view an authorization committed, read back from its file and the kept salts: the receipt then carries the
-   * same commitments. Nothing when there is no authorization, or it withheld nothing; a throw when it is not this
-   * issuer's authorization for this receipt id.
+   * The view an authorization committed, from its signed envelope and the kept salts: the receipt then carries the
+   * same commitments. Nothing when it withheld nothing; a throw when it is not this issuer's authorization for this
+   * receipt id.
+   */
+  const committedView = (envelope: Envelope | undefined, receiptId: string, where: string): PrivateView<AuthorizationPredicate> | undefined => {
+    if (!opts.capture?.rules) return undefined;
+    let statement: AuthorizationStatement | undefined;
+    try {
+      const checked = dsseVerify(envelope!, [key]);
+      if (checked.ok) statement = checked.payload as AuthorizationStatement;
+    } catch { /* not an envelope: refused below */ }
+    if (!RECEIPT_ID.test(receiptId) || statement?.predicateType !== AUTHORIZATION_PREDICATE_TYPE || statement.predicate?.receiptId !== receiptId) throw new Error(`receipt ${receiptId}: ${where} is not this issuer's authorization for it, so the view it committed cannot be read back; the receipt is not issued with other commitments`);
+    if (!statement.predicate.capture) return undefined;
+    const salts = saltsFileFor(receiptsDir, receiptId, true);
+    const older = saltsFileFor(receiptsDir, receiptId);
+    // An earlier issuer kept an authorization's salts under the receipt's name. They are the authorization's only
+    // when no receipt or outbox entry has that name, and the file keeps no salt of a path the authorization did not withhold.
+    if (!existsSync(salts) && existsSync(older) && !existsSync(join(receiptsDir, `${receiptId}.json`)) && !existsSync(join(outboxDir, `${receiptId}.json`))) {
+      const withheld = new Set((statement.predicate.capture.withheld ?? []).map((w) => JSON.stringify(w)));
+      if (Object.keys(keptSalts(older)).every((k) => withheld.has(k))) renameSync(older, salts);
+    }
+    return { predicate: statement.predicate, salts: existsSync(salts) ? keptSalts(salts) : {} };
+  };
+  /**
+   * The committed view, read back from `<id>.authorization.json`, for a receipt that does not embed its authorization.
+   * A file that does not parse was cut short when its process stopped, before the call went out: the receipt names no
+   * authorization and no check links the two, so the file counts as absent.
    */
   const committedOnDisk = (receiptId: string): PrivateView<AuthorizationPredicate> | undefined => {
     const file = join(receiptsDir, `${receiptId}.authorization.json`);
     if (!opts.capture?.rules || !RECEIPT_ID.test(receiptId) || !existsSync(file)) return undefined;
-    let statement: AuthorizationStatement | undefined;
+    let bundle: AuthorizationBundle;
     try {
-      const checked = dsseVerify((JSON.parse(readFileSync(file, "utf8")) as AuthorizationBundle).envelope, [key]);
-      if (checked.ok) statement = checked.payload as AuthorizationStatement;
-    } catch { /* not readable: refused below */ }
-    if (statement?.predicateType !== AUTHORIZATION_PREDICATE_TYPE || statement.predicate?.receiptId !== receiptId) throw new Error(`receipt ${receiptId}: ${file} is not this issuer's authorization for it, so the view it committed cannot be read back; the receipt is not issued with other commitments`);
-    if (!statement.predicate.capture) return undefined;
-    const salts = saltsFileFor(receiptsDir, receiptId, true);
-    // an earlier issuer kept an authorization's salts under the receipt's name; with no receipt yet, they are the authorization's
-    if (!existsSync(salts) && existsSync(saltsFileFor(receiptsDir, receiptId)) && !existsSync(join(receiptsDir, `${receiptId}.json`))) renameSync(saltsFileFor(receiptsDir, receiptId), salts);
-    return { predicate: statement.predicate, salts: existsSync(salts) ? keptSalts(salts) : {} };
+      bundle = JSON.parse(readFileSync(file, "utf8")) as AuthorizationBundle;
+    } catch {
+      return undefined;
+    }
+    return committedView(bundle?.envelope, receiptId, file);
   };
   return {
     keyid: key.keyid,
@@ -172,7 +221,7 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
     async issue(predicate, ctx, retainPrepared, issueOpts) {
       ensureSaltsDir();
       // the authorization's view stays until the log has taken the receipt: a producer that retries after a refusal gets the same commitments and salts
-      const prior = committed.get(predicate.receiptId)?.view ?? committedOnDisk(predicate.receiptId);
+      const prior = committed.get(predicate.receiptId)?.view ?? (predicate.authorization ? committedView(predicate.authorization.envelope, predicate.receiptId, "the receipt's authorization") : committedOnDisk(predicate.receiptId));
       const candidate = view(predicate, ctx, prior);
       // A durable producer may retain the first signed view, salts included, before any append. Concurrent and
       // restarted issuers then commit exactly those bytes rather than re-salting the same logical receipt.
@@ -228,7 +277,7 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
       keepSalts(pv, true);
       const bundle: AuthorizationBundle = { envelope, treeHead: entry.treeHead, inclusion: entry.inclusion };
       // On disk in its own right: if the process dies between forwarding and the receipt, this is the evidence that the call was authorized and sent.
-      writeFileSync(join(receiptsDir, `${predicate.receiptId}.authorization.json`), JSON.stringify(bundle, null, 2));
+      writeDurable(join(receiptsDir, `${predicate.receiptId}.authorization.json`), JSON.stringify(bundle, null, 2));
       return bundle;
     },
     pending: () => outboxed().length,
