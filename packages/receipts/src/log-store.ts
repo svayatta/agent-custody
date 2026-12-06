@@ -510,6 +510,18 @@ export class PostgresTenancy {
     return tenant;
   }
 
+  /**
+   * Whether the tenant exists and is not disabled, read from the database, not the cache. Through `q`, inside the
+   * caller's transaction, it locks the tenant's row until that transaction ends: a disable then waits for the
+   * transaction, or the transaction sees the disable. Without `q` it is a plain read, since a lock would end with it.
+   */
+  async enabled(id: string, q?: PostgresLike["query"]): Promise<boolean> {
+    await this.init();
+    const sql = `SELECT disabled_at FROM ${this.prefix}tenants WHERE id = $1${q ? " FOR SHARE" : ""}`;
+    const rows = (await (q ?? ((t, v) => this.client.query(t, v)))(sql, [id])).rows as Record<string, unknown>[];
+    return !!rows[0] && !rows[0].disabled_at;
+  }
+
   /** Whether the presented token is a live token of this tenant. Positive answers are cached for thirty seconds. */
   async authorize(tenantId: string, token: string | null): Promise<boolean> {
     if (!token) return false;

@@ -91,6 +91,8 @@ Claude Code writes the hook event as JSON on stdin. The fields the handler reads
 | `PostToolUse` | issues an **executed** receipt with `tool_response` as the result | `{}` |
 | `PostToolUseFailure` | issues a **failed** receipt with the error as the result | `{}` |
 
+In process (`claudeAgentHooks`), a call gets one policy decision: its receipt records the decision that `PreToolUse` made for the same `tool_use_id`. When the tool or the `tool_input` that ran is not the one decided on, the handler decides again on the call that ran. The command hook runs in a new process for each event, so it decides again for each event.
+
 The reason text comes from the `@reason("...")` annotation of the rule that denied the call. With several denying rules, the reasons join with `; ` in file order and the line says `rules policy1, policy2`. A rule with no annotation gives its id in place of the reason. A deny that names no rule keeps the plain text, such as `agent-custody: no permit policy matched (receipt …)`. The receipt does not change: it keeps the policy ids and the digest. The issuer parses the annotations once, when it loads the policy, and exposes them as `issuer.ruleReasons`.
 
 If the user declines a call at the permission prompt, no `PostToolUse` fires and no receipt is issued for it.

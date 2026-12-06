@@ -103,6 +103,9 @@ export function verifyOrphanAuthorization(bundle: AuthorizationBundle, issuerKey
   if (!head.ok || bundle.treeHead.payloadType !== TREEHEAD_TYPE) throw new Error(`authorization tree head signature${head.ok ? "" : ` (${head.error})`}`);
   const tree = head.payload as TreeHead;
   if (tree.treeSize !== bundle.inclusion.treeSize || !verifyInclusion(leafHash(canonicalize(bundle.envelope)), bundle.inclusion, tree.rootHash)) throw new Error("authorization log inclusion proof");
+  // a signed and logged statement can still lack the fields a caller reads
+  const p = statement.predicate as Partial<AuthorizationStatement["predicate"]> | undefined;
+  if (typeof p?.receiptId !== "string" || typeof p.tool?.name !== "string" || typeof p.timestamp !== "string" || Number.isNaN(Date.parse(p.timestamp))) throw new Error("authorization predicate has no receipt id, tool name, or timestamp");
   return statement.predicate;
 }
 

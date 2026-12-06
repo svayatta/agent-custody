@@ -224,14 +224,15 @@ const USAGE = `agent-custody <command>
                                                    copies the verified receipt bundles that keep their values private into a directory for a pull request, byte for byte.
                                                    Reads only <id>.json at the top level; never salts/, outbox/, or *.authorization.json. Exits 1 when it refuses a receipt, and when it copies none
   policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--json] [--out <file>]
-  completeness --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
+  completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
                [--id-path id] [--receipt-id-path metadata.agent_custody_receipt] [--amount-field amount] [--currency-field currency] [--beneficiary <arg>=<field>]... [--json]
                                                  for an auditor: lists the provider's objects in the window with a read-only key, and
                                                  matches each to a verified receipt: a gateway receipt by the provider's object id, a door
                                                  receipt by the receipt id the object carries; reports actions with no
-                                                 receipt, receipts the provider does not have, and mismatched amounts; exits 1 unless complete
+                                                 receipt, receipts the provider does not have, and mismatched amounts. Only a receipt a
+                                                 --control-point-key (a gateway or door key) signed counts toward complete; exits 1 unless complete
                                                    replay verified local receipts against a proposed policy using their recorded inputs;
                                                    --out saves the full JSON report. Exits 1 when any call could not be evaluated.
   log     ... --db-env NAME                     the same server over Postgres: tenants and tokens from the database, one writer per tenant,
@@ -285,12 +286,13 @@ const USAGE = `agent-custody <command>
   portal  --db-env NAME --secret-env NAME --public-url <log url> [--checkpoints-url <url>] [--portal-url <url>] [--port 8792] [--host 127.0.0.1]
           [--stripe-key-env NAME --stripe-webhook-env NAME --stripe-price-team <price id>] [--trust-proxy]
           [--registry-key-env NAME | --registry-signer-url <url> [--registry-signer-token-env NAME]] [--passport-seconds 86400]
-          [--erc8004-rpc-env <chain id>=NAME]... [--ipfs-gateway <https url>] [--erc8004-recheck-seconds 3600]
+          [--erc8004-rpc-env <chain id>=NAME]... [--erc8004-registry eip155:<chain id>:<address>]... [--ipfs-gateway <https url>] [--erc8004-recheck-seconds 3600]
                                                    the tenant portal: register, first key, usage against plan, keys, billing, export
                                                    with a registry key, also the agent registry: register agents, sign their passports
-                                                   with an RPC per chain, it links agents to ERC-8004 identities it checks on chain
+                                                   with an RPC per chain, it links agents to ERC-8004 identities it checks on chain,
+                                                   only in the Identity Registry contracts that --erc8004-registry names
   registry proof --key <agent.key> --registry <portal url> --tenant <id>
-                                                   prints { agent, proof }: the agent's did:key and its signature for registering it
+                                                   prints { agent, proof, proofIssuedAt }: the agent's did:key and its signature for registering it
   log-admin --db-env NAME import --file <log.jsonl> [--tenant default]      copies a file log into the database as hashes
   portal-followup --db-env NAME --secret-env NAME --mail-key-env NAME --mail-from <address> [--mail-notify <address>] [--mail-reply-to <address>]
                   [--signer <name>] [--signer-role <role>] [--portal-url <url>] [--dry-run]
@@ -801,7 +803,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "portal": {
-      const { values } = parseArgs({ args: rest, options: { "db-env": { type: "string" }, "secret-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "portal-url": { type: "string" }, port: { type: "string", default: "8792" }, host: { type: "string", default: "127.0.0.1" }, "stripe-key-env": { type: "string" }, "stripe-webhook-env": { type: "string" }, "stripe-price-team": { type: "string" }, "mail-key-env": { type: "string" }, "mail-from": { type: "string" }, "mail-notify": { type: "string" }, "mail-reply-to": { type: "string" }, "github-client-id": { type: "string" }, "github-secret-env": { type: "string" }, "google-client-id": { type: "string" }, "google-secret-env": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "registry-key-env": { type: "string" }, "registry-signer-url": { type: "string" }, "registry-signer-token-env": { type: "string" }, "passport-seconds": { type: "string" }, "erc8004-rpc-env": { type: "string", multiple: true }, "ipfs-gateway": { type: "string" }, "erc8004-recheck-seconds": { type: "string" } } });
+      const { values } = parseArgs({ args: rest, options: { "db-env": { type: "string" }, "secret-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "portal-url": { type: "string" }, port: { type: "string", default: "8792" }, host: { type: "string", default: "127.0.0.1" }, "stripe-key-env": { type: "string" }, "stripe-webhook-env": { type: "string" }, "stripe-price-team": { type: "string" }, "mail-key-env": { type: "string" }, "mail-from": { type: "string" }, "mail-notify": { type: "string" }, "mail-reply-to": { type: "string" }, "github-client-id": { type: "string" }, "github-secret-env": { type: "string" }, "google-client-id": { type: "string" }, "google-secret-env": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "registry-key-env": { type: "string" }, "registry-signer-url": { type: "string" }, "registry-signer-token-env": { type: "string" }, "passport-seconds": { type: "string" }, "erc8004-rpc-env": { type: "string", multiple: true }, "erc8004-registry": { type: "string", multiple: true }, "ipfs-gateway": { type: "string" }, "erc8004-recheck-seconds": { type: "string" } } });
       if (!values["db-env"] || !values["secret-env"] || !values["public-url"]) throw new Error("portal needs --db-env, --secret-env, and --public-url");
       // the registry's key is its own, never the log's: in the environment, or held by a signer process
       let registry: { signer: Signer; passportSeconds?: number } | undefined;
@@ -829,8 +831,8 @@ async function main(argv: string[]): Promise<number> {
           if (!rpcUrl) throw new Error(`portal: environment variable ${env} is not set`);
           rpc[chain] = rpcUrl;
         }
-        if (!Object.keys(rpc).length && (values["ipfs-gateway"] || values["erc8004-recheck-seconds"])) throw new Error("--ipfs-gateway and --erc8004-recheck-seconds need --erc8004-rpc-env");
-        const erc8004 = Object.keys(rpc).length ? createErc8004Resolver({ rpc, ...(values["ipfs-gateway"] ? { ipfsGateway: values["ipfs-gateway"] } : {}) }) : undefined;
+        if (!Object.keys(rpc).length && (values["ipfs-gateway"] || values["erc8004-recheck-seconds"] || values["erc8004-registry"])) throw new Error("--ipfs-gateway, --erc8004-recheck-seconds, and --erc8004-registry need --erc8004-rpc-env");
+        const erc8004 = Object.keys(rpc).length ? createErc8004Resolver({ rpc, registries: values["erc8004-registry"] ?? [], ...(values["ipfs-gateway"] ? { ipfsGateway: values["ipfs-gateway"] } : {}) }) : undefined;
         registry = { signer, ...(values["passport-seconds"] ? { passportSeconds: Number(values["passport-seconds"]) } : {}), ...(erc8004 ? { erc8004 } : {}), ...(values["erc8004-recheck-seconds"] ? { erc8004RecheckSeconds: Number(values["erc8004-recheck-seconds"]) } : {}) };
       } else if (values["passport-seconds"] || values["registry-signer-token-env"] || values["erc8004-rpc-env"]) throw new Error("--passport-seconds, --registry-signer-token-env, and --erc8004-rpc-env need --registry-key-env or --registry-signer-url");
       let oauth: OAuthOptions | undefined;
@@ -1139,6 +1141,7 @@ async function main(argv: string[]): Promise<number> {
         options: {
           receipts: { type: "string" },
           "issuer-key": { type: "string", multiple: true },
+          "control-point-key": { type: "string", multiple: true },
           "principal-key": { type: "string", multiple: true },
           "approval-key": { type: "string", multiple: true },
           "log-key": { type: "string", multiple: true },
@@ -1159,7 +1162,8 @@ async function main(argv: string[]): Promise<number> {
           json: { type: "boolean", default: false },
         },
       });
-      if (!values.receipts || !values["issuer-key"]?.length || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --issuer-key, --provider, --key-env, --tool, --since and --until");
+      if (!values.receipts || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --control-point-key, --provider, --key-env, --tool, --since and --until");
+      if (!values["control-point-key"]?.length) throw new Error("completeness needs --control-point-key: the key of each gateway and door, the only receipts that count toward complete");
       if (values.provider !== "stripe" && values.provider !== "github") throw new Error(`completeness supports --provider stripe or github; got "${values.provider ?? ""}"`);
       const github = values.provider === "github";
       if (github && !values.repo) throw new Error("--provider github needs --repo <owner>/<name>");
@@ -1179,13 +1183,14 @@ async function main(argv: string[]): Promise<number> {
       const report = await checkCompleteness({
         receiptsDir: values.receipts,
         verify: {
-          issuerKeys: values["issuer-key"].map(loadPublicKey),
+          issuerKeys: (values["issuer-key"] ?? []).map(loadPublicKey),
           principalKeys: (values["principal-key"] ?? []).map(loadPublicKey),
           ...(values["approval-key"] ? { approvalKeys: values["approval-key"].map(loadPublicKey) } : {}),
           ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}),
           ...(values.log ? { logFile: values.log } : {}),
           ...(values["log-id"] ? { logId: values["log-id"] } : {}),
         },
+        controlPointKeys: (values["control-point-key"] ?? []).map(loadPublicKey),
         source: github ? githubSource({ token: secretFrom(values["key-env"]), repo: values.repo!, object: object as GitHubObject }) : stripeSource({ secretKey: secretFrom(values["key-env"]), object: object as StripeObject }),
         tools: values.tool,
         sinceMs,

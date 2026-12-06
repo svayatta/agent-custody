@@ -8,7 +8,7 @@
 //   import { registerOpenClaw } from "@agent-custody/receipts/sdk/openclaw";
 //   export default definePluginEntry({ id: "agent-custody", name: "agent-custody", description: "A receipt for every tool call",
 //     register(api) { registerOpenClaw(api, createSdkIssuer(loadSdkConfig(process.env.AGENT_CUSTODY_CONFIG!))); } });
-import { denies, noReceipt, receiptIdOf, type SdkIssuer, type ToolEvent } from "./index.ts";
+import { denies, keptDecisions, noReceipt, receiptIdOf, type SdkIssuer, type ToolEvent } from "./index.ts";
 
 /** What OpenClaw passes as the hook context (PluginHookToolContext), the fields this adapter reads. */
 export interface OpenClawToolContext {
@@ -56,14 +56,19 @@ function toEvent(event: { toolName: string; params: unknown; toolCallId?: string
  * reason and the receipt id, which OpenClaw shows the model as the tool's result; on allow, or with no policy, it
  * returns nothing, so OpenClaw's own approvals and other plugins still apply. It never auto-approves. If the receipt
  * cannot be issued (the log refused it) the call is blocked too: nothing runs without evidence. `after_tool_call`
- * issues the receipt for the completed or failed call; a refused leaf is thrown, which OpenClaw logs.
+ * issues the receipt for the completed or failed call, with the decision `before_tool_call` made; a refused leaf is
+ * thrown, which OpenClaw logs.
  */
 export function openclawHooks(issuer: SdkIssuer) {
+  const decided = keptDecisions(issuer);
   return {
     before_tool_call: async (event: OpenClawBeforeToolCallEvent, ctx?: OpenClawToolContext): Promise<OpenClawBeforeToolCallResult | undefined> => {
       const ev = toEvent(event, ctx);
       const policy = issuer.decide(ev);
-      if (!denies(policy)) return undefined;
+      if (!denies(policy)) {
+        decided.keep(ev, policy);
+        return undefined;
+      }
       const reason = [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched";
       try {
         const bundle = await issuer.record(ev, { status: "denied", reason }, policy);
@@ -75,7 +80,7 @@ export function openclawHooks(issuer: SdkIssuer) {
     after_tool_call: async (event: OpenClawAfterToolCallEvent, ctx?: OpenClawToolContext): Promise<void> => {
       const ev = toEvent(event, ctx);
       const outcome = event.error !== undefined ? { status: "failed" as const, result: event.error } : { status: "executed" as const, result: event.result ?? null };
-      await issuer.record(ev, outcome, issuer.decide(ev));
+      await issuer.record(ev, outcome, decided.take(ev));
     },
   };
 }
