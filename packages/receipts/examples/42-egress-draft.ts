@@ -2,9 +2,11 @@
 // Run:    node examples/42-egress-draft.ts
 //
 // Writing an allow list from nothing means guessing. Run the witness with "mode": "observe" for a while instead: it
-// relays every connection from a verified agent and receipts it. `agent-custody egress draft-policy` then turns those
-// receipts into one permit per agent and scheme. The draft permits whatever happened in the window, a bad destination included,
-// so a person reviews it before it is enforced. This tutorial shows the review catching one.
+// relays every connection from a verified agent, except to an internal address its config does not name, and receipts
+// it. The destinations here are stand-ins on this machine, so the fixture's config names loopback. `agent-custody
+// egress draft-policy` then turns those receipts into one permit per agent and scheme. The draft permits whatever
+// happened in the window, a bad destination included, so a person reviews it before it is enforced. This tutorial
+// shows the review catching one.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadEgressConfig } from "../src/config.ts";

@@ -2,7 +2,7 @@
 // window, not a judgment: a destination an agent should never have reached is permitted like any other.
 import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { internalAddress, isAddressLiteral } from "./addresses.ts";
+import { internalLiteral } from "./addresses.ts";
 import { DESTINATION_FACT, type Destination } from "./egress.ts";
 import type { ReceiptBundle, ReceiptPredicate } from "./receipt.ts";
 import { verifyBundle, type VerifyOptions } from "./verify.ts";
@@ -15,7 +15,7 @@ export interface DraftDestination {
   count: number;
   first: string;
   last: string;
-  /** an IP literal in an internal range: the witness dials a literal a rule names, so only the platform refuses it */
+  /** an IP literal in an internal range: the witness dials it only while `internalAddresses` in its config names it */
   internal: boolean;
 }
 
@@ -137,7 +137,7 @@ export function draftEgressPolicy(receiptsDir: string, keys: Pick<VerifyOptions,
       if (p.timestamp < d.first) d.first = p.timestamp;
       if (p.timestamp > d.last) d.last = p.timestamp;
     } else {
-      dests.set(key, { name: p.tool.name, scheme, count: 1, first: p.timestamp, last: p.timestamp, internal: isAddressLiteral(host) && internalAddress(host) });
+      dests.set(key, { name: p.tool.name, scheme, count: 1, first: p.timestamp, last: p.timestamp, internal: internalLiteral(host) });
     }
   }
   const order = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
@@ -172,7 +172,7 @@ function formatDraft(agents: DraftAgent[], read: number, used: number, skipped: 
       lines.push("", `// ${a.id}, ${scheme === "connect" ? "CONNECT tunnels" : "plain HTTP requests"}: ${times(n, ds.map((d) => d.first).sort()[0]!, ds.map((d) => d.last).sort().at(-1)!)}`);
       lines.push(`permit(principal == Agent::"${a.id}", action in [`);
       ds.forEach((d, i) => {
-        const note = d.internal ? "; INTERNAL ADDRESS: the witness dials an IP literal a rule names, and only the platform's deny list refuses it" : "";
+        const note = d.internal ? "; INTERNAL ADDRESS: the witness dials it only while internalAddresses in its config names it" : "";
         lines.push(`  Action::"${d.name}"${i < ds.length - 1 ? "," : ""} // ${times(d.count, d.first, d.last)}${note}`);
       });
       lines.push(`], resource) when { context.facts.destination.scheme == "${scheme}" };`);

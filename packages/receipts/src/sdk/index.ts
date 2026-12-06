@@ -79,7 +79,13 @@ export function createSdkIssuer(cfg: SdkConfig): SdkIssuer {
   const decide = (ev: ToolEvent): PolicyDecision | null => {
     if (policyText === null) return null;
     const request = { agentId: cfg.agentId, tool: ev.tool, context: { args: ev.args, facts: {} } };
-    const d = rego?.policy ? evaluateRego(rego.policy, regoDigest, request) : evaluate(policyText, request);
+    let d: PolicyDecision;
+    try {
+      d = rego?.policy ? evaluateRego(rego.policy, regoDigest, request) : evaluate(policyText, request);
+    } catch (e) {
+      // an evaluator that throws has not allowed the call
+      d = { decision: "deny", reasons: [], errors: [e instanceof Error ? e.message : String(e)], policyDigest: rego ? regoDigest : policyDigest(policyText) };
+    }
     return cfg.mode === "observe" ? { ...d, enforced: false } : d;
   };
 

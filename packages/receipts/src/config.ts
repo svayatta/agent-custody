@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { isAddressRange } from "./addresses.ts";
 import { agentOrigin, normalizeAuthority } from "./web-bot-auth.ts";
 
 /** Where receipts are logged: a local file, or a log reached over HTTP whose bearer token comes from an environment variable. */
@@ -45,7 +46,7 @@ const RestUpstreamSchema = z.object({
 });
 export type RestUpstreamConfig = z.infer<typeof RestUpstreamSchema>;
 
-/** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, and `<prefix>.card`, a read of the card for use as a fact. */
+/** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, `<prefix>.card`, a read of the card for use as a fact, and one tool for each other A2A method. */
 const A2aUpstreamSchema = z.object({
   /** the agent's base URL (its card is at /.well-known/agent-card.json) or the card's URL itself */
   url: z.string().url(),
@@ -54,8 +55,10 @@ const A2aUpstreamSchema = z.object({
   headerEnv: z.record(z.string(), z.string().min(1)).optional(),
   /** how long one delegated task may take, streamed or not; default two minutes */
   timeoutMs: z.number().int().positive().default(120_000),
-  /** the tool names are `<prefix>.send` and `<prefix>.card`; default "a2a". Give each A2A upstream its own prefix. */
+  /** the tool names are `<prefix>.send`, `<prefix>.card` and so on; default "a2a". Give each A2A upstream its own prefix. */
   prefix: z.string().min(1).regex(/^[A-Za-z0-9_-]+$/).default("a2a"),
+  /** other origins the agent's card may name as its endpoint, e.g. ["https://rpc.example.com"]. By default the endpoint must be on the origin of `url`, because the headers above are sent to it. */
+  endpointOrigins: z.array(z.string().url()).optional(),
 });
 export type A2aUpstreamConfig = z.infer<typeof A2aUpstreamSchema>;
 
@@ -401,8 +404,10 @@ export const EgressConfigSchema = z.object({
   /** the agents the witness knows, each with the environment variable that holds its proxy secret */
   agents: z.array(z.object({ id: z.string().min(1).max(200).regex(/^[^:\s]+$/, "an agent id has no colon or whitespace: Basic credentials split at the first colon"), secretEnv: z.string().min(1) })).min(1),
   policyFile: z.string(),
-  /** "enforce" (default) refuses what the policy denies; "observe" relays every connection from a known agent and records the decision with `enforced: false` */
+  /** "enforce" (default) refuses what the policy denies; "observe" relays every connection from a known agent, whatever the policy says, and records the decision with `enforced: false` */
   mode: z.enum(["enforce", "observe"]).optional(),
+  /** the internal addresses the witness may dial when an agent writes one as a literal, each an IP address or a CIDR range. Default none, in both modes: observe mode does not open one, and neither does a rule. A host name is never dialled at an internal address, listed here or not */
+  internalAddresses: z.array(z.string().refine(isAddressRange, { message: "an entry is an IP address or a CIDR range, such as 10.20.0.5 or 10.20.0.0/16" })).default([]),
   /** how long the witness waits for the destination to accept the connection. Default 10 s */
   connectTimeoutMs: z.number().int().positive().default(10_000),
   /** a relayed connection with no bytes either way for this long is closed. Default 5 minutes */

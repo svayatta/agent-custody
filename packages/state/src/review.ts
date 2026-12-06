@@ -244,7 +244,11 @@ function verifyOf(bundle: ReceiptBundle, o: ReviewOptions): VerifyResult | null 
 /** Serves the review on loopback: / is the index, /r/<id> a receipt, /r/<id>.json the bundle. */
 export function reviewHandler(o: ReviewOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
+    if (!url) {
+      res.writeHead(400, { "content-type": "text/plain", "cache-control": "no-store" });
+      return void res.end("the request target is not a path");
+    }
     const send = (status: number, type: string, body: string, caseFile = false) => {
       res.writeHead(status, { "content-type": type, "cache-control": "no-store", "x-frame-options": "DENY", "x-content-type-options": "nosniff", ...(caseFile ? { "content-disposition": `attachment; filename="${url.pathname.split('/').at(-1)}"` } : { "content-security-policy": REVIEW_CSP }) });
       res.end(body);
@@ -288,7 +292,12 @@ export function serveReview(o: ReviewOptions, opts: { port: number; host?: strin
   const host = opts.host ?? "127.0.0.1";
   const handler = reviewHandler(o);
   const server = createServer((req, res) => {
-    void handler(req, res);
+    // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+    void handler(req, res).catch((e) => {
+      console.error(`agent-custody-memory review: ${req.method} request failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      if (res.headersSent) return void res.end();
+      res.writeHead(500, { "content-type": "text/plain", "cache-control": "no-store" }).end("internal error");
+    });
   });
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {

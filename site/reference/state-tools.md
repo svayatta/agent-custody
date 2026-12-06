@@ -119,3 +119,17 @@ agent-custody-memory export --ledger ledger.sqlite --out ledger.jsonl
 ```
 
 `--via` runs `memory.sweep` through a gateway as the principal in its grant, so the sweep is a receipted call; put it on a timer. The ledger-only form is for ledgers with nothing in front of them. `repair --via` runs [`memory.repair`](./memory#memory-repair) through a gateway, so the repair is a receipted call. It removes the store entries that the ledger has no fact for, which a failed ledger append leaves behind, verifies each removal, and prints `{ before, repaired, unlisted, stillHeld, unrecorded }`. It removes only entries stored before the cutoff, the earlier of `--before` and ten minutes ago, so a write in progress is safe. It exits 1 when `stillHeld` or `unrecorded` is not empty. It needs a gateway because the stores are configured on the memory server. `export` writes the auditable JSONL of any ledger, one event per line, which is also the feed for a warehouse.
+
+## `check`
+
+```bash
+agent-custody-memory check --ledger ledger.sqlite [--json]
+```
+
+Lists what in a ledger an operator should review:
+
+- `verified` facts whose stored value has a key named `__proto__`, with the path of the key;
+- `forget`, `hold`, `release` and `repair` events with no receipt;
+- `retract` events with no receipt of a fact that was attested, verified or confirmed at the time.
+
+The memory server takes each of the last two only through a gateway ([callers](./memory#callers)), so a ledger that only a current server wrote lists none of them. Work on the ledger itself has no receipt either and is listed with the rest: `sweep --ledger`, and calls of the `Ledger` in code. Run it after an upgrade, and on a ledger that direct writers or a server built in code have written to. With `--json` it prints `{ "protoKeys": [{ "factId", "path", "provenance", "actor", "receiptId", "txTime" }], "unreceipted": [{ "kind", "factId", "actor", "reason", "txTime" }] }`. The text form prints the actor, the reason and the path as JSON strings, because a caller chose them. It exits 1 when it lists anything, and 0 when it lists nothing.
