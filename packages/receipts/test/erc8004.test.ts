@@ -14,7 +14,7 @@ import { portalHandler, servePortal, type RunningPortal } from "../src/portal.ts
 import { Erc8004LinkSchema } from "../src/erc8004-link.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { grantHeader } from "../src/gateway-http.ts";
-import { PASSPORT_HEADER, passportHeader, REGISTRY_DOCUMENT_PATH, registrationProof, RegistryConflict, RegistryStore, verifyPassport } from "../src/registry.ts";
+import { PASSPORT_HEADER, passportHeader, REGISTRY_DOCUMENT_PATH, registrationProof, RegistryConflict, RegistryStore, UNTRUSTED_ERC8004, verifyPassport } from "../src/registry.ts";
 import { localSigner } from "../src/signer.ts";
 
 const CHAIN = "8453";
@@ -351,6 +351,12 @@ describe("the registry with ERC-8004 links", () => {
     expect(start(60)).not.toThrow();
   });
 
+  it("will not start with a resolver that names no trusted contracts", () => {
+    // a resolver made by other code may lack the list; without it no link could be judged, so the portal stops at start
+    const { registries: _registries, ...unlisted } = resolver;
+    expect(() => portalHandler({ tenancy: new PostgresTenancy(db), client: db, secret: "portal-secret-for-erc8004-tests-32-chars", publicUrl: "https://log.example.test/", portalUrl: "https://app.example.test/", registry: { signer: localSigner(registryKey), erc8004: unlisted as unknown as Erc8004Resolver }, log: () => {} })).toThrow("names no trusted Identity Registry contracts");
+  });
+
   it("refuses a link the chain does not back, and a link on a registry that reads no chain", async () => {
     const call = await owner(portal.url, "bravo");
     const bravo = keyed("bravo", generateKeyPair());
@@ -414,6 +420,14 @@ describe("the registry with ERC-8004 links", () => {
     // a result for what the row names now is stored
     const now = { agent: didKeyOf(next.publicKey), link: { agentRegistry: AGENT_REGISTRY, agentId: "81" } };
     expect((await store.recordErc8004(e.id, now, { ok: false, error: "the registration file says the agent is not active" }))!.erc8004!.error).toContain("not active");
+    // two portal instances check the same link: a slow success that started first does not replace a later failure
+    const t1 = Date.now() + 1000;
+    const slow = await resolver.check(now.link, now.agent, new Date(t1));
+    expect(slow.ok).toBe(true);
+    await store.recordErc8004(e.id, now, { ok: false, error: "the registration file lists no DID service" }, t1 + 1000);
+    expect((await store.recordErc8004(e.id, now, slow, t1))!.erc8004!.error).toContain("no DID service");
+    // a check that started after the failure is stored
+    expect((await store.recordErc8004(e.id, now, await resolver.check(now.link, now.agent, new Date(t1 + 2000)), t1 + 2000))!.erc8004!.error).toBeUndefined();
   });
 
   it("writes no change that read the entry before another change was written, so a removed capability or link does not come back", async () => {
@@ -495,6 +509,45 @@ describe("the registry with ERC-8004 links", () => {
     const v = verifyPassport(await (await fetch(new URL(`/registry/agents/${r.json.agent.id}/passport`, portal.url))).json(), [registryKey], new Date().toISOString());
     expect(v.ok).toBe(true);
     expect(v.ok && v.passport.erc8004).toBeUndefined();
+    // its entry, public and for the owner, shows that the registry does not trust the contract
+    const entry = (await (await fetch(new URL(`/registry/agents/${r.json.agent.id}`, portal.url))).json()) as { erc8004: { error?: string } };
+    expect(entry.erc8004.error).toBe(UNTRUSTED_ERC8004);
+    expect((await call("GET", "/api/agents")).json.agents[0].erc8004.error).toBe(UNTRUSTED_ERC8004);
+  });
+
+  it("answers a write that committed before a disable with its entry and no passport", async () => {
+    // the passport is signed after the write commits; a disable that lands while it is signed stops the passport only
+    const base = localSigner(registryKey);
+    let hold: Promise<void> | null = null;
+    let signing: () => void = () => {};
+    const slow = { keyid: base.keyid, keys: () => base.keys(), sign: async (type: string, payload: unknown) => { const h = hold; hold = null; if (h) { signing(); await h; } return base.sign(type, payload); } };
+    const duringSign = async <T>(start: () => Promise<T>): Promise<T> => {
+      let open!: () => void;
+      const started = new Promise<void>((r) => (signing = r));
+      hold = new Promise<void>((r) => (open = r));
+      const result = start();
+      await started;
+      await tenancy.disableTenant("juliet", "operator");
+      open();
+      const out = await result;
+      await tenancy.enableTenant("juliet", "operator");
+      return out;
+    };
+    const g = await servePortal({ tenancy, client: db, secret: "portal-secret-for-erc8004-tests-32-chars", publicUrl: "https://log.example.test/", portalUrl: "https://app.example.test/", registry: { signer: slow, erc8004: resolver }, trustProxy: true, log: () => {}, prefix: "signed_" }, { port: 0 });
+    try {
+      const call = await owner(g.url, "juliet");
+      const registered = await duringSign(() => call("POST", "/api/agents", { name: "Juliet bot", contact: "j@juliet.example", ...keyed("juliet", generateKeyPair()), expiresAt: inDays(30) }));
+      expect(registered.status).toBe(200);
+      expect(registered.json.agent).toMatchObject({ name: "Juliet bot", status: "active" });
+      expect(registered.json.passport).toBeUndefined();
+      const changed = await duringSign(() => call("POST", `/api/agents/${registered.json.agent.id}`, { name: "Juliet two" }));
+      expect(changed.status).toBe(200);
+      expect(changed.json.agent.name).toBe("Juliet two");
+      expect(changed.json.passport).toBeUndefined();
+      expect((await call("GET", "/api/agents")).json.agents.map((a: { name: string }) => a.name)).toEqual(["Juliet two"]);
+    } finally {
+      await g.close();
+    }
   });
 
   it("checks a stale link again before a passport carries it, drops it when the file stops agreeing, and does not ask the chain on every request", async () => {

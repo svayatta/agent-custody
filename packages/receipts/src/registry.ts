@@ -91,8 +91,14 @@ export type AgentStatus = "active" | "revoked" | "expired";
 export type PublishedStatus = AgentStatus | "disabled";
 export const agentStatus = (e: AgentEntry, now = Date.now()): AgentStatus => (e.revokedAt ? "revoked" : Date.parse(e.expiresAt) <= now ? "expired" : "active");
 
-/** What the registry publishes about an agent: the entry, its status, and its key as a JWK. */
-export function publicEntry(e: AgentEntry, now = Date.now()) {
+/** what an entry shows for a stored link to a contract that the registry does not trust */
+export const UNTRUSTED_ERC8004 = "the registry does not trust this Identity Registry contract; passports carry no link to it";
+
+/**
+ * What the registry publishes about an agent: the entry, its status, and its key as a JWK. With `trusted`, the
+ * Identity Registry contracts that the registry trusts, a link to any other contract shows `UNTRUSTED_ERC8004` as its error.
+ */
+export function publicEntry(e: AgentEntry, now = Date.now(), trusted?: readonly string[]) {
   const x = publicKeyFromDidKey(e.agent).publicKey.export({ format: "jwk" }).x as string;
   return {
     id: e.id,
@@ -111,7 +117,7 @@ export function publicEntry(e: AgentEntry, now = Date.now()) {
     replaces: e.history?.[0]?.version ?? null,
     endpoints: e.endpoints ?? [],
     history: e.history ?? [],
-    erc8004: e.erc8004 ?? null,
+    erc8004: e.erc8004 && trusted && !trusted.includes(e.erc8004.agentRegistry) ? { ...e.erc8004, error: UNTRUSTED_ERC8004 } : (e.erc8004 ?? null),
   };
 }
 
@@ -163,7 +169,7 @@ function checkProof(registryUrl: string, owner: string, didKey: string, proof: s
   if (!proof) throw new RegistryInputError("proof: a key is registered with its proof, the agent key's signature over the registration message (registrationProof, or agent-custody registry proof)");
   if (!issuedAt) throw new RegistryInputError("proofIssuedAt: a proof names the time it was made; make a new proof (registrationProof, or agent-custody registry proof)");
   const t = Date.parse(issuedAt);
-  if (t < now - REGISTRATION_PROOF_SECONDS * 1000) throw new RegistryInputError(`proofIssuedAt: the registry takes a proof for ${REGISTRATION_PROOF_SECONDS / 60} minutes after it was made; make a new proof`);
+  if (!Number.isFinite(t) || t < now - REGISTRATION_PROOF_SECONDS * 1000) throw new RegistryInputError(`proofIssuedAt: the registry takes a proof for ${REGISTRATION_PROOF_SECONDS / 60} minutes after it was made; make a new proof`);
   if (t > now + MAX_PROOF_CLOCK_SKEW_SECONDS * 1000) throw new RegistryInputError(`proofIssuedAt: the time is more than ${MAX_PROOF_CLOCK_SKEW_SECONDS} seconds ahead of the registry's clock`);
   if (!edVerify(null, registrationMessage(registryUrl, owner, didKey, issuedAt), publicKeyFromDidKey(didKey).publicKey, Buffer.from(proof, "base64url"))) throw new RegistryInputError(`proof: the signature does not verify with ${didKey} over the registration message for this registry and owner`);
 }
@@ -333,8 +339,9 @@ export class RegistryStore {
   /**
    * Records a later check of an agent's standing link: the fresh result, or the error beside the last good one. `checked`
    * is the key and the link that were checked. The result is stored only while the row still names them: a check that
-   * finishes after the owner changed the link or rotated the key would otherwise write over the new link. Returns the
-   * row as it is.
+   * finishes after the owner changed the link or rotated the key would otherwise write over the new link. `now` is when
+   * the check started: the result is stored only when the stored result is from a check that started no later, so a
+   * slow check on one portal instance does not replace a newer result from another. Returns the row as it is.
    */
   async recordErc8004(id: string, checked: { agent: string; link: Erc8004Link }, r: Erc8004Check, now = Date.now()): Promise<AgentEntry | null> {
     await this.init();
@@ -342,8 +349,9 @@ export class RegistryStore {
     if (!current?.erc8004) return current;
     if (current.agent !== checked.agent || current.erc8004.agentRegistry !== checked.link.agentRegistry || current.erc8004.agentId !== checked.link.agentId) return current;
     const link = r.ok ? r.link : { ...current.erc8004, error: r.error.slice(0, 300), errorAt: new Date(now).toISOString() };
-    // the same comparison in the write, so a change between the read and the write is not overwritten either
-    const { rows } = await this.client.query(`UPDATE ${this.t} SET erc8004 = $2 WHERE id = $1 AND agent = $3 AND erc8004::jsonb->>'agentRegistry' = $4 AND erc8004::jsonb->>'agentId' = $5 AND revoked_at IS NULL RETURNING *`, [id, JSON.stringify(link), checked.agent, checked.link.agentRegistry, checked.link.agentId]);
+    // the same comparison in the write, so a change between the read and the write is not overwritten either; GREATEST
+    // skips a NULL, so a link with no error compares its checkedAt only
+    const { rows } = await this.client.query(`UPDATE ${this.t} SET erc8004 = $2 WHERE id = $1 AND agent = $3 AND erc8004::jsonb->>'agentRegistry' = $4 AND erc8004::jsonb->>'agentId' = $5 AND revoked_at IS NULL AND GREATEST((erc8004::jsonb->>'checkedAt')::timestamptz, (erc8004::jsonb->>'errorAt')::timestamptz) <= $6::timestamptz RETURNING *`, [id, JSON.stringify(link), checked.agent, checked.link.agentRegistry, checked.link.agentId, new Date(now).toISOString()]);
     return rows[0] ? RegistryStore.row(rows[0] as Record<string, unknown>) : await this.get(id);
   }
   /** Revokes an agent of this owner for good: the registry issues it no more passports. False when there is none to revoke. */
