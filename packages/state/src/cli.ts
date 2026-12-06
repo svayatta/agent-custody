@@ -100,7 +100,7 @@ const USAGE = `agent-custody-memory <command>
 
   serve --ledger <ledger.jsonl|ledger.sqlite|postgres://…> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--allow-plain-digest] [--retention 'org=P365D,team:*=P90D']
                                                    --forget-key-env names a secret kept outside the ledger; forgotten values then leave an HMAC. Without it, no digest.
-                                                   --allow-plain-digest lets a caller ask for a plain sha256 with keepDigest true; without it, that call is refused.
+                                                   --allow-plain-digest lets a caller ask for a plain sha256 with keepDigest true when there is no forget key; without it, that call is refused.
                                                    the memory server over stdio; run it as the receipts gateway's upstream.
                                                    --key signs every result for its receipt, so executions verify as attested by this server.
                                                    By default it refuses calls that did not come through the gateway.
@@ -301,7 +301,7 @@ async function main(argv: string[]): Promise<number> {
         const r = verifyActionPack(JSON.parse(readFileSync(values.verify, "utf8")), values.key.map(loadPublicKey), receiptKeys);
         if (values.json) console.log(JSON.stringify(r, null, 2));
         else {
-          for (const c of r.checks) console.log(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`);
+          for (const c of r.checks) console.log(oneLine(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`));
           console.log(`\nRESULT: ${r.ok ? "VERIFIED" : "NOT VERIFIED"}`);
           if (r.pack) console.log("\n" + formatExplain(r.pack, r.receipt, true));
         }

@@ -56,6 +56,11 @@ describe("custody pack", () => {
 
     // The same key given only as an issuer key checks the receipts, but certifies no forget.
     expect(verifyPack(env, [loadPublicKey(packKey.pubFile)], { ...keys, issuerKeys: [gatewayPub], gatewayKeys: [] }).checks.filter((c) => !c.ok)).toEqual([{ name: "forget receipt names this fact and records the erasure", ok: false, detail: "no gateway key given; pass --gateway-key to certify a forget" }]);
+    // A pack that shows the fact as erased with no forget event and no forget fails the forget.
+    const unexplained = structuredClone(pack);
+    unexplained.history = unexplained.history.filter((e) => e.kind !== "forget");
+    unexplained.forget = null;
+    expect(verifyPack(signPack(unexplained, generateKeyPairFrom(packKey.keyFile)), [loadPublicKey(packKey.pubFile)], keys).checks.filter((c) => !c.ok)).toEqual([{ name: "forget receipt names this fact and records the erasure", ok: false, detail: "forget receipt not in the pack" }]);
     // Store outcomes in the pack that differ from the signed result fail the forget.
     const edited = structuredClone(pack);
     edited.forget!.removedFrom = ["vec"];

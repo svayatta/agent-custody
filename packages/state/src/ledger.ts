@@ -284,6 +284,11 @@ export class Ledger {
     this.forgetKey = opts.forgetKey ? Buffer.from(opts.forgetKey) : null;
   }
 
+  /** Whether forgotten values leave an HMAC under a forget key, not a plain hash. */
+  get hasForgetKey(): boolean {
+    return this.forgetKey !== null;
+  }
+
   /** Where the events live, for reports. */
   get location(): string {
     return this.store.location;

@@ -933,7 +933,7 @@ describe("repair: store entries whose ledger append failed", () => {
     return { ledger: new Ledger(new Proxy(events, { get: (t, k) => (k === "compact" ? compact : Reflect.get(t, k)) })), blocked };
   }
 
-  it("refuses keepDigest true on a forget or a sweep unless the operator allows a plain digest, and then keeps the plain sha256", async () => {
+  it("without a forget key, refuses keepDigest true on a forget or a sweep unless the operator allows a plain digest, and then keeps the plain sha256; with a forget key, keeps an HMAC", async () => {
     const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "memory-plain-")), "ledger.jsonl"));
     const refusing = await connect(ledger, [], false);
     const fact = value((await refusing.callTool(write("acct:30"))) as CallToolResult).fact;
@@ -945,8 +945,15 @@ describe("repair: store entries whose ledger append failed", () => {
     expect((await ledger.history(fact.factId)).map((e) => e.kind)).toEqual(["assert"]);
     const allowing = await connect(ledger, []);
     expect(value((await allowing.callTool({ name: "memory.forget", arguments: { factId: fact.factId, reason: "request", keepDigest: true } })) as CallToolResult)).toMatchObject({ digestKind: "sha256", valueDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    // A server with a forget key keeps an HMAC, so it accepts keepDigest true without the flag.
+    const keyed = await connect(new Ledger(join(mkdtempSync(join(tmpdir(), "memory-keyed-")), "ledger.jsonl"), { forgetKey: "a forget key" }), [], false);
+    const one = value((await keyed.callTool(write("acct:31"))) as CallToolResult).fact;
+    expect(value((await keyed.callTool({ name: "memory.forget", arguments: { factId: one.factId, reason: "request", keepDigest: true } })) as CallToolResult)).toMatchObject({ digestKind: "hmac-sha256" });
+    value((await keyed.callTool(write("acct:32"))) as CallToolResult);
+    expect(value((await keyed.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString(), keepDigest: true } })) as CallToolResult).forgotten).toMatchObject([{ digestKind: "hmac-sha256" }]);
     await refusing.close();
     await allowing.close();
+    await keyed.close();
   });
 
   it("a forget whose ledger store cannot reclaim still removes the fact from the stores and does not report the erasure as complete; a second forget completes it", async () => {

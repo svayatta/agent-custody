@@ -184,7 +184,8 @@ export function verifyPack(envelope: Envelope, packKeys: PublicKeyRef[], receipt
     add("receipts checked against the gateway's keys", false, "no issuer key given; pass --issuer-key or --gateway-key to check the receipts inside the pack");
   }
   const ev = pack.history.find((e) => e.kind === "forget");
-  if (pack.forget || ev) {
+  // An honest pack of a forgotten fact always has the forget event, so a fact shown as erased without one fails here.
+  if (pack.forget || ev || pack.fact?.forgotten) {
     // A result of the right shape proves nothing. Only a signed receipt of the memory server's forget or sweep, in step with the event, does.
     const rid = ev && ev.source.receiptId === pack.forget?.receiptId ? ev.source.receiptId : null;
     const record = rid && signed.has(rid) ? forgetRecord(pack.receipts[rid]!, pack.factId) : null;
