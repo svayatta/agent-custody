@@ -6,7 +6,7 @@ A reverse proxy in front of your own website, API, or forms. Where the [gateway]
 
 ## Config
 
-`door.json`, paths relative to the file. `loadDoorConfig(path)`; schema `DoorConfigSchema`.
+`door.json`, paths relative to the file. `loadDoorConfig(path)`; schema `DoorConfigSchema`. A key that the schema does not know, at any depth, is refused before the door starts: the error names its path and the known key nearest to it.
 
 ```json
 {
@@ -67,7 +67,7 @@ agent-custody check --config door.json
 agent-custody door --config door.json [--port 8780] [--host 127.0.0.1]
 ```
 
-Plain HTTP; bind to loopback or put TLS in front. `check` on a door config reports unknown keys, the key, the principal keys, the policy (and warns on a permit that names an agent without requiring `context.facts.arrival.class == "verified"`), the routes, what is precommitted, the challenge provider or its absence, the Web Bot Auth agents and authorities or their absence (and warns when `requireNonce` is off), the trusted registry keys (an error for one that does not load, or for `trustedRegistryKeys` without `webBotAuth`, and a warning when more than one is trusted and any is bound to no registry URL), the admission lists file (an error for one that cannot be read or is not valid), the partner engine and whether its key loads, the `behaviour` signals (and warns that the proxy must overwrite `behaviour.tlsHeader`), the origin's scheme (or, with `authz`, that the receipts record decisions only), every credential variable the door reads at startup (origin headers, log, Splunk, OTel, capture key, challenge secret), and the paths; exit 1 on an error.
+Plain HTTP; bind to loopback or put TLS in front. `check` on a door config reports unknown keys at any depth, the key, the principal keys, the policy (and warns on a permit that names an agent without requiring `context.facts.arrival.class == "verified"`), the routes, what is precommitted, the challenge provider or its absence, the Web Bot Auth agents and authorities or their absence (and warns when `requireNonce` is off), the trusted registry keys (an error for one that does not load, or for `trustedRegistryKeys` without `webBotAuth`, and a warning when more than one is trusted and any is bound to no registry URL), the admission lists file (an error for one that cannot be read or is not valid), the partner engine and whether its key loads, the `behaviour` signals (and warns that the proxy must overwrite `behaviour.tlsHeader`), the origin's scheme (or, with `authz`, that the receipts record decisions only), every credential variable the door reads at startup (origin headers, log, Splunk, OTel, capture key, challenge secret), and the paths; exit 1 on an error.
 
 From `src/admission.ts`: `compileAdmissionLists(text)` returns `{ digest, names, match(identity) }`, and throws, naming what is wrong, on a file that is not valid; `canonicalRegistry(url)` and `canonicalAgent(value)`, the one spelling in which entries and arrivals are compared (a URL's `href`, a bare origin's `URL.origin`, anything else as it is; a host without its final dot, and a registry's path without its final slash); `AdmissionListsSchema`, `LIST_NAME`, `MAX_LISTS`, `MAX_LIST_ENTRIES`.
 

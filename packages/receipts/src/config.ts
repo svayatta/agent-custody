@@ -4,22 +4,91 @@ import { dirname, resolve } from "node:path";
 import { isAddressRange } from "./addresses.ts";
 import { agentOrigin, normalizeAuthority } from "./web-bot-auth.ts";
 
+function distance(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0]!;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const keep = row[j]!;
+      row[j] = Math.min(row[j]! + 1, row[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = keep;
+    }
+  }
+  return row[b.length]!;
+}
+
+/** The known key nearest to an unknown one, within two edits and ignoring case. */
+function nearestKey(key: string, known: readonly string[]): string | undefined {
+  let best: string | undefined;
+  let edits = 3;
+  for (const k of known) {
+    const d = distance(k.toLowerCase(), key.toLowerCase());
+    if (d < edits) [best, edits] = [k, d];
+  }
+  return best;
+}
+
+/**
+ * Every object in a config refuses a key it does not know. A plain object drops the key, and the setting it was meant
+ * for keeps its default: a log configured with "hashonly" would receive whole receipts. The message names the known key
+ * nearest to the unknown one.
+ */
+function strict<T extends z.ZodRawShape>(shape: T) {
+  const known = Object.keys(shape);
+  return z.strictObject(shape, {
+    error: (iss) => {
+      if (iss.code !== "unrecognized_keys") return undefined;
+      const keys = iss.keys.map((key) => {
+        const near = nearestKey(key, known);
+        return `"${key}"${near ? ` (did you mean "${near}"?)` : ""}`;
+      });
+      return `unknown key${keys.length > 1 ? "s" : ""} ${keys.join(", ")}`;
+    },
+  });
+}
+
+/**
+ * The problems of a config that does not parse, one line each, after the path of the key. For a union, such as the kinds
+ * of upstream, the lines are those of the alternative the value fits best: the one with no complaint about the value
+ * itself, then the fewest problems, then the deepest.
+ */
+export function configIssues(issues: readonly z.core.$ZodIssue[], at: readonly PropertyKey[] = []): string[] {
+  return issues.flatMap((issue) => {
+    const path = [...at, ...issue.path];
+    if (issue.code === "invalid_union") {
+      const fits = issue.errors.filter((alt) => alt.every((i) => i.path.length > 0 || i.code === "unrecognized_keys"));
+      const depth = (alt: z.core.$ZodIssue[]) => Math.max(...alt.map((i) => i.path.length));
+      const best = fits.reduce<z.core.$ZodIssue[] | undefined>((a, b) => (!a || b.length < a.length || (b.length === a.length && depth(b) > depth(a)) ? b : a), undefined);
+      if (best) return configIssues(best, path);
+    }
+    return [`${path.length ? `${path.map(String).join(".")}: ` : ""}${issue.message}`];
+  });
+}
+
+/** Reads a config file. A config with any problem, an unknown key included, is refused before anything starts. */
+function readConfig<S extends z.ZodType>(schema: S, path: string): z.output<S> {
+  const parsed = schema.safeParse(JSON.parse(readFileSync(path, "utf8")));
+  if (!parsed.success) throw new Error(`${path} is not a valid config: ${configIssues(parsed.error.issues).join("; ")}`);
+  return parsed.data;
+}
+
 /** Where receipts are logged: a local file, or a log reached over HTTP whose bearer token comes from an environment variable. */
-const LogSchema = z.object({ url: z.string().url(), tokenEnv: z.string().min(1).optional(), /** send leaf hashes only; the log never holds the receipt. Use it for any log run by someone else */ hashOnly: z.boolean().optional(), /** milliseconds one append may take before the log counts as unreachable; default 10000 */ timeoutMs: z.number().int().positive().optional(), /** the log's public key files; every append's answer is checked against them before a call is forwarded. Without them the log's key document is fetched from the log itself on first use and pinned, which catches a log that turns dishonest later but not one dishonest from the start; required with precommit. */ keys: z.array(z.string().min(1)).optional(), /** the id the log must write into every tree head; an answer for another log is refused */ logId: z.string().min(1).optional() });
+const LogSchema = strict({ url: z.string().url(), tokenEnv: z.string().min(1).optional(), /** send leaf hashes only; the log never holds the receipt. Use it for any log run by someone else */ hashOnly: z.boolean().optional(), /** milliseconds one append may take before the log counts as unreachable; default 10000 */ timeoutMs: z.number().int().positive().optional(), /** the log's public key files; every append's answer is checked against them before a call is forwarded. Without them the log's key document is fetched from the log itself on first use and pinned, which catches a log that turns dishonest later but not one dishonest from the start; required with precommit. */ keys: z.array(z.string().min(1)).optional(), /** the id the log must write into every tree head; an answer for another log is refused */ logId: z.string().min(1).optional() });
 export const ONE_LOG = "exactly one of logFile or log is required";
 const oneLog = { message: ONE_LOG };
 /** Optional OpenTelemetry export: every receipt also becomes a span at this OTLP/HTTP collector, after it is issued. Never on the evidence path. */
-const OtelSchema = z.object({ url: z.string().url(), headersEnv: z.record(z.string(), z.string().min(1)).optional(), serviceName: z.string().min(1).optional() });
-const SplunkSchema = z.object({ url: z.string().url(), tokenEnv: z.string().min(1), index: z.string().min(1).optional(), source: z.string().min(1).optional(), sourcetype: z.string().min(1).optional(), host: z.string().min(1).optional() });
+const OtelSchema = strict({ url: z.string().url(), headersEnv: z.record(z.string(), z.string().min(1)).optional(), serviceName: z.string().min(1).optional() });
+const SplunkSchema = strict({ url: z.string().url(), tokenEnv: z.string().min(1), index: z.string().min(1).optional(), source: z.string().min(1).optional(), sourcetype: z.string().min(1).optional(), host: z.string().min(1).optional() });
 const hasOneLog = (c: { logFile?: string | undefined; log?: unknown }) => (c.logFile ? 1 : 0) + (c.log ? 1 : 0) === 1;
 
 /** What a receipt carries of one side of a call: everything, commitments only, or commitments with the value encrypted under the customer's key; `clear` names the top-level fields kept in clear either way. */
-const CaptureSideSchema = z.object({ mode: z.enum(["clear", "digest", "encrypted"]), clear: z.array(z.string().min(1)).optional() });
+const CaptureSideSchema = strict({ mode: z.enum(["clear", "digest", "encrypted"]), clear: z.array(z.string().min(1)).optional() });
 /** Per tool (or "*"): how the arguments, the result, and the facts are captured. Digests and signatures are always over the whole call. */
-const CaptureSchema = z.record(z.string().min(1), z.object({ args: CaptureSideSchema.optional(), result: CaptureSideSchema.optional(), facts: CaptureSideSchema.optional() }));
+const CaptureSchema = z.record(z.string().min(1), strict({ args: CaptureSideSchema.optional(), result: CaptureSideSchema.optional(), facts: CaptureSideSchema.optional() }));
 
 /** One REST endpoint offered to the agent as a tool. `{name}` segments in the path come from the call's arguments; the rest go to the query on GET and DELETE, or to a JSON body otherwise. */
-const RestToolSchema = z.object({
+const RestToolSchema = strict({
   name: z.string().min(1),
   description: z.string().optional(),
   method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).default("GET"),
@@ -36,7 +105,7 @@ const RestToolSchema = z.object({
 export type RestToolConfig = z.infer<typeof RestToolSchema>;
 
 /** A plain HTTP API as an upstream: no MCP server needed. Secrets come from the environment through headerEnv, never from the file or the agent. */
-const RestUpstreamSchema = z.object({
+const RestUpstreamSchema = strict({
   baseUrl: z.string().url(),
   headers: z.record(z.string(), z.string()).optional(),
   /** header name to environment variable, e.g. { "authorization": "STRIPE_BEARER" }; a missing variable fails at startup */
@@ -47,7 +116,7 @@ const RestUpstreamSchema = z.object({
 export type RestUpstreamConfig = z.infer<typeof RestUpstreamSchema>;
 
 /** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, `<prefix>.card`, a read of the card for use as a fact, and one tool for each other A2A method. */
-const A2aUpstreamSchema = z.object({
+const A2aUpstreamSchema = strict({
   /** the agent's base URL (its card is at /.well-known/agent-card.json) or the card's URL itself */
   url: z.string().url(),
   headers: z.record(z.string(), z.string()).optional(),
@@ -62,15 +131,17 @@ const A2aUpstreamSchema = z.object({
 });
 export type A2aUpstreamConfig = z.infer<typeof A2aUpstreamSchema>;
 
-const UpstreamSchema = z.union([
-  z.object({ command: z.string(), args: z.array(z.string()).default([]), env: z.record(z.string(), z.string()).optional() }),
-  z.object({ url: z.string().url(), tokenEnv: z.string().min(1).optional() }),
-  z.object({ rest: RestUpstreamSchema }),
-  z.object({ a2a: A2aUpstreamSchema }),
+/** The kinds of upstream, each with the `extra` keys; a strict object cannot be intersected with another, so `name` goes in here. */
+const upstreamSchema = <T extends z.ZodRawShape>(extra: T) => z.union([
+  strict({ command: z.string(), args: z.array(z.string()).default([]), env: z.record(z.string(), z.string()).optional(), ...extra }),
+  strict({ url: z.string().url(), tokenEnv: z.string().min(1).optional(), ...extra }),
+  strict({ rest: RestUpstreamSchema, ...extra }),
+  strict({ a2a: A2aUpstreamSchema, ...extra }),
 ]);
+const UpstreamSchema = upstreamSchema({});
 export type UpstreamConfig = z.infer<typeof UpstreamSchema>;
 
-const FactSchema = z.object({
+const FactSchema = strict({
   /** key under context.facts */
   name: z.string().min(1),
   /** upstream tool the gateway calls to obtain the fact */
@@ -84,7 +155,7 @@ const FactSchema = z.object({
 });
 
 /** Signed human approvals are independent of Cedar: an approving artifact binds the whole call and is used once. */
-const ApprovalsSchema = z.object({
+const ApprovalsSchema = strict({
   trustedKeys: z.array(z.string().min(1)).min(1),
   usedDir: z.string().min(1),
   /** The longest lifetime (expiresAt minus issuedAt) that the gateway accepts. The signer chooses the expiry, and this caps it. Default: 3600. */
@@ -93,17 +164,17 @@ const ApprovalsSchema = z.object({
    * Human in the loop: a protected call that arrives without an approval also leaves a request in `dir`, which an approver
    * signs with `agent-custody approvals approve`; the same call sent again then takes the signed envelope from it.
    */
-  requests: z.object({ dir: z.string().min(1) }).optional(),
-  tools: z.array(z.object({
+  requests: strict({ dir: z.string().min(1) }).optional(),
+  tools: z.array(strict({
     tool: z.string().min(1),
     minApprovers: z.union([z.literal(1), z.literal(2)]).default(1),
     /** Argument names carrying these values; omitted names default to amount, currency, and beneficiary. */
-    fields: z.object({ amount: z.string().min(1).optional(), currency: z.string().min(1).optional(), beneficiary: z.string().min(1).optional() }).optional(),
+    fields: strict({ amount: z.string().min(1).optional(), currency: z.string().min(1).optional(), beneficiary: z.string().min(1).optional() }).optional(),
   })).min(1).refine((tools) => new Set(tools.map((t) => t.tool)).size === tools.length, { message: "approval tool names must be unique" }),
 });
 /** Amounts and limits are integer minor units; one budget is shared by every principal and agent on this database. */
-const OperationBudgetSchema = z.object({ id: z.string().min(1).max(128), currency: z.string().regex(/^[A-Z]{3}$/), limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) });
-const OperationReconcileSchema = z.object({
+const OperationBudgetSchema = strict({ id: z.string().min(1).max(128), currency: z.string().regex(/^[A-Z]{3}$/), limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) });
+const OperationReconcileSchema = strict({
   tool: z.string().min(1),
   /** Only the gateway-derived idempotency key may be substituted. The agent's operation id never reaches a receipt, and reconciliation never takes new caller arguments. */
   args: z.record(z.string(), z.string()).refine((args) => Object.values(args).every((v) => !v.startsWith("$") || v === "$operation.idempotencyKey"), { message: "reconciliation templates only support $operation.idempotencyKey" }),
@@ -117,7 +188,7 @@ const OperationReconcileSchema = z.object({
   const statuses = [...r.confirmed, ...r.failed, ...(r.pending ?? [])];
   return new Set(statuses).size === statuses.length;
 }, { message: "reconciliation statuses must be distinct" });
-const OperationToolSchema = z.object({
+const OperationToolSchema = strict({
   tool: z.string().min(1),
   budget: z.string().min(1),
   amountField: z.string().min(1).default("amount"),
@@ -125,7 +196,7 @@ const OperationToolSchema = z.object({
   idempotencyHeader: z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/).default("Idempotency-Key"),
   reconcile: OperationReconcileSchema,
 });
-const OperationsSchema = z.object({
+const OperationsSchema = strict({
   database: z.string().min(1),
   budgets: z.array(OperationBudgetSchema).min(1),
   tools: z.array(OperationToolSchema).min(1),
@@ -159,19 +230,19 @@ export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOn
   return out;
 }
 
-export const GatewayConfigSchema = z.object({
-  identity: z.object({ keyFile: z.string() }),
+export const GatewayConfigSchema = strict({
+  identity: strict({ keyFile: z.string() }),
   /** the upstream: an MCP server to spawn over stdio, an MCP URL to reach over Streamable HTTP with an optional bearer token from the environment, or a REST API described as tools */
   upstream: UpstreamSchema.optional(),
   /** several upstreams behind one gateway and one grant; each tool name must belong to exactly one of them */
-  upstreams: z.array(UpstreamSchema.and(z.object({ name: z.string().min(1) }))).min(1).optional(),
+  upstreams: z.array(upstreamSchema({ name: z.string().min(1) })).min(1).optional(),
   /** the one grant a stdio gateway serves; over HTTP each connection presents its own, and this is not needed */
   grantFile: z.string().optional(),
   trustedPrincipalKeys: z.array(z.string()).min(1),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */
-  opa: z.object({
+  opa: strict({
     url: z.string().url(),
     /** the package path under /v1/data whose allow and deny rules decide; default agentcustody */
     decision: z.string().min(1).regex(/^[A-Za-z_][A-Za-z0-9_]*([./][A-Za-z_][A-Za-z0-9_]*)*$/, "a package path such as agentcustody or authz/agents").optional(),
@@ -228,7 +299,7 @@ export type FactConfig = z.infer<typeof FactSchema>;
 
 /** Loads a config file and resolves every path relative to the file's directory. */
 export function loadConfig(path: string): GatewayConfig {
-  const cfg = GatewayConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const cfg = readConfig(GatewayConfigSchema, path);
   const base = dirname(resolve(path));
   const r = (p: string) => resolve(base, p);
   return {
@@ -247,7 +318,7 @@ export function loadConfig(path: string): GatewayConfig {
 }
 
 /** One route of the door: a name the policy sees as the action, and what arrives there. `path` is exact, a prefix when it ends in `/*`, or `*` for anything. The first route that matches wins. */
-const DoorRouteSchema = z.object({
+const DoorRouteSchema = strict({
   name: z.string().min(1),
   /** methods this route covers; default every method */
   methods: z.array(z.enum(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])).min(1).optional(),
@@ -260,10 +331,10 @@ export type DoorRouteConfig = z.infer<typeof DoorRouteSchema>;
  * claimed, or unknown), decided by the Cedar policy per route, forwarded to the origin or refused, and receipted either
  * way. The origin's credentials, if any, come from the environment through headerEnv, never from the file or the caller.
  */
-export const DoorConfigSchema = z.object({
-  identity: z.object({ keyFile: z.string() }),
+export const DoorConfigSchema = strict({
+  identity: strict({ keyFile: z.string() }),
   /** where allowed requests go: the site or API the door stands in front of. The proxy needs it unless `authz` is set; the in-process door (`door-app.ts`) passes the request to the app instead and refuses a config that names one */
-  origin: z.object({
+  origin: strict({
     url: z.string().url(),
     headers: z.record(z.string(), z.string()).optional(),
     headerEnv: z.record(z.string(), z.string().min(1)).optional(),
@@ -277,7 +348,7 @@ export const DoorConfigSchema = z.object({
   /** principal keys whose grants the door accepts as a passport: an arrival carrying one of their grants, in scope for its route, is `verified` */
   trustedPrincipalKeys: z.array(z.string()).default([]),
   /** agent registry keys (the key document at the registry's /.well-known/agent-custody-registry.json): an arrival that presents a passport one of them signed, and signs the request with the did:key the passport names, is `verified`. Needs `webBotAuth`, which checks the signature */
-  trustedRegistryKeys: z.array(z.union([z.string().min(1), z.object({ key: z.string().min(1), registry: z.string().url().refine((u) => /^https?:\/\//.test(u), { message: "registry is an http(s) URL" }) }).strict()])).default([]),
+  trustedRegistryKeys: z.array(z.union([z.string().min(1), strict({ key: z.string().min(1), registry: z.string().url().refine((u) => /^https?:\/\//.test(u), { message: "registry is an http(s) URL" }) })])).default([]),
   /** a JSON file listing digests of revoked grant envelopes, the same file and format as the gateway's (`agent-custody revoke --config door.json` appends to it); re-read whenever it changes, checked on every arrival. A grant it lists, or one whose chain it lists, is `revoked` */
   revokedGrants: z.string().min(1).optional(),
   /** a JSON file of the site's named admission lists (`{ "lists": { "partners": [ { "registry", "agentId" } | { "erc8004": { "agentRegistry", "agentId" }, "registry"? } | { "agent" } ] } }`); re-read whenever it changes. The names of the lists a verified arrival's agent is on are `arrival.admission.lists` */
@@ -296,7 +367,7 @@ export const DoorConfigSchema = z.object({
   /** routes whose arrivals are committed to the log before they are relayed whatever the method, or ["*"]; every arrival whose method is not GET, HEAD, or OPTIONS is committed regardless */
   precommit: z.array(z.string().min(1)).default([]),
   /** the human branch: a Turnstile or hCaptcha token an arrival sends in `header` is verified with the provider, and the outcome is the arrival's `challenge` signal */
-  challenge: z.object({
+  challenge: strict({
     provider: z.enum(["turnstile", "hcaptcha"]),
     /** the public site key, given back to a refused arrival so a page can render the widget */
     siteKey: z.string().min(1),
@@ -316,7 +387,7 @@ export const DoorConfigSchema = z.object({
    * origin publishes at /.well-known/http-message-signatures-directory. The door fetches only the directories of `agents`,
    * so an arrival cannot point it at a URL of its choosing.
    */
-  webBotAuth: z.object({
+  webBotAuth: strict({
     /** the signature agents whose directories the door fetches, as https origins (`https://crawler.example`). Empty when the door checks only did:key signatures, for a grant or a passport */
     agents: z.array(z.string().refine((u) => { try { return agentOrigin(u) === new URL(u).origin; } catch { return false; } }, { message: "a signature agent is an https origin, with no path, query, or credentials" }).transform((u) => new URL(u).origin)).default([]),
     /** the authorities (host, or host:port) this door serves; a signature must cover `@authority` and name one of them */
@@ -342,7 +413,7 @@ export const DoorConfigSchema = z.object({
    * for that receipt. Only a verdict whose signature verifies under `keyFile` reaches the policy, as
    * `context.facts.partner`, and the receipt records it as attested.
    */
-  partner: z.object({
+  partner: strict({
     /** the engine's name; the signed verdict must name the same engine */
     engine: z.string().min(1).max(64),
     /** where the door POSTs its question about an arrival */
@@ -369,7 +440,7 @@ export const DoorConfigSchema = z.object({
    * the pace, the navigation, and the form report. Present, even empty, it adds `fingerprint` and `behaviour` to the
    * arrival fact. They are signals for the policy to read; the door refuses nothing because of them.
    */
-  behaviour: z.strictObject({
+  behaviour: strict({
     /**
      * The request header in which your proxy puts the client's JA4 TLS fingerprint. The proxy must overwrite the
      * header on every request, or a client can send its own. Needs `trustProxy`
@@ -399,10 +470,10 @@ export const registryKeyEntry = (e: DoorConfig["trustedRegistryKeys"][number]): 
  * comes from the environment, never from the file. The Cedar policy decides per destination, and every connection,
  * relayed or refused, is receipted. It records where traffic went, never what was sent: there is no TLS interception.
  */
-export const EgressConfigSchema = z.object({
-  identity: z.object({ keyFile: z.string() }),
+export const EgressConfigSchema = strict({
+  identity: strict({ keyFile: z.string() }),
   /** the agents the witness knows, each with the environment variable that holds its proxy secret */
-  agents: z.array(z.object({ id: z.string().min(1).max(200).regex(/^[^:\s]+$/, "an agent id has no colon or whitespace: Basic credentials split at the first colon"), secretEnv: z.string().min(1) })).min(1),
+  agents: z.array(strict({ id: z.string().min(1).max(200).regex(/^[^:\s]+$/, "an agent id has no colon or whitespace: Basic credentials split at the first colon"), secretEnv: z.string().min(1) })).min(1),
   policyFile: z.string(),
   /** "enforce" (default) refuses what the policy denies; "observe" relays every connection from a known agent, whatever the policy says, and records the decision with `enforced: false` */
   mode: z.enum(["enforce", "observe"]).optional(),
@@ -423,7 +494,7 @@ export const EgressConfigSchema = z.object({
 export type EgressConfig = z.infer<typeof EgressConfigSchema>;
 
 export function loadEgressConfig(path: string): EgressConfig {
-  const cfg = EgressConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const cfg = readConfig(EgressConfigSchema, path);
   const base = dirname(resolve(path));
   const r = (p: string) => resolve(base, p);
   return {
@@ -437,7 +508,7 @@ export function loadEgressConfig(path: string): EgressConfig {
 }
 
 export function loadDoorConfig(path: string): DoorConfig {
-  const cfg = DoorConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const cfg = readConfig(DoorConfigSchema, path);
   const base = dirname(resolve(path));
   const r = (p: string) => resolve(base, p);
   return {
@@ -459,8 +530,8 @@ export function loadDoorConfig(path: string): DoorConfig {
  * An ACS Guardian: answers OWASP Agent Control Standard `steps/toolCallRequest` and `steps/toolCallResult` with the
  * Cedar policy's decision, and receipts each decision. The agent ids on the wire are claimed: nothing checks them.
  */
-export const AcsGuardianConfigSchema = z.object({
-  identity: z.object({ keyFile: z.string() }),
+export const AcsGuardianConfigSchema = strict({
+  identity: strict({ keyFile: z.string() }),
   policyFile: z.string(),
   receiptsDir: z.string(),
   logFile: z.string().optional(),
@@ -469,7 +540,7 @@ export const AcsGuardianConfigSchema = z.object({
 export type AcsGuardianConfig = z.infer<typeof AcsGuardianConfigSchema>;
 
 export function loadAcsGuardianConfig(path: string): AcsGuardianConfig {
-  const cfg = AcsGuardianConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const cfg = readConfig(AcsGuardianConfigSchema, path);
   const base = dirname(resolve(path));
   const r = (p: string) => resolve(base, p);
   return {
@@ -482,11 +553,11 @@ export function loadAcsGuardianConfig(path: string): AcsGuardianConfig {
   };
 }
 
-export const SdkConfigSchema = z.object({
+export const SdkConfigSchema = strict({
   /** identity the receipts will name; nothing checks it, so it is recorded as claimed */
   agentId: z.string().min(1),
   principalId: z.string().min(1).optional(),
-  identity: z.object({ keyFile: z.string() }),
+  identity: strict({ keyFile: z.string() }),
   /** optional policy, Cedar or Rego (.rego); when present, wrapped tools and PreToolUse hooks can deny */
   policyFile: z.string().optional(),
   /** "observe" records the policy's decision with `enforced: false` and never blocks; "enforce" (default) blocks a deny */
@@ -505,7 +576,7 @@ export const SdkConfigSchema = z.object({
 export type SdkConfig = z.infer<typeof SdkConfigSchema>;
 
 export function loadSdkConfig(path: string): SdkConfig {
-  const cfg = SdkConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const cfg = readConfig(SdkConfigSchema, path);
   const base = dirname(resolve(path));
   const r = (p: string) => resolve(base, p);
   return {

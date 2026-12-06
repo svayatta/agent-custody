@@ -9,7 +9,7 @@ const issuer = createSdkIssuer(loadSdkConfig("sdk.json"));
 
 ## The config file
 
-`sdk.json`, paths relative to the file.
+`sdk.json`, paths relative to the file. A key that the schema does not know, at any depth, is refused before the issuer starts: the error names its path and the known key nearest to it.
 
 ```json
 {
