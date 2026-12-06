@@ -29,7 +29,8 @@ docker compose --profile public ps
 **Upgrade to a release where `log` cannot read the key.** From this release, the compose file covers `/data/keys` in the `log` container with an empty read-only tmpfs. The key stays where it is, on the `logdata` volume, and the signer keeps it: no key moves, and no new key is made. Before the upgrade, record the key ids that the log publishes:
 
 ```bash
-curl -s https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' > keyids-before.txt
+curl -fsS https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' > keyids-before.txt
+test -s keyids-before.txt   # fails when the fetch failed: then fix the fetch before the upgrade
 ```
 
 The upgrade above recreates `log` with the new mount. Then check both sides:
@@ -37,7 +38,7 @@ The upgrade above recreates `log` with the new mount. Then check both sides:
 ```bash
 docker compose exec log ls -A /data/keys       # prints nothing: the log sees no key
 docker compose exec signer ls /data/keys       # log.key, log.pub, and retired/ when you rotated
-curl -s https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' | diff keyids-before.txt -   # prints nothing: the same keys
+curl -fsS https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' | diff keyids-before.txt -   # prints nothing: the same keys
 ```
 
 **Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and recreates Caddy when the Caddyfile changed; `update-docs.sh` removes a docs container left from before.

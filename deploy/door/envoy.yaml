@@ -14,6 +14,9 @@ static_resources:
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: site
+          # a header with `_` in its name is refused 400: Rack, PHP, and some WSGI servers read `true_client_ip` as
+          # True-Client-IP, and Envoy removes headers by their exact name
+          common_http_protocol_options: { headers_with_underscores_action: REJECT_REQUEST }
           # the arrival's address is the peer's, not whatever the client wrote in X-Forwarded-For; with no trusted hops,
           # Envoy also sets X-Forwarded-Proto itself and replaces the client's
           use_remote_address: true
@@ -32,8 +35,8 @@ static_resources:
                 - x-agent-custody-passport
                 - x-agent-custody-challenge
                 - x-agent-custody-form
-                # and the client's other address headers, as the door's own relay drops them. Envoy removes a header only
-                # by name: add any other x-forwarded- name that your origin reads
+                # and the client's other address headers, as the door's own relay drops them without trustProxy. Envoy
+                # removes a header only by name: add any other x-forwarded- name that your origin reads
                 - forwarded
                 - x-forwarded-port
                 - x-forwarded-prefix

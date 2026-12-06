@@ -1000,8 +1000,9 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     decide,
     consumed: (name, req) =>
       name === GRANT_HEADER || name === AGENT_HEADER || name === PASSPORT_HEADER || name === challengeHeader || (!!history && name === FORM_REPORT_HEADER) ||
-      // a grant in Authorization is the door's credential, not the origin's, also when another header carried a grant
-      (name === "authorization" && parseGrantHeader({ headers: { authorization: req.headers.authorization } }) !== null),
+      // a grant in Authorization is the door's credential, not the origin's, also when another header carried a grant,
+      // and in any of the Authorization lines (Node keeps only the first in `headers`; fetch joins them with ", ")
+      (name === "authorization" && (req.headersDistinct?.authorization ?? [req.headers.authorization ?? ""]).some((line) => line.split(",").some((value) => parseGrantHeader({ headers: { authorization: value.trim() } }) !== null))),
     async record(d, execution) {
       try {
         await issuer.issue({
@@ -1081,8 +1082,12 @@ export async function relayToOrigin(core: DoorCore, cfg: DoorConfig, d: DoorDeci
       const out = new Headers();
       for (const [name, value] of Object.entries(req.headers)) {
         // `expect` is the client's conversation with the door, which Node answered; fetch refuses to carry it
-        if (value === undefined || HOP_BY_HOP.has(name) || name === "host" || name === "expect" || name === "accept-encoding" || core.consumed(name, req, arrival)) continue;
-        if (!cfg.trustProxy && (CLIENT_ADDRESS_HEADERS.has(name) || name.startsWith("x-forwarded-"))) continue;
+        // a server such as Rack or PHP reads `_` in a name as `-`, so the door decides on the name as that server reads it
+        const dashed = name.replaceAll("_", "-");
+        if (value === undefined || HOP_BY_HOP.has(name) || name === "host" || name === "expect" || name === "accept-encoding" || core.consumed(dashed, req, arrival)) continue;
+        // the door's own headers under a name that the door does not set
+        if (dashed !== name && dashed.startsWith("x-agent-custody-")) continue;
+        if (!cfg.trustProxy && (CLIENT_ADDRESS_HEADERS.has(dashed) || dashed.startsWith("x-forwarded-"))) continue;
         out.set(name, Array.isArray(value) ? value.join(", ") : value);
       }
       out.set("accept-encoding", "identity");

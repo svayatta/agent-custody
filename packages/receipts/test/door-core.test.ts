@@ -216,6 +216,11 @@ describe("the headers the door consumes", () => {
       for (const authorization of [`bearer ${grant}`, `BEARER ${grant}`, `Bearer  ${grant}`, `Bearer\t${grant}`]) {
         expect(consumed({ "x-agent-custody-grant": grant, authorization })).toEqual(["authorization", "x-agent-custody-grant"]);
       }
+      // a grant in a second Authorization line: Node keeps every line in headersDistinct, and fetch joins them
+      const both = request("GET", "/products/1", { "x-agent-custody-grant": grant, authorization: "Bearer the-site-session" });
+      both.headersDistinct = { authorization: ["Bearer the-site-session", `Bearer ${grant}`] };
+      expect(core.consumed("authorization", both, {} as Arrival)).toBe(true);
+      expect(consumed({ "x-agent-custody-grant": grant, authorization: `Bearer the-site-session, Bearer ${grant}` })).toEqual(["authorization", "x-agent-custody-grant"]);
       // the site's own credential goes on, and so does the stock challenge header name when the door reads another
       expect(consumed({ authorization: "Bearer the-site-session", "x-agent-custody-challenge": "token" })).toEqual([]);
     } finally {
