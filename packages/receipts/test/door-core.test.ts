@@ -132,7 +132,7 @@ forbid(principal, action == Action::"refund", resource) when { context.args has 
     expect((await arrive(s, request("POST", "/refunds", json), refund(9000))).answer.status).toBe(403);
     const large = await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024));
     expect(large.answer.status).toBe(413);
-    expect(large.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/the policy reads the body, and the JSON body is larger than 65536 bytes/) });
+    expect(large.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/the policy reads the body, and the body is larger than 65536 bytes/) });
     const broken = await arrive(s, request("POST", "/refunds", json), `${refund(9000)}}`);
     expect(broken.answer.status).toBe(403);
     expect(broken.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/does not parse/) });
@@ -142,17 +142,47 @@ forbid(principal, action == Action::"refund", resource) when { context.args has 
     expect((await arrive(s, request("POST", "/refunds"))).answer.status).toBe(200);
   });
 
-  it("in authz mode refuses a JSON write, whose body the door never sees", async () => {
+  it("refuses a body that is not application/json, whose JSON the origin could still read", async () => {
     const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) });
+    for (const type of [{}, { "content-type": "text/plain" }, { "content-type": "application/x-www-form-urlencoded" }] as Record<string, string>[]) {
+      const r = await arrive(s, request("POST", "/refunds", type), refund(9000));
+      expect(r.answer.status).toBe(403);
+      expect(r.d.refused?.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(/only an application\/json body/) });
+    }
+    expect(s.reached).toEqual([]);
+    // a route whose rules do not name `body` takes any body
+    const other = setup({ readPolicy: () => ({ text: `${BODY_POLICY}\npermit(principal, action == Action::"form", resource);`, key: "v1" }) }, { routes: [{ name: "form", path: "/form", methods: ["POST"] }] });
+    expect((await arrive(other, request("POST", "/form", { "content-type": "text/plain" }), refund(9000))).answer.status).toBe(200);
+  });
+
+  it("in authz mode refuses a write whatever its Content-Type, since the door never sees the body", async () => {
+    const s = setup({ readPolicy: () => ({ text: BODY_POLICY, key: "v1" }) });
+    const core = createDoorCoreWith(s.cfg, s.io, "test");
+    try {
+      for (const type of [json, {}, { "content-type": "text/plain" }, { "content-type": "application/x-www-form-urlencoded" }] as Record<string, string>[]) {
+        const d = await core.decide(request("POST", "/refunds", type), crypto.randomUUID(), null);
+        expect(d.refused).toMatchObject({ status: 403, execution: { status: "withheld", reason: expect.stringMatching(/in authz mode the door does not see the body of a write/) } });
+      }
+    } finally {
+      core.close();
+    }
+  });
+
+  it("leaves a JSON body alone when the policy does not read the body, also when a comment names it", async () => {
+    const text = `// the door sees the request line and headers, never the body: rules on the body belong at the origin
+permit(principal, action == Action::"refund", resource);`;
+    const s = setup({ readPolicy: () => ({ text, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024))).answer.status).toBe(200);
     const core = createDoorCoreWith(s.cfg, s.io, "test");
     const d = await core.decide(request("POST", "/refunds", json), crypto.randomUUID(), null);
     core.close();
-    expect(d.refused).toMatchObject({ status: 403, execution: { status: "withheld", reason: expect.stringMatching(/in authz mode the door does not see the body/) } });
+    expect(d.refused).toBeUndefined();
   });
 
-  it("leaves a large JSON body alone when the policy does not read the body", async () => {
-    const s = setup({ readPolicy: () => ({ text: `permit(principal, action == Action::"refund", resource);`, key: "v1" }) });
-    expect((await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024))).answer.status).toBe(200);
+  it("finds the body when the policy reads it by index", async () => {
+    const text = `permit(principal, action == Action::"refund", resource) unless { context.args has "body" && context.args["body"].amount > 5000 };`;
+    const s = setup({ readPolicy: () => ({ text, key: "v1" }) });
+    expect((await arrive(s, request("POST", "/refunds", json), refund(9000, 70 * 1024))).answer.status).toBe(413);
   });
 });
 

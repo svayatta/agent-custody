@@ -161,7 +161,7 @@ The frameworks are not installed in the test suite and there is no network to in
 
 ## What the receipts record, and what they do not
 
-Everything that [authz mode](door.md#behind-nginx-or-envoy-authz-mode) records, and nothing more: `issuer.framework` is `authz`, an allow is `withheld` (the door decided, and the middleware, not the door, ran your code), a refusal is `denied`, and no receipt carries the body or your app's answer. A policy that names `body` refuses every JSON write, since the door does not see the body, so a rule on an amount belongs in your code.
+Everything that [authz mode](door.md#behind-nginx-or-envoy-authz-mode) records, and nothing more: `issuer.framework` is `authz`, an allow is `withheld` (the door decided, and the middleware, not the door, ran your code), a refusal is `denied`, and no receipt carries the body or your app's answer. A rule that names `body` refuses every write to its routes, since the door does not see the body, so a rule on an amount belongs in your code.
 
 - **The address is the one the framework reports.** Behind a load balancer it is the balancer's, and the door's `rate` signal counts every arrival through it as one source. Pass the client's address yourself (the value your framework trusts after its own proxy settings) if that matters to a policy.
 - **The behaviour signals are those of authz mode.** With `behaviour` in the door config, the door records no header order and no header count, and `fingerprint.headers.mismatch` is always false, because a check is not the client's own request. The timing, navigation, and form signals work, with the address that the framework reports as the source. The history behind them is the memory of one door process.

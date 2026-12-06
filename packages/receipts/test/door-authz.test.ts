@@ -113,6 +113,10 @@ describe("the door answering authz checks", () => {
     expect(granted.res.status).toBe(200);
     // Envoy's ext_authz removes the headers named here; the stock nginx config reads the same header
     expect(granted.res.headers.get("x-envoy-auth-headers-to-remove")?.split(", ").sort()).toEqual(["authorization", "x-agent-custody-agent"]);
+    // a grant in both headers: the door reads X-Agent-Custody-Grant, and the grant in Authorization stops at the proxy too
+    const both = await check(door.url, fx.receiptsDir, "/authz/refunds", { method: "POST", uri: "/refunds" }, { authorization: `Bearer ${grantHeader(grant(["refund"]))}`, "x-agent-custody-grant": grantHeader(grant(["refund"])) }, "POST");
+    expect(both.res.status).toBe(200);
+    expect(both.res.headers.get("x-envoy-auth-headers-to-remove")?.split(", ").sort()).toEqual(["authorization", "x-agent-custody-grant"]);
     const own = await check(door.url, fx.receiptsDir, "/_custody", { method: "GET", uri: "/catalogue/shoes" }, { authorization: "Bearer the-site-session" });
     expect(own.res.status).toBe(200);
     expect(own.res.headers.get("x-envoy-auth-headers-to-remove")).toBeNull();

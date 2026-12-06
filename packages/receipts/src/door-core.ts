@@ -18,7 +18,7 @@ import { ReceiptPending, type FlushResult } from "./receipt-pending.ts";
 import { contentDigestMatches, createWebBotAuthVerifier, normalizeAuthority, type NonceStore, type SignatureCheck, type SignedRequest } from "./web-bot-auth.ts";
 import { createHistoryTracker, createSeenCounter, fingerprintKey, FORM_REPORT_HEADER, historySource, observationOf, signalsOf, type ArrivalBehaviour, type ArrivalFingerprint, type TlsObservation } from "./door-signals.ts";
 import { createPartnerEngine, PARTNER_FACT, PARTNER_TOOL, type ArrivalPartner, type PartnerVerdict } from "./door-partner.ts";
-import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, policyReadsBody, type PolicyDecision } from "./policy.ts";
 import type { AuthorizationBundle, FactRecord, ReceiptPredicate } from "./receipt.ts";
 
 export const DOOR_VERSION = "0.1.0";
@@ -336,8 +336,6 @@ const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "p
 const RECORDED_HEADERS = ["user-agent", "content-type", "accept", "host"];
 /** a JSON body up to this size is recorded in the receipt's arguments; a larger or non-JSON body is recorded by digest and size only */
 const RECORDED_BODY_BYTES = 64 * 1024;
-/** a policy that names `body` anywhere reads the body; a name in a comment or a string counts too, which refuses more, never less */
-const POLICY_READS_BODY = /\bbody\b/;
 /**
  * Headers that name the client's address or the scheme and host it used. Without trustProxy the client wrote them, and an
  * origin that reads one (an allowlist on `X-Real-IP`, a rate limit on `Forwarded`) would trust the client's word: they
@@ -676,7 +674,7 @@ export interface DoorCore {
    * `context.facts.<name>`. A name the door uses itself (`arrival`, `partner`) is refused.
    */
   decide(req: DoorRequest, receiptId: string, read: ((max: number) => Promise<BodyRead>) | null, framework?: string, observed?: Record<string, ObservedFact>): Promise<DoorDecision>;
-  /** a header the door consumed and never passes on: the grant (and `Authorization` when it carried it), the declared agent, the challenge token, and with `behaviour` the form report */
+  /** a header the door consumed and never passes on: the grant (and `Authorization` when it holds a grant), the declared agent, the challenge token, and with `behaviour` the form report */
   consumed(name: string, req: DoorRequest, arrival: Arrival): boolean;
   /** writes the receipt; null when it could not be written, after saying why on stderr */
   record(d: DoorDecision, execution: Execution): Promise<{ logPending: boolean } | null>;
@@ -768,7 +766,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
   const errors = policyParseErrors(first.text);
   if (errors.length) throw new Error(`policy ${io.policySource} does not parse: ${errors.join("; ")}`);
   if (!hasPermitRule(first.text)) console.error(`agent-custody door: ${io.policySource} has no permit rule, so every arrival is refused`);
-  let policyNow = { text: first.text, digest: policyDigest(first.text), key: first.key };
+  let policyNow = { text: first.text, digest: policyDigest(first.text), key: first.key, readsBody: policyReadsBody(first.text) };
   // The admission lists, re-read like the policy: a file that cannot be read or is not valid leaves the lists in force,
   // because emptying them would drop every agent from a block list as well as from an allow list.
   let admissionNow: { lists: AdmissionLists; key: string } | undefined;
@@ -801,7 +799,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       if (next.key !== policyNow.key) {
         const problems = policyParseErrors(next.text);
         if (problems.length) console.error(`agent-custody door: POLICY NOT RELOADED: ${io.policySource} ${problems.join("; ")}; policy ${policyNow.digest} stays in force`);
-        else policyNow = { text: next.text, digest: policyDigest(next.text), key: next.key };
+        else policyNow = { text: next.text, digest: policyDigest(next.text), key: next.key, readsBody: policyReadsBody(next.text) };
       }
     } catch (e) {
       console.error(`agent-custody door: cannot read ${io.policySource}: ${e instanceof Error ? e.message : String(e)}; policy ${policyNow.digest} stays in force`);
@@ -875,7 +873,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
         }
       }
     }
-    const { text: policyText, digest: pDigest } = currentPolicy();
+    const { text: policyText, digest: pDigest, readsBody } = currentPolicy();
 
     const headers: Record<string, string> = {};
     for (const name of RECORDED_HEADERS) {
@@ -898,13 +896,14 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     if (body && body.length > 0 && body.length <= RECORDED_BODY_BYTES && jsonBody) {
       try { recordedBody = JSON.parse(body.toString("utf8")); } catch { recordedBody = undefined; }
     }
-    // A policy that reads the body is not given a JSON request without it: a body too large for the policy, one that
-    // does not parse, or one the door never sees (authz mode) would pass a rule on the body as if there were no body.
+    // A policy that reads the body decides only on a body that it is given, whatever the client's Content-Type says: a
+    // body too large for the policy, one that is not JSON, or one the door never sees (a write in authz mode, whose
+    // length the door does not know) would pass a rule on the body as if there were no body.
     let unreadBody: string | undefined;
-    if (cfg.mode !== "observe" && jsonBody && recordedBody === undefined && POLICY_READS_BODY.test(policyText)) {
-      if (read === null) unreadBody = SAFE_METHODS.has(method) ? undefined : "in authz mode the door does not see the body";
-      else if (body && body.length > RECORDED_BODY_BYTES) unreadBody = `the JSON body is larger than ${RECORDED_BODY_BYTES} bytes, the most the door gives the policy`;
-      else if (body && body.length > 0) unreadBody = "the JSON body does not parse";
+    if (cfg.mode !== "observe" && recordedBody === undefined && readsBody(route)) {
+      if (read === null) unreadBody = SAFE_METHODS.has(method) ? undefined : "in authz mode the door does not see the body of a write";
+      else if (body && body.length > RECORDED_BODY_BYTES) unreadBody = `the body is larger than ${RECORDED_BODY_BYTES} bytes, the most the door gives the policy`;
+      else if (body && body.length > 0) unreadBody = jsonBody ? "the JSON body does not parse" : "the door gives the policy only an application/json body";
     }
     // An oversized body is dropped before anything is decided: the receipt records how far it was read and that there
     // is no digest of it, rather than a digest of nothing.
@@ -998,10 +997,10 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     release: () => void (inFlight -= 1),
     busy: () => json(503, { "retry-after": "1" }, { error: `the door is handling ${cfg.maxInFlight} requests; this one was not read, decided, or relayed. Retry` }),
     decide,
-    consumed: (name, req, arrival) =>
+    consumed: (name, req) =>
       name === GRANT_HEADER || name === AGENT_HEADER || name === PASSPORT_HEADER || name === challengeHeader || (!!history && name === FORM_REPORT_HEADER) ||
-      // the grant travelled in Authorization: it is the door's credential, not the origin's
-      (name === "authorization" && arrival.grant !== "absent" && !req.headers[GRANT_HEADER]),
+      // a grant in Authorization is the door's credential, not the origin's, also when another header carried a grant
+      (name === "authorization" && parseGrantHeader({ headers: { authorization: req.headers.authorization } }) !== null),
     async record(d, execution) {
       try {
         await issuer.issue({

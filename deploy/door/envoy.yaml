@@ -25,7 +25,7 @@ static_resources:
               - match: { prefix: "/" }
                 route: { cluster: origin }
                 # the door's credentials stop here: the grant, the declared name, the passport, the challenge token, the
-                # form report. An Authorization that carried the grant is removed too: the door names it in its answer
+                # form report. An Authorization that holds a grant is removed too: the door names it in its answer
                 request_headers_to_remove: [x-agent-custody-grant, x-agent-custody-agent, x-agent-custody-passport, x-agent-custody-challenge, x-agent-custody-form, forwarded]
                 # the forwarded headers say what Envoy saw, never what the client wrote
                 request_headers_to_add:
