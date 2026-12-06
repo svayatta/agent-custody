@@ -136,11 +136,11 @@ Measured on a laptop (lower is better):
 | what | median |
 | --- | --- |
 | a policy decision | 0.04 ms |
-| a full gateway call | 0.7 ms |
+| a full gateway call | 5.9 ms |
 | verifying a receipt | 0.15 ms |
 | a receipt (the log gets 32 bytes) | 5.7 KB |
 
-Medians, Apple M5, macOS, Node 22, 9 November 2026, from [scripts/bench.ts](https://github.com/svayatta/agent-custody/blob/main/packages/receipts/scripts/bench.ts). You can run it. [What a receipt costs](https://github.com/svayatta/agent-custody/blob/main/packages/receipts/docs/performance.md) times each step.
+Medians, Apple M5, macOS, Node 22, 6 December 2026, from [scripts/bench.ts](https://github.com/svayatta/agent-custody/blob/main/packages/receipts/scripts/bench.ts). You can run it. The gateway call logs its receipt to a local file and waits for the fsync, so the receipt is on the disk before the call returns. On macOS an fsync also flushes the drive's cache, and that is most of the 5.9 ms. [What a receipt costs](https://github.com/svayatta/agent-custody/blob/main/packages/receipts/docs/performance.md) times each step.
 
 ## Use cases
 

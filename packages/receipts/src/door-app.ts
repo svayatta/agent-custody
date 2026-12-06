@@ -36,6 +36,8 @@ export interface InProcessDoor {
   policyDigest(): string;
   flushOutbox(): Promise<FlushResult>;
   pendingReceipts(): number;
+  /** the receipts set aside because the log refused them; they are not in the log */
+  refusedReceipts(): number;
   /** the form protector script for the config's challenge, or null without one; the middleware serves it at FORM_SCRIPT_PATH */
   formScript(): string | null;
   close(): void;
@@ -266,6 +268,7 @@ export function door(config: string | DoorConfig, options: DoorAppOptions = {}):
     policyDigest: core.policyDigest,
     flushOutbox: core.flushOutbox,
     pendingReceipts: core.pendingReceipts,
+    refusedReceipts: core.refusedReceipts,
     formScript: () => script,
     close: core.close,
   });

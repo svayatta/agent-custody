@@ -245,7 +245,7 @@ describe("the door as a Cloudflare Worker", () => {
 
   it("answers its key id and policy digest, and refuses a config that names a file, relaying nothing", async () => {
     const info = await mf.dispatchFetch(`https://${SITE}/.well-known/agent-custody-door`);
-    expect(await info.json()).toMatchObject({ keyid: door.keyid, version: expect.any(String) });
+    expect(await info.json()).toMatchObject({ keyid: door.keyid, version: expect.any(String), pendingReceipts: 0, refusedReceipts: 0 });
     const broken = new Miniflare({
       cf: false,
       modules: true,

@@ -11,7 +11,7 @@ import { createGateway, LOG_PENDING_META_KEY, RECEIPT_META_KEY } from "../src/ga
 import { loadConfig } from "../src/config.ts";
 import { buildFixture } from "../scripts/fixture.ts";
 import { TREEHEAD_TYPE } from "../src/receipt.ts";
-import { httpLog, serveLog, CheckpointPublisher, fileResolver, openLog, type RunningLog } from "../src/log-sink.ts";
+import { httpLog, LogRefused, serveLog, CheckpointPublisher, fileResolver, openLog, type RunningLog } from "../src/log-sink.ts";
 import { fileBackend } from "../src/log-store.ts";
 import { dirCheckpoints } from "../src/checkpoints.ts";
 import { localSigner } from "../src/signer.ts";
@@ -299,6 +299,30 @@ describe("HTTP log sink retries", () => {
       return new Response(JSON.stringify({ inclusion: { leafIndex: e.leafIndex, treeSize: e.treeSize, hashes: e.hashes }, treeHead: dsseSign(TREEHEAD_TYPE, head, honest) }), { status: 200 });
     };
     await expect(httpLog("http://wrongsize.invalid/", { fetch: wrongSize, keys: [honest] }).append("leaf-1")).rejects.toThrow(/tree head of size/);
+  });
+
+  it("a refusal of the receipt itself (400, 413, 422) is a LogRefused, asked once; every other failure stays an error to retry later", async () => {
+    // An outbox flush sets a LogRefused receipt aside and goes on. Anything else must stop the flush instead: a wrong
+    // token (401, 403), a wrong address or a disabled log (404), a busy log (408, 429), a log that is down (5xx).
+    const refusal = async (status: number | "unreachable") => {
+      let asked = 0;
+      const f: typeof fetch = async () => {
+        asked++;
+        if (status === "unreachable") throw new Error("connection refused");
+        return new Response(JSON.stringify({ error: "no" }), { status, headers: { "retry-after": "0" } });
+      };
+      const e = await httpLog("http://refusing.invalid/", { fetch: f, retries: 2 }).append("leaf").then(() => undefined, (x: unknown) => x);
+      return { e: e as Error, asked };
+    };
+    for (const status of [400, 413, 422]) {
+      const { e, asked } = await refusal(status);
+      expect([status, e instanceof LogRefused, (e as LogRefused).status, asked]).toEqual([status, true, status, 1]);
+      expect(e.message).toBe(`log http://refusing.invalid/ refused the append: ${status} {"error":"no"}`);
+    }
+    for (const status of [401, 403, 404, 408, 409, 429, 500, 503, "unreachable"] as const) {
+      const { e } = await refusal(status);
+      expect([status, e instanceof Error, e instanceof LogRefused]).toEqual([status, true, false]);
+    }
   });
 });
 

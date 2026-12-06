@@ -41,7 +41,7 @@ The signals are not verdicts: [door signals](door-signals.md#the-behaviour-and-f
 
 The rules are the door's own. A request that can change something (any method but `GET`, `HEAD`, and `OPTIONS`, and every route in `precommit`) reaches the origin only after its authorization is committed. That means appended to the log and stored in the bucket. If either fails, the request is answered 503 and not relayed.
 
-A safe request whose receipt the log will not take is relayed anyway. Its receipt is signed and kept in `outbox/` in the bucket, the answer carries `x-agent-custody-log-pending: true`, and the cron appends it once the log is back.
+A safe request whose receipt the log will not take is relayed anyway. Its receipt is signed and kept in `outbox/` in the bucket, the answer carries `x-agent-custody-log-pending: true`, and the cron appends it once the log is back. A receipt that the log refuses (a 400, 413, or 422) is set aside as `outbox/<id>.json.refused`, with the log's answer, and the cron goes on with the receipts behind it and prints one line for it. To send it, remove the cause, then copy it to `outbox/<id>.json` in the bucket and delete the `.refused` object.
 
 What is lost when R2 is down for a safe request: the log takes the receipt's leaf, but the bundle cannot be stored. The origin has already answered, and its answer is not relayed. The client gets 500 saying that the origin acted and that the request was not recorded, so nobody retries it. The log then holds a leaf whose bundle exists nowhere. If both the log and R2 are down, the receipt cannot be kept in the outbox either, and the client gets the same 500.
 

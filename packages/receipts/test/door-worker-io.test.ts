@@ -5,12 +5,12 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { digestOf, generateKeyPair, publicKeyToPem } from "../src/crypto.ts";
+import { digestOf, dsseVerify, generateKeyPair, publicKeyToPem, type Envelope } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { createDoorCoreWith, relayToOrigin, type DoorIO, type DoorRequest } from "../src/door-core.ts";
 import { CLOUDFLARE_FACT, cloudflareFacts, cloudflareTls, doorRequestOf, durableNonceStore, pemKeys, r2Store, workerDoorConfig, workerDoorIO, type DoorWorkerEnv, type DurableObjectNamespaceLike, type R2BucketLike } from "../src/door-worker.ts";
 import { grantHeader } from "../src/grant-header.ts";
-import { fileLog, type LogSink } from "../src/log-sink.ts";
+import { fileLog, LogRefused, type LogSink } from "../src/log-sink.ts";
 import { createObjectIssuer, type ObjectStore } from "../src/object-issuer.ts";
 import type { ReceiptBundle, ReceiptPredicate } from "../src/receipt.ts";
 import { ReceiptPending } from "../src/receipt-pending.ts";
@@ -77,6 +77,35 @@ describe("the object issuer", () => {
     expect(await issuer.flushOutbox()).toMatchObject({ sent: 1, pending: 0 });
     expect(objects.has(`outbox/${id}.json`)).toBe(false);
     expect(verifyBundle(JSON.parse(objects.get(`${id}.json`)!) as ReceiptBundle, { issuerKeys: [key], principalKeys: [] }).ok).toBe(true);
+  });
+
+  it("sets aside a receipt the log refuses for good, with the log's answer, and appends the receipts behind it", async () => {
+    const { store, objects } = memoryStore();
+    const real = fileLog(logFile(), key);
+    // the store lists keys in order, so the refused receipt is the first entry the flush meets
+    const [refusedId, ...goodIds] = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"];
+    const answer = "log test refused the append: 413 {\"error\":\"append body larger than 65536 bytes\"}";
+    let down = true;
+    const tried: string[] = [];
+    const sink: LogSink = { kind: "http", where: "test", append: async (leaf) => {
+      if (down) throw new Error("log unreachable");
+      const id = (JSON.parse(Buffer.from((JSON.parse(leaf) as Envelope).payload, "base64").toString()) as { predicate: ReceiptPredicate }).predicate.receiptId;
+      tried.push(id);
+      if (id === refusedId) throw new LogRefused(answer, 413);
+      return real.append(leaf);
+    } };
+    const issuer = createObjectIssuer(key, store, sink);
+    for (const id of [refusedId!, ...goodIds]) await expect(issuer.issue(predicate(id), undefined, undefined, { deferLog: true })).rejects.toBeInstanceOf(ReceiptPending);
+    down = false;
+    expect(await issuer.flushOutbox()).toEqual({ sent: 2, pending: 0, setAside: 0, foreign: 0, refused: [{ receiptId: refusedId, error: answer }] });
+    for (const id of goodIds) expect(verifyBundle(JSON.parse(objects.get(`${id}.json`)!) as ReceiptBundle, { issuerKeys: [key], principalKeys: [] }).ok).toBe(true);
+    const kept = JSON.parse(objects.get(`outbox/${refusedId}.json.refused`)!) as { envelope: Envelope; refused: { status: number; error: string } };
+    expect(kept.refused).toMatchObject({ status: 413, error: answer });
+    expect(dsseVerify(kept.envelope, [key]).ok).toBe(true);
+    expect([objects.has(`outbox/${refusedId}.json`), objects.has(`${refusedId}.json`), issuer.pending(), issuer.refused()]).toEqual([false, false, 0, 1]);
+    // not sent again
+    expect(await issuer.flushOutbox()).toEqual({ sent: 0, pending: 0, setAside: 0, foreign: 0 });
+    expect(tried.filter((id) => id === refusedId)).toHaveLength(1);
   });
 
   it("without deferLog, a refused append rejects and stores nothing", async () => {

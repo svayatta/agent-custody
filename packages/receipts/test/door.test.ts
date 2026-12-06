@@ -1266,9 +1266,9 @@ describe("the door", () => {
     }
   });
 
-  it("the well-known endpoint names the key and the policy", async () => {
+  it("the well-known endpoint names the key and the policy, and counts the receipts not yet in the log", async () => {
     const res = await fetch(`${door.url}/.well-known/agent-custody-door`);
-    expect(await res.json()).toMatchObject({ keyid: host.keyid, policyDigest: host.policyDigest() });
+    expect(await res.json()).toMatchObject({ keyid: host.keyid, policyDigest: host.policyDigest(), pendingReceipts: host.pendingReceipts(), refusedReceipts: 0 });
   });
 });
 
@@ -1914,7 +1914,7 @@ describe("failures around the door", () => {
 
   it("a handler that fails before it answers gets a 500 that says the outcome is unknown, and the failure is logged", async () => {
     const logged: string[] = [];
-    const failing: DoorHost = { keyid: "k", policyDigest: () => "p", pendingReceipts: () => 0, flushOutbox: async () => ({ flushed: 0, remaining: 0 }) as never, close: async () => {}, handle: async () => { throw new Error("the disk is gone"); } };
+    const failing: DoorHost = { keyid: "k", policyDigest: () => "p", pendingReceipts: () => 0, refusedReceipts: () => 0, flushOutbox: async () => ({ flushed: 0, remaining: 0 }) as never, close: async () => {}, handle: async () => { throw new Error("the disk is gone"); } };
     const d = await serveDoor(failing, { port: 0, log: (m) => logged.push(m) });
     try {
       const res = await fetch(`${d.url}/catalogue/x`);

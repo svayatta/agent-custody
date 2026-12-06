@@ -11,6 +11,7 @@ import { FORM_SCRIPT_PATH, formScript } from "./door-form.ts";
 import type { TlsObservation } from "./door-signals.ts";
 import { httpLog } from "./log-http.ts";
 import { createObjectIssuer, type ObjectStore } from "./object-issuer.ts";
+import { refusedLines } from "./receipt-pending.ts";
 import type { NonceStore } from "./web-bot-auth.ts";
 
 /** What the Worker needs of an R2 bucket binding. */
@@ -367,7 +368,7 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
       }
       const { core, cfg } = d;
       const url = new URL(request.url);
-      if (request.method === "GET" && url.pathname === "/.well-known/agent-custody-door") return answer(jsonAnswer(200, {}, { keyid: core.keyid, policyDigest: core.policyDigest(), version: DOOR_VERSION, pendingReceipts: core.pendingReceipts() }));
+      if (request.method === "GET" && url.pathname === "/.well-known/agent-custody-door") return answer(jsonAnswer(200, {}, { keyid: core.keyid, policyDigest: core.policyDigest(), version: DOOR_VERSION, pendingReceipts: core.pendingReceipts(), refusedReceipts: core.refusedReceipts() }));
       if (request.method === "GET" && url.pathname === FORM_SCRIPT_PATH) {
         if (!cfg.challenge) return answer(jsonAnswer(404, {}, { error: "this door has no challenge configured, so it has no form protector" }));
         return new Response(formScript(cfg.challenge, !!cfg.behaviour), { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" } });
@@ -390,7 +391,10 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
     },
     async scheduled(_event: unknown, env: DoorWorkerEnv, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {
       const d = build(env);
-      ctx.waitUntil(d.core.flushOutbox().then((r) => { if (r.sent || r.pending || r.error) console.error(`agent-custody door: outbox: ${r.sent} sent, ${r.pending} pending${r.error ? `; ${r.error}` : ""}`); }));
+      ctx.waitUntil(d.core.flushOutbox().then((r) => {
+        if (r.sent || r.pending || r.error) console.error(`agent-custody door: outbox: ${r.sent} sent, ${r.pending} pending${r.error ? `; ${r.error}` : ""}`);
+        for (const line of refusedLines(r)) console.error(`agent-custody door: ${line}`);
+      }));
     },
   };
 }
