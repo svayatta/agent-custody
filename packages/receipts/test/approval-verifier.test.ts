@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,10 +36,12 @@ const base: ReceiptPredicate = {
   approval: record,
   execution: { status: "executed", result: { refundId: "re_1" }, resultDigest: digestOf({ refundId: "re_1" }), provenance: "observed" },
 };
+/** the base call under a receipt id of its own: an issuer keeps one set of salts for each receipt id */
+const fresh = () => ({ ...structuredClone(base), receiptId: randomUUID() });
 const opts = { issuerKeys: [issuerKey], principalKeys: [loadPublicKey(fx.principalPub)], approvalKeys: [human, secondHuman] };
 const failing = (bundle: ReceiptBundle, options = opts) => verifyBundle(bundle, options).checks.filter((c) => !c.ok).map((c) => c.name);
 let bundle: ReceiptBundle;
-beforeAll(async () => { bundle = await issuer.issue(structuredClone(base)); });
+beforeAll(async () => { bundle = await issuer.issue(fresh()); });
 
 describe("independent approval verification", () => {
   it("checks two trusted signatures and a custom beneficiary mapping", () => {
@@ -48,40 +51,40 @@ describe("independent approval verification", () => {
   });
 
   it.each(["amount", "currency", "recipient", "reason"])("rejects a re-signed changed %s even after recomputing the request digest", async (field) => {
-    const p = structuredClone(base);
+    const p = fresh();
     p.request.args[field] = field === "amount" ? 1001 : "changed";
     p.request.argsDigest = digestOf(p.request.args);
     expect(failing(await issuer.issue(p))).toContain("approval payload binding");
   });
 
   it.each(["executed", "failed", "error"])("requires consumption for an attempted forward recorded as %s", async (status) => {
-    const p = structuredClone(base);
+    const p = fresh();
     delete p.approval!.consumedAt;
     p.execution = status === "error" ? { status, error: "response lost", provenance: "observed" } : { ...(base.execution as Extract<ReceiptPredicate["execution"], { status: "executed" | "failed" }>), status: status as "executed" | "failed" };
     expect(failing(await issuer.issue(p))).toContain("approval consistent with execution");
   });
 
   it("does not accept duplicate signer ids as a second human", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     p.approval!.envelope!.signatures = [approval.signatures[0]!, approval.signatures[0]!];
     p.approval!.approverKeyids = [human.keyid, human.keyid];
     expect(failing(await issuer.issue(p))).toContain("approval signatures (human keys)");
   });
 
   it("requires a signed approval valid when forwarded, not only when the call began", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     p.approval!.consumedAt = new Date(Date.parse(at) + 7200_000).toISOString();
     expect(failing(await issuer.issue(p))).toContain("approval valid at forward time");
   });
 
   it("also checks the recorded check time against the signed validity window", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     p.approval!.checkedAt = new Date(Date.parse(at) - 60_000).toISOString();
     expect(failing(await issuer.issue(p))).toContain("approval valid at forward time");
   });
 
   it("authenticates refusals with missing or invalid approvals", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     p.approval = { requiredApprovers: 2, checkedAt: at, status: "denied", reason: "missing approval", approverKeyids: [], provenance: "observed" };
     p.policy!.decision = "deny";
     p.execution = { status: "denied", reason: "missing approval", provenance: "observed" };
@@ -90,14 +93,14 @@ describe("independent approval verification", () => {
 
   it("rejects malformed status values before equality-based enforcement checks", async () => {
     for (const target of ["execution", "approval"] as const) {
-      const p = structuredClone(base);
+      const p = fresh();
       (p[target] as unknown as { status: unknown }).status = [target === "execution" ? "executed" : "approved"];
       expect(failing(await issuer.issue(p))).toContain("structural parts in clear");
     }
   });
 
   it("rejects signed malformed approval statements", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     const value = JSON.parse(Buffer.from(approval.payload, "base64").toString("utf8"));
     value.amount = 1.5;
     p.approval!.envelope = dsseCountersign(dsseSign(APPROVAL_TYPE, value, human), secondHuman);
@@ -105,7 +108,7 @@ describe("independent approval verification", () => {
   });
 
   it("checks the same approval in the precommit and the receipt", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     const { execution, session, model, ...head } = p;
     p.authorization = await issuer.authorize(head);
     p.approval!.envelope = dsseCountersign(createApproval(human, { ...binding, issuedAt: at, expiresAt: new Date(Date.parse(at) + 3600_000).toISOString() }), secondHuman);
@@ -113,7 +116,7 @@ describe("independent approval verification", () => {
   });
 
   it.each(["status", "checkedAt", "approverKeyids"])("rejects a precommit with an invalid approval %s even when the final record is valid", async (field) => {
-    const p = structuredClone(base);
+    const p = fresh();
     const { execution, session, model, ...head } = structuredClone(p);
     if (field === "status") head.approval!.status = "denied";
     if (field === "checkedAt") head.approval!.checkedAt = new Date(Date.parse(at) - 60_000).toISOString();
@@ -126,7 +129,7 @@ describe("independent approval verification", () => {
     const key = Buffer.alloc(32, 7);
     const rules = { "stripe.refund": { args: { mode: "encrypted" as const, clear: ["amount", "currency", "recipient"] } } };
     const privateIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules, key } });
-    const p = structuredClone(base);
+    const p = fresh();
     const { execution, session, model, ...head } = p;
     p.authorization = await privateIssuer.authorize(head);
     const privateBundle = await privateIssuer.issue(p);
@@ -145,7 +148,7 @@ describe("independent approval verification", () => {
     expect(keyed.checks.find((c) => c.name === "approval payload binding")?.detail).toMatch(/principal, agent, tool, full arguments/);
     expect(keyed.checks.find((c) => c.name === "authorization approval was valid")?.detail).toMatch(/must record an approved statement/);
     // A decrypted envelope for other arguments still fails the binding.
-    const other = structuredClone(base);
+    const other = fresh();
     other.request.args.recipient = "acct_43";
     other.request.argsDigest = digestOf(other.request.args);
     expect(verifyBundle(await privateIssuer.issue(other), { ...opts, captureKey: key }).checks.filter((c) => !c.ok).map((c) => c.name)).toContain("approval payload binding");
@@ -153,7 +156,7 @@ describe("independent approval verification", () => {
 
   it("keeps the action fields and the unsalted argument digest out of a digest-mode receipt", async () => {
     const privateIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules: { "stripe.refund": { args: { mode: "digest" as const } } } } });
-    const p = structuredClone(base);
+    const p = fresh();
     p.request.args.recipient = "IBAN-GB29-SECRET";
     p.request.argsDigest = digestOf(p.request.args);
     p.approval!.envelope = dsseCountersign(createApproval(human, { ...binding, args: p.request.args, issuedAt: at, expiresAt: new Date(Date.parse(at) + 3600_000).toISOString() }), secondHuman);
@@ -172,7 +175,7 @@ describe("independent approval verification", () => {
 
   it("withholds the refusal reason of an approval under a private rule", async () => {
     const privateIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules: { "stripe.refund": { args: { mode: "digest" as const } } } } });
-    const p = structuredClone(base);
+    const p = fresh();
     p.approval = { requiredApprovers: 2, checkedAt: at, status: "denied", reason: "approval amount does not match this call", approverKeyids: [], provenance: "observed" };
     p.policy!.decision = "deny";
     p.execution = { status: "denied", reason: "approval rejected", provenance: "observed" };
@@ -188,20 +191,20 @@ describe("independent approval verification", () => {
       { status: "denied" as const, reason: "policy denied the action", provenance: "observed" as const },
       { status: "withheld" as const, reason: "the grant was revoked after the approval was consumed", provenance: "observed" as const },
     ]) {
-      const p = structuredClone(base);
+      const p = fresh();
       p.policy!.decision = execution.status === "denied" ? "deny" : "allow";
       p.execution = execution;
       expect(failing(await refusingIssuer.issue(p), { ...opts, approvalKeys: [] })).toEqual([]);
     }
     // The same record on a forwarded call needs the keys. Under a private rule the envelope is a commitment: nothing to check.
-    const forwardedFailing = failing(await refusingIssuer.issue(structuredClone(base)), { ...opts, approvalKeys: [] });
+    const forwardedFailing = failing(await refusingIssuer.issue(fresh()), { ...opts, approvalKeys: [] });
     if (rules) expect(forwardedFailing).toEqual([]);
     else expect(forwardedFailing).toContain("approval signatures (human keys)");
   });
 
   it("passes the approval binding as committed when the arguments are withheld, as the args digest does", async () => {
     const privateIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules: { "stripe.refund": { args: { mode: "digest" as const } } } } });
-    const p = structuredClone(base);
+    const p = fresh();
     p.approval!.envelope = dsseCountersign(createApproval(human, { ...binding, issuedAt: at, expiresAt: new Date(Date.parse(at) + 3600_000).toISOString() }), secondHuman);
     expect(failing(await privateIssuer.issue(p))).toEqual([]);
   });
@@ -210,26 +213,26 @@ describe("independent approval verification", () => {
     // args whole in clear, result private: the binding must still run
     const rules = { "stripe.refund": { args: { mode: "clear" as const }, result: { mode: "digest" as const } } };
     const clearArgsIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules } });
-    const honest = await clearArgsIssuer.issue(structuredClone(base));
+    const honest = await clearArgsIssuer.issue(fresh());
     const visible = JSON.parse(Buffer.from(honest.envelope.payload, "base64").toString()).predicate as ReceiptPredicate;
     expect(visible.approval!.envelope).toEqual(approval);
     expect(visible.capture!.withheld.some((w) => w[0] === "approval")).toBe(false);
     expect(verifyBundle(honest, opts).checks.find((c) => c.name === "approval payload binding")?.ok).toBe(true);
     // a crafted issuer withholds the envelope to skip the binding check
-    const crafted = structuredClone(visible);
+    const crafted = { ...structuredClone(visible), receiptId: randomUUID() };
     crafted.approval!.envelope = withhold(approval).commitment as never;
     crafted.capture!.withheld.push(["approval", "envelope"]);
     const skipped = await issuer.issue(crafted);
     expect(failing(skipped)).toContain("approval signatures (human keys)");
     // the same receipt with the arguments withheld too is the private receipt, which passes as committed
     const privateIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules: { "stripe.refund": { args: { mode: "digest" as const } } } } });
-    expect(failing(await privateIssuer.issue(structuredClone(base)))).toEqual([]);
+    expect(failing(await privateIssuer.issue(fresh()))).toEqual([]);
   });
 
   it("fails a precommit that withholds the envelope beside arguments in clear, even when the receipt carries the same commitment", async () => {
     const commitment = withhold(approval).commitment;
     const note = { mode: "digest" as const, withheld: [["approval", "envelope"]] };
-    const p = structuredClone(base);
+    const p = fresh();
     const { execution, session, model, ...head } = p;
     const sealedApproval = { ...record, envelope: commitment as never };
     p.authorization = await issuer.authorize({ ...head, approval: sealedApproval, capture: note });
@@ -243,7 +246,7 @@ describe("independent approval verification", () => {
   it("keeps an envelope in clear when the authorization showed it and the approval was then refused at forward time", async () => {
     const rules = { "stripe.refund": { args: { mode: "clear" as const }, result: { mode: "digest" as const } } };
     const clearArgsIssuer = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules } });
-    const p = structuredClone(base);
+    const p = fresh();
     const { execution, session, model, ...head } = p;
     p.authorization = await clearArgsIssuer.authorize(head);
     p.approval = { ...record, status: "denied", reason: "approval has expired", approverKeyids: [] };
@@ -257,25 +260,25 @@ describe("independent approval verification", () => {
 
   it("keeps an envelope in clear when a private args rule withholds nothing for this call, and withholds it for a masked tool name", async () => {
     const listed = createIssuer(issuerKey, fx.receiptsDir, fx.logFile, { capture: { rules: { "stripe.refund": { args: { mode: "digest" as const, clear: Object.keys(args) } } } } });
-    const bundle = await listed.issue(structuredClone(base));
+    const bundle = await listed.issue(fresh());
     const visible = JSON.parse(Buffer.from(bundle.envelope.payload, "base64").toString()).predicate as ReceiptPredicate;
     expect(visible.capture?.withheld.some((w) => w[0] === "request" && w[1] === "args")).toBeFalsy();
     expect(visible.approval!.envelope).toEqual(approval);
     expect(verifyBundle(bundle, opts).checks.find((c) => c.name === "approval payload binding")?.ok).toBe(true);
     // the tool name is masked as text the agent chose, and the envelope signs that real name
-    const masked = JSON.parse(Buffer.from((await listed.issue(structuredClone(base), { unknownTool: true })).envelope.payload, "base64").toString()).predicate as ReceiptPredicate;
+    const masked = JSON.parse(Buffer.from((await listed.issue(fresh(), { unknownTool: true })).envelope.payload, "base64").toString()).predicate as ReceiptPredicate;
     expect(masked.tool.name).toBe("(unknown tool)");
     expect(isCommitment(masked.approval!.envelope)).toBe(true);
   });
 
   it("does not require human keys for the precommit of a call that was withheld after the approval was consumed", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     const { execution, session, model, ...head } = p;
     p.authorization = await issuer.authorize(head);
     p.execution = { status: "withheld", reason: "the delegation grant was revoked before the call was forwarded", provenance: "observed" };
     expect(failing(await issuer.issue(p), { ...opts, approvalKeys: [] })).toEqual([]);
     // the same record on a forwarded call needs the keys
-    const forwardedPrecommit = structuredClone(base);
+    const forwardedPrecommit = fresh();
     forwardedPrecommit.authorization = p.authorization;
     expect(failing(await issuer.issue(forwardedPrecommit), { ...opts, approvalKeys: [] })).toContain("authorization approval was valid");
   });
@@ -283,14 +286,14 @@ describe("independent approval verification", () => {
   it.each(["checkedAt", "consumedAt"] as const)("rejects an approval time without an offset: %s", async (field) => {
     // Date.parse reads such a time as local time, so the window checks would depend on the verifier's time zone.
     for (const time of [at.replace("Z", ""), at.replace("T", " "), at.slice(0, 16)]) {
-      const p = structuredClone(base);
+      const p = fresh();
       p.approval![field] = time;
       expect(failing(await issuer.issue(p))).toContain("structural parts in clear");
     }
   });
 
   it("never allows capture to hide an approval's status or signatures", () => {
-    const p = structuredClone(base);
+    const p = fresh();
     const view = privateView(p, { args: { mode: "digest" } });
     const st = buildStatement({ ...view.predicate, capture: { mode: "digest", withheld: [["approval"]] } });
     const malformed = { ...bundle, envelope: dsseSign(RECEIPT_TYPE, st, issuerKey) };
@@ -298,7 +301,7 @@ describe("independent approval verification", () => {
   });
 
   it("accepts repeatable --approval-key flags in the offline CLI", async () => {
-    const p = structuredClone(base);
+    const p = fresh();
     const oneHuman = createApproval(human, { ...binding, issuedAt: at, expiresAt: new Date(Date.parse(at) + 3600_000).toISOString() });
     p.approval = { ...record, envelope: oneHuman, requiredApprovers: 1, approverKeyids: [human.keyid] };
     await issuer.issue(p);

@@ -26,6 +26,7 @@ import { DoorNonce, durableNonceStore, type DurableObjectNamespaceLike, type Dur
 import { grantHeader } from "../src/gateway-http.ts";
 import type { LogSink } from "../src/log-sink.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
+import { simulatePolicy } from "../src/simulate.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { buildDoorFixture, startOrigin, type DoorFixture, type Origin } from "../scripts/door-fixture.ts";
 import { contentDigestMatches, createMemoryNonceStore, createWebBotAuthVerifier, DIRECTORY_MEDIA_TYPE, DIRECTORY_PATH, jwkThumbprint, parseDictionary, signatureBase, type NonceStore, type SfInnerList, type SignedRequest, type WebBotAuthOptions } from "../src/web-bot-auth.ts";
@@ -741,6 +742,8 @@ describe("the door", () => {
     const api = await call("GET", "/api/orders", { headers: { [AGENT_HEADER]: "crawler-7" } });
     expect(api.res.status).toBe(403);
     expect(verified(api.bundle).ok).toBe(true);
+    // a replay decides as the door did, for "unknown": a permit that names the claimed agent changes nothing
+    expect(simulatePolicy('permit(principal == Agent::"crawler-7", action, resource);', [api.p])).toMatchObject({ evaluated: 1, changes: [] });
   });
 
   it("a permit that names an agent is satisfied by that agent's verified grant alone, never by a declared name or a rejected grant; `check` warns about the permit", async () => {

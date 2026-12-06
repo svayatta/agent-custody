@@ -114,6 +114,9 @@ describe("offline policy simulation", () => {
     expect(report).toMatchObject({ total: 3, evaluated: 0, complete: false, changes: [] });
     expect(report.skipped.every((s) => s.reason.startsWith("non-policy gate:"))).toBe(true);
     expect(report.skipped.map((s) => s.receiptId)).toEqual(receipts.map((p) => p.receiptId));
+    // a Rego deny string that reads like a gate message: the reason names the rule, so the policy ran and is replayed
+    const regoDeny = { ...receipts[1]!, policy: { ...receipts[1]!.policy!, reasons: ["data.agentcustody.deny"], errors: ["delegation grant holds no refunds for this customer"] } };
+    expect(simulatePolicy(ALLOW, [regoDeny])).toMatchObject({ evaluated: 1, skipped: [] });
     const hiddenFailure = privateView(receipts[1]!, { args: { mode: "clear" }, result: { mode: "digest" }, facts: { mode: "clear" } }).predicate;
     expect(simulatePolicy(ALLOW, [hiddenFailure])).toMatchObject({ evaluated: 0, complete: false, changes: [], skipped: [{ reason: expect.stringContaining("cannot establish complete Cedar inputs") }] });
     const observedFailure = { ...hiddenFailure, policy: { ...hiddenFailure.policy!, enforced: false }, execution: { status: "executed" as const, result: {}, resultDigest: digestOf({}), provenance: "observed" as const } };
