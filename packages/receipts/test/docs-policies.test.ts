@@ -166,7 +166,7 @@ describe("docs/policies.md examples", () => {
     expect(d(req("stripe.refund", {}, { customer: { verified: true } }))).toMatchObject({ decision: "deny", errors: [] });
     // the agent's own claim of verification is not the gateway's fact
     expect(d(req("stripe.refund", { amount: 1, customer: { verified: true } })).decision).toBe("deny");
-    // deny wins over allow, with its string as the reason
-    expect(d(req("stripe.refund", { amount: 1 }, { customer: { verified: true, flagged: true } }))).toMatchObject({ decision: "deny", reasons: ["this customer is flagged for review"] });
+    // deny wins over allow: the reason names the rule, and its string is in errors, which a private capture rule withholds
+    expect(d(req("stripe.refund", { amount: 1 }, { customer: { verified: true, flagged: true } }))).toMatchObject({ decision: "deny", reasons: ["data.agentcustody.deny"], errors: ["this customer is flagged for review"] });
   });
 });
