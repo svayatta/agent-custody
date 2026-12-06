@@ -204,12 +204,13 @@ describe("the tenant portal", () => {
     expect(call.body.get("mode")).toBe("subscription");
     expect(call.body.get("line_items[0][price]")).toBe("price_team");
     expect(call.body.get("client_reference_id")).toBe("acme");
+    expect(call.body.get("subscription_data[metadata][tenant]")).toBe("acme");
     expect(call.body.get("success_url")).toBe("https://app.example.test/?upgraded=1");
     const t0 = Math.floor(Date.now() / 1000);
     const event = (id: string, created: number, type: string, object: Record<string, unknown>) => JSON.stringify({ id, created, type, data: { object } });
     const signed = (payload: string, secret = WHSEC) => { const t = Math.floor(Date.now() / 1000); return `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${payload}`).digest("hex")}`; };
     const post = (payload: string, sig: string) => fetch(new URL("/stripe/webhook", portal.url), { method: "POST", headers: { "content-type": "application/json", "stripe-signature": sig }, body: payload });
-    const completed = event("evt_1", t0, "checkout.session.completed", { id: "cs_test_1", client_reference_id: "acme", customer: "cus_1", subscription: "sub_1" });
+    const completed = event("evt_1", t0, "checkout.session.completed", { id: "cs_test_1", client_reference_id: "acme", customer: "cus_1", subscription: "sub_1", payment_status: "paid" });
     expect((await post(completed, signed(completed, "whsec_wrong"))).status).toBe(400);
     expect((await post(completed, signed(completed))).status).toBe(200);
     expect((await tenancy.tenant("acme"))!.plan).toBe("team");
@@ -457,6 +458,25 @@ describe("email verification and account linking (issue #103)", () => {
     const session = again.setCookies.find((c) => c.startsWith("custody_session="))!.split(";")[0]!;
     expect(readSession(SECRET, session.split("=")[1]!)).toBe(uid);
     gh = { id: 4242, email: "Octo@Example.com" };
+  });
+
+  it("a provider identity stays with the account that has it: another account cannot link it, and another identity of that provider with the account's address does not sign in to the account", async () => {
+    const vera = (await new PortalStore(db).userByEmail("vera@example.com"))!;
+    const dana = browser(`custody_session=${signSession(SECRET, (await new PortalStore(db).userByEmail("dana@example.com"))!.id)}`);
+    gh = { id: 888, email: "Someone@Else.com" };
+    try {
+      const taken = await ghSignIn(dana.cookieValue(), true);
+      expect(taken.status).toBe(409);
+      expect(taken.text).toMatch(/linked to another agent-custody account/);
+      expect((await dana.call("GET", "/api/me")).json.identities).not.toContain("github");
+      const still = await ghSignIn();
+      expect(readSession(SECRET, still.setCookies.find((c) => c.startsWith("custody_session="))!.split(";")[0]!.split("=")[1]!)).toBe(vera.id);
+      // a GitHub identity that the account does not know, with the address of the account
+      gh = { id: 999, email: "Vera@Example.com" };
+      const other = await ghSignIn();
+      expect([other.status, other.setCookies.some((c) => c.startsWith("custody_session="))]).toEqual([409, false]);
+      expect(other.text).toMatch(/signs in with another GitHub account/);
+    } finally { gh = { id: 4242, email: "Octo@Example.com" }; }
   });
 });
 
@@ -819,7 +839,8 @@ describe("roles, invites, and two-step sign-in", () => {
 
     expect((await hit("GET", "/api/overview", undefined, invitee.cookie)).status).toBe(200);
     expect((await hit("POST", `/api/members/${invitee.id}/remove`, {}, owner.cookie)).json).toEqual({ removed: true });
-    expect((await hit("GET", "/api/overview", undefined, invitee.cookie)).status).toBe(409);
+    // the removal ends the sessions of the removed member
+    expect((await hit("GET", "/api/overview", undefined, invitee.cookie)).status).toBe(401);
   });
 
   it("an invite sent before the tenant enforced single sign-on cannot be accepted afterwards", async () => {
@@ -1234,6 +1255,7 @@ describe("enterprise sign-in", () => {
     store = new PortalStore(db);
     await tenancy.addTenant("sso-co", "sso-co", "test");
     await tenancy.addTenant("other-co", "other-co", "test");
+    await tenancy.addTenant("move-co", "move-co", "test");
   }, 60_000);
   afterAll(async () => { await p3?.close(); });
 
@@ -1351,7 +1373,7 @@ describe("enterprise sign-in", () => {
     expect((await me(mal)).role).toBe("readonly");
     const malId = (await store.userByEmail("mal@sso.example"))!.id;
     expect((await post(`api/members/${malId}/remove`, {}, owner)).status).toBe(200);
-    expect((await me(mal)).tenant).toBeNull();
+    expect((await me(mal)).status).toBe(401);
 
     const again = await signIn("sso-co", { email: "mal@sso.example" });
     expect([again.status, sessionOf(again)]).toEqual([403, undefined]);
@@ -1388,10 +1410,11 @@ describe("enterprise sign-in", () => {
     const owner = `custody_session=${signSession(SECRET, boss.id)}`;
     const reg = await post("api/register", { email: "uv2@sso.example", password: "a-long-enough-password" });
     expect(reg.status).toBe(200);
-    const uvCookie = sessionOf(reg)!;
     const uv = (await store.userByEmail("uv2@sso.example"))!;
     await store.addMember(uv.id, "sso-co", "admin");
     expect((await post(`api/members/${uv.id}/remove`, {}, owner)).status).toBe(200);
+    expect((await me(sessionOf(reg)!)).status).toBe(401);
+    const uvCookie = sessionOf(await post("api/login", { email: "uv2@sso.example", password: "a-long-enough-password" }))!;
 
     expect((await post("api/onboard", { tenant: "uv-own", name: "Uv Two", company: "Uv Own" }, uvCookie)).status).toBe(200);
     expect(await store.roleOf(uv.id, "uv-own")).toBe("owner");
@@ -1405,6 +1428,47 @@ describe("enterprise sign-in", () => {
     expect((await post("api/members", { email: "uv2@sso.example", role: "reviewer" }, owner)).status).toBe(200);
     const back = sessionOf(await signIn("sso-co", { email: "uv2@sso.example" }))!;
     expect(await me(back)).toMatchObject({ tenant: "sso-co", role: "reviewer" });
+  });
+
+  it("a subject that the provider gives to a new person does not sign in to the account of the address", async () => {
+    await setup("sso-co", "sso.example");
+    const first = await signIn("sso-co", { email: "kim@sso.example", sub: "kim-1" });
+    expect(first.status).toBe(200);
+    const recycled = await signIn("sso-co", { email: "kim@sso.example", sub: "kim-2" });
+    expect([recycled.status, sessionOf(recycled)]).toEqual([403, undefined]);
+    expect(await me(sessionOf(await signIn("sso-co", { email: "kim@sso.example", sub: "kim-1" }))!)).toMatchObject({ email: "kim@sso.example", tenant: "sso-co" });
+    // a SAML transient subject is new at each sign-in: the address names the person, in one link, and a person
+    // with a persistent subject at the provider does not sign in through a transient one
+    const conf = (await store.ssoOf("sso-co"))!;
+    await expect(store.findOrCreateSsoUser(conf, { subject: "_t0", email: "kim@sso.example", transient: true })).rejects.toThrow(/another identity/);
+    const tia = await store.findOrCreateSsoUser(conf, { subject: "_t1", email: "tia@sso.example", transient: true });
+    expect((await store.findOrCreateSsoUser(conf, { subject: "_t2", email: "tia@sso.example", transient: true })).id).toBe(tia.id);
+    expect((await db.query("SELECT subject FROM portal_identities WHERE user_id = $1", [tia.id])).rows).toEqual([{ subject: "transient:tia@sso.example" }]);
+    // once the provider gives a persistent subject, a transient sign-in is refused also for its linked row
+    expect((await store.findOrCreateSsoUser(conf, { subject: "P-tia", email: "tia@sso.example" })).id).toBe(tia.id);
+    await expect(store.findOrCreateSsoUser(conf, { subject: "_t3", email: "tia@sso.example", transient: true })).rejects.toThrow(/another identity/);
+    // a persistent subject never takes the form that the portal keeps for transient sign-ins
+    await expect(store.findOrCreateSsoUser(conf, { subject: "transient:tia@sso.example", email: "tia@sso.example" })).rejects.toThrow(/transient/);
+  });
+
+  it("a change of the provider, its OIDC client, or the protocol unlinks the members, so each signs in with the new subject; a removal unlinks too", async () => {
+    const at = (issuer: string, protocol: "oidc" | "saml" = "oidc") => ({ tenant: "move-co", protocol, config: protocol === "oidc" ? { ...oidc, issuer } : { entryPoint: `${issuer}/sso`, idpCert: "unused", idpIssuer: issuer }, domains: ["move.example"], defaultRole: "readonly" as Role, enforced: false });
+    const lee = (conf: Awaited<ReturnType<typeof store.ssoOf>>, subject: string) => store.findOrCreateSsoUser(conf!, { subject, email: "lee@move.example" });
+    await store.setSso(at("https://old.move.example"));
+    const first = await lee(await store.ssoOf("move-co"), "lee-1");
+    // the same provider with other settings keeps the links
+    await store.setSso({ ...at("https://old.move.example"), defaultRole: "reviewer" });
+    await expect(lee(await store.ssoOf("move-co"), "lee-x")).rejects.toThrow(/another identity/);
+    // another client at the same issuer can give other subjects
+    await store.setSso({ ...at("https://old.move.example"), config: { ...oidc, issuer: "https://old.move.example", clientId: "client-2" } });
+    expect((await lee(await store.ssoOf("move-co"), "lee-c")).id).toBe(first.id);
+    await store.setSso(at("https://new.move.example"));
+    expect((await lee(await store.ssoOf("move-co"), "lee-2")).id).toBe(first.id);
+    await store.setSso(at("https://new.move.example", "saml"));
+    expect((await lee(await store.ssoOf("move-co"), "lee-3")).id).toBe(first.id);
+    expect(await store.removeSso("move-co")).toBe(true);
+    await store.setSso(at("https://new.move.example", "saml"));
+    expect((await lee(await store.ssoOf("move-co"), "lee-4")).id).toBe(first.id);
   });
 
   it("a removal holds by address after the account is made again under a new id", async () => {
@@ -1435,7 +1499,7 @@ describe("enterprise sign-in", () => {
     expect(await store.roleOf((await store.userByEmail("lab@sso.example"))!.id, "sso-co")).toBe("readonly");
   });
 
-  it("an enforced tenant refuses a member's password and GitHub sign-in, ends their password session, and takes members from the provider only", async () => {
+  it("an enforced tenant refuses a member's password and GitHub sign-in, ends their password session, and takes members from the provider, with the role that an invite gives", async () => {
     await setup("sso-co", "sso.example", { enforced: true });
     const pat = await verifiedUser("pat@sso.example", "sso-co", "reviewer");
     expect((await me(`custody_session=${signSession(SECRET, pat.id)}`)).status).toBe(401);
@@ -1454,9 +1518,13 @@ describe("enterprise sign-in", () => {
     const sso = sessionOf(await signIn("sso-co", { email: "pat@sso.example" }))!;
     expect(await me(sso)).toMatchObject({ email: "pat@sso.example", role: "reviewer", sso: { enforced: true } });
     await store.setRole("sso-co", pat.id, "owner");
-    const invite = await post("api/members", { email: "new@sso.example", role: "readonly" }, sso);
-    expect(invite.status).toBe(409);
-    expect(((await invite.json()) as any).error).toMatch(/identity provider/);
+    // an invite takes effect at the provider's sign-in, so a removed member can come back with the invited role
+    expect(await me(sessionOf(await signIn("sso-co", { email: "rex@sso.example" }))!)).toMatchObject({ role: "readonly" });
+    const rexId = (await store.userByEmail("rex@sso.example"))!.id;
+    expect((await post(`api/members/${rexId}/remove`, {}, sso)).status).toBe(200);
+    expect((await signIn("sso-co", { email: "rex@sso.example" })).status).toBe(403);
+    expect((await post("api/members", { email: "rex@sso.example", role: "admin" }, sso)).status).toBe(200);
+    expect(await me(sessionOf(await signIn("sso-co", { email: "rex@sso.example" }))!)).toMatchObject({ tenant: "sso-co", role: "admin" });
     // not enforced: the password works again
     await setup("sso-co", "sso.example");
     expect((await post("api/login", { email: "pat@sso.example", password: "a-long-enough-password" })).status).toBe(200);
@@ -1491,8 +1559,9 @@ describe("enterprise sign-in", () => {
     const requestId = /ID="([^"]+)"/.exec(inflateRawSync(Buffer.from(to.searchParams.get("SAMLRequest")!, "base64")).toString())![1]!;
 
     const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
+    let n = 0;
     const response = (inResponseTo: string, email: string) => {
-      const assertion = `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a1" Version="2.0" IssueInstant="${iso(0)}"><saml:Issuer>${idpIssuer}</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${email}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="${inResponseTo}" Recipient="${acs}" NotOnOrAfter="${iso(300_000)}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="${iso(-60_000)}" NotOnOrAfter="${iso(300_000)}"><saml:AudienceRestriction><saml:Audience>${sp}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion>`;
+      const assertion = `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a${++n}" Version="2.0" IssueInstant="${iso(0)}"><saml:Issuer>${idpIssuer}</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${email}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="${inResponseTo}" Recipient="${acs}" NotOnOrAfter="${iso(300_000)}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="${iso(-60_000)}" NotOnOrAfter="${iso(300_000)}"><saml:AudienceRestriction><saml:Audience>${sp}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion>`;
       const s = new SignedXml({ privateKey: keys.privateKey.export({ format: "pem", type: "pkcs8" }) as string, signatureAlgorithm: "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", canonicalizationAlgorithm: "http://www.w3.org/2001/10/xml-exc-c14n#" });
       s.addReference({ xpath: "//*[local-name(.)='Assertion']", transforms: ["http://www.w3.org/2000/09/xmldsig#enveloped-signature", "http://www.w3.org/2001/10/xml-exc-c14n#"], digestAlgorithm: "http://www.w3.org/2001/04/xmlenc#sha256" });
       s.computeSignature(assertion, { location: { reference: "//*[local-name(.)='Issuer']", action: "after" } });
@@ -1504,8 +1573,15 @@ describe("enterprise sign-in", () => {
     expect((await acsPost(response(requestId, "sam@saml.example"))).status).toBe(400); // the cookie did not come back
     expect((await acsPost(response("_other", "sam@saml.example"), flow)).status).toBe(401); // an answer to another request
     expect((await acsPost(response(requestId, "sam@elsewhere.example"), flow)).status).toBe(403); // the wrong domain
-    const done = await acsPost(response(requestId, "Sam@SAML.example"), flow);
+    expect((await acsPost(response(requestId, "Sam@SAML.example"), flow)).status).toBe(401); // the request has its answer
+    const next = await get("auth/sso/saml-co");
+    const nextFlow = next.headers.get("set-cookie")!.split(";")[0]!;
+    const answer = response(/ID="([^"]+)"/.exec(inflateRawSync(Buffer.from(new URL(next.headers.get("location")!).searchParams.get("SAMLRequest")!, "base64")).toString())![1]!, "Sam@SAML.example");
+    const done = await acsPost(answer, nextFlow);
     expect(done.status).toBe(200);
+    // the same response posted again signs nobody in
+    const replay = await acsPost(answer, nextFlow);
+    expect([replay.status, sessionOf(replay)]).toEqual([401, undefined]);
     expect(done.headers.getSetCookie().find((c) => c.startsWith("custody_saml="))).toContain("Max-Age=0");
     expect(readSessionVia(SECRET, sessionOf(done)!.split("=")[1])).toBe("sso:saml-co");
     expect(await me(sessionOf(done)!)).toMatchObject({ email: "sam@saml.example", role: "reviewer", sso: { protocol: "saml" } });
