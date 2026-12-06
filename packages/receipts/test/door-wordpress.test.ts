@@ -349,7 +349,7 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
       expect(counts.acd_challenge_counts!.expires).toBeLessThanOrEqual(now + 61);
       // a minute after the first check of an address, its count starts again
       const value = counts.acd_challenge_counts!.value;
-      const older = { acd_challenge_counts: { ...counts.acd_challenge_counts!, value: Object.fromEntries(Object.entries(value).map(([k, [start, n]]) => [k, [start - 60, n]])) } };
+      const older: Transients = { acd_challenge_counts: { ...counts.acd_challenge_counts!, value: Object.fromEntries(Object.entries(value).map(([k, [start, n]]) => [k, [start - 60, n] as [number, number]])) } };
       const [same, later] = php([from("203.0.113.7", counts), from("203.0.113.7", older)]);
       expect([same!.requests.length, later!.requests.length]).toEqual([0, 1]);
     });
