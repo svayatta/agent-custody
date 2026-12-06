@@ -1,7 +1,8 @@
 /-
 SHA-256 (FIPS 180-4) in plain Lean, so that the executable model hashes exactly what the TypeScript and Python
-verifiers hash. It is checked against the FIPS examples in `Vectors.lean`. The proofs never look inside it: they take
-the node hash as an injective function, which is the property a collision-resistant hash is trusted for.
+verifiers hash. It is checked against the FIPS examples in `Vectors.lean`. One proof looks inside it: `hash_size`, at
+the end of this file, shows that the digest is 32 bytes for every input. No proof shows that `hash` is the function of
+FIPS 180-4; the examples, the vectors and the fuzzer test that. No theorem assumes that `hash` has no collision.
 -/
 namespace AgentCustodySpec.Sha256
 
@@ -65,5 +66,53 @@ def hash (msg : ByteArray) : ByteArray := Id.run do
     for s in [24, 16, 8, 0] do
       out := out.push (x >>> s.toUInt32).toUInt8
   return out
+
+end AgentCustodySpec.Sha256
+
+/-! ## The width of the digest -/
+
+namespace AgentCustodySpec.Sha256
+
+/-- `block` answers 8 words. -/
+private theorem block_size (h : Array UInt32) (b : ByteArray) (off : Nat) : (block h b off).size = 8 := by
+  unfold block
+  simp [Id.run]
+  rfl
+
+/-- The loops of `hash` as folds: `block` over the block indexes, then 4 bytes for each word of the state. -/
+private theorem hash_eq_fold (msg : ByteArray) :
+    hash msg =
+      (List.foldl (fun h i => block h (pad msg) (64 * i)) h0 (List.range' 0 ((pad msg).size / 64))).foldl
+        (fun out x => (((out.push (x >>> 24).toUInt8).push (x >>> 16).toUInt8).push (x >>> 8).toUInt8).push x.toUInt8)
+        (ByteArray.emptyWithCapacity 32) := by
+  unfold hash
+  simp [Id.run]
+  rfl
+
+/-- The state stays 8 words over every block. -/
+private theorem blocks_size (p : ByteArray) : ∀ (l : List Nat) (h : Array UInt32), h.size = 8 →
+    (l.foldl (fun h i => block h p (64 * i)) h).size = 8 := by
+  intro l
+  induction l with
+  | nil => intro h hh; exact hh
+  | cons i l ih => intro h _; exact ih _ (block_size _ _ _)
+
+/-- Each word of the state adds 4 bytes. -/
+private theorem bytes_size : ∀ (l : List UInt32) (out : ByteArray),
+    (l.foldl
+      (fun out x => (((out.push (x >>> 24).toUInt8).push (x >>> 16).toUInt8).push (x >>> 8).toUInt8).push x.toUInt8)
+      out).size = out.size + 4 * l.length := by
+  intro l
+  induction l with
+  | nil => intro out; rfl
+  | cons x l ih => intro out; rw [List.foldl_cons, ih]; simp only [ByteArray.size_push, List.length_cons]; omega
+
+/--
+The digest is 32 bytes, for every input. The proof unfolds `hash`: the state is 8 words before and after every block,
+and the output loop pushes 4 bytes for each word. It says nothing more about the digest.
+-/
+theorem hash_size (msg : ByteArray) : (hash msg).size = 32 := by
+  rw [hash_eq_fold, ← Array.foldl_toList, bytes_size, Array.length_toList, blocks_size _ _ _ rfl]
+  rfl
 
 end AgentCustodySpec.Sha256

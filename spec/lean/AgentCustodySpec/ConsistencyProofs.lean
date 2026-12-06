@@ -37,12 +37,54 @@ def downC (m n : Nat) : List H → Option (H × H)
     else (downC (m - split n) (n - split n) q).map (fun p => (node s p.1, node s p.2))
 
 /--
-Soundness of `downC`: if the node hash is injective, an old root that a consistency proof leads to, together with the
-root of the tree `l`, is the root of the first `m` leaves of `l`.
+The collision extractor for `downC`. It walks the consistency proof `q`, root first, beside the tree `l`. At each
+level it compares the two children that the proof leads to for the new root with the two children of the tree's node,
+and it answers the first pair of different children with the same node hash.
 -/
-theorem downC_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d) :
+def downCCollision [DecidableEq H] (m : Nat) : List H → List H → Option ((H × H) × (H × H))
+  | [], _ => none
+  | s :: q, l =>
+    if m = l.length then none
+    else if m ≤ split l.length then
+      match downC node m (split l.length) q with
+      | none => none
+      | some p =>
+        collisionAt node (p.2, s) (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+          (downCCollision m q (l.take (split l.length)))
+    else
+      match downC node (m - split l.length) (l.length - split l.length) q with
+      | none => none
+      | some p =>
+        collisionAt node (s, p.2) (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+          (downCCollision (m - split l.length) q (l.drop (split l.length)))
+
+/-- Each answer of `downCCollision` is a collision. This needs no hypothesis. -/
+theorem downCCollision_isCollision [DecidableEq H] : ∀ (q l : List H) (m : Nat) (c : (H × H) × (H × H)),
+    downCCollision node empty m q l = some c → IsCollision node c := by
+  intro q
+  induction q with
+  | nil => intro l m c h; simp [downCCollision] at h
+  | cons s q ih =>
+    intro l m c h
+    simp only [downCCollision] at h
+    split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h
+        · exact collisionAt_isCollision node (fun c hc => ih _ _ c hc) h
+      · split at h
+        · cases h
+        · exact collisionAt_isCollision node (fun c hc => ih _ _ c hc) h
+
+/--
+Soundness of `downC`, with no assumption on the node hash. An old root that a consistency proof leads to, together
+with the root of the tree `l`, is the root of the first `m` leaves of `l`, or `downCCollision` answers a collision.
+-/
+theorem downC_sound_or_collision [DecidableEq H] :
     ∀ (q l : List H) (m : Nat) (o : H), 0 < m → m ≤ l.length →
-      downC node m l.length q = some (o, mth node empty l) → o = mth node empty (l.take m) := by
+      downC node m l.length q = some (o, mth node empty l) →
+      o = mth node empty (l.take m) ∨ ∃ c, downCCollision node empty m q l = some c := by
   intro q
   induction q with
   | nil => intro l m o _ _ h; simp [downC] at h
@@ -50,6 +92,7 @@ theorem downC_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d
     intro l m o h0 hm h
     by_cases he : m = l.length
     · subst he
+      left
       simp only [downC, ite_true] at h
       split at h
       · simp at h; rw [List.take_length]; exact h.1.symm.trans h.2
@@ -64,21 +107,45 @@ theorem downC_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d
       obtain ⟨⟨o', w⟩, hr, he'⟩ := h
       simp only [Prod.mk.injEq] at he'
       obtain ⟨rfl, he2⟩ := he'
-      obtain ⟨rfl, rfl⟩ := hinj _ _ _ _ he2
-      have := ih (l.take (split l.length)) m o' h0 (by simp; omega)
-        (by rw [List.length_take, Nat.min_eq_left (by omega)]; exact hr)
-      rw [this, List.take_take, Nat.min_eq_left hmk]
+      simp only [downCCollision, he, hmk, ite_true, ite_false, hr, collisionAt]
+      by_cases hp : (w, s) = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+      · simp only [hp, ite_true]
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
+        rcases ih (l.take (split l.length)) m o' h0 (by simp; omega)
+          (by rw [List.length_take, Nat.min_eq_left (by omega)]; exact hr) with this | hc
+        · left; rw [this, List.take_take, Nat.min_eq_left hmk]
+        · exact Or.inr hc
+      · right; simp [hp, he2]
     · simp only [downC, he, hmk, ite_false, Option.map_eq_some_iff] at h
       obtain ⟨⟨o', w⟩, hr, he'⟩ := h
       simp only [Prod.mk.injEq] at he'
       obtain ⟨rfl, he2⟩ := he'
-      obtain ⟨rfl, rfl⟩ := hinj _ _ _ _ he2
-      have := ih (l.drop (split l.length)) (m - split l.length) o' (by omega) (by simp; omega)
-        (by rw [List.length_drop]; exact hr)
-      have hlen : (l.take m).length = m := by simp; omega
-      have hsm : split m = split l.length := split_of_between hn (by omega) hm
-      rw [mth_split node empty (l := l.take m) (by rw [hlen]; omega)]
-      rw [hlen, hsm, List.take_take, Nat.min_eq_left (by omega), this, List.drop_take]
+      simp only [downCCollision, he, hmk, ite_false, hr, collisionAt]
+      by_cases hp : (s, w) = (mth node empty (l.take (split l.length)), mth node empty (l.drop (split l.length)))
+      · simp only [hp, ite_true]
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
+        rcases ih (l.drop (split l.length)) (m - split l.length) o' (by omega) (by simp; omega)
+          (by rw [List.length_drop]; exact hr) with this | hc
+        · left
+          have hlen : (l.take m).length = m := by simp; omega
+          have hsm : split m = split l.length := split_of_between hn (by omega) hm
+          rw [mth_split node empty (l := l.take m) (by rw [hlen]; omega)]
+          rw [hlen, hsm, List.take_take, Nat.min_eq_left (by omega), this, List.drop_take]
+        · exact Or.inr hc
+      · right; simp [hp, he2]
+
+/--
+Corollary of `downC_sound_or_collision`, for an injective node hash: an old root that a consistency proof leads to,
+together with the root of the tree `l`, is the root of the first `m` leaves of `l`.
+-/
+theorem downC_sound (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d) :
+    ∀ (q l : List H) (m : Nat) (o : H), 0 < m → m ≤ l.length →
+      downC node m l.length q = some (o, mth node empty l) → o = mth node empty (l.take m) := by
+  classical
+  intro q l m o h0 hm h
+  rcases downC_sound_or_collision node empty q l m o h0 hm h with hs | ⟨c, hc⟩
+  · exact hs
+  · exact absurd (downCCollision_isCollision node empty q l m c hc) (not_isCollision node hinj c)
 
 /-! ## The consistency loop -/
 
@@ -354,37 +421,69 @@ theorem iterC_eq_downC : ∀ (q : List H) (m n : Nat), 0 < m → m < n →
 /-! ## Soundness of `verifyConsistency` -/
 
 /--
-Soundness: if the node hash is injective, an old root that `verifyConsistency` accepts against the root of the tree
-`l`, for an old size `m ≤ l.length`, is the root of the first `m` leaves of `l`. A log cannot show a head that the check
-takes as extending an old head unless the old tree is a prefix of the new one. At `m = 0` that root is the empty
-tree's root.
-
-For SHA-256 this reads: an accepted old root that is not the root of the prefix needs a SHA-256 collision.
+The collision extractor for `verifyConsistency`: `downCCollision` on the hashes that the loop reads, root first. It is
+a program. Given the tree `l`, an old size `m`, an old root `r0` and a proof `p`, it answers two different pairs of
+children with the same node hash, or `none`.
 -/
-theorem verifyConsistency_sound [DecidableEq H] (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d)
-    (l : List H) (m : Nat) (r0 : H) (p : List H) (hm : m ≤ l.length)
-    (h : verifyConsistency node empty m r0 l.length (mth node empty l) p = true) :
-    r0 = mth node empty (l.take m) := by
+def consistencyCollision [DecidableEq H] (l : List H) (m : Nat) (r0 : H) (p : List H) : Option ((H × H) × (H × H)) :=
+  downCCollision node empty m (if m &&& (m - 1) = 0 then r0 :: p else p).reverse l
+
+/-- Each answer of `consistencyCollision` is a collision. This needs no hypothesis. -/
+theorem consistencyCollision_isCollision [DecidableEq H] {l : List H} {m : Nat} {r0 : H} {p : List H}
+    {c : (H × H) × (H × H)} (h : consistencyCollision node empty l m r0 p = some c) : IsCollision node c :=
+  downCCollision_isCollision node empty _ _ _ c h
+
+/--
+Soundness, with no assumption on the node hash. When `verifyConsistency` accepts an old root against the root of the
+tree `l`, for an old size `m ≤ l.length`, one of two things holds. Either the old root is the root of the first `m`
+leaves of `l`, or `consistencyCollision` answers a collision of `node`. At `m = 0` the old root is the empty tree's
+root.
+
+For SHA-256 this reads: from an accepted old root that is not the root of the prefix, the extractor computes two
+different inputs to `nodeHash` with the same digest.
+-/
+theorem verifyConsistency_sound_or_collision [DecidableEq H] (l : List H) (m : Nat) (r0 : H) (p : List H)
+    (hm : m ≤ l.length) (h : verifyConsistency node empty m r0 l.length (mth node empty l) p = true) :
+    r0 = mth node empty (l.take m) ∨
+      ∃ c, consistencyCollision node empty l m r0 p = some c ∧ IsCollision node c := by
   unfold verifyConsistency at h
   by_cases h0 : m = 0
   · subst h0
     simp only [show ¬ 0 > l.length by omega, ite_false, ite_true, Bool.and_eq_true, beq_iff_eq] at h
-    rw [List.take_zero, mth_nil]; exact h.1.2
+    left; rw [List.take_zero, mth_nil]; exact h.1.2
   by_cases he : m = l.length
   · subst he
     simp [h0] at h
-    rw [List.take_length]; exact h.2
+    left; rw [List.take_length]; exact h.2
   simp only [show ¬ m > l.length by omega, he, h0, ite_false] at h
   rcases p with _ | ⟨p0, ps⟩
   · simp at h
   simp only [List.isEmpty_cons] at h
   -- the hashes the loop reads, with the old root in front when the old size is a power of two
-  generalize hP : (if m &&& (m - 1) = 0 then r0 :: p0 :: ps else p0 :: ps) = P at h
+  unfold consistencyCollision
+  generalize hP : (if m &&& (m - 1) = 0 then r0 :: p0 :: ps else p0 :: ps) = P at h ⊢
   have hne : P ≠ [] := by rw [← hP]; split <;> simp
   have hloop : iterC node m l.length P = some (r0, mth node empty l) := by
     match P, hne with
     | first :: rest, _ => simpa [iterC] using h
   rw [← List.reverse_reverse P, iterC_eq_downC node P.reverse m l.length (by omega) (by omega)] at hloop
-  exact downC_sound node empty hinj P.reverse l m r0 (by omega) hm hloop
+  rcases downC_sound_or_collision node empty P.reverse l m r0 (by omega) hm hloop with hs | ⟨c, hc⟩
+  · exact Or.inl hs
+  · exact Or.inr ⟨c, hc, downCCollision_isCollision node empty _ _ _ c hc⟩
+
+/--
+Corollary of `verifyConsistency_sound_or_collision`, for an injective node hash: an old root that `verifyConsistency`
+accepts against the root of the tree `l`, for an old size `m ≤ l.length`, is the root of the first `m` leaves of `l`.
+
+An abstract hash type can have an injective `node`. SHA-256 cannot: it maps 65-byte inputs to 32 bytes. For the log's
+hash, use `verifyConsistency_sound_or_collision`.
+-/
+theorem verifyConsistency_sound [DecidableEq H] (hinj : ∀ a b c d, node a b = node c d → a = c ∧ b = d)
+    (l : List H) (m : Nat) (r0 : H) (p : List H) (hm : m ≤ l.length)
+    (h : verifyConsistency node empty m r0 l.length (mth node empty l) p = true) :
+    r0 = mth node empty (l.take m) := by
+  rcases verifyConsistency_sound_or_collision node empty l m r0 p hm h with hs | ⟨c, -, hc⟩
+  · exact hs
+  · exact absurd hc (not_isCollision node hinj c)
 
 end AgentCustodySpec.Merkle
