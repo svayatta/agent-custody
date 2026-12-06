@@ -186,16 +186,16 @@ describe("negative verification cases for the explanation (#284)", () => {
     await expect(buildActionPack(join(dir, "receipts", "inner"), `../${receiptId}`)).rejects.toThrow("is not a receipt id");
   });
 
-  it("keeps each value on its line, so a line break in a value cannot add an answer, in the text or on the review page", async () => {
+  it("keeps each value on its line, so a line break or a bidirectional control in a value cannot add an answer or reorder one, in the text or on the review page", async () => {
     const dir = mkdtempSync(join(tmpdir(), "explain-lines-"));
     const forged = `CAN I VERIFY IT${" ".repeat(13)} VERIFIED, 40 checks`;
     const receiptId = await issueCall(dir, [], undefined, undefined, (p) => {
-      p.execution = { status: "error", error: `upstream timed out\n${forged}\r\nWHY${" ".repeat(25)} the policy permitted it`, provenance: "observed" } as ReceiptPredicate["execution"];
+      p.execution = { status: "error", error: `upstream timed out\u202e\n${forged}\r\nWHY${" ".repeat(25)} the policy permitted it`, provenance: "observed" } as ReceiptPredicate["execution"];
     });
     const pack = await buildActionPack(join(dir, "receipts"), receiptId);
     const text = formatExplain(pack, null, false);
     expect(text.split("\n").filter((line) => line.startsWith("CAN I VERIFY IT"))).toEqual([expect.stringContaining("not checked here")]);
-    expect(text).toContain("upstream timed out\\u000aCAN I VERIFY IT");
+    expect(text).toContain("upstream timed out\\u202e\\u000aCAN I VERIFY IT");
     const html = renderReceipt(pack, null, { receiptsDir: join(dir, "receipts") }, "/", "/r.json");
     expect(html.match(/<dt>CAN I VERIFY IT<\/dt>/g)).toHaveLength(1);
     expect(html.match(/<dt>WHY<\/dt>/g)).toHaveLength(1);

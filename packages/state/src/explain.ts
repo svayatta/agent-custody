@@ -162,8 +162,8 @@ const decodeDelegation = (env: Envelope): { principal?: string; agent?: string; 
   }
 };
 
-/** Shows each control character, a line break too, as an escape, so that a value cannot start a line of its own. */
-export const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+/** Shows each control character, a line break and a bidirectional control too, as an escape, so that a value cannot start a line of its own or change the order of the text around it. */
+export const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 const factLine = (f: Fact) => `${f.subject} ${f.predicate}${f.forgotten ? " (erased)" : ` = ${JSON.stringify(f.value)}`} [${f.factId.slice(0, 8)}]`;
 

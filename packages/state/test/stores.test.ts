@@ -99,7 +99,7 @@ describe("write-through stores", () => {
     ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "stores-")), "ledger.jsonl"));
     const stores = [mem0Store(new MemoryClient({ apiKey: "test-key", host: mem0.url }), { userId: "user_42" }), zepStore(new ZepClient({ apiKey: "test-key", baseUrl: zep.url }), { userId: "user_42" })];
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
+    await createMemoryServer(ledger, { stores, requireGateway: true, allowPlainDigest: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
     client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(b);
   });

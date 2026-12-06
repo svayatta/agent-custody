@@ -6,6 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { digestOf, dsseSign, dsseVerify, verifyBundle, type Envelope, type KeyPair, type PublicKeyRef, type ReceiptBundle } from "@agent-custody/receipts";
 import { blastRadius, loadReceipts, type BlastRadius } from "./blast.ts";
+import { oneLine } from "./explain.ts";
 import type { Fact, Ledger, LedgerEvent } from "./ledger.ts";
 
 export const PACK_TYPE = "https://agent-custody.dev/custody-pack/v0.1";
@@ -63,20 +64,28 @@ function receiptResult(bundle: ReceiptBundle): unknown {
   }
 }
 
-/** What a memory.forget or memory.sweep receipt recorded for one fact; null for a receipt of another tool, or one that does not name the fact. */
-function forgetRecord(bundle: ReceiptBundle, factId: string): { valueDigest: unknown; digestKind: unknown; erasedFromLedger: boolean; verification: Record<string, string> | null; removedFrom: string[] | null } | null {
+/** What a memory.forget or memory.sweep receipt recorded for one fact, and who recorded it; null for a receipt of another tool, or one that does not name the fact. */
+function forgetRecord(bundle: ReceiptBundle, factId: string) {
   type Entry = { factId?: unknown; valueDigest?: unknown; digestKind?: unknown; verification?: Record<string, string>; removedFrom?: string[] };
-  let tool: unknown;
+  type Predicate = { tool?: { name?: unknown; provenance?: unknown }; issuer?: { kind?: unknown; keyid?: unknown }; reconciliation?: unknown; execution?: { status?: unknown; result?: { isError?: unknown } } };
+  let p: Predicate | undefined;
   try {
-    tool = (JSON.parse(Buffer.from(bundle.envelope.payload, "base64").toString()) as { predicate?: { tool?: { name?: unknown } } }).predicate?.tool?.name;
+    p = (JSON.parse(Buffer.from(bundle.envelope.payload, "base64").toString()) as { predicate?: Predicate }).predicate;
   } catch {
     return null;
   }
-  const result = receiptResult(bundle) as (Entry & { erasedFromLedger?: unknown; forgotten?: unknown }) | null;
-  if (!result || typeof result !== "object") return null;
+  const result = receiptResult(bundle) as (Entry & { erasedFromLedger?: unknown; stillHeld?: unknown; forgotten?: unknown }) | null;
+  if (!p || !result || typeof result !== "object") return null;
+  const tool = p.tool?.name;
   const entry: Entry | undefined = tool === "memory.forget" ? result : tool === "memory.sweep" && Array.isArray(result.forgotten) ? (result.forgotten as Entry[]).find((e) => e?.factId === factId) : undefined;
   if (entry?.factId !== factId) return null;
-  return { valueDigest: entry.valueDigest, digestKind: entry.digestKind, erasedFromLedger: result.erasedFromLedger === true, verification: entry.verification ?? null, removedFrom: entry.removedFrom ?? null };
+  return {
+    valueDigest: entry.valueDigest, digestKind: entry.digestKind, erasedFromLedger: result.erasedFromLedger === true,
+    verification: entry.verification ?? null, removedFrom: entry.removedFrom ?? null,
+    issuer: p.issuer, observed: p.tool?.provenance === "observed", reconciled: p.reconciliation !== undefined,
+    // A sweep reports what is still held for all its facts together, so any entry fails each of them.
+    stillHeld: p.execution?.status !== "executed" || p.execution.result?.isError === true || !Array.isArray(result.stillHeld) || result.stillHeld.length > 0,
+  };
 }
 
 export async function buildPack(ledger: Ledger, receiptsDir: string, factId: string, opts: { captureKey?: Buffer } = {}): Promise<CustodyPack> {
@@ -136,11 +145,13 @@ export interface PackVerification {
 }
 
 /**
- * Verifies the pack's own signature and digest, then every receipt inside it against the gateway's keys when given,
- * that every event's source receipt is present, and that the forget is certified: the forget event cites a signed
- * memory.forget or memory.sweep receipt whose result erased this fact, with the digest that the event records.
+ * Verifies the pack's own signature and digest, then every receipt inside it against the issuer keys when given,
+ * that every event's source receipt is present, and that the forget is certified: the forget event cites a
+ * memory.forget or memory.sweep receipt that a key in gatewayKeys signed as the gateway's observed record of the call,
+ * whose result erased this fact with the digest that the event records, holds the value nowhere, and has the store
+ * outcomes that the pack shows. Without gatewayKeys, no forget is certified.
  */
-export function verifyPack(envelope: Envelope, packKeys: PublicKeyRef[], receiptKeys?: { issuerKeys: PublicKeyRef[]; principalKeys?: PublicKeyRef[]; logKeys?: PublicKeyRef[]; upstreamKeys?: PublicKeyRef[] }): PackVerification {
+export function verifyPack(envelope: Envelope, packKeys: PublicKeyRef[], receiptKeys?: { issuerKeys: PublicKeyRef[]; gatewayKeys?: PublicKeyRef[]; principalKeys?: PublicKeyRef[]; logKeys?: PublicKeyRef[]; upstreamKeys?: PublicKeyRef[] }): PackVerification {
   const checks: PackCheck[] = [];
   const add = (name: string, ok: boolean, detail?: string) => {
     checks.push(detail === undefined ? { name, ok } : { name, ok, detail });
@@ -164,26 +175,37 @@ export function verifyPack(envelope: Envelope, packKeys: PublicKeyRef[], receipt
   const signed = new Set<string>();
   if (receiptKeys) {
     for (const [id, bundle] of Object.entries(pack.receipts)) {
-      const r = verifyBundle(bundle, { issuerKeys: receiptKeys.issuerKeys, principalKeys: receiptKeys.principalKeys ?? [], ...(receiptKeys.logKeys ? { logKeys: receiptKeys.logKeys } : {}), ...(receiptKeys.upstreamKeys ? { upstreamKeys: receiptKeys.upstreamKeys } : {}) });
+      const r = verifyBundle(bundle, { issuerKeys: [...receiptKeys.issuerKeys, ...(receiptKeys.gatewayKeys ?? [])], principalKeys: receiptKeys.principalKeys ?? [], ...(receiptKeys.logKeys ? { logKeys: receiptKeys.logKeys } : {}), ...(receiptKeys.upstreamKeys ? { upstreamKeys: receiptKeys.upstreamKeys } : {}) });
       add(`receipt ${id.slice(0, 8)} verifies`, r.ok, r.ok ? undefined : r.checks.filter((c) => !c.ok).map((c) => c.name).join(", "));
       if (r.ok && r.statement && r.statement.predicate.receiptId !== id) add(`receipt ${id.slice(0, 8)} is the receipt it claims to be`, false);
       else if (r.ok) signed.add(id);
     }
   } else {
-    add("receipts checked against the gateway's keys", false, "no issuer key given; pass --issuer-key to check the receipts inside the pack");
+    add("receipts checked against the gateway's keys", false, "no issuer key given; pass --issuer-key or --gateway-key to check the receipts inside the pack");
   }
   const ev = pack.history.find((e) => e.kind === "forget");
   if (pack.forget || ev) {
     // A result of the right shape proves nothing. Only a signed receipt of the memory server's forget or sweep, in step with the event, does.
     const rid = ev && ev.source.receiptId === pack.forget?.receiptId ? ev.source.receiptId : null;
     const record = rid && signed.has(rid) ? forgetRecord(pack.receipts[rid]!, pack.factId) : null;
+    const gatewayKeys = receiptKeys?.gatewayKeys ?? [];
+    const gate = rid && record && gatewayKeys.length ? dsseVerify(pack.receipts[rid]!.envelope, gatewayKeys) : null;
+    const outcomes = Object.entries(record?.verification ?? {});
+    const unverified = outcomes.filter(([, o]) => o === "unverified").map(([store]) => store);
+    const holding = outcomes.filter(([, o]) => o !== "verified" && o !== "unverified").map(([store, o]) => `${store} ${o}`);
     let problem: string | null = null;
     if (!ev || !rid || !(rid in pack.receipts)) problem = "forget receipt not in the pack";
-    else if (!signed.has(rid)) problem = "forget receipt not verified against the gateway's keys";
+    else if (!signed.has(rid)) problem = "forget receipt not verified against the given keys";
     else if (!record) problem = "the receipt is not a memory.forget or memory.sweep result for this fact";
+    else if (!gatewayKeys.length) problem = "no gateway key given; pass --gateway-key to certify a forget";
+    else if (!gate?.ok || record.issuer?.keyid !== gate.keyid || record.issuer?.kind !== "gateway") problem = "the forget receipt is not signed by a given gateway key as the gateway";
+    else if (!record.observed || record.reconciled) problem = "the forget receipt is not the gateway's observed record of the call";
     else if (!record.erasedFromLedger) problem = "the receipt records no erasure from the ledger";
     else if (record.valueDigest !== ev.valueDigest || record.digestKind !== ev.digestKind) problem = "the receipt's digest differs from the forget event's";
-    add("forget receipt names this fact and records the erasure", problem === null, problem ?? undefined);
+    else if (record.stillHeld) problem = "the receipt records that the value is still held";
+    else if (digestOf(pack.forget!.verification) !== digestOf(record.verification) || digestOf(pack.forget!.removedFrom) !== digestOf(record.removedFrom)) problem = "the pack's store outcomes differ from the receipt's";
+    else if (holding.length) problem = `a store still holds the value: ${holding.join(", ")}`;
+    add("forget receipt names this fact and records the erasure", problem === null, problem ?? (unverified.length ? `stores unverified: ${unverified.join(", ")}` : undefined));
   }
   return { ok: checks.every((c) => c.ok), checks, pack };
 }
@@ -196,5 +218,5 @@ export function formatPack(p: CustodyPack): string {
   if (p.holds.length) lines.push(`holds: ${p.holds.map((e) => (e.kind === "hold" || e.kind === "release" ? `${e.kind} by ${e.actor} (${e.reason})` : e.kind)).join("; ")}`);
   if (p.forget) lines.push(`forgotten at ${p.forget.event.txTime} by ${(p.forget.event as { actor: string }).actor}; receipt ${p.forget.receiptId?.slice(0, 8) ?? "none"}; stores: ${p.forget.verification ? Object.entries(p.forget.verification).map(([k, v]) => `${k}=${v}`).join(", ") : "none"}`);
   lines.push(`blast radius: ${p.blast.receipts.length} later call(s), ${p.blast.derivedFacts.length} derived belief(s), ${p.blast.stillBelieved.length} still believed${p.blast.withheld?.length ? `; INCOMPLETE: ${p.blast.withheld.length} later call(s) withhold what the agent had been shown under a capture rule and may depend on it` : ""}`);
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

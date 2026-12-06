@@ -16,7 +16,7 @@ import { formatReport, runAll, SCENARIOS } from "./evals.ts";
 import { ledgerUnderTest, overwriteStoreUnderTest } from "./evals-ledger.ts";
 import { loadScenarios, signReport, verifyReport } from "./evals-file.ts";
 import { buildPack, formatPack, signPack, verifyPack } from "./pack.ts";
-import { buildActionPack, formatExplain, signActionPack, verifyActionPack } from "./explain.ts";
+import { buildActionPack, formatExplain, oneLine, signActionPack, verifyActionPack } from "./explain.ts";
 import { serveReview, writeReview } from "./review.ts";
 import { buildCaseFile, renderCaseFile, verifyCaseFile, verifyCaseHtml } from "./case-file.ts";
 import { validateReceiptSearch } from "./search.ts";
@@ -98,8 +98,9 @@ async function unvouched(ledger: Ledger) {
 
 const USAGE = `agent-custody-memory <command>
 
-  serve --ledger <ledger.jsonl|ledger.sqlite|postgres://…> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--retention 'org=P365D,team:*=P90D']
+  serve --ledger <ledger.jsonl|ledger.sqlite|postgres://…> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--allow-plain-digest] [--retention 'org=P365D,team:*=P90D']
                                                    --forget-key-env names a secret kept outside the ledger; forgotten values then leave an HMAC. Without it, no digest.
+                                                   --allow-plain-digest lets a caller ask for a plain sha256 with keepDigest true; without it, that call is refused.
                                                    the memory server over stdio; run it as the receipts gateway's upstream.
                                                    --key signs every result for its receipt, so executions verify as attested by this server.
                                                    By default it refuses calls that did not come through the gateway.
@@ -130,8 +131,9 @@ const USAGE = `agent-custody-memory <command>
   pack --ledger <ledger> --receipts <dir> --fact <factId> --out <pack.json> --sign <key>
                                                    everything about one fact as one signed artefact: history with receipts, blast radius,
                                                    holds, the forget certificate and what the stores answered. For counsel and auditors.
-  pack --verify <pack.json> --key <pub> [--issuer-key <pub>] [--principal-key <pub>]
-                                                   checks the pack's signature and every receipt inside it
+  pack --verify <pack.json> --key <pub> [--issuer-key <pub>] [--gateway-key <pub>] [--principal-key <pub>]
+                                                   checks the pack's signature and every receipt inside it; a forget is
+                                                   certified only from a receipt that a --gateway-key signed
   explain --receipts <dir> --receipt <receiptId> [--ledger <ledger>] [--issuer-key <pub>] [--principal-key <pub>] [--log-key <pub>] [--json]
                                                    one action, answered: who, who authorized it, what was allowed, what the agent saw, what it did,
                                                    why, the evidence, whether it verifies, what depended on it, what needs reversal.
@@ -168,14 +170,14 @@ async function main(argv: string[]): Promise<number> {
   const [cmd, ...rest] = argv;
   switch (cmd) {
     case "serve": {
-      const { values } = parseArgs({ args: rest, options: { ledger: { type: "string" }, "allow-direct": { type: "boolean", default: false }, http: { type: "boolean", default: false }, port: { type: "string", default: "8790" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "direct-token-env": { type: "string" }, key: { type: "string" }, "forget-key-env": { type: "string" }, retention: { type: "string" } } });
+      const { values } = parseArgs({ args: rest, options: { ledger: { type: "string" }, "allow-direct": { type: "boolean", default: false }, http: { type: "boolean", default: false }, port: { type: "string", default: "8790" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "direct-token-env": { type: "string" }, key: { type: "string" }, "forget-key-env": { type: "string" }, "allow-plain-digest": { type: "boolean", default: false }, retention: { type: "string" } } });
       if (!values.ledger) throw new Error("serve needs --ledger");
       const ledger = new Ledger(values.ledger, forgetKeyFrom(values["forget-key-env"]));
       // Printed after the startup line, which supervisors and tests read first for the address.
-      const digestWarning = values["forget-key-env"] ? "" : "agent-custody-memory: no --forget-key-env; forgotten values leave no digest, unless a forget asks for a plain sha256 with keepDigest true, which is guessable for short values. Set a forget key to keep a keyed digest.";
+      const digestWarning = values["forget-key-env"] ? "" : values["allow-plain-digest"] ? "agent-custody-memory: no --forget-key-env, and --allow-plain-digest: a forget with keepDigest true leaves a plain sha256, which is guessable for short values. Set a forget key." : "agent-custody-memory: no --forget-key-env; forgotten values leave no digest. Set a forget key to keep a keyed digest.";
       const identity = values.key ? loadPrivateKey(values.key) : undefined;
       const retention = values.retention ? parseRetention(values.retention) : undefined;
-      const common = { requireGateway: !values["allow-direct"], ...(identity ? { identity } : {}), ...(retention ? { retention } : {}) };
+      const common = { requireGateway: !values["allow-direct"], ...(identity ? { identity } : {}), ...(retention ? { retention } : {}), ...(values["allow-plain-digest"] ? { allowPlainDigest: true } : {}) };
       if (values.http) {
         if (!values["token-env"]) throw new Error("serve --http needs --token-env: the gateways' token is what tells a gateway from any other caller");
         const token = process.env[values["token-env"]];
@@ -270,13 +272,13 @@ async function main(argv: string[]): Promise<number> {
       return regressed ? 1 : 0;
     }
     case "pack": {
-      const { values } = parseArgs({ args: rest, options: { "capture-key-env": { type: "string" }, ledger: { type: "string" }, receipts: { type: "string" }, fact: { type: "string" }, out: { type: "string" }, sign: { type: "string" }, verify: { type: "string" }, key: { type: "string", multiple: true }, "issuer-key": { type: "string", multiple: true }, "principal-key": { type: "string", multiple: true }, json: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { "capture-key-env": { type: "string" }, ledger: { type: "string" }, receipts: { type: "string" }, fact: { type: "string" }, out: { type: "string" }, sign: { type: "string" }, verify: { type: "string" }, key: { type: "string", multiple: true }, "issuer-key": { type: "string", multiple: true }, "gateway-key": { type: "string", multiple: true }, "principal-key": { type: "string", multiple: true }, json: { type: "boolean", default: false } } });
       if (values.verify) {
         if (!values.key?.length) throw new Error("pack --verify needs --key <pub>");
-        const r = verifyPack(JSON.parse(readFileSync(values.verify, "utf8")), values.key.map(loadPublicKey), values["issuer-key"]?.length ? { issuerKeys: values["issuer-key"].map(loadPublicKey), principalKeys: (values["principal-key"] ?? []).map(loadPublicKey) } : undefined);
+        const r = verifyPack(JSON.parse(readFileSync(values.verify, "utf8")), values.key.map(loadPublicKey), values["issuer-key"]?.length || values["gateway-key"]?.length ? { issuerKeys: (values["issuer-key"] ?? []).map(loadPublicKey), gatewayKeys: (values["gateway-key"] ?? []).map(loadPublicKey), principalKeys: (values["principal-key"] ?? []).map(loadPublicKey) } : undefined);
         if (values.json) console.log(JSON.stringify(r, null, 2));
         else {
-          for (const c of r.checks) console.log(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`);
+          for (const c of r.checks) console.log(oneLine(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`));
           console.log(`\nRESULT: ${r.ok ? "VERIFIED" : "NOT VERIFIED"}`);
           if (r.pack) console.log("\n" + formatPack(r.pack));
         }
@@ -329,7 +331,7 @@ async function main(argv: string[]): Promise<number> {
         const result = /\.json$/i.test(values["verify-case"]) ? verifyCaseFile(JSON.parse(text), keys) : verifyCaseHtml(text, keys);
         if (values.json) console.log(JSON.stringify(result, null, 2));
         else {
-          for (const c of result.checks) console.log(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`);
+          for (const c of result.checks) console.log(oneLine(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`));
           if (result.answers !== undefined) console.log(`\nTHE TEN ANSWERS, rebuilt from the signed receipt and the file's ledger snapshot (trust these, not a saved copy):\n${result.answers}`);
           console.log(`\nRESULT: ${result.ok ? "VERIFIED" : "NOT VERIFIED"}`);
           if (!result.complete) console.log("INCOMPLETE: missing evidence, unknown or withheld beliefs, or no ledger; dependency and reversal answers remain limited.");
