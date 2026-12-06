@@ -4,6 +4,32 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-06
+
+### Breaking changes and operator steps
+
+**Gateway, door, egress witness, ACS guardian and SDK operators**
+
+- Every object in these configs, at every depth, refuses a key that it does not know. A config with a stray key that starts today does not start after the upgrade. The key was never in force.
+- Before you upgrade, run `agent-custody check --config <file>` of this release on each gateway, door, and egress config. The image runs it at every start. Each `unknown key` line names a key that was never in force: correct its spelling or remove it. Then check what the corrected setting does, because it is in force from now on. An ACS or SDK config has no `check`: start it once with this release, and the error names each key.
+
+**Code that loads a config**
+
+- `loadConfig`, `loadDoorConfig`, `loadEgressConfig`, `loadAcsGuardianConfig`, and `loadSdkConfig` throw an `Error` whose message is one line, `<file> is not a valid config: <path>: <problem>; …`. Before, they threw a `ZodError`.
+
+**Custom issuers, and code that reads `FlushResult` or a host's status**
+
+- An `Issuer` has `refused()`, so a custom issuer needs it.
+- A flush sets aside a receipt that the log refuses with a 400, 413, or 422 as `outbox/<id>.json.refused`, and goes on with the next entry. `FlushResult.refused` lists the receipts set aside in that flush. `GET /health` on the HTTP gateway and the well-known documents of the door, the Worker door, and the egress witness add `refusedReceipts`.
+- To send a refused receipt, remove the cause and rename the file to `<id>.json`.
+
+**File log users (`logFile`, `agent-custody log --file`)**
+
+- An append fsyncs its line before it returns: one fsync per append, whose cost depends on the disk.
+- `log-admin import` reads the file as the log does: a last line with no newline is not a leaf.
+
+### All changes
+
 - **Config: a config can name its version, and a version this release does not read is refused** (Part of svayatta/pm#129). The gateway, door, egress witness, ACS guardian, and SDK configs take a `version` field. A later release that renames or removes a key will read a new version. A config written for that release is then refused here by its version, and is never read as this release's. A config without `version` is version 1, so every config that loads today still loads. There is no operator step.
   - **Change:** this release reads version 1 only. `loadConfig`, `loadDoorConfig`, `loadEgressConfig`, `loadAcsGuardianConfig`, and `loadSdkConfig` refuse any other version before anything starts, `check` reports it, and the Worker door refuses it in `DOOR_CONFIG`. The error says which versions this release reads: `version: this release reads config version 1, not 2`. It comes first, before any key that this release does not know, because a config of a later version is likely to have some.
   - New tests in `packages/receipts/test/config-keys.test.ts` and `test/door-worker-io.test.ts`. Each loader loads version 1 and a config without a version, and refuses `2` and `"1"` with the versions it reads. A gateway config of version 2 with an unknown key is told its version first. `check` and the Worker door refuse version 2. On main, the 8 new tests fail.
