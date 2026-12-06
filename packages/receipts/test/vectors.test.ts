@@ -44,7 +44,7 @@ describe("conformance vectors", () => {
 
   for (const c of audit.cases as any[]) {
     it(`audit: ${c.name}`, () => {
-      const r = auditExtends(c.older, c.newer, c.proof, c.keys.map(keyOf));
+      const r = auditExtends(c.older, c.newer, c.proof, c.keys.map(keyOf), c.logId, c.witnessKeys ? { witnessKeys: c.witnessKeys.map(keyOf) } : {});
       expect({ ok: r.ok, failing: r.checks.filter((x) => !x.ok).map((x) => x.name) }).toEqual(c.expected);
     });
   }

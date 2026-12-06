@@ -17,7 +17,7 @@ import { consistencyProof, inclusionProof, leafHash, rootOf } from "../src/log.t
 import { fileLog, serveLog, type LogSink } from "../src/log-sink.ts";
 import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
-import { verifyBundle, type VerifyOptions } from "../src/verify.ts";
+import { auditExtends, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { stripeSignature } from "../src/upstream.ts";
 import { buildFixture, buildSdkFixture } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
@@ -315,6 +315,16 @@ for (const variant of ["clear", "private"] as const) {
     }), ...C });
   }
   addCase({ name: "resigned-approval-repeated-signer", description: "The receipt's approval record names the same trusted signer two times for a 1-of-1 approval. Each approver key id counts once: `approval consistent with execution` fails.", bundle: resigned(clearBundle, clearGatewayKey, (st) => { st.predicate.approval!.approverKeyids = [st.predicate.approval!.approverKeyids[0]!, st.predicate.approval!.approverKeyids[0]!]; }), ...C });
+  addCase({ name: "resigned-approval-unverified-signer", description: "The approval envelope, in the receipt and in its precommit, gets a second signature entry that names the second human's key id over bytes that key never signed, and the approval record names both key ids for a 1-of-1 approval. Both humans' keys are trusted. A key id counts only for a signature that verified over the approval: `approval signatures (human keys)` and `authorization approval was valid` fail.", bundle: resigned(clearBundle, clearGatewayKey, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString()) as AuthorizationStatement;
+    for (const a of [st.predicate.approval!, original.predicate.approval!]) {
+      const env = a.envelope as Envelope;
+      a.envelope = { ...env, signatures: [...env.signatures, { keyid: keys["second-human"]!.keyid, sig: Buffer.alloc(64).toString("base64") }] };
+      a.approverKeyids = [...a.approverKeyids, keys["second-human"]!.keyid];
+    }
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, clearGatewayKey);
+  }), ...C, approvalKeys: ["human", "second-human"] });
   addCase({ name: "resigned-precommit-args-clear-receipt-args-withheld", description: "The receipt withholds the arguments and the approval envelope. Its precommit carries the same envelope commitment, and its note names only the envelope, with the arguments in clear. Both withheld paths are read from the precommit's own note, so the precommit's envelope is withheld beside clear arguments: `authorization approval was valid` fails.", bundle: editPrecommit((ap, st) => {
     const commitment = withhold(st.predicate.approval!.envelope).commitment;
     hideEnvelope({ predicate: ap }, commitment);
@@ -450,6 +460,35 @@ addCase({ name: "resigned-policy-inconsistent", description: "Predicate edited s
 addCase({ name: "resigned-args-digest", description: "Request args edited without updating the digest, re-signed with the gateway key.", bundle: resigned(executed, gatewayKey, (st) => { (st.predicate.request.args as Record<string, unknown>).amount = 1; }), ...G, log: glog });
 addCase({ name: "resigned-body-note-without-commitment", description: "The executed receipt's capture note says the provider's delivery body is withheld, the evidence is removed, the result edited, re-signed with the gateway key. A note naming a path the receipt carries no commitment for fails that path's check in both verifiers, and the edited result fails its digest.", bundle: resigned(executed, gatewayKey, (st) => { const ex = st.predicate.execution as { upstream?: unknown; result: { content: { text: string }[] } }; delete ex.upstream; (st.predicate as { capture?: unknown }).capture = { mode: "digest", withheld: [["execution", "upstream", "rawBody"]] }; ex.result.content[0]!.text = "edited"; }), ...G, log: glog });
 addCase({ name: "resigned-result-digest", description: "Execution result edited without updating the result digest, re-signed with the gateway key. The result digest check fails.", bundle: resigned(executed, gatewayKey, (st) => { (st.predicate.execution as { result: unknown }).result = { content: [{ type: "text", text: "edited" }] }; }), ...G, log: glog });
+{
+  // JSON.parse reads 1e400, and a 400-digit integer, as Infinity, which canonical JSON writes as null, as JSON.stringify does
+  const st = decode(executed);
+  (st.predicate.request.args as Record<string, unknown>).count = Infinity;
+  (st.predicate.execution as { result: Record<string, unknown> }).result.total = Infinity;
+  st.predicate.request.argsDigest = st.subject[0]!.digest.sha256 = digestOf(st.predicate.request.args);
+  (st.predicate.execution as { resultDigest: string }).resultDigest = digestOf((st.predicate.execution as { result: unknown }).result);
+  const text = Buffer.from(canonicalize(st).replace('"count":null', '"count":1e400').replace('"total":null', `"total":1${"0".repeat(400)}`));
+  if (!text.includes("1e400")) throw new Error("vectors: the number out of range is not in the statement");
+  const envelope: Envelope = { payloadType: RECEIPT_TYPE, payload: text.toString("base64"), signatures: [{ keyid: gatewayKey.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, text), gatewayKey.privateKey).toString("base64") }] };
+  addCase({ name: "resigned-number-out-of-range", description: "The executed receipt re-signed with an argument written as 1e400 and a result field written as an integer of 401 digits. A JSON parser reads both as a number that is not finite, and canonical JSON writes such a number as null, as JSON.stringify does. The digests were computed that way, so they hold, and no verifier throws; the re-signed receipt loses its inclusion.", bundle: { ...executed, envelope }, ...G, log: glog });
+  // NaN, Infinity and -Infinity are not JSON: every verifier refuses a payload that holds them, as JSON.parse does
+  const literal = Buffer.from(canonicalize(st).replace('"count":null', '"count":NaN').replace('"total":null', '"total":Infinity').replace('"amount":', '"amount":-Infinity,"was":'));
+  if (!literal.includes("-Infinity")) throw new Error("vectors: the literal is not in the statement");
+  const literalEnvelope: Envelope = { payloadType: RECEIPT_TYPE, payload: literal.toString("base64"), signatures: [{ keyid: gatewayKey.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, literal), gatewayKey.privateKey).toString("base64") }] };
+  addCase({ name: "resigned-number-literal-not-json", description: "The executed receipt re-signed with NaN, Infinity and -Infinity written as literals. They are not JSON, so every verifier refuses the payload, as JSON.parse does.", bundle: { ...executed, envelope: literalEnvelope }, ...G, log: glog });
+}
+{
+  // an envelope with one signer is read as dsseVerify reads it: the first signature by a trusted key decides, and no
+  // later signature is read, so every verifier names the same signer
+  const second = generateKeyPair();
+  key("second-gateway", writeApprovalKeyPair(second, join(gfx.dir, "keys"), "second-gateway").pubFile);
+  const payload = Buffer.from(executed.envelope.payload, "base64");
+  const byGateway = executed.envelope.signatures[0]!;
+  const bySecond = { keyid: second.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, payload), second.privateKey).toString("base64") };
+  const two = { issuerKeys: ["gateway", "second-gateway"], principalKeys: ["principal"], logKeys: [] as string[], log: glog };
+  addCase({ name: "two-signatures-first-does-not-verify", description: "The executed receipt with a second signature put first: a signature by another trusted issuer key that does not verify, then the gateway's good signature. The first signature by a trusted key decides, so the envelope fails.", bundle: { ...executed, envelope: { ...executed.envelope, signatures: [{ ...bySecond, sig: Buffer.alloc(64).toString("base64") }, byGateway] } }, ...two });
+  addCase({ name: "two-signatures-first-is-not-the-issuer", description: "The executed receipt with a second good signature put first, by another trusted issuer key. The first signature decides the signer, and the receipt names the gateway's key, so the issuer keyid does not match the signer. The log holds the envelope with one signature, so the inclusion proof fails too.", bundle: { ...executed, envelope: { ...executed.envelope, signatures: [bySecond, byGateway] } }, ...two });
+}
 addCase({ name: "inclusion-proof-wrong-index", description: "The inclusion proof's leaf index changed. The tree head still verifies; the proof does not.", bundle: { ...executed, inclusion: { ...executed.inclusion, leafIndex: executed.inclusion.leafIndex + 1 } }, ...G, log: glog });
 addCase({ name: "log-copy-from-another-log", description: "Verified against a copy of a different log. Everything passes except the recomputed root.", bundle: executed, ...G, log: ["not-the-same-leaf"] });
 
@@ -474,6 +513,25 @@ const dgatewayKey = loadPrivateKey(join(dfx.dir, "keys", "gateway.key"));
   // the same chain with the child's scope escalated beyond the parent's, signed by the planner's real key
   const escalated = createDelegation(planner, { version: "0.1", principal: "user_456", agent: "refunder", scopes: ["stripe.refund", "stripe.payout"], issuedAt: new Date(t0).toISOString(), expiresAt: new Date(t0 + 3600_000).toISOString(), parent });
   addCase({ name: "gateway-chain-executed", description: "A refund by a sub-agent under a two-link delegation chain: the principal granted the planner, whose key the grant names; the planner delegated the refund to the refunder. The chain verifies to the principal's key, the receipt names the refunder and the principal, and every check passes.", bundle: chained, ...D, log: dlog });
+  // the principal's grant and three delegations below it: the longest chain the gateway accepts
+  {
+    const [lead, sub] = [generateKeyPair(), generateKeyPair()];
+    const scopes = ["stripe.refund"];
+    const second = delegateFrom(parent, planner, { agent: "lead", scopes, agentKey: publicKeyToPem(lead.publicKey) });
+    const third = delegateFrom(second, lead, { agent: "sub", scopes, agentKey: publicKeyToPem(sub.publicKey) });
+    const fourth = delegateFrom(third, sub, { agent: "refunder", scopes });
+    const chainHost = await createGatewayHost(loadConfig(dfx.configFile));
+    const call = await chainHost.open(fourth).handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } });
+    await chainHost.close();
+    addCase({ name: "gateway-chain-four-links-executed", description: "A refund under a chain of four links: the principal's grant and three delegations below it, the longest chain the gateway accepts. Every verifier walks four links, and every check passes.", bundle: bundleFile(dfx.receiptsDir, String(call._meta?.[RECEIPT_META_KEY])), ...D, log: logLines(dfx.logFile) });
+  }
+  // a grant's window is [issuedAt, expiresAt): a forwarded call (executed, failed, or error) must sit inside it
+  const grantUntil = (expiresAt: string) => createDelegation(principalKey, { version: "0.1", principal: "user_456", agent: "refunder", scopes: ["stripe.refund"], issuedAt: new Date(t0 - 3600_000).toISOString(), expiresAt });
+  addCase({ name: "resigned-grant-expires-at-receipt-time", description: "The receipt's grant replaced by a direct grant from the principal that expires at the receipt's own timestamp, then the receipt re-signed with the gateway key. The window is half-open, so an executed call at `expiresAt` is outside it: `delegation valid at receipt time` fails; the re-signed receipt also loses its inclusion.", bundle: resigned(chained, dgatewayKey, (st) => { st.predicate.delegation = { envelope: grantUntil(st.predicate.timestamp), provenance: "attested" }; }), ...D, log: dlog });
+  addCase({ name: "resigned-error-after-grant-expired", description: "The receipt re-signed as a call whose upstream threw (status error), under a direct grant from the principal that expired a minute before the receipt's timestamp. An error follows a forward, so the call must sit inside the window: `delegation valid at receipt time` fails; the re-signed receipt also loses its inclusion.", bundle: resigned(chained, dgatewayKey, (st) => {
+    st.predicate.delegation = { envelope: grantUntil(new Date(Date.parse(st.predicate.timestamp) - 60_000).toISOString()), provenance: "attested" };
+    st.predicate.execution = { status: "error", error: "upstream unreachable", provenance: "observed" };
+  }), ...D, log: dlog });
   // #43: a child window that sorts inside the parent's as a string but lies outside it in time. The child's start is
   // written with a +02:00 offset, so its text is "later" than the parent's UTC start while the instant is earlier.
   const childStart = new Date(t0).toISOString().replace("Z", "+02:00"); // = t0 - 2h, written as t0 local
@@ -931,19 +989,35 @@ try {
   addCase({ name: "resigned-guardian-no-policy", description: "The denial re-signed with its policy decision removed: `guardian receipt carries a policy decision` fails.", bundle: resigned(denied, gkey, (st) => { st.predicate.policy = null; }), ...G, log: alog });
 }
 
+// a witness that countersigns the log's heads, for the audit vectors below
+const witness = generateKeyPair();
+keys.witness = { publicKeyPem: publicKeyToPem(witness.publicKey), keyid: witness.keyid };
+pems.witness = keys.witness.publicKeyPem;
 writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, cases }, null, 2) + "\n");
 
 // ---- audit: consistency between two signed tree heads ----
+const otherLogHead = dsseSign(TREEHEAD_TYPE, { ...(JSON.parse(Buffer.from(remoteHeadLater.treeHead.payload, "base64").toString()) as object), log: "another-log" }, logKp);
 const audit = {
   version: "0.2",
-  note: "auditExtends(older, newer, proof, keys): both tree heads must verify against a listed key; the proof is the log's consistency proof between their sizes.",
+  note: "auditExtends(older, newer, proof, keys, logId?, { witnessKeys? }): both tree heads must verify against a listed key and name one log, the expected one when `logId` is given; the proof is the log's consistency proof between their sizes; with `witnessKeys`, a witness key must have countersigned the newer head.",
   cases: [
     { name: "remote-log-extends", description: "The tree head from the first remote receipt and the log's later head, with the proof the log served.", older: remoteBundle.treeHead, newer: remoteHeadLater.treeHead, proof: remoteProof.hashes, keys: ["log"], expected: { ok: true, failing: [] } },
     { name: "remote-log-wrong-order", description: "The same heads the wrong way round.", older: remoteHeadLater.treeHead, newer: remoteBundle.treeHead, proof: remoteProof.hashes, keys: ["log"], expected: { ok: false, failing: ["older is not larger than newer"] } },
     { name: "remote-log-wrong-key", description: "Tree heads checked against the app key, which did not sign them.", older: remoteBundle.treeHead, newer: remoteHeadLater.treeHead, proof: remoteProof.hashes, keys: ["app"], expected: { ok: false, failing: ["older tree head signature", "newer tree head signature"] } },
     { name: "remote-log-bad-proof", description: "A proof with a hash removed.", older: remoteBundle.treeHead, newer: remoteHeadLater.treeHead, proof: remoteProof.hashes.slice(1), keys: ["log"], expected: { ok: false, failing: ["newer log extends older log"] } },
+    { name: "remote-log-other-log", description: "The newer head re-signed by the log key to name another log. Both heads must name one log.", older: remoteBundle.treeHead, newer: otherLogHead, proof: remoteProof.hashes, keys: ["log"], expected: { ok: false, failing: ["both tree heads name the same log"] } },
+    { name: "remote-log-expected-id", description: "The heads checked with the log id they both name.", older: remoteBundle.treeHead, newer: remoteHeadLater.treeHead, proof: remoteProof.hashes, keys: ["log"], logId: "vectors-log", expected: { ok: true, failing: [] } },
+    { name: "remote-log-wrong-id", description: "The heads checked with another log id.", older: remoteBundle.treeHead, newer: remoteHeadLater.treeHead, proof: remoteProof.hashes, keys: ["log"], logId: "another-log", expected: { ok: false, failing: ["both tree heads name the expected log"] } },
+    { name: "remote-log-witnessed", description: "The newer head countersigned by the witness, and the witness required.", older: remoteBundle.treeHead, newer: dsseCountersign(remoteHeadLater.treeHead, witness), proof: remoteProof.hashes, keys: ["log"], witnessKeys: ["witness"], expected: { ok: true, failing: [] } },
+    { name: "remote-log-not-witnessed", description: "The witness required, and the newer head carries no witness signature.", older: remoteBundle.treeHead, newer: remoteHeadLater.treeHead, proof: remoteProof.hashes, keys: ["log"], witnessKeys: ["witness"], expected: { ok: false, failing: ["newer tree head countersigned by a witness"] } },
   ],
 };
+for (const c of audit.cases as { name: string; older: Envelope; newer: Envelope; proof: string[]; keys: string[]; logId?: string; witnessKeys?: string[]; expected: { ok: boolean; failing: string[] } }[]) {
+  // the expected verdicts are what the reference implementation reports
+  const r = auditExtends(c.older, c.newer, c.proof, c.keys.map(keyFrom), c.logId, c.witnessKeys ? { witnessKeys: c.witnessKeys.map(keyFrom) } : {});
+  const got = { ok: r.ok, failing: r.checks.filter((x) => !x.ok).map((x) => x.name) };
+  if (JSON.stringify(got) !== JSON.stringify(c.expected)) throw new Error(`vectors: audit case ${c.name} expects ${JSON.stringify(c.expected)}, the reference reports ${JSON.stringify(got)}`);
+}
 writeFileSync(join(out, "audit.json"), JSON.stringify(audit, null, 2) + "\n");
 
 // ---- the log itself: RFC 6962 roots, RFC 9162 inclusion and consistency proofs ----

@@ -183,13 +183,15 @@ try {
   const failed = [...gatewayReceipts.map((b) => verifyBundle(b, shopKeys)), ...doorReceipts.map((b) => verifyBundle(b, doorKeys))].filter((v) => !v.ok);
   console.log(`   ${doorReceipts.length} door receipts and ${gatewayReceipts.length} gateway receipts, ${failed.length} failing verification`);
   assert.equal(failed.length, 0, JSON.stringify(failed.map((v) => v.checks.filter((c) => !c.ok))));
-  const report = await checkCompleteness({ receiptsDir: audit, verify: shopKeys, source: stripeSource({ secretKey: "rk_test_auditor_read_only", object: "refunds", baseUrl: `${stripeUrl}/` }), tools: ["stripe.refund"], sinceMs: started - 60_000, untilMs: Date.now() + 60_000 });
+  // the shop's gateway keys are the control points: only a receipt one of them signed counts toward complete
+  const report = await checkCompleteness({ receiptsDir: audit, verify: shopKeys, controlPointKeys: shopKeys.issuerKeys, source: stripeSource({ secretKey: "rk_test_auditor_read_only", object: "refunds", baseUrl: `${stripeUrl}/` }), tools: ["stripe.refund"], sinceMs: started - 60_000, untilMs: Date.now() + 60_000 });
   console.log(`   matched to a receipt: ${report.matched.map((m) => m.providerId).join(", ")}`);
   console.log(`   in Stripe with no receipt: ${report.providerOnly.map((m) => `${m.providerId} (£${Number(m.amount) / 100})`).join(", ")}`);
   console.log(`   complete: ${report.complete}`);
   assert.deepEqual(report.matched.map((m) => m.providerId).sort(), ["re_1", "re_2"]);
   assert.deepEqual(report.providerOnly.map((m) => m.providerId), ["re_3"]);
-  assert.deepEqual([report.unverified, report.receiptOnly, report.duplicates, report.forwardedWithoutOutcome], [[], [], [], []]);
+  // each refund's currency is the payment's, which the gateway looked up: the matched refunds agree with Stripe
+  assert.deepEqual([report.unverified, report.receiptOnly, report.duplicates, report.forwardedWithoutOutcome, report.mismatches, report.selfReported, report.unmatchable], [[], [], [], [], [], [], []]);
   assert.equal(report.complete, false);
 
   step(11, "the phone leg: not in this run");

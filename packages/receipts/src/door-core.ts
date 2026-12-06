@@ -823,9 +823,9 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     // a passport not yet valid at this door (its registry's clock is ahead) still keeps the nonce, or the same request
     // could be sent again, and admitted, once the passport's window opens
     const signedPassport = passportEnv ? passportSignedBy(passportEnv, registry) : undefined;
-    const passportAgent = signedPassport?.ok && Date.parse(timestamp) <= Date.parse(signedPassport.passport.expiresAt) ? signedPassport.passport.agent : undefined;
+    const passportAgent = signedPassport?.ok && Date.parse(timestamp) < Date.parse(signedPassport.passport.expiresAt) ? signedPassport.passport.agent : undefined;
     // a grant that is expired or revoked admits no signature again, so it keeps no nonce; one not yet valid keeps it, as a passport does
-    const grantAgent = trustedGrant?.ok && Date.parse(timestamp) <= Date.parse(trustedGrant.delegation.expiresAt) && !revoked(grantChainDigests(presented!)) ? trustedGrant.delegation.agent : undefined;
+    const grantAgent = trustedGrant?.ok && Date.parse(timestamp) < Date.parse(trustedGrant.delegation.expiresAt) && !revoked(grantChainDigests(presented!)) ? trustedGrant.delegation.agent : undefined;
     const keyAgents = [...(grantAgent ? [grantAgent] : []), ...(passportAgent ? [passportAgent] : [])];
     const signature = webBotAuth ? await webBotAuth.verify(signedRequestOf(req), keyAgents) : undefined;
     // the body is read before the arrival is classified: a passport on a write binds to it through Content-Digest

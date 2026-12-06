@@ -7,6 +7,7 @@ claimed, exactly as with the in-process TypeScript SDK: the sidecar trusts what 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import urllib.error
@@ -72,6 +73,43 @@ def no_receipt(e: BaseException) -> str:
 def receipt_id_of(bundle: Dict[str, Any]) -> str:
     payload = json.loads(base64.b64decode(bundle["envelope"]["payload"]))
     return payload["predicate"]["receiptId"]
+
+
+_KEPT_MAX = 1000
+
+
+def _sha(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class _Decisions:
+    """The decision an adapter made before each tool call, kept for the record after the call: one call gets one
+    decision, and its receipt records that decision. The decision holds only for the tool and arguments it was made
+    on; when the call that ran differs, the record decides again on what ran. A host that runs each hook event in a
+    new process keeps nothing here, so the record makes the one decision there."""
+
+    def __init__(self) -> None:
+        self._kept: Dict[str, Any] = {}
+
+    @staticmethod
+    def _key(tool: str, args: Any, session: Optional[Dict[str, Optional[str]]]) -> str:
+        # the host's call id when it gives one, else the call itself
+        s = session or {}
+        return _sha([s.get("id"), s.get("toolUseId")] if s.get("toolUseId") else [tool, args, s.get("id")])
+
+    def keep(self, tool: str, args: Any, session: Optional[Dict[str, Optional[str]]], policy: Any, *, any_args: bool = False) -> None:
+        """Keeps `policy` for this call. With `any_args`, it holds whatever arguments the record sees: a marker, not a decision."""
+        # ponytail: a call whose after-event never comes keeps its entry until _KEPT_MAX newer calls push it out
+        if len(self._kept) >= _KEPT_MAX:
+            self._kept.pop(next(iter(self._kept), None), None)
+        self._kept[self._key(tool, args, session)] = (None if any_args else _sha([tool, args]), policy)
+
+    def take(self, client: "Client", tool: str, args: Any, session: Optional[Dict[str, Optional[str]]]) -> Any:
+        """The decision kept for this call when it was made on this tool and these arguments; else a new one."""
+        kept = self._kept.pop(self._key(tool, args, session), None)
+        if kept is not None and kept[0] in (None, _sha([tool, args])):
+            return kept[1]
+        return client.decide(tool, args, session=session)
 
 
 def _event(tool: str, args: Optional[Dict[str, Any]], model: Optional[str], session: Optional[Dict[str, Optional[str]]]) -> Dict[str, Any]:

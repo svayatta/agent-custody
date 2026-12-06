@@ -38,6 +38,8 @@ step(3, "the auditor lists the provider's refunds for the window and matches eac
 const report = await checkCompleteness({
   receiptsDir: fx.receiptsDir,
   verify: { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile },
+  // the gateway's key is the control point: only a receipt it signed counts toward complete
+  controlPointKeys: [loadPublicKey(fx.gatewayPub)],
   source: stripeSource({ secretKey: KEY, object: "refunds", fetch: standIn }),
   tools: ["stripe.refund"],
   sinceMs: since,
@@ -46,6 +48,6 @@ const report = await checkCompleteness({
 });
 console.log(formatCompleteness(report).replace(/^/gm, "   "));
 
-const ok = report.matched.length === 2 && report.providerOnly.length === 1 && report.providerOnly[0]!.providerId === "re_issued_directly" && !report.complete;
+const ok = report.matched.length === 2 && report.providerOnly.length === 1 && report.providerOnly[0]!.providerId === "re_issued_directly" && report.selfReported.length === 0 && !report.complete;
 if (!ok) throw new Error("unexpected result");
 console.log("\nOK");
