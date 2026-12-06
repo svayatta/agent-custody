@@ -355,6 +355,9 @@ describe("RateLimiter", () => {
     expect(addressKey("2001:db8:1:2::9")).not.toBe(addressKey("2001:db8:1:3::9"));
     expect(addressKey("1.2.3.4")).not.toBe(addressKey("1.2.3.5"));
     expect(addressKey("::ffff:1.2.3.4")).not.toBe(addressKey("::ffff:1.2.3.5"));
+    // an IPv4 client in IPv6 form, mapped or behind NAT64, counts whole
+    expect(addressKey("::ffff:102:304")).not.toBe(addressKey("::ffff:102:305"));
+    expect(addressKey("64:ff9b::102:304")).not.toBe(addressKey("64:ff9b::102:305"));
   });
 });
 

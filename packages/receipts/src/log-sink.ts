@@ -144,7 +144,7 @@ export function clientAddress(req: IncomingMessage, trustProxy = false): string 
 
 /**
  * The key of a client address for a rate limit. An IPv6 address counts by its /64, because one subscriber usually
- * holds a whole /64. An IPv4 address, and an IPv6 address that holds an IPv4 address, count whole.
+ * holds a whole /64. An IPv4 address, and an IPv6 address that holds an IPv4 address (IPv4-mapped or NAT64), count whole.
  */
 export function addressKey(addr: string): string {
   const a = addr.split("%")[0]!;
@@ -152,7 +152,11 @@ export function addressKey(addr: string): string {
   const [head = "", tail = ""] = a.split("::");
   const h = head ? head.split(":") : [];
   const t = a.includes("::") && tail ? tail.split(":") : [];
-  return [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t].slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":") + "::/64";
+  const g = [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t].map((x) => parseInt(x, 16).toString(16));
+  // an IPv4-mapped address (::ffff:0:0/96) or a NAT64 one (64:ff9b::/96) names one IPv4 client
+  const first96 = g.slice(0, 6).join(":");
+  if (first96 === "0:0:0:0:0:ffff" || first96 === "64:ff9b:0:0:0:0") return addr;
+  return g.slice(0, 4).join(":") + "::/64";
 }
 
 /** One log as the handler sees it, whatever stands behind it. */

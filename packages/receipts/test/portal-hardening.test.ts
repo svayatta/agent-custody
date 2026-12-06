@@ -2,7 +2,7 @@
 // registration never changes a tenant that exists, an account that never verified its address cannot keep the address
 // from a single sign-on member, the page writes user data as text, and a disabled tenant reads its log and gets no
 // new key. Postgres runs in-process through PGlite; the identity provider and Stripe are stand-ins.
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { request } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
@@ -385,6 +385,7 @@ describe("a disabled tenant", () => {
       return get(back.pathname.slice(1) + back.search, start.res.headers.get("set-cookie")!.split(";")[0]!);
     };
     expect((await ssoAs("newbie-1", "newbie@late.example")).status).toBe(403);
+    expect(logged).toContain("agent-custody portal: single sign-on for late-co refused: late-co is disabled; it takes no new member");
     expect((await store.members("late-co")).map((m) => m.email)).toEqual(["owner@late.example"]);
     // a member signs in as before
     expect((await ssoAs("owner-1", "owner@late.example")).status).toBe(200);
@@ -421,6 +422,10 @@ describe("a session ends on the server", () => {
     expect((await get("api/me", `${session}.x`)).status).toBe(401);
     expect((await get("api/me", `${session}.`)).status).toBe(401);
     expect((await get("api/me", other)).status).toBe(200);
+    // the record stays an hour past the cookie's end, for a database clock that is behind
+    const body = session.split("=")[1]!.split(".")[0]!;
+    const spent = (await db.query("SELECT expires_at FROM portal_spent WHERE id = $1", [`session:${createHash("sha256").update(body).digest("hex")}`])).rows as { expires_at: string }[];
+    expect(new Date(spent[0]!.expires_at).getTime()).toBe(JSON.parse(Buffer.from(body, "base64url").toString()).e + 3_600_000);
   });
 
   it("turning on two-step sign-in ends the sessions of the account in the same write", async () => {
@@ -548,6 +553,14 @@ describe("a Stripe webhook changes a plan only as payment and the operator allow
     await hook(t0 + 2, "customer.subscription.deleted", { id: "sub_again-2", status: "canceled", metadata: { tenant: "again-co" } });
     await hook(t0 + 2, "checkout.session.completed", { ...checkout("again-co", "paid"), id: "cs_again-2", subscription: "sub_again-2" });
     expect([...(await state("again-co")), (await store.billing("again-co"))?.subscriptionId]).toEqual(["free", "canceled", "sub_again-2"]);
+  });
+
+  it("after a checkout that did not pay, the subscription of a new checkout counts before its checkout arrives", async () => {
+    await tenancy.addTenant("retry-co", "retry-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("retry-co", "unpaid"));
+    await hook(t0 + 1, "checkout.session.async_payment_failed", checkout("retry-co", "unpaid"));
+    await hook(t0 + 2, "customer.subscription.updated", { id: "sub_retry-2", status: "active", metadata: { tenant: "retry-co" } });
+    expect([...(await state("retry-co")), (await store.billing("retry-co"))?.subscriptionId]).toEqual(["team", "active", "sub_retry-2"]);
   });
 
   it("while a subscription is live, the metadata of another subscription does not replace it", async () => {

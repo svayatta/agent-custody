@@ -1444,9 +1444,14 @@ describe("enterprise sign-in", () => {
     const tia = await store.findOrCreateSsoUser(conf, { subject: "_t1", email: "tia@sso.example", transient: true });
     expect((await store.findOrCreateSsoUser(conf, { subject: "_t2", email: "tia@sso.example", transient: true })).id).toBe(tia.id);
     expect((await db.query("SELECT subject FROM portal_identities WHERE user_id = $1", [tia.id])).rows).toEqual([{ subject: "transient:tia@sso.example" }]);
+    // once the provider gives a persistent subject, a transient sign-in is refused also for its linked row
+    expect((await store.findOrCreateSsoUser(conf, { subject: "P-tia", email: "tia@sso.example" })).id).toBe(tia.id);
+    await expect(store.findOrCreateSsoUser(conf, { subject: "_t3", email: "tia@sso.example", transient: true })).rejects.toThrow(/another identity/);
+    // a persistent subject never takes the form that the portal keeps for transient sign-ins
+    await expect(store.findOrCreateSsoUser(conf, { subject: "transient:tia@sso.example", email: "tia@sso.example" })).rejects.toThrow(/transient/);
   });
 
-  it("a change of the provider or the protocol unlinks the members, so each signs in with the new subject; a removal unlinks too", async () => {
+  it("a change of the provider, its OIDC client, or the protocol unlinks the members, so each signs in with the new subject; a removal unlinks too", async () => {
     const at = (issuer: string, protocol: "oidc" | "saml" = "oidc") => ({ tenant: "move-co", protocol, config: protocol === "oidc" ? { ...oidc, issuer } : { entryPoint: `${issuer}/sso`, idpCert: "unused", idpIssuer: issuer }, domains: ["move.example"], defaultRole: "readonly" as Role, enforced: false });
     const lee = (conf: Awaited<ReturnType<typeof store.ssoOf>>, subject: string) => store.findOrCreateSsoUser(conf!, { subject, email: "lee@move.example" });
     await store.setSso(at("https://old.move.example"));
@@ -1454,6 +1459,9 @@ describe("enterprise sign-in", () => {
     // the same provider with other settings keeps the links
     await store.setSso({ ...at("https://old.move.example"), defaultRole: "reviewer" });
     await expect(lee(await store.ssoOf("move-co"), "lee-x")).rejects.toThrow(/another identity/);
+    // another client at the same issuer can give other subjects
+    await store.setSso({ ...at("https://old.move.example"), config: { ...oidc, issuer: "https://old.move.example", clientId: "client-2" } });
+    expect((await lee(await store.ssoOf("move-co"), "lee-c")).id).toBe(first.id);
     await store.setSso(at("https://new.move.example"));
     expect((await lee(await store.ssoOf("move-co"), "lee-2")).id).toBe(first.id);
     await store.setSso(at("https://new.move.example", "saml"));

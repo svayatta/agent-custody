@@ -113,6 +113,20 @@ describe("the admin surface", () => {
     expect(await info.json()).toMatchObject({ operator: "ada" });
   });
 
+  it("the throttle counts an IPv6 client by its /64, and the audit trail keeps the full address", async () => {
+    const f = await fresh();
+    try {
+      const attempt = (ip: string) => send(f.url, "GET", "admin/info", { authorization: "Bearer wrong", "x-forwarded-for": ip });
+      let last = 0;
+      for (let i = 1; i <= 8; i++) last = (await attempt(`2001:db8:5:6::${i}`)).status;
+      expect(last).toBe(429);
+      expect((await attempt("2001:db8:5:7::1")).status).toBe(401);
+      expect((await f.denied()).map((e) => e.actor)).toContain("admin:unauthenticated@2001:db8:5:6::2");
+    } finally {
+      await f.close();
+    }
+  });
+
   it("behind a trusted proxy the throttle keys on the address the proxy appended, the rightmost, so one client's failures do not lock out another and a forged leftmost entry does not escape", async () => {
     const f = await fresh();
     try {
