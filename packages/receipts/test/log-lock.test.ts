@@ -1,7 +1,7 @@
 // One lock design for the files that many processes write: the local log, its prune, and the outbox.
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { breakLock, takeLock, withLock } from "../src/lock.ts";
@@ -11,7 +11,15 @@ import { pruneLog } from "../src/retention.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "mlock-"));
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
-const ownerBody = (o: object) => JSON.stringify({ token: "other", host: hostname(), ...o });
+/** The host name and PID space that this process records in a lock, read from a lock that it takes. */
+const here = (() => {
+  const lock = join(dir(), "probe.lock");
+  const release = takeLock(lock, 60_000)!;
+  const { host, pidSpace } = JSON.parse(readFileSync(lock, "utf8")) as { host: string; pidSpace?: string };
+  release();
+  return { host, pidSpace };
+})();
+const ownerBody = (o: object) => JSON.stringify({ token: "other", ...here, ...o });
 const deadPid = () => {
   const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" });
   return Number(child.stdout);
@@ -50,6 +58,25 @@ describe("the lock", () => {
   it("judges an owner on this host with no start time by age, as an owner on another host, because its PID can be another process now", () => {
     const lock = join(dir(), "x.lock");
     writeFileSync(lock, ownerBody({ pid: process.pid }));
+    expect(takeLock(lock, 60_000)).toBeUndefined();
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    expect(takeLock(lock, 60_000)).toBeTypeOf("function");
+  });
+
+  it("keeps the lock of a live owner that recorded a start time when the start time cannot be compared now, at any age", () => {
+    const lock = join(dir(), "x.lock");
+    const own = processStamp(process.pid)!;
+    // a stamp from the other source stands for a start time that this process cannot read now (a `ps` that fails)
+    writeFileSync(lock, ownerBody({ pid: process.pid, start: `${own.startsWith("proc:") ? "ps" : "proc"}:unreadable now` }));
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+    expect(takeLock(lock, 60_000)).toBeUndefined();
+  });
+
+  it("judges an owner with this host name in another PID namespace or boot by age: after a reboot, its PID and start time can be those of this process", () => {
+    const lock = join(dir(), "x.lock");
+    writeFileSync(lock, ownerBody({ pid: process.pid, start: processStamp(process.pid), pidSpace: "pid:[1] another-boot" }));
     expect(takeLock(lock, 60_000)).toBeUndefined();
     const old = new Date(Date.now() - 120_000);
     utimesSync(lock, old, old);
