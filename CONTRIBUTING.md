@@ -28,7 +28,7 @@ packages/python/      the Python client package: agent_custody, tests run with u
 packages/state/       the state package: src, test, examples
 deploy/               containers for the log, the witness, and the gateway: compose files, Kubernetes manifests, and the runbook; under door/, the door's Worker template and its WordPress plugin
 site/                 the website, generated from this repository's markdown by VitePress
-spec/lean/            a Lean 4 model of the verifier's core with machine-checked proofs and a differential fuzzer; not shipped
+spec/lean/            a Lean 4 model of the verifier's Merkle checks with machine-checked proofs and a differential fuzzer; not shipped
 ```
 
 ## Files that change together
