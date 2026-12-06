@@ -18,7 +18,7 @@ The door decides each comment, login, registration, and lost-password request be
 * Humans: a visitor must pass a Cloudflare Turnstile or hCaptcha challenge. A signed-in user needs no challenge for a comment or another form. Login, registration, and lost password always need it.
 * Strict: each submission must pass the challenge.
 
-In each preset, also in Watch, the door turns off the XML-RPC methods that make a comment or sign in, for each form that it protects. It also refuses a REST batch request with a protected form in it. The door decides one request at a time, so it cannot decide these requests.
+In each preset, also in Watch, the door turns off the XML-RPC methods that make a comment or sign in, for each form that it protects. While it protects comments, the site also takes no trackbacks. The door also refuses a request to the WordPress REST batch endpoint with a protected form in it. The door cannot decide these requests as it decides a form, so it refuses them.
 
 The door signs a receipt for each decision with a key that stays on your site, and appends the hash of the receipt to an agent-custody log. The receipt shows what arrived, what the policy decided, and what WordPress answered. A person with your public key can verify a receipt without trust in you or in the log's operator.
 

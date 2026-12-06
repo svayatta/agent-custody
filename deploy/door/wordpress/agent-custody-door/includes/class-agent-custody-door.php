@@ -271,13 +271,15 @@ CEDAR;
 	// ---- the arrival ----
 
 	/**
-	 * The segments of a path: decoded once, in lower case, with no line break at the end, and with no empty, `.` or `..`
-	 * segment. WordPress matches a REST route with `$`, which also matches before a line break at the end.
+	 * The segments of a path: decoded once, in lower case, with no backslash or line break at the end, and with no
+	 * empty, `.` or `..` segment. WordPress removes the slashes and backslashes at the end of a REST route
+	 * (`untrailingslashit`), and then matches the route with `$`, which also matches before a line break at the end. The
+	 * door removes these characters in each order, so it matches each spelling that WordPress matches.
 	 */
 	private static function segments( $path ) {
 		$out = array();
 		foreach ( explode( '/', strtolower( rawurldecode( (string) $path ) ) ) as $segment ) {
-			$segment = rtrim( $segment, "\r\n" );
+			$segment = rtrim( $segment, "\\\r\n" );
 			if ( '..' === $segment ) {
 				array_pop( $out );
 			} elseif ( '' !== $segment && '.' !== $segment ) {

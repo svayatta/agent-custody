@@ -20,7 +20,8 @@ const hasPhp = spawnSync("php", ["-r", "exit(function_exists('sodium_crypto_sign
 // A call with `wordpress` runs a hook of the plugin file in the harness's stand-in for WordPress.
 interface Call { fn: string; args: unknown[]; http?: { status: number; body: string } | { error: string }; wordpress?: Record<string, unknown> }
 interface Row { status: string; decision: string; bundle: string }
-interface Answer { result?: unknown; error?: string; died?: { status: number; message: string } | null; rows?: Record<string, Row>; requests: { method: string; url: string; headers?: Record<string, string>; body?: string; timeout?: number }[] }
+type Transients = Record<string, { value: Record<string, [number, number]>; expires: number }>;
+interface Answer { result?: unknown; error?: string; died?: { status: number; message: string } | null; rows?: Record<string, Row>; transients?: Transients; requests: { method: string; url: string; headers?: Record<string, string>; body?: string; timeout?: number }[] }
 function php(calls: Call[]): Answer[] {
   const run = spawnSync("php", [harness], { input: JSON.stringify(calls), encoding: "utf8" });
   if (run.status !== 0) throw new Error(`php exited with ${run.status}: ${run.stderr}${run.stdout}`);
@@ -241,14 +242,20 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
     expect(answers.map((a) => a.result)).toEqual(["comment", "login", "register", "lostpassword", "lostpassword", null, "login", "login", null, null, null, null, "form", "form", "form", null, "form", "form", "form", "form", null, "form", null, "form", "form", "form", "form", "comment", "register", "comment", "comment", "comment", "comment", "comment", null, null]);
   });
 
-  it("matches a REST route with a line break at its end: WordPress reaches the route with it", () => {
+  it("matches a REST route with a backslash or a line break at its end: WordPress reaches the route with them", () => {
     const answers = php([
       { fn: "route", args: ["index.php", "", ["/", "/wp-json//wp/v2/comments\n"], ["comment"], []] },
       { fn: "route", args: ["index.php", "", "/wp-json/wp/v2/comments%0A", ["comment"], []] },
       { fn: "route", args: ["index.php", "", "/wp-json/wp/v2/comments%0D%0A/", ["comment"], []] },
       { fn: "route", args: ["index.php", "", ["/", "/wp-json//contact-form-7/v1/x\n"], [], ["/wp-json/contact-form-7/v1/x"]] },
+      // WordPress removes the slashes and backslashes at the end of `rest_route` first, then `$` matches before a line break
+      { fn: "route", args: ["index.php", "", ["/", "/wp-json//wp/v2/comments\\"], ["comment"], []] },
+      { fn: "route", args: ["index.php", "", "/wp-json/wp/v2/comments%5C", ["comment"], []] },
+      { fn: "route", args: ["index.php", "", ["/", "/wp-json//wp/v2/comments\n\\/"], ["comment"], []] },
+      { fn: "route", args: ["index.php", "", "/wp-json/wp/v2/comments%0A%5C", ["comment"], []] },
+      { fn: "route", args: ["index.php", "", "/wp-json/contact-form-7/v1/x%0A%5C", [], ["/wp-json/contact-form-7/v1/x"]] },
     ]);
-    expect(answers.map((a) => a.result)).toEqual(["comment", "comment", "comment", "form"]);
+    expect(answers.map((a) => a.result)).toEqual(["comment", "comment", "comment", "form", "comment", "comment", "comment", "comment", "form"]);
   });
 
   it("finds a protected route in the parts of a REST batch request", () => {
@@ -292,15 +299,21 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
       const envelope = one<Envelope>("receipt", [d.head, d.denied, null, key]);
       const answer = await log.append(canonicalize(envelope));
       const row = (bundle: string) => ({ created: "2026-12-01 00:00:00", route: "comment", class: "unknown", decision: "deny", status: "pending", bundle });
-      const rows = { bad: { receipt_id: "bad", ...row("{") }, odd: { receipt_id: "odd", ...row(JSON.stringify({ envelope: "x" })) }, good: { receipt_id: "good", ...row(JSON.stringify({ envelope })) } };
+      const rows = {
+        bad: { receipt_id: "bad", ...row("{") },
+        odd: { receipt_id: "odd", ...row(JSON.stringify({ envelope: "x" })) },
+        empty: { receipt_id: "empty", ...row(JSON.stringify({ envelope: {} })) },
+        unsigned: { receipt_id: "unsigned", ...row(JSON.stringify({ envelope: { ...envelope, signatures: [] } })) },
+        good: { receipt_id: "good", ...row(JSON.stringify({ envelope })) },
+      };
       const [down, up] = php([
         { fn: "agent_custody_door_flush", args: [], wordpress: wordpress({ rows }), http: { error: "timed out" } },
         { fn: "agent_custody_door_flush", args: [], wordpress: wordpress({ rows }), http: { status: 200, body: JSON.stringify(answer) } },
       ]);
       const statuses = (a: Answer) => Object.fromEntries(Object.entries(a.rows!).map(([id, r]) => [id, r.status]));
       // while the log is down, a receipt that can go waits for the next run
-      expect(statuses(down!)).toEqual({ bad: "failed", odd: "failed", good: "pending" });
-      expect(statuses(up!)).toEqual({ bad: "failed", odd: "failed", good: "logged" });
+      expect(statuses(down!)).toEqual({ bad: "failed", odd: "failed", empty: "failed", unsigned: "failed", good: "pending" });
+      expect(statuses(up!)).toEqual({ bad: "failed", odd: "failed", empty: "failed", unsigned: "failed", good: "logged" });
       expect(up!.requests).toEqual([{ method: "POST", url: "https://log.example/append", timeout: 5 }]);
     });
 
@@ -320,6 +333,27 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
       expect(statement.predicate.facts.arrival!.value).toMatchObject({ challenge: { provider: "turnstile", outcome: "unavailable", error: expect.stringContaining("the provider was not asked") } });
     });
 
+    it("keeps the challenge counts of a set number of addresses in one transient, for a minute", () => {
+      const challenge = { site_key: "site", secret: "s3cret", hostnames: "shop.example" };
+      const refused = { status: 200, body: JSON.stringify({ success: false, "error-codes": ["invalid-input-response"] }) };
+      const filters = { agent_custody_door_challenge_limit: 1, agent_custody_door_challenge_addresses: 2 };
+      const from = (address: string, transients?: Transients): Call => ({ fn: "init", args: [], http: refused, wordpress: wordpress({ server: { ...comment, REMOTE_ADDR: address }, post: { "cf-turnstile-response": "t0k3n" }, filters, ...(transients ? { transients } : {}) }, challenge) });
+      const answers = php(["203.0.113.7", "203.0.113.7", "198.51.100.1", "198.51.100.2", "203.0.113.7"].map((a) => from(a)));
+      // a third address makes the door forget the first, so the first starts its count again
+      expect(answers.map((a) => a.requests.length)).toEqual([1, 0, 1, 1, 1]);
+      const counts = answers[4]!.transients!;
+      expect(Object.keys(counts)).toEqual(["acd_challenge_counts"]);
+      expect(Object.keys(counts.acd_challenge_counts!.value)).toHaveLength(2);
+      const now = Date.now() / 1000;
+      expect(counts.acd_challenge_counts!.expires).toBeGreaterThan(now);
+      expect(counts.acd_challenge_counts!.expires).toBeLessThanOrEqual(now + 61);
+      // a minute after the first check of an address, its count starts again
+      const value = counts.acd_challenge_counts!.value;
+      const older = { acd_challenge_counts: { ...counts.acd_challenge_counts!, value: Object.fromEntries(Object.entries(value).map(([k, [start, n]]) => [k, [start - 60, n]])) } };
+      const [same, later] = php([from("203.0.113.7", counts), from("203.0.113.7", older)]);
+      expect([same!.requests.length, later!.requests.length]).toEqual([0, 1]);
+    });
+
     it("turns off the XML-RPC methods that make a comment or sign in, in each preset, for each form that the door protects", () => {
       const methods = { "wp.newComment": "this:wp_newComment", "pingback.ping": "this:pingback_ping", "wp.getPosts": "this:wp_getPosts" };
       const xmlrpc = (settings: Record<string, unknown> = {}): Call[] => [
@@ -329,6 +363,19 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
       const answers = php([...xmlrpc(), ...xmlrpc({ preset: "watch" }), ...xmlrpc({ protect: ["register"] }), ...xmlrpc({ log_url: "" })]);
       const off = [{ "wp.getPosts": "this:wp_getPosts" }, false];
       expect(answers.map((a) => a.result)).toEqual([...off, ...off, methods, true, methods, true]);
+      // a filter of another plugin at the usual priority does not turn XML-RPC on again; the owner's filter after the door's does
+      const [other, owner] = php([
+        { fn: "xmlrpc_enabled", args: [true], wordpress: wordpress({ add_filter: [["xmlrpc_enabled", "__return_true", 10]] }) },
+        { fn: "xmlrpc_enabled", args: [true], wordpress: wordpress({ add_filter: [["xmlrpc_enabled", "__return_true", 1001]] }) },
+      ]);
+      expect([other!.result, owner!.result]).toEqual([false, true]);
+    });
+
+    it("refuses each trackback while it protects comments, in each preset", () => {
+      // WordPress finds a trackback at the address of a post after `init`, so the door's own check does not see it
+      const trackback = (settings: Record<string, unknown> = {}): Call => ({ fn: "pre_trackback_post", args: [1, "https://other.example/", "UTF-8", "Ping", "x", "Other"], wordpress: wordpress({ server: { ...comment, REQUEST_URI: "/?p=1&tb=1" }, pagenow: "index.php" }, settings) });
+      const answers = php([trackback(), trackback({ preset: "watch" }), trackback({ protect: ["login"] }), trackback({ log_url: "" })]);
+      expect(answers.map((a) => a.died)).toEqual([{ status: 403, message: "This site takes no trackbacks." }, { status: 403, message: "This site takes no trackbacks." }, null, null]);
     });
 
     it("refuses a REST batch request with a part on a protected route", () => {

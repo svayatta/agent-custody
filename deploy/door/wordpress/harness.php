@@ -8,8 +8,10 @@
 //
 // A call with "wordpress" runs a hook of the plugin file in the stand-in for WordPress below: `fn` is the name of the
 // action or the filter, and `args` are its arguments. "wordpress" gives `options`, the request (`server`, `post`,
-// `pagenow`), values that replace filters (`filters`), and rows of the receipt table (`rows`). The rows and the
-// transients stay from one call to the next. The result also has `died` (the status and the text of a wp_die) and `rows`.
+// `pagenow`), values that replace filters (`filters`), filters of another plugin (`add_filter`: a list of the name, a
+// function name, and the priority), rows of the receipt table (`rows`), and `transients` (each a `value` and the time
+// when it `expires`). The rows, the transients, and the filters stay from one call to the next. The result also has
+// `died` (the status and the text of a wp_die), `rows`, and `transients`.
 require __DIR__ . '/agent-custody-door/includes/class-agent-custody-door.php';
 
 // JSON objects become PHP arrays, but an empty object stays an object: an empty PHP array is a JSON list.
@@ -31,20 +33,27 @@ const HOUR_IN_SECONDS   = 3600;
 const DAY_IN_SECONDS    = 86400;
 $harness = array( 'hooks' => array(), 'filters' => array(), 'options' => array(), 'rows' => array(), 'transients' => array(), 'http' => null );
 
-function add_filter( $name, $fn ) {
-	$GLOBALS['harness']['hooks'][ $name ][] = $fn;
+function add_filter( $name, $fn, $priority = 10 ) {
+	$GLOBALS['harness']['hooks'][ $name ][ $priority ][] = $fn;
 }
-function add_action( $name, $fn ) {
-	add_filter( $name, $fn );
+function add_action( $name, $fn, $priority = 10 ) {
+	add_filter( $name, $fn, $priority );
 }
 function apply_filters( $name, $value = null, ...$args ) {
 	if ( array_key_exists( $name, $GLOBALS['harness']['filters'] ) ) {
 		return $GLOBALS['harness']['filters'][ $name ];
 	}
-	foreach ( isset( $GLOBALS['harness']['hooks'][ $name ] ) ? $GLOBALS['harness']['hooks'][ $name ] : array() as $fn ) {
-		$value = $fn( $value, ...$args );
+	$hooks = isset( $GLOBALS['harness']['hooks'][ $name ] ) ? $GLOBALS['harness']['hooks'][ $name ] : array();
+	ksort( $hooks );
+	foreach ( $hooks as $fns ) {
+		foreach ( $fns as $fn ) {
+			$value = $fn( $value, ...$args );
+		}
 	}
 	return $value;
+}
+function __return_true() {
+	return true;
 }
 function register_activation_hook() {}
 function register_deactivation_hook() {}
@@ -54,11 +63,13 @@ function get_option( $name, $default = false ) {
 function wp_parse_args( $args, $defaults ) {
 	return array_merge( $defaults, $args );
 }
+// As in WordPress, a transient is good until the second when it expires, and one with no expiry stays.
 function get_transient( $key ) {
-	return isset( $GLOBALS['harness']['transients'][ $key ] ) ? $GLOBALS['harness']['transients'][ $key ] : false;
+	$t = isset( $GLOBALS['harness']['transients'][ $key ] ) ? $GLOBALS['harness']['transients'][ $key ] : null;
+	return $t && ( ! $t['expires'] || $t['expires'] >= time() ) ? $t['value'] : false;
 }
-function set_transient( $key, $value ) {
-	$GLOBALS['harness']['transients'][ $key ] = $value;
+function set_transient( $key, $value, $expiration = 0 ) {
+	$GLOBALS['harness']['transients'][ $key ] = array( 'value' => $value, 'expires' => $expiration ? time() + $expiration : 0 );
 	return true;
 }
 function __( $text ) {
@@ -154,24 +165,28 @@ $wpdb = new Harness_Wpdb();
 function harness_wordpress( array $call ) {
 	global $harness, $pagenow;
 	require_once __DIR__ . '/agent-custody-door/agent-custody-door.php';
-	$state               = $call['wordpress'];
-	$harness['options']  = isset( $state['options'] ) ? $state['options'] : array();
-	$harness['filters']  = isset( $state['filters'] ) ? $state['filters'] : array();
-	$harness['rows']     = isset( $state['rows'] ) ? $state['rows'] : $harness['rows'];
-	$harness['http']     = isset( $call['http'] ) ? $call['http'] : null;
-	$harness['requests'] = array();
-	$_SERVER             = isset( $state['server'] ) ? $state['server'] : array();
-	$_GET                = array();
-	$_POST               = isset( $state['post'] ) ? $state['post'] : array();
-	$_REQUEST            = $_POST;
-	$pagenow             = isset( $state['pagenow'] ) ? $state['pagenow'] : 'index.php';
-	$out                 = array( 'died' => null );
+	$state                 = $call['wordpress'];
+	$harness['options']    = isset( $state['options'] ) ? $state['options'] : array();
+	$harness['filters']    = isset( $state['filters'] ) ? $state['filters'] : array();
+	$harness['rows']       = isset( $state['rows'] ) ? $state['rows'] : $harness['rows'];
+	$harness['transients'] = isset( $state['transients'] ) ? $state['transients'] : $harness['transients'];
+	$harness['http']       = isset( $call['http'] ) ? $call['http'] : null;
+	$harness['requests']   = array();
+	foreach ( isset( $state['add_filter'] ) ? $state['add_filter'] : array() as $filter ) {
+		add_filter( ...$filter );
+	}
+	$_SERVER               = isset( $state['server'] ) ? $state['server'] : array();
+	$_GET                  = array();
+	$_POST                 = isset( $state['post'] ) ? $state['post'] : array();
+	$_REQUEST              = $_POST;
+	$pagenow               = isset( $state['pagenow'] ) ? $state['pagenow'] : 'index.php';
+	$out                   = array( 'died' => null );
 	try {
 		$out['result'] = apply_filters( $call['fn'], ...$call['args'] );
 	} catch ( Harness_Died $e ) {
 		$out['died'] = array( 'status' => $e->getCode(), 'message' => $e->getMessage() );
 	}
-	return $out + array( 'rows' => $harness['rows'], 'requests' => $harness['requests'] );
+	return $out + array( 'rows' => $harness['rows'], 'transients' => $harness['transients'], 'requests' => $harness['requests'] );
 }
 
 $out = array();

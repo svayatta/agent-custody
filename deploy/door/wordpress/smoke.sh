@@ -5,8 +5,8 @@
 # with it are accepted, a login with an action that wp-login.php does not know is refused, a Contact Form 7 form on an
 # extra path is refused without the challenge by each way to it and accepted with it, a login in Watch goes on, a comment while the log is down is not accepted
 # (503) and its receipt goes to the log when the log is back, a refused submission while the queue is full gets no
-# receipt and its answer names none, XML-RPC neither makes a comment nor signs in, a REST batch with a comment in it is
-# refused, and every receipt verifies with the door's public key and the log's public key.
+# receipt and its answer names none, XML-RPC neither makes a comment nor signs in, a trackback and a REST batch with a
+# comment in it are refused, and every receipt verifies with the door's public key and the log's public key.
 # The challenge uses Cloudflare Turnstile's public test keys, so the site calls Cloudflare. Contact Form 7 comes from
 # wordpress.org.
 # Usage: ./smoke.sh <agent-custody gateway image>   needs docker with compose, curl, zip, and a free port 18080
@@ -115,6 +115,9 @@ xmlrpc wp.getProfile | grep -q 'XML-RPC services are disabled' || fail "XML-RPC 
 for method in wp.newComment pingback.ping; do
   xmlrpc "$method" | grep -q "requested method $method does not exist" || fail "XML-RPC has $method while the door protects comments"
 done
+# WordPress finds a trackback at the address of a post after the door's check, so the door refuses each trackback.
+post "$site/?p=1&tb=1" -d url=https://other.example/ -d title=Ping -d blog_name=Other -d excerpt="a trackback"
+[ "$(status)" = 403 ] || fail "a trackback at the address of a post got $(status), want 403"
 
 contact
 [ "$(status)" = 403 ] || fail "a contact form without the challenge got $(status), want 403"

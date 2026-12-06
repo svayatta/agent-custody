@@ -210,14 +210,15 @@ add_action(
 		$batch = (int) apply_filters( 'agent_custody_door_flush_batch', 50 );
 		foreach ( $wpdb->get_results( $wpdb->prepare( 'SELECT receipt_id, bundle FROM ' . acd_table() . " WHERE status = 'pending' ORDER BY decision = 'deny', created LIMIT %d", $batch ) ) as $row ) {
 			$bundle = json_decode( $row->bundle, true );
-			// A row with no envelope can never go to the log. It becomes `failed`, so that the rows after it still go.
-			if ( ! isset( $bundle['envelope'] ) || ! is_array( $bundle['envelope'] ) ) {
+			$e      = isset( $bundle['envelope'] ) ? $bundle['envelope'] : null;
+			// A row with no signed envelope can never go to the log. It becomes `failed`, so that the rows after it still go.
+			if ( ! isset( $e['payloadType'], $e['payload'], $e['signatures'] ) || ! is_string( $e['payloadType'] ) || ! is_string( $e['payload'] ) || ! is_array( $e['signatures'] ) || ! $e['signatures'] ) {
 				$wpdb->update( acd_table(), array( 'status' => 'failed' ), array( 'receipt_id' => $row->receipt_id ) );
-				error_log( 'agent-custody door: receipt ' . $row->receipt_id . ' is failed: its stored bundle has no envelope, so it cannot go to the log' );
+				error_log( 'agent-custody door: receipt ' . $row->receipt_id . ' is failed: its stored bundle has no signed envelope, so it cannot go to the log' );
 				continue;
 			}
 			// The log did not take it: the next run tries again.
-			if ( ! acd_send( $row->receipt_id, $bundle['envelope'], $s ) ) {
+			if ( ! acd_send( $row->receipt_id, $e, $s ) ) {
 				break;
 			}
 		}
@@ -374,19 +375,35 @@ add_action(
  * gets at most `agent_custody_door_challenge_limit` checks in a minute (20 by default). Past that, the door does not ask
  * the provider: the outcome is `unavailable`, and no preset admits the request. One IPv6 client has a /64 of addresses,
  * so a /64 counts as one address, as in the Node door. An IPv4-mapped address stays whole.
+ *
+ * One transient holds the counts of at most `agent_custody_door_challenge_addresses` addresses (1000 by default). Past
+ * that, the door forgets the address that it counted least recently, and that address starts its count again, as in
+ * the Node door. The door reads the count and then writes it, so checks in parallel can go past the limit. When
+ * WordPress cannot write the count, the door does not know it and asks the provider: the limit then fails open.
  */
 function acd_challenge_http( $remote ) {
 	$ip     = filter_var( $remote, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ? inet_pton( $remote ) : false;
 	$client = false !== $ip && "\0\0\0\0\0\0\0\0\0\0\xff\xff" !== substr( $ip, 0, 12 ) ? substr( $ip, 0, 8 ) : $remote;
-	$key    = 'acd_challenge_' . md5( $client );
+	$key    = md5( $client );
 	return function ( $method, $url, array $headers, $body ) use ( $key ) {
-		// The count and the time of the first check in the minute.
-		$seen = get_transient( $key );
-		list( $start, $count ) = is_array( $seen ) && time() - $seen[0] < MINUTE_IN_SECONDS ? $seen : array( time(), 0 );
+		$now = time();
+		// For each address of the last minute: the time of its first check in the minute, and its count.
+		$counts = get_transient( 'acd_challenge_counts' );
+		$counts = array_filter(
+			is_array( $counts ) ? $counts : array(),
+			function ( $c ) use ( $now ) {
+				return is_array( $c ) && $now - $c[0] < MINUTE_IN_SECONDS;
+			}
+		);
+		list( $start, $count ) = isset( $counts[ $key ] ) ? $counts[ $key ] : array( $now, 0 );
 		if ( $count >= (int) apply_filters( 'agent_custody_door_challenge_limit', 20 ) ) {
 			throw new RuntimeException( 'this address had ' . $count . ' challenge checks in a minute, so the provider was not asked' );
 		}
-		set_transient( $key, array( $start, $count + 1 ), MINUTE_IN_SECONDS );
+		// The address that the door counted most recently goes to the end, so the bound forgets the start first.
+		unset( $counts[ $key ] );
+		$counts[ $key ] = array( $start, $count + 1 );
+		$max            = max( 1, (int) apply_filters( 'agent_custody_door_challenge_addresses', 1000 ) );
+		set_transient( 'acd_challenge_counts', array_slice( $counts, -$max, null, true ), MINUTE_IN_SECONDS );
 		return acd_http( $method, $url, $headers, $body, ACD_CHALLENGE_TIMEOUT );
 	};
 }
@@ -403,7 +420,8 @@ function acd_finish( $receipt_id, array $envelope, array $s ) {
 
 // XML-RPC makes a comment (`wp.newComment`, `pingback.ping`) and signs in (each method with a user name and a password)
 // without the forms, and one call can hold many calls (`system.multicall`). So when the door is on, these methods are
-// off for each form that the door protects, in each preset.
+// off for each form that the door protects, in each preset. The filters run late (priority 1000), so a filter of another
+// plugin at the usual priority does not turn the methods on again.
 add_filter(
 	'xmlrpc_methods',
 	function ( $methods ) {
@@ -411,12 +429,26 @@ add_filter(
 			unset( $methods['wp.newComment'], $methods['pingback.ping'] );
 		}
 		return $methods;
-	}
+	},
+	1000
 );
 add_filter(
 	'xmlrpc_enabled',
 	function ( $enabled ) {
 		return $enabled && ! acd_protects( 'login' );
+	},
+	1000
+);
+
+// A trackback also comes through the address of a post (`?tb=1`, `/trackback/`). There, WordPress finds the trackback
+// after `init`, so the door does not decide it. Each trackback that makes a comment passes `pre_trackback_post`, so when
+// the door protects comments, the site takes no trackback, in each preset.
+add_action(
+	'pre_trackback_post',
+	function () {
+		if ( acd_protects( 'comment' ) ) {
+			wp_die( esc_html__( 'This site takes no trackbacks.', 'agent-custody-door' ), '', array( 'response' => 403 ) );
+		}
 	}
 );
 
