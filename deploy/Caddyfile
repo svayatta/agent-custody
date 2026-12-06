@@ -81,6 +81,10 @@
 			Policy: https://github.com/svayatta/agent-custody/blob/main/SECURITY.md
 			TXT 200
 	}
+	# The operator's admin surface is not on this host: it has a host of its own, below. The log service answers 404
+	# for /admin under any other host name by itself; this answers before the request leaves the proxy.
+	@admin path /admin /admin/*
+	error @admin 404
 	reverse_proxy log:8787
 }
 
@@ -106,8 +110,9 @@
 
 # The operator's admin page on its own host. ADMIN_HOST comes from .env; unset, a *.localhost name nobody reaches.
 # Everything is the log service's /admin surface: the root becomes /admin, any other path is prefixed, and the page's
-# own /admin/... requests pass through. The admin token is still required for every request; the host is a name, not
-# a gate.
+# own /admin/... requests pass through. The host is a gate: only the addresses in ADMIN_ALLOW (addresses or CIDR
+# ranges, space separated, from .env) reach the log service through it, and anyone else is answered 403 here. Past
+# the gate, every request but the page itself still needs an operator's own token.
 {$ADMIN_HOST:admin.localhost} {
 	import favicon
 	encode gzip
@@ -117,6 +122,8 @@
 		X-Robots-Tag "noindex, nofollow"
 		-Server
 	}
+	@outside not remote_ip {$ADMIN_ALLOW:127.0.0.1/32}
+	respond @outside 403
 	@root path /
 	rewrite @root /admin
 	@notadmin not path /admin /admin/* /favicon.svg /favicon.ico

@@ -15,6 +15,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Ledger } from "../src/ledger.ts";
 import { createMemoryServer } from "../src/server.ts";
 import { pgvectorStore, type PgLike } from "../src/stores.ts";
+import { asGateway } from "./helpers.ts";
 
 const DIMS = 8;
 /** A fixed embedding: the text's hash spread over eight numbers. Close texts are not close, which is fine here. */
@@ -60,8 +61,8 @@ describe.skipIf(!dockerUp)("pgvector write-through, against Postgres with the ex
     }
     ledgerFile = join(mkdtempSync(join(tmpdir(), "pgvector-")), "ledger.jsonl");
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(new Ledger(ledgerFile), { stores: [pgvectorStore(pool, { embed, dimensions: DIMS, table: "custody_memories" })], verify: { attempts: 2, delayMs: 1 } }).connect(a);
-    client = new Client({ name: "test", version: "0" });
+    await createMemoryServer(new Ledger(ledgerFile), { stores: [pgvectorStore(pool, { embed, dimensions: DIMS, table: "custody_memories" })], requireGateway: true, verify: { attempts: 2, delayMs: 1 } }).connect(a);
+    client = asGateway(new Client({ name: "test", version: "0" }), "agent");
     await client.connect(b);
   }, 180_000);
 
@@ -77,7 +78,7 @@ describe.skipIf(!dockerUp)("pgvector write-through, against Postgres with the ex
     const rows = (await pool.query("SELECT id, text, metadata, vector_dims(embedding) AS dims FROM custody_memories")).rows as { id: string; text: string; metadata: Record<string, unknown>; dims: number }[];
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ id: w.fact.factId, text: "acct:42 plan: enterprise", dims: DIMS });
-    expect(rows[0]!.metadata).toMatchObject({ factId: w.fact.factId, space: "org", actor: "agent", provenance: "claimed", source: "agent-custody" });
+    expect(rows[0]!.metadata).toMatchObject({ factId: w.fact.factId, space: "org", actor: "agent", provenance: "attested", source: "agent-custody" });
     // recall finds it by similarity, the way a retrieval layer would
     const near = (await pool.query("SELECT id FROM custody_memories ORDER BY embedding <=> $1 LIMIT 1", [`[${(await embed("acct:42 plan: enterprise")).join(",")}]`])).rows as { id: string }[];
     expect(near[0]?.id).toBe(w.fact.factId);

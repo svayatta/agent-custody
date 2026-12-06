@@ -127,7 +127,7 @@ describe("egress draft-policy", () => {
     expect(draft.policy.match(/^permit\(/gm)).toHaveLength(3);
     expect(draft.agents[0]!.destinations.map((d) => [d.scheme, d.name])).toEqual([["connect", at(registry)], ["http", webAt]]);
     expect(draft.policy).toMatch(new RegExp(`Action::"${at(docs)}"[,]? // 2 connections, first \\S+, last \\S+`));
-    // 127.0.0.1 is internal: the comment says only the platform refuses a literal a rule names
+    // 127.0.0.1 is internal: the comment says the witness dials it only while its config names it
     expect(draft.policy).toContain("INTERNAL ADDRESS");
   });
 
