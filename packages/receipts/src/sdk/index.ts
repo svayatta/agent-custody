@@ -143,11 +143,6 @@ export function createSdkIssuer(cfg: SdkConfig): SdkIssuer {
 }
 
 /**
- * The end of a deny reason whose receipt could not be issued: `no receipt: <why>`. The reason reaches the model, so it
- * names the failure class only; the error itself, which can carry a log URL with credentials or the text of the log's
- * answer, goes to stderr.
- */
-/**
  * The decision an adapter made before each tool call, kept for the record after the call: one call gets one decision,
  * and its receipt records that decision. The decision holds only for the tool and arguments it was made on; when the
  * call that ran differs, the record decides again on what ran. A host that runs each hook event in a new process keeps
@@ -173,6 +168,11 @@ export function keptDecisions(issuer: Pick<SdkIssuer, "decide">) {
   };
 }
 
+/**
+ * The end of a deny reason whose receipt could not be issued: `no receipt: <why>`. The reason reaches the model, so it
+ * names the failure class only; the error itself, which can carry a log URL with credentials or the text of the log's
+ * answer, goes to stderr.
+ */
 export function noReceipt(e: unknown): string {
   console.error(`agent-custody: no receipt: ${e instanceof Error ? e.message : String(e)}`);
   return "no receipt: the receipt could not be recorded";

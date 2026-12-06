@@ -477,6 +477,18 @@ addCase({ name: "resigned-result-digest", description: "Execution result edited 
   const literalEnvelope: Envelope = { payloadType: RECEIPT_TYPE, payload: literal.toString("base64"), signatures: [{ keyid: gatewayKey.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, literal), gatewayKey.privateKey).toString("base64") }] };
   addCase({ name: "resigned-number-literal-not-json", description: "The executed receipt re-signed with NaN, Infinity and -Infinity written as literals. They are not JSON, so every verifier refuses the payload, as JSON.parse does.", bundle: { ...executed, envelope: literalEnvelope }, ...G, log: glog });
 }
+{
+  // an envelope with one signer is read as dsseVerify reads it: the first signature by a trusted key decides, and no
+  // later signature is read, so every verifier names the same signer
+  const second = generateKeyPair();
+  key("second-gateway", writeApprovalKeyPair(second, join(gfx.dir, "keys"), "second-gateway").pubFile);
+  const payload = Buffer.from(executed.envelope.payload, "base64");
+  const byGateway = executed.envelope.signatures[0]!;
+  const bySecond = { keyid: second.keyid, sig: rawSign(null, pae(RECEIPT_TYPE, payload), second.privateKey).toString("base64") };
+  const two = { issuerKeys: ["gateway", "second-gateway"], principalKeys: ["principal"], logKeys: [] as string[], log: glog };
+  addCase({ name: "two-signatures-first-does-not-verify", description: "The executed receipt with a second signature put first: a signature by another trusted issuer key that does not verify, then the gateway's good signature. The first signature by a trusted key decides, so the envelope fails.", bundle: { ...executed, envelope: { ...executed.envelope, signatures: [{ ...bySecond, sig: Buffer.alloc(64).toString("base64") }, byGateway] } }, ...two });
+  addCase({ name: "two-signatures-first-is-not-the-issuer", description: "The executed receipt with a second good signature put first, by another trusted issuer key. The first signature decides the signer, and the receipt names the gateway's key, so the issuer keyid does not match the signer. The log holds the envelope with one signature, so the inclusion proof fails too.", bundle: { ...executed, envelope: { ...executed.envelope, signatures: [bySecond, byGateway] } }, ...two });
+}
 addCase({ name: "inclusion-proof-wrong-index", description: "The inclusion proof's leaf index changed. The tree head still verifies; the proof does not.", bundle: { ...executed, inclusion: { ...executed.inclusion, leafIndex: executed.inclusion.leafIndex + 1 } }, ...G, log: glog });
 addCase({ name: "log-copy-from-another-log", description: "Verified against a copy of a different log. Everything passes except the recomputed root.", bundle: executed, ...G, log: ["not-the-same-leaf"] });
 

@@ -37,7 +37,7 @@ agent-custody completeness --receipts ./receipts --control-point-key gateway.pub
 | flag | default | meaning |
 | --- | --- | --- |
 | `--receipts <dir>` | | the auditor's copy of the receipts directory, authorization files included |
-| `--control-point-key <pub>` | | the key of each gateway and door; repeatable. Only a receipt that one of these keys signed counts toward `COMPLETE`. These keys also verify receipts, as `--issuer-key` does. With none, the report is never `COMPLETE` |
+| `--control-point-key <pub>` | | the key of each gateway and door; repeatable. Only a receipt that one of these keys signed counts toward `COMPLETE`. These keys also verify receipts, as `--issuer-key` does. The command refuses to run without one |
 | `--issuer-key`, `--principal-key`, `--approval-key`, `--log-key`, `--log`, `--log-id` | | how each receipt is verified, as for `verify`; a receipt that only an `--issuer-key` verifies, such as an SDK receipt, is matched but listed apart |
 | `--provider` | | `stripe` or `github` |
 | `--object` | `refunds` for Stripe, `pushes` for GitHub | Stripe: `refunds`, `payouts`, or `transfers`. GitHub: `pushes`, `merges`, or `releases` |

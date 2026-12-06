@@ -1161,7 +1161,8 @@ async function main(argv: string[]): Promise<number> {
           json: { type: "boolean", default: false },
         },
       });
-      if (!values.receipts || !(values["issuer-key"]?.length || values["control-point-key"]?.length) || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --control-point-key or --issuer-key, --provider, --key-env, --tool, --since and --until");
+      if (!values.receipts || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --control-point-key, --provider, --key-env, --tool, --since and --until");
+      if (!values["control-point-key"]?.length) throw new Error("completeness needs --control-point-key: the key of each gateway and door, the only receipts that count toward complete");
       if (values.provider !== "stripe" && values.provider !== "github") throw new Error(`completeness supports --provider stripe or github; got "${values.provider ?? ""}"`);
       const github = values.provider === "github";
       if (github && !values.repo) throw new Error("--provider github needs --repo <owner>/<name>");

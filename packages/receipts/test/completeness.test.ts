@@ -398,6 +398,14 @@ describe("completeness from the provider's side", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it("is never complete with no control-point key, even over a window with no provider object and no receipt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "completeness-empty-"));
+    const empty = { ...opts([]), receiptsDir: dir };
+    expect((await checkCompleteness({ ...empty, controlPointKeys: [] })).complete).toBe(false);
+    expect((await checkCompleteness(empty)).complete).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it("puts a signed and logged authorization that names no tool in unverified, and goes on", async () => {
     const dir = mkdtempSync(join(tmpdir(), "completeness-orphan-"));
     const key = generateKeyPair();
@@ -463,9 +471,13 @@ describe("completeness from the provider's side", () => {
 
   it("the CLI takes the key from the environment and refuses what it cannot check", () => {
     const cli = join(import.meta.dirname, "..", "src", "cli.ts");
-    const base = ["--import", "tsx", cli, "completeness", "--receipts", fx.receiptsDir, "--issuer-key", fx.gatewayPub, "--tool", "stripe.refund", "--since", new Date(sinceMs).toISOString(), "--until", new Date(untilMs).toISOString()];
+    const base = ["--import", "tsx", cli, "completeness", "--receipts", fx.receiptsDir, "--control-point-key", fx.gatewayPub, "--tool", "stripe.refund", "--since", new Date(sinceMs).toISOString(), "--until", new Date(untilMs).toISOString()];
     const run = (extra: string[], env: Record<string, string> = {}) => spawnSync(process.execPath, [...base, ...extra], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } });
     expect(run(["--provider", "stripe", "--key-env", "COMPLETENESS_TEST_KEY"]).stderr).toMatch(/COMPLETENESS_TEST_KEY is not set/);
+    // an issuer key alone verifies receipts, but none of them counts toward complete
+    const issuerOnly = spawnSync(process.execPath, [...base.map((a) => (a === "--control-point-key" ? "--issuer-key" : a)), "--provider", "stripe", "--key-env", "K"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, K: KEY } });
+    expect(issuerOnly.status).not.toBe(0);
+    expect(issuerOnly.stderr).toMatch(/completeness needs --control-point-key/);
     expect(run(["--provider", "paypal", "--key-env", "K"], { K: KEY }).stderr).toMatch(/supports --provider stripe/);
     expect(run(["--provider", "stripe", "--key-env", "K", "--object", "charges"], { K: KEY }).stderr).toMatch(/--object is one of refunds, payouts, transfers/);
     expect(run(["--provider", "stripe", "--key-env", "K", "--beneficiary", "charge"], { K: KEY }).stderr).toMatch(/--beneficiary takes/);

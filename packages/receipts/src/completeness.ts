@@ -403,7 +403,8 @@ export async function checkCompleteness(o: CompletenessOptions): Promise<Complet
   }
   report.matched.sort((a, b) => a.receiptId.localeCompare(b.receiptId));
   report.selfReported.sort((a, b) => a.receiptId.localeCompare(b.receiptId));
-  report.complete = [report.selfReported, report.providerOnly, report.receiptOnly, report.mismatches, report.duplicates, report.unverified, report.unmatchable, report.forwardedWithoutOutcome].every((l) => l.length === 0);
+  // with no control-point key, nothing shows a control point, so even a window with nothing in it is not complete
+  report.complete = controlPoints.size > 0 && [report.selfReported, report.providerOnly, report.receiptOnly, report.mismatches, report.duplicates, report.unverified, report.unmatchable, report.forwardedWithoutOutcome].every((l) => l.length === 0);
   return report;
 }
 
