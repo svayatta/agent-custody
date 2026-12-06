@@ -3,11 +3,12 @@
 // the Merkle tree, every root, and every inclusion and consistency proof for the remaining leaves are unchanged, while
 // the pruned receipt's content is gone from the log and its bundle file is removed. A verifier holding a pruned
 // receipt's bundle can still prove inclusion; nobody holding only the log can recover what the receipt said.
-import { appendFileSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Envelope } from "./crypto.ts";
 import { leafHash, logLocked } from "./log.ts";
+import { eachLine, LINE_CHUNK_BYTES } from "./log-lines.ts";
 
 /** where the issuer keeps the salts behind a receipt's commitments, under the receipts directory; private, pruned with the receipt */
 export const SALTS_DIR = "salts";
@@ -51,12 +52,12 @@ function syncDir(dir: string): void {
   }
 }
 
-/** Replaces a file by a whole copy that is on disk before the name points at it, and then synchronizes the directory. */
-function replaceFile(file: string, text: string): void {
+/** Replaces a file by a whole copy, which `write` writes, that is on disk before the name points at it, and then synchronizes the directory. */
+function replaceFile(file: string, write: (fd: number) => void): void {
   const tmp = `${file}.tmp`;
   const fd = openSync(tmp, "w");
   try {
-    writeFileSync(fd, text);
+    write(fd);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -76,49 +77,85 @@ function replaceFile(file: string, text: string): void {
  * pruned receipt id, and only of an id that no whole leaf has. It writes those ids to `<log>.prune-pending`, rewrites
  * the log, deletes the files, and then removes the pending file. A prune that finds a pending file adds its ids to its own
  * deletes, so a prune that stopped part way loses no delete. The log, the pending file, and their directories are
- * synchronized. It holds the log lock, so a receipt that a hook appends during the prune is not lost.
+ * synchronized. It holds the log lock, so a receipt that a hook appends during the prune is not lost. The log is read
+ * twice, a line at a time, and the new file is written a batch of lines at a time, so the log is never one string.
  */
 export function pruneLog(logFile: string, before: string, receiptsDir?: string): PruneResult {
   return logLocked(logFile, () => pruneLocked(logFile, before, receiptsDir));
 }
 
+/** A whole line of the log that is a leaf with content, with the receipt id and the instant it carries; null for a pruned leaf or a leaf appended by hash. */
+function leafOf(line: string): { leaf: string; receiptId: string | null; timestamp: unknown; at: number | null } | null {
+  const parsed = JSON.parse(line) as string | { pruned: string };
+  if (typeof parsed !== "string") return null;
+  const { receiptId, timestamp } = receiptOf(parsed);
+  return { leaf: parsed, receiptId, timestamp, at: timestamp === null ? null : instantOf(timestamp) };
+}
+
 function pruneLocked(logFile: string, before: string, receiptsDir?: string): PruneResult {
   const cutoff = instantOf(before);
   if (Number.isNaN(cutoff)) throw new Error("prune: the cutoff is not an ISO time with an offset; nothing is pruned");
-  const all = readFileSync(logFile, "utf8");
-  const whole = all.lastIndexOf("\n") + 1;
-  const torn = all.slice(whole);
   const result: PruneResult = { pruned: [], kept: 0, bundlesRemoved: 0, invalidTime: [] };
   /** receipt ids with a leaf that stays whole for its own time: every leaf of such an id is kept */
   const held = new Set<string>();
-  const leaves = all.slice(0, whole).split("\n").filter((l) => l.trim()).map((line, i) => {
-    const parsed = JSON.parse(line) as string | { pruned: string };
-    if (typeof parsed !== "string") return { line };
-    const { receiptId, timestamp } = receiptOf(parsed);
-    const at = timestamp === null ? null : instantOf(timestamp);
-    if (at !== null && Number.isNaN(at)) result.invalidTime.push({ leafIndex: i, receiptId });
-    if (receiptId && (at === null || !(at < cutoff))) held.add(receiptId);
-    return { line, leaf: parsed, receiptId, timestamp, at };
-  });
+  /** receipt ids with a leaf before the cutoff: their files go, unless the id is held */
+  const early = new Set<string>();
   const pendingFile = `${logFile}.prune-pending`;
   // what an earlier prune did not finish; an id from a file never becomes part of a path unless the issuer could have minted it
   const ids = new Set<string>(receiptsDir && existsSync(pendingFile) ? (JSON.parse(readFileSync(pendingFile, "utf8")) as unknown[]).filter((id): id is string => typeof id === "string" && RECEIPT_ID.test(id)) : []);
-  const out = leaves.map((l, i) => {
-    if (l.leaf === undefined) return l.line;
-    if (l.at === null || !(l.at < cutoff) || (l.receiptId && held.has(l.receiptId))) {
-      result.kept++;
-      return l.line;
+  let torn: Buffer | null = null;
+  const fd = openSync(logFile, "r");
+  try {
+    const size = fstatSync(fd).size;
+    let i = 0;
+    const whole = eachLine(fd, 0, size, (line) => {
+      if (!line.trim()) return;
+      const l = leafOf(line);
+      if (l) {
+        if (l.at !== null && Number.isNaN(l.at)) result.invalidTime.push({ leafIndex: i, receiptId: l.receiptId });
+        if (l.receiptId) (l.at === null || !(l.at < cutoff) ? held : early).add(l.receiptId);
+      }
+      i++;
+    });
+    if (whole < size) {
+      torn = Buffer.alloc(size - whole);
+      torn = torn.subarray(0, readSync(fd, torn, 0, torn.length, whole));
     }
-    result.pruned.push({ leafIndex: i, receiptId: l.receiptId, timestamp: l.timestamp as string });
-    if (l.receiptId && RECEIPT_ID.test(l.receiptId)) ids.add(l.receiptId);
-    return JSON.stringify({ pruned: leafHash(l.leaf).toString("hex") });
-  });
-  // a file goes only when no whole leaf has its receipt id
-  for (const id of held) ids.delete(id);
-  if (receiptsDir && ids.size) replaceFile(pendingFile, JSON.stringify([...ids]));
-  replaceFile(logFile, out.join("\n") + "\n");
+    for (const id of early) if (RECEIPT_ID.test(id)) ids.add(id);
+    // a file goes only when no whole leaf has its receipt id
+    for (const id of held) ids.delete(id);
+    if (receiptsDir && ids.size) replaceFile(pendingFile, (out) => writeFileSync(out, JSON.stringify([...ids])));
+    replaceFile(logFile, (out) => {
+      let batch: string[] = [];
+      let batched = 0;
+      const put = (line: string) => {
+        batch.push(line, "\n");
+        batched += line.length + 1;
+        if (batched < LINE_CHUNK_BYTES) return;
+        writeFileSync(out, batch.join(""));
+        batch = [];
+        batched = 0;
+      };
+      let j = 0;
+      eachLine(fd, 0, whole, (line) => {
+        if (!line.trim()) return;
+        const l = leafOf(line);
+        if (l && l.at !== null && l.at < cutoff && !(l.receiptId && held.has(l.receiptId))) {
+          result.pruned.push({ leafIndex: j, receiptId: l.receiptId, timestamp: l.timestamp as string });
+          put(JSON.stringify({ pruned: leafHash(l.leaf).toString("hex") }));
+        } else {
+          if (l) result.kept++;
+          put(line);
+        }
+        j++;
+      });
+      writeFileSync(out, batch.join(""));
+    });
+  } finally {
+    closeSync(fd);
+  }
   // the remains of a writer that died in its write: kept apart, as an append keeps them
-  if (torn) appendFileSync(`${logFile}.torn`, torn, { mode: 0o600 });
+  if (torn?.length) appendFileSync(`${logFile}.torn`, torn, { mode: 0o600 });
   if (!receiptsDir) return result;
   // The log is rewritten: the files go now. A file that cannot be removed does not stop the others. The error names
   // it, and the pending file stays, so the next prune tries again.

@@ -1,8 +1,9 @@
 // Append-only Merkle log with RFC 6962 / RFC 9162 hashing and inclusion proofs.
 // Leaves are stored as JSONL so anyone holding the file can recompute the root.
-import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync, statSync, truncateSync, writeSync, type Stats } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readSync, statSync, truncateSync, writeSync, type Stats } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { withLock } from "./lock.ts";
+import { eachLine } from "./log-lines.ts";
 import { leafHash, SubtreeCache, type InclusionProof } from "./merkle.ts";
 
 export * from "./merkle.ts";
@@ -21,17 +22,33 @@ const appenders = new FinalizationRegistry<Appender>((out) => {
   if (out.fd !== null) try { closeSync(out.fd); } catch { /* already closed */ }
 });
 
+function syncDir(dir: string): void {
+  const fd = openSync(dir, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export class MerkleLog {
   private readonly hashes: Buffer[] = [];
   private tree = new SubtreeCache(this.hashes);
   private readonly file: string;
+  /** the directories whose entries the file needs on the disk, deepest first: its own, up to the one that holds the first directory made for it */
+  private readonly dirs: string[] = [];
   private bytes = 0;
   private inode: number | bigint = -1;
   private readonly out: Appender = { fd: null, dev: 0, ino: 0 };
 
   constructor(file: string) {
     this.file = file;
-    mkdirSync(dirname(file), { recursive: true });
+    const made = mkdirSync(dirname(file), { recursive: true });
+    const top = resolve(dirname(made ?? file));
+    for (let d = resolve(dirname(file)); ; d = dirname(d)) {
+      this.dirs.push(d);
+      if (d === top || dirname(d) === d) break;
+    }
     this.catchUp();
     appenders.register(this, this.out);
   }
@@ -39,7 +56,10 @@ export class MerkleLog {
   /**
    * Reads the leaves that another handle or process appended since the last read. A file that was replaced or cut
    * short is read again from the start. Bytes after the last newline are not read: a writer may be in the middle of its
-   * write, or may have died in it.
+   * write, or may have died in it. The file is read a line at a time and only the hashes are kept, so a log larger
+   * than the largest string Node can make opens like any other. The leaves read are synced before they are taken: a
+   * writer can die after its write and before its fsync, and a head must not be signed over a line that is only in
+   * the page cache.
    */
   private catchUp(): Stats | null {
     let st: Stats | null;
@@ -52,27 +72,23 @@ export class MerkleLog {
     if (!st) return null;
     this.inode = st.ino;
     if (st.size === this.bytes) return st;
-    const buf = Buffer.alloc(st.size - this.bytes);
+    const read: Buffer[] = [];
     const fd = openSync(this.file, "r");
-    let got = 0;
+    let end: number;
     try {
-      while (got < buf.length) {
-        const n = readSync(fd, buf, got, buf.length - got, this.bytes + got);
-        if (n === 0) break;
-        got += n;
-      }
+      end = eachLine(fd, this.bytes, st.size, (line) => {
+        if (!line.trim()) return;
+        const parsed = JSON.parse(line) as string | { pruned?: string; hash?: string };
+        // A pruned leaf keeps only its hash, and a leaf appended by hash never had content here: the tree, its
+        // roots, and every proof are the same either way.
+        read.push(typeof parsed === "string" ? leafHash(parsed) : Buffer.from((parsed.pruned ?? parsed.hash)!, "hex"));
+      });
+      if (end > this.bytes) fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
-    got = buf.subarray(0, got).lastIndexOf(0x0a) + 1;
-    this.bytes += got;
-    for (const line of buf.subarray(0, got).toString("utf8").split("\n")) {
-      if (!line.trim()) continue;
-      const parsed = JSON.parse(line) as string | { pruned?: string; hash?: string };
-      // A pruned leaf keeps only its hash, and a leaf appended by hash never had content here: the tree, its
-      // roots, and every proof are the same either way.
-      this.hashes.push(typeof parsed === "string" ? leafHash(parsed) : Buffer.from((parsed.pruned ?? parsed.hash)!, "hex"));
-    }
+    this.bytes = end;
+    for (const hash of read) this.hashes.push(hash);
     return st;
   }
 
@@ -109,29 +125,35 @@ export class MerkleLog {
   /**
    * Under the lock: writes the line through one descriptor opened for append, so the file is not opened and closed
    * for every leaf. O_APPEND puts each write at the end, after a torn tail was cut too. The descriptor is reopened when
-   * the path names another file than the one it holds (a prune renames a new file into place) or no file. Nothing is
-   * fsynced, as before: the line is in the kernel's page cache when the append returns.
+   * the path names another file than the one it holds (a prune renames a new file into place) or no file. The line
+   * is fsynced before the append returns, so before any head over it is signed: a power loss cannot take back a leaf
+   * that a head covers. When the descriptor is opened, the directories are synced too, so a new file keeps its name.
    */
   private write(line: string, st: Stats | null): void {
     const out = this.out;
     if (out.fd === null || !st || st.ino !== out.ino || st.dev !== out.dev) {
       this.close();
       const fd = openSync(this.file, "a");
-      const now = fstatSync(fd);
-      if (st && (now.ino !== st.ino || now.dev !== st.dev)) {
+      try {
+        const now = fstatSync(fd);
+        if (st && (now.ino !== st.ino || now.dev !== st.dev)) throw new Error(`${this.file} was replaced while its lock was held; the leaf was not appended`);
+        for (const dir of this.dirs) syncDir(dir);
+        out.dev = now.dev;
+        out.ino = now.ino;
+        this.inode = now.ino;
+      } catch (e) {
         closeSync(fd);
-        throw new Error(`${this.file} was replaced while its lock was held; the leaf was not appended`);
+        throw e;
       }
       out.fd = fd;
-      out.dev = now.dev;
-      out.ino = now.ino;
-      this.inode = now.ino;
     }
     const buf = Buffer.from(line);
     try {
       for (let off = 0; off < buf.length; ) off += writeSync(out.fd, buf, off);
+      fsyncSync(out.fd);
     } catch (e) {
-      // the bytes written so far are a torn tail, which the next append cuts; that append reopens the file
+      // A torn tail is cut by the next append, which reopens the file. A whole line whose fsync failed is read by the
+      // next append like any other: a leaf with no receipt, as a leaf whose head was refused.
       this.close();
       throw e;
     }

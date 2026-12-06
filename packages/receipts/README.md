@@ -273,7 +273,8 @@ If a vendor tells you their receipts prove more than the first five rows, ask th
 src/config.ts      gateway and SDK config schemas, path resolution
 src/crypto.ts      canonical JSON, sha256, Ed25519 keys, DSSE sign/verify
 src/merkle.ts      RFC 6962 / RFC 9162 Merkle hashing, inclusion and consistency proofs and their checks: pure functions, re-exported by log.ts
-src/log.ts         Merkle log: append, root, inclusion and consistency proofs, verify, JSONL persistence; a lock file makes an append safe when several processes share one log file, and a partial last line from a killed writer is moved to `<file>.torn`
+src/log.ts         Merkle log: append, root, inclusion and consistency proofs, verify, JSONL persistence, each line fsynced before the append returns; a lock file makes an append safe when several processes share one log file, and a partial last line from a killed writer is moved to `<file>.torn`
+src/log-lines.ts   reads a log file one line at a time, so the log, `prune`, and `log-admin import` never make the whole file one string
 src/lock.ts        the one lock file design (owner token, liveness check by PID and start time, `<lock>.break` around a break and around the release of an old lock) that the local log, prune, the gateway outbox, the witness, the revocation file, and the state package's JSONL ledger share
 src/log-check.ts   the outside monitor: verifies the head, checkpoints, witness, and anchor of a running log; and the operator's check that every stored head is in the log's history
 src/design.ts      the design tokens and shared components (button, select, card, dialog, headings) that the site, the portal, and the consoles share; the app pages inline DESIGN_CSS
