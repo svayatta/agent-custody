@@ -135,7 +135,7 @@ describe("the witness", () => {
     publish(4, "aa".repeat(32), generateKeyPair());
     const [stranger] = await witness.runOnce();
     expect(stranger).toMatchObject({ outcome: "refused" });
-    expect((stranger as { reason: string }).reason).toMatch(/published keys/);
+    expect((stranger as { reason: string }).reason).toMatch(/pinned keys/);
     // the honest log carries on: the next real checkpoint extends the last good head and is countersigned
     await post("e");
     await publisher.publishOnce();
@@ -235,6 +235,58 @@ describe("the witness, when the log or its hosts fail", () => {
     const w = new Witness({ logUrl: log.url, checkpointsUrl: host.url, tenants: ["default"], key: witnessKey, outDir: join(dir, "relabelled-key"), fetch: relabelled, warn: () => {} });
     expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "unavailable", reason: expect.stringMatching(/whose pem has keyid/) }]);
     expect(files("relabelled-key")).toEqual([]);
+  });
+
+  const keyDoc = (keys: KeyPair[]) => Response.json({ keys: keys.map((k) => ({ keyid: k.keyid, alg: "ed25519", publicKeyPem: k.publicKey.export({ type: "spki", format: "pem" }), validFrom: "2026-01-01T00:00:00.000Z" })) });
+  const stateOf = (name: string) => JSON.parse(readFileSync(join(dir, name, "default", "state.json"), "utf8")) as { treeSize: number; logKeyids?: string[] };
+
+  it("pins the log's keys at the first head it signs, and refuses a key document that drops them or a head under a key added later", async () => {
+    let served: KeyPair[] | null = null;
+    const swapping: typeof fetch = async (input, init) => (served && String(input).endsWith("agent-custody-log.json") ? keyDoc(served) : timedFetch(input, init));
+    const w = new Witness({ logUrl: log.url, checkpointsUrl: host.url, tenants: ["default"], key: witnessKey, outDir: join(dir, "pinned"), fetch: swapping, warn: (m) => warnings.push(m) });
+    expect((await w.runOnce())[0]).toMatchObject({ outcome: "countersigned" });
+    expect(stateOf("pinned").logKeyids).toEqual([logKey.keyid]);
+    const state = readFileSync(join(dir, "pinned", "default", "state.json"), "utf8");
+    // the log grows, and its next head is signed again under a key that the log's host now serves
+    await post("k");
+    await publisher.publishOnce();
+    const honest = readFileSync(cpFile("default"));
+    const head = JSON.parse(Buffer.from((JSON.parse(honest.toString()) as { envelope: Envelope }).envelope.payload, "base64").toString()) as { treeSize: number };
+    const stranger = generateKeyPair();
+    writeFileSync(cpFile("default"), JSON.stringify({ tenant: "default", envelope: dsseSign(TREEHEAD_TYPE, head, stranger) }));
+    try {
+      for (const [keys, reason] of [
+        [[stranger], /does not list the pinned key/],
+        [[logKey, stranger], /does not verify against the log's pinned keys/],
+      ] as const) {
+        served = [...keys];
+        expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "refused", reason: expect.stringMatching(reason) }]);
+        expect(readFileSync(join(dir, "pinned", "default", "state.json"), "utf8")).toBe(state);
+        expect(files("pinned")).not.toContain(`${head.treeSize}.json`);
+      }
+    } finally {
+      writeFileSync(cpFile("default"), honest);
+      served = null;
+    }
+    expect(warnings.filter((m) => m.includes("REFUSED"))).toHaveLength(2);
+    expect(await w.runOnce()).toEqual([{ tenant: "default", outcome: "countersigned", treeSize: head.treeSize }]);
+  });
+
+  it("with --log-key, verifies heads only under the keys given, reads no key document, and pins those keys for later runs", async () => {
+    const other = generateKeyPair();
+    const noDoc: typeof fetch = async (input, init) => (String(input).endsWith("agent-custody-log.json") ? new Response(null, { status: 503 }) : timedFetch(input, init));
+    const run = async (logKeys?: KeyPair[]) => (await new Witness({ logUrl: log.url, checkpointsUrl: host.url, tenants: ["default"], key: witnessKey, outDir: join(dir, "configured"), fetch: logKeys ? noDoc : timedFetch, warn: () => {}, ...(logKeys ? { logKeys } : {}) }).runOnce())[0];
+    expect(await run([other])).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/does not verify against the log's pinned keys/) });
+    expect(await run([logKey])).toMatchObject({ outcome: "countersigned" });
+    // the operator's keys are pinned at an unchanged head too, and a run without them keeps that pin
+    expect(await run([logKey, other])).toMatchObject({ outcome: "unchanged" });
+    expect(stateOf("configured").logKeyids).toEqual([logKey.keyid, other.keyid].sort());
+    expect(await run()).toMatchObject({ outcome: "refused", reason: expect.stringMatching(/does not list the pinned key/) });
+    // a state from before keys were pinned takes the key document's keys at the next run
+    const { logKeyids: _, ...older } = stateOf("configured");
+    writeFileSync(join(dir, "configured", "default", "state.json"), JSON.stringify(older));
+    expect(await run()).toMatchObject({ outcome: "unchanged" });
+    expect(stateOf("configured").logKeyids).toEqual([logKey.keyid]);
   });
 
   it("leaves one tenant unavailable when its checkpoint cannot be fetched, and still countersigns the others", async () => {

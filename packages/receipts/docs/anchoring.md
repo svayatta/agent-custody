@@ -34,9 +34,9 @@ JSON-RPC endpoints are trusted to report the chain. With several `--anchor-rpc-e
 
 Each run, for each watched log, the anchor:
 
-1. fetches `latest.json` from the checkpoints host and verifies it against the log's published keys;
+1. fetches `latest.json` from the checkpoints host and verifies it against the log's pinned keys;
 2. proves, with the log's `GET /consistency`, that it extends the last checkpoint this anchor committed;
-3. refuses, and writes `<dir>/<tenant>/ALARM.json` and `ALARM-<time>.json`, when it does not, when a second root appears at the same size, when an unpublished key signed it, or when the signed head is malformed (its size is not a count, for example).
+3. refuses, and writes `<dir>/<tenant>/ALARM.json` and `ALARM-<time>.json`, when it does not, when a second root appears at the same size, when a key that is not pinned signed it, or when the signed head is malformed (its size is not a count, for example).
 
 When any log has moved, the checkpoint of each log that the run verified becomes a leaf of one Merkle tree: the new one for a log that moved, and the one anchored for a log that did not. A log that was refused, or that could not be read, is not in the tree. Each leaf is the RFC 9162 leaf hash of the checkpoint's canonical envelope. The anchor sends one zero-value transaction from its address to itself, with calldata `0x` + hex(`agent-custody/anchor/1:`) + the 32-byte root. Once the transaction is in a block, each log gets `<dir>/<tenant>/<treeSize>.json` and `latest.json`: its own checkpoint, the transaction, the block, the root, and its inclusion proof. A log's record names no other log.
 
@@ -52,6 +52,8 @@ A transaction in flight holds the address's nonce, and no new one is sent until 
 While a transaction is pending, the service checks it every minute, so a record is published soon after it lands.
 
 The anchor keeps the transaction in flight and the anchored checkpoints in `<dir>/state.json`. Only a missing file means that nothing is anchored yet. If the file is there and the anchor cannot read a state from it, the anchor sends nothing until the file is restored. The anchor writes the state, each record, and each alarm as a whole copy that is on the disk before its name points at it.
+
+The pinned keys are the `--log-key` files when they are given; the anchor then does not read the log's key document. Without `--log-key`, the first key document that the anchor reads pins its keyids in `state.json` (`logKeyids`). After that, a checkpoint verifies only under a pinned key, and a key document that does not list every pinned key gets an alarm for each log and no transaction. A refusal changes no state. When the log rotates its key, confirm the new key id through a second channel and run the anchor with `--log-key` for each key in the log's key document that you accept: the next run writes those keyids to `state.json`. A `state.json` from an earlier version has no `logKeyids`, and the next run pins the key document of that run.
 
 ## Running it
 

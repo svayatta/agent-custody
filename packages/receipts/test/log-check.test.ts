@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { dirCheckpoints } from "../src/checkpoints.ts";
-import { generateKeyPair, loadPrivateKey, writeKeyPair } from "../src/crypto.ts";
+import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair } from "../src/crypto.ts";
 import { leafHash, rootOf } from "../src/log.ts";
 import { checkLog, checkStoredHeads, formatLogCheck } from "../src/log-check.ts";
 import { CheckpointPublisher, fileResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
@@ -39,11 +39,13 @@ describe("log-check", () => {
   let wHost: { server: Server; url: string };
   let publisher: CheckpointPublisher;
   let witness: Witness;
+  let logPub: string;
   const post = (leaf: string) => fetch(new URL("append", log.url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ leaf }) });
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "logcheck-"));
     const logKp = writeKeyPair(generateKeyPair(), join(dir, "keys"), "log");
+    logPub = logKp.pubFile;
     const wKp = writeKeyPair(generateKeyPair(), join(dir, "keys"), "witness");
     const signer = localSigner(loadPrivateKey(logKp.keyFile));
     const store = dirCheckpoints(join(dir, "checkpoints"));
@@ -70,6 +72,13 @@ describe("log-check", () => {
     expect(formatLogCheck(r)).toMatch(/RESULT: LOG HEALTHY/);
     const health = await (await fetch(new URL("health", log.url))).json();
     expect(health).toMatchObject({ ok: true, checkpoints: true });
+  });
+
+  it("with --log-key, verifies heads and checkpoints only under the pinned keys, and fails when the key document does not list them", async () => {
+    const pinned = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, logKeys: [loadPublicKey(logPub)] });
+    expect(failing(pinned)).toEqual([]);
+    expect(pinned.checks.map((c) => c.name)).toContain("key document lists the pinned keys");
+    expect(failing(await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, logKeys: [generateKeyPair()] }))).toEqual(["key document lists the pinned keys", "head verifies against the published keys"]);
   });
 
   it("fails when the checkpoint stops following the head for longer than the allowed lag, and passes again once it catches up", async () => {

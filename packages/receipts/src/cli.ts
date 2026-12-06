@@ -246,7 +246,7 @@ const USAGE = `agent-custody <command>
                                                  the operator's admin page at /admin and its API, served for that host name only and to operators
                                                  with a token of their own (log-admin operator add): tenants, tokens shown once, the welcome sheet;
                                                  the public URLs fill the sheet in
-  log-check --log-url <url> [--checkpoints-url <url>] [--witness-url <url>] [--tenant <name>]... [--max-lag <seconds>]
+  log-check --log-url <url> [--log-key <pub>]... [--checkpoints-url <url>] [--witness-url <url>] [--tenant <name>]... [--max-lag <seconds>]
             [--anchor-url <url> --anchor-address <0x...> --anchor-rpc-env NAME... --anchor-log-id <tenant>=<log id>...
              [--anchor-chain ethereum] [--max-anchor-lag <seconds>]] [--json]
   log-export --log-url <url> [--tenant <name>] --token-env NAME --out <dir> [--month YYYY-MM]... [--json]
@@ -255,11 +255,12 @@ const USAGE = `agent-custody <command>
                                                  the outside monitor: verifies the head against the published keys, that checkpoints keep up
                                                  with the head and the head extends them, and that the witness countersigns and raises no
                                                  alarm; exits 1 on any failure. Run it from cron or a scheduled workflow elsewhere.
-  witness --key <witness.key> --log-url <url> --checkpoints-url <url> --out <dir> [--tenant <name>]... [--every <seconds>] [--once]
+  witness --key <witness.key> --log-url <url> [--log-key <pub>]... --checkpoints-url <url> --out <dir> [--tenant <name>]... [--every <seconds>] [--once]
                                                  a second signer, run by someone who is not the log's operator: fetches the log's latest
                                                  checkpoint per watched log, proves it extends the last one it signed, and countersigns it
                                                  into <dir>; refuses and writes an alarm otherwise. Serve <dir> from a host of your own.
-  anchor  --log-url <url> --checkpoints-url <url> --out <dir> --rpc-url-env NAME --key-env NAME [--tenant <name>]...
+                                                 Heads verify only under --log-key, or else under the keys pinned at the first head signed.
+  anchor  --log-url <url> [--log-key <pub>]... --checkpoints-url <url> --out <dir> --rpc-url-env NAME --key-env NAME [--tenant <name>]...
           [--chain ethereum|base|arbitrum|optimism|polygon|<chain id>] [--max-fee-gwei <gwei>] [--every <seconds>] [--once]
                                                  anchors the log's checkpoints on an EVM chain, Ethereum by default: proves each new one extends the last one
                                                  anchored, sends one transaction with a Merkle root over them from the key's address,
@@ -690,7 +691,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "log-check": {
-      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "checkpoints-url": { type: "string" }, "witness-url": { type: "string" }, tenant: { type: "string", multiple: true }, "max-lag": { type: "string", default: "900" }, "anchor-url": { type: "string" }, "anchor-address": { type: "string" }, "anchor-rpc-env": { type: "string", multiple: true }, "anchor-log-id": { type: "string", multiple: true }, "anchor-chain": { type: "string", default: "ethereum" }, "max-anchor-lag": { type: "string", default: "46800" }, json: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "log-key": { type: "string", multiple: true }, "checkpoints-url": { type: "string" }, "witness-url": { type: "string" }, tenant: { type: "string", multiple: true }, "max-lag": { type: "string", default: "900" }, "anchor-url": { type: "string" }, "anchor-address": { type: "string" }, "anchor-rpc-env": { type: "string", multiple: true }, "anchor-log-id": { type: "string", multiple: true }, "anchor-chain": { type: "string", default: "ethereum" }, "max-anchor-lag": { type: "string", default: "46800" }, json: { type: "boolean", default: false } } });
       if (!values["log-url"]) throw new Error("log-check needs --log-url");
       let anchor = {};
       if (values["anchor-url"]) {
@@ -708,7 +709,7 @@ async function main(argv: string[]): Promise<number> {
         }
         anchor = { anchorUrl: values["anchor-url"], anchorAddress: values["anchor-address"], anchorRpcUrls: rpcUrls, anchorLogIds, anchorChainId: resolveAnchorChain(values["anchor-chain"]).chainId, maxAnchorLagMs: Number(values["max-anchor-lag"]) * 1000 };
       }
-      const r = await checkLog({ logUrl: values["log-url"], ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}), ...(values["witness-url"] ? { witnessUrl: values["witness-url"] } : {}), tenants: values.tenant?.length ? values.tenant : ["default"], maxLagMs: Number(values["max-lag"]) * 1000, ...anchor });
+      const r = await checkLog({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}), ...(values["witness-url"] ? { witnessUrl: values["witness-url"] } : {}), tenants: values.tenant?.length ? values.tenant : ["default"], maxLagMs: Number(values["max-lag"]) * 1000, ...anchor });
       console.log(values.json ? JSON.stringify(r, null, 2) : formatLogCheck(r));
       return r.ok ? 0 : 1;
     }
@@ -722,9 +723,9 @@ async function main(argv: string[]): Promise<number> {
       return r.problems.length ? 1 : 0;
     }
     case "witness": {
-      const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, "log-url": { type: "string" }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, every: { type: "string", default: "300" }, once: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, "log-url": { type: "string" }, "log-key": { type: "string", multiple: true }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, every: { type: "string", default: "300" }, once: { type: "boolean", default: false } } });
       if (!values.key || !values["log-url"] || !values["checkpoints-url"] || !values.out) throw new Error("witness needs --key, --log-url, --checkpoints-url, and --out");
-      const w = new Witness({ logUrl: values["log-url"], checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], key: loadPrivateKey(values.key), outDir: values.out });
+      const w = new Witness({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], key: loadPrivateKey(values.key), outDir: values.out });
       const everyMs = Number(values.every) * 1000;
       if (!(everyMs > 0)) throw new Error("--every must be a positive number of seconds");
       if (values.once) {
@@ -740,7 +741,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "anchor": {
-      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, "rpc-url-env": { type: "string" }, "key-env": { type: "string" }, chain: { type: "string", default: "ethereum" }, "max-fee-gwei": { type: "string" }, every: { type: "string", default: "21600" }, once: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "log-key": { type: "string", multiple: true }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, "rpc-url-env": { type: "string" }, "key-env": { type: "string" }, chain: { type: "string", default: "ethereum" }, "max-fee-gwei": { type: "string" }, every: { type: "string", default: "21600" }, once: { type: "boolean", default: false } } });
       if (!values["log-url"] || !values["checkpoints-url"] || !values.out || !values["rpc-url-env"] || !values["key-env"]) throw new Error("anchor needs --log-url, --checkpoints-url, --out, --rpc-url-env, and --key-env");
       const rpcUrl = process.env[values["rpc-url-env"]];
       if (!rpcUrl) throw new Error(`environment variable ${values["rpc-url-env"]} is not set`);
@@ -752,7 +753,7 @@ async function main(argv: string[]): Promise<number> {
       const maxFeeGwei = values["max-fee-gwei"] === undefined ? target.maxFeeGwei : Number(values["max-fee-gwei"]);
       if (maxFeeGwei === undefined) throw new Error(`chain ${target.chainId} has no default fee cap; give --max-fee-gwei (the named chains are ${Object.keys(ANCHOR_CHAINS).join(", ")})`);
       const chain = await evmChain({ rpcUrl, privateKey, chainId: target.chainId, maxFeeGwei });
-      const a = new Anchor({ logUrl: values["log-url"], checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], chain, outDir: values.out });
+      const a = new Anchor({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], chain, outDir: values.out });
       if (values.once) {
         const run = await a.runOnce();
         for (const t of run.tenants) console.log(`${t.tenant.padEnd(20)} ${t.outcome}${"treeSize" in t ? ` at ${t.treeSize}` : ""}${"reason" in t ? `: ${t.reason}` : ""}`);

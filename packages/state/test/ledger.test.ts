@@ -3,8 +3,8 @@
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { testDb, type TestDb } from "../../receipts/test/pg.ts";
 import { Ledger, forgetDigest, type AssertEvent, type Fact } from "../src/ledger.ts";
 import { PostgresStore, openStore, type EventStore } from "../src/storage.ts";
 
@@ -14,17 +14,23 @@ function clock(start = "2026-09-01T00:00:00.000Z") {
   return { now: () => t, set: (iso: string) => (t = new Date(iso)) };
 }
 
-/** Postgres runs in-process through PGlite, the real engine compiled to WebAssembly, one table per test; the same SQL a pg Pool would run. */
-let pg: PGlite | null = null;
+/**
+ * Postgres runs in-process through PGlite, the real engine compiled to WebAssembly, or on the server that
+ * TEST_DATABASE_URL names (receipts/test/pg.ts), one table per test; the same SQL a pg Pool would run.
+ */
+let pg: TestDb;
 let tables = 0;
+beforeAll(async () => {
+  pg = await testDb();
+});
 afterAll(async () => {
-  await pg?.close();
+  await pg.close();
 });
 
 const backends: [string, () => string | EventStore][] = [
   ["jsonl", () => join(mkdtempSync(join(tmpdir(), "state-ledger-")), "ledger.jsonl")],
   ["sqlite", () => join(mkdtempSync(join(tmpdir(), "state-ledger-")), "ledger.sqlite")],
-  ["postgres", () => new PostgresStore((pg ??= new PGlite()), { table: `ledger_${++tables}` })],
+  ["postgres", () => new PostgresStore(pg, { table: `ledger_${++tables}` })],
 ];
 
 /** An assert event as a store holds it, for the tests that put events in a store without the ledger's checks. */

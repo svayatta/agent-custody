@@ -1,7 +1,7 @@
 // A transparency log has one job: every head it signs is a prefix of every later head. An append must therefore be
 // answered from the tree the table holds, whatever else the process is doing at that moment. A customer's receipt
 // carries the answer, and a root the table never held makes the log look as if it had signed two histories.
-// The database here is PGlite, the real engine. The test changes one thing only: when an answer is delivered. A reader's
+// The database here is PGlite, the real engine, or the server that TEST_DATABASE_URL names (test/pg.ts). The test changes one thing only: when an answer is delivered. A reader's
 // answer and one COMMIT's answer are held back and delivered late, as a slow query and a busy connection deliver them.
 // The last test is the server's own guard: whatever a backend answers, the server signs one history.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -9,15 +9,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { dsseVerify, generateKeyPair, type Envelope } from "../src/crypto.ts";
 import { consistencyProof, leafHash, rootOf, verifyConsistency, verifyInclusion } from "../src/log.ts";
 import { serveLog, type LogResolver } from "../src/log-sink.ts";
 import { fileBackend, PostgresLog, type AppendResult, type LogBackend, type PostgresLike } from "../src/log-store.ts";
 
-let db: PGlite;
+let db: TestDb;
 beforeAll(async () => {
-  db = new PGlite();
+  db = await testDb();
   await db.query("SELECT 1");
 }, 60_000);
 afterAll(async () => {

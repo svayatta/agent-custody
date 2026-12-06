@@ -1,6 +1,6 @@
 // The portal is the tenant's own door: register and get a tenant and a key shown once, sign in, see the numbers
 // the log keeps, mint and revoke keys, pay. Nothing here is reachable without a session except the Stripe webhook,
-// which is reachable only with Stripe's signature. Postgres runs in-process through PGlite; the log server runs
+// which is reachable only with Stripe's signature. Postgres runs in-process through PGlite, or on the server that TEST_DATABASE_URL names (test/pg.ts); the log server runs
 // beside the portal on the same tenancy so the dashboard's numbers come from real appends; Stripe is a stand-in
 // that answers the two calls the portal makes.
 import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
@@ -8,7 +8,7 @@ import { Script } from "node:vm";
 import { inflateRawSync } from "node:zlib";
 import { SignedXml } from "xml-crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { testDb, type TestDb } from "./pg.ts";
 import { generateKeyPair } from "../src/crypto.ts";
 import { httpLog, postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { readFileSync } from "node:fs";
@@ -17,7 +17,7 @@ import { deliverMail, founderNote, PLAN_CARDS, PortalStore, qrMatrix, qrSvg, ren
 import { policyDigest } from "../src/policy.ts";
 import { standInIdp } from "../scripts/idp-standin.ts";
 
-let db: PGlite;
+let db: TestDb;
 let tenancy: PostgresTenancy;
 let log: RunningLog;
 let portal: RunningPortal;
@@ -51,7 +51,7 @@ const SECRET = "portal-secret-for-tests-at-least-32-chars-long";
 const WHSEC = "whsec_test_secret";
 
 beforeAll(async () => {
-  db = new PGlite();
+  db = await testDb();
   await db.query("SELECT 1");
   tenancy = new PostgresTenancy(db, { quotas: { free: 3 } });
   await tenancy.addTenant("default", "log.example.test");
