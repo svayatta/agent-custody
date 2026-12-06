@@ -27,7 +27,7 @@ func main() {
 	var app seen
 	shop := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		app = seen{ran: true, receipt: r.Header.Get(ReceiptHeader), class: r.Header.Get(ClassHeader), grant: r.Header.Get("X-Agent-Custody-Grant"), body: string(b)}
+		app = seen{ran: true, receipt: r.Header.Get(ReceiptHeader), class: r.Header.Get(ClassHeader), grant: r.Header.Get("X-Agent-Custody-Grant") + r.Header.Get("Authorization"), body: string(b)}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"shop":"answered"}`))
 	})
@@ -63,8 +63,8 @@ func main() {
 	fmt.Println("receipt denied", denied)
 
 	// 3. A verified agent's refund: allowed after the door committed it to the log; the shop gets the body, the
-	// receipt, and the class, and never the grant.
-	res = call(guarded, "POST", "/refunds", `{"amount":1000}`, map[string]string{"Content-Type": "application/json", "X-Agent-Custody-Grant": grant})
+	// receipt, and the class, and never the grant, in either header.
+	res = call(guarded, "POST", "/refunds", `{"amount":1000}`, map[string]string{"Content-Type": "application/json", "X-Agent-Custody-Grant": grant, "Authorization": "Bearer " + grant})
 	if res.Code != 200 || !app.ran || app.class != "verified" || app.grant != "" || app.body != `{"amount":1000}` || app.receipt != res.Header().Get(ReceiptHeader) {
 		fail(fmt.Sprintf("verified refund: status %d, ran %v, class %q, grant passed %v, body %q", res.Code, app.ran, app.class, app.grant != "", app.body))
 	}

@@ -41,6 +41,7 @@ public final class CustodyDoorFilter extends Filter {
         // the server's request headers are read-only, so the handler gets a copy through a wrapping exchange
         Headers request = new Headers(exchange.getRequestHeaders());
         CustodyDoor.DOOR_ONLY.forEach(request::remove);
+        v.consumed().forEach(request::remove);
         request.set(CustodyDoor.RECEIPT, v.receipt());
         request.set(CustodyDoor.CLASS, v.arrivalClass());
         chain.doFilter(new Admitted(exchange, request));

@@ -171,6 +171,17 @@ describe("offline case files", () => {
     }
   });
 
+  it("takes the verdict in the rebuilt answers only from the keys the reader gives, never from the keys in the file", async () => {
+    const { file, keys } = await fixture();
+    const verdict = (answers: string | undefined) => /^CAN I VERIFY IT\s+(.*)$/m.exec(answers ?? "")?.[1];
+    expect(verdict(verifyCaseFile(file, keys).answers)).toMatch(/^VERIFIED/);
+    // The file's own keys verify its receipts. The reader's issuer key does not.
+    const other = verifyCaseFile(file, { ...keys, issuerKeys: [generateKeyPair()] });
+    expect(other.ok).toBe(false);
+    expect(verdict(other.answers)).toMatch(/^NOT VERIFIED/);
+    expect(verdict(verifyCaseFile(file).answers)).toMatch(/^not checked here/);
+  });
+
   it("reads a rendered HTML case through the same checks, and tells a reader that the page does not check itself", async () => {
     const { file, keys } = await fixture();
     const html = renderCaseFile(file);

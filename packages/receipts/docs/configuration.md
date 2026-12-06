@@ -122,7 +122,7 @@ What each part does:
 | `facts` | before a refund, the gateway calls `customer.lookup` itself with the customer id from the call, and the policy reads the answer as `context.facts.customer`. |
 | `precommit` | the consequential tools: the gateway commits the authorization to the log before it forwards, and withholds the call if the log will not take it. |
 | `requirePrecommit` | with a remote log, the gateway does not start when `precommit` is empty. Without it, the gateway prints a warning. |
-| `revokedGrants` | the file `agent-custody revoke` appends to; the gateway re-reads it on every call. |
+| `revokedGrants` | the file `agent-custody revoke` appends to; the gateway re-reads it on every call. `revoke`, the console, and `GatewayHost.revoke` add a digest under the lock file `<file>.lock`, so two revocations at the same time both stay in the file. |
 | `receiptsDir`, `log` | full receipts stay on the gateway's disk. The hosted log receives only their hashes (`hashOnly`), and its public key is pinned (`keys`), which `precommit` with a remote log requires. |
 
 Paths in `gateway.json` are resolved relative to the file, so `keys/principal.pub` sits beside it, and absolute paths are left as they are.

@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { digestOf, dsseSign, dsseVerify, verifyBundle, type Envelope, type KeyPair, type PublicKeyRef, type ReceiptBundle, type ReceiptStatement, type VerifyOptions, type VerifyResult } from "@agent-custody/receipts";
-import { restorePaths, type CaptureNote } from "@agent-custody/receipts";
+import { RECEIPT_ID, restorePaths, type CaptureNote } from "@agent-custody/receipts";
 import { blastRadius, loadReceipts, type ReceiptSummary } from "./blast.ts";
 import type { Fact, Ledger } from "./ledger.ts";
 
@@ -36,6 +36,8 @@ export interface ActionPack {
 export const decodeStatement = (b: ReceiptBundle): ReceiptStatement => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
 
 function loadBundle(receiptsDir: string, receiptId: string): ReceiptBundle {
+  // The id becomes a file name. Anything but a receipt id could name a file outside the receipts folder.
+  if (!RECEIPT_ID.test(receiptId)) throw new Error(`${JSON.stringify(receiptId)} is not a receipt id`);
   return JSON.parse(readFileSync(join(receiptsDir, `${receiptId}.json`), "utf8")) as ReceiptBundle;
 }
 
@@ -160,14 +162,17 @@ const decodeDelegation = (env: Envelope): { principal?: string; agent?: string; 
   }
 };
 
+/** Shows each control character, a line break and a bidirectional control too, as an escape, so that a value cannot start a line of its own or change the order of the text around it. */
+export const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
 const factLine = (f: Fact) => `${f.subject} ${f.predicate}${f.forgotten ? " (erased)" : ` = ${JSON.stringify(f.value)}`} [${f.factId.slice(0, 8)}]`;
 
 /** The ten questions, answered from the pack; `verification` is the receipt's own check list when keys were given. */
 export function formatExplain(pack: ActionPack, verification: VerifyResult | null, withLedger: boolean): string {
   const p = decodeStatement(pack.receipt).predicate;
   const lines: string[] = [];
-  const row = (q: string, a: string) => lines.push(`${q.padEnd(28)} ${a}`);
-  const more = (a: string) => lines.push(`${"".padEnd(28)} ${a}`);
+  const row = (q: string, a: string) => lines.push(`${q.padEnd(28)} ${oneLine(a)}`);
+  const more = (a: string) => lines.push(`${"".padEnd(28)} ${oneLine(a)}`);
   row("WHO", `${p.agent.id} (${p.agent.provenance}${p.issuer.kind === "sdk" ? ", self-reported by its own process" : ", named in a signed grant"})`);
   const d = p.delegation ? decodeDelegation(p.delegation.envelope) : null;
   if (p.principal.provenance === "attested") row("WHO AUTHORIZED IT", `${p.principal.id}, grant signed by key ${p.principal.keyid.slice(0, 12)}${d ? `, valid ${d.issuedAt} to ${d.expiresAt}` : ""}`);

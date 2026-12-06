@@ -4,13 +4,14 @@ A verified receipt proves what went through the gateway. Nothing on the gateway'
 
 ## What it reports
 
-For a window and a set of tools, it lists the provider's objects and matches each to a verified receipt. A gateway receipt matches by the provider's object id, which the receipt's result carries. A door receipt matches by its own receipt id, which the provider object carries (see [Door receipts](#door-receipts)). Each match names the kind of the receipt: `gateway`, `sdk`, or `door`.
+For a window and a set of tools, it lists the provider's objects and matches each to a verified receipt. A gateway receipt matches by the provider's object id, which the receipt's result carries. A door receipt matches by its own receipt id, which the provider object carries (see [Door receipts](#door-receipts)). Each match names the kind of the receipt: `gateway`, `sdk`, or `door`. Only a receipt that a gateway or door key signed shows that a control point saw the call. You name those keys with `--control-point-key`. The kind that a receipt names does not decide this, because the signer writes it. A receipt that another key signed, such as one from the agent's own SDK, is what the agent says: it is matched, and it is also listed apart, so the report is not complete on it. With no control-point key, no receipt shows a control point, and the report is never `COMPLETE`.
 
 | section | meaning | what to do |
 | --- | --- | --- |
+| matched only by a receipt no control-point key signed | a provider object whose only receipt is one that no `--control-point-key` signed, such as an SDK receipt | the agent reports the action, but no control point saw it; put the tool behind the gateway or the door |
 | provider actions with no receipt | an object the provider created in the window that no verified receipt names, or a second object with an id that a receipt already accounts for | the finding this command exists for: an action taken outside the gateway, or by a gateway whose receipts you were not given |
 | receipts the provider does not have | an executed gateway receipt in the window whose object the provider has no record of; a door receipt is never listed here | a receipt for something that did not happen at the provider, or an object in another account or mode |
-| mismatches | a matched pair whose amount, currency (ignoring case), or a beneficiary field differs | the receipt and the provider disagree about what happened |
+| mismatches | a matched pair whose amount, currency (ignoring case), or a beneficiary field differs; when the call arguments have no currency, the currency of the receipt's `payment` fact is used, as the refunds kit records it; a receipt with no currency, when the provider has one, is a mismatch, and a beneficiary is compared by its canonical JSON, so the string `"123"` and the number `123` differ | the receipt and the provider disagree about what happened |
 | one provider object, several receipts | more than one verified receipt names the same provider object; each is still compared with it | one action recorded twice, or receipts that contradict each other |
 | forwarded without an outcome receipt | a call committed to the log before it was forwarded (`precommit`) whose outcome receipt is missing | the gateway stopped after forwarding; this explains a provider object that has no receipt, without guessing which one |
 | unmatchable | a verified, executed receipt whose provider id cannot be read, or whose amount, currency, or beneficiary argument cannot be compared, because a capture rule withholds it | match it by hand against the values disclosed with `agent-custody reveal` |
@@ -28,7 +29,7 @@ An authorization is tied to its outcome by the receipt id both of them sign, nev
 
 ```bash
 export STRIPE_AUDIT_KEY=rk_live_...   # a restricted key with read access to refunds, held by the auditor
-agent-custody completeness --receipts ./receipts --issuer-key gateway.pub --principal-key principal.pub \
+agent-custody completeness --receipts ./receipts --control-point-key gateway.pub --principal-key principal.pub \
   --log log.jsonl --provider stripe --object refunds --key-env STRIPE_AUDIT_KEY \
   --tool stripe.refund --since 2026-10-01T00:00:00Z --until 2026-11-01T00:00:00Z
 ```
@@ -36,7 +37,8 @@ agent-custody completeness --receipts ./receipts --issuer-key gateway.pub --prin
 | flag | default | meaning |
 | --- | --- | --- |
 | `--receipts <dir>` | | the auditor's copy of the receipts directory, authorization files included |
-| `--issuer-key`, `--principal-key`, `--approval-key`, `--log-key`, `--log`, `--log-id` | | how each receipt is verified, as for `verify` |
+| `--control-point-key <pub>` | | the key of each gateway and door; repeatable. Only a receipt that one of these keys signed counts toward `COMPLETE`. These keys also verify receipts, as `--issuer-key` does. The command refuses to run without one |
+| `--issuer-key`, `--principal-key`, `--approval-key`, `--log-key`, `--log`, `--log-id` | | how each receipt is verified, as for `verify`; a receipt that only an `--issuer-key` verifies, such as an SDK receipt, is matched but listed apart |
 | `--provider` | | `stripe` or `github` |
 | `--object` | `refunds` for Stripe, `pushes` for GitHub | Stripe: `refunds`, `payouts`, or `transfers`. GitHub: `pushes`, `merges`, or `releases` |
 | `--repo <owner>/<name>` | | GitHub only: the repository to list |
@@ -62,7 +64,7 @@ await stripe.refunds.create({ charge, amount, metadata: { agent_custody_receipt:
 Then give the door route as a tool:
 
 ```bash
-agent-custody completeness --receipts ./receipts --issuer-key gateway.pub --issuer-key door.pub --principal-key principal.pub \
+agent-custody completeness --receipts ./receipts --control-point-key gateway.pub --control-point-key door.pub --principal-key principal.pub \
   --log log.jsonl --provider stripe --object refunds --key-env STRIPE_AUDIT_KEY \
   --tool stripe.refund --tool refund --since 2026-10-01T00:00:00Z --until 2026-11-01T00:00:00Z
 ```
@@ -92,7 +94,7 @@ What a matched door receipt does not prove:
 
 ```bash
 export GITHUB_AUDIT_TOKEN=github_pat_...   # a fine-grained token with read-only access to Contents, held by the auditor
-agent-custody completeness --receipts ./receipts --issuer-key gateway.pub --principal-key principal.pub \
+agent-custody completeness --receipts ./receipts --control-point-key gateway.pub --principal-key principal.pub \
   --log log.jsonl --provider github --repo acme/shop --object merges --key-env GITHUB_AUDIT_TOKEN \
   --tool github.merge_pull_request --id-path sha --since 2026-10-01T00:00:00Z --until 2026-11-01T00:00:00Z
 ```
@@ -122,8 +124,8 @@ Limits that apply to GitHub only:
 
 - **The receipts you were given.** The check proves completeness against those receipts. A second gateway, or a second receipts directory, that issued receipts you were not handed shows up as provider actions with no receipt, which is the correct finding.
 - **One provider account and mode per run.** Test-mode and live-mode objects are separate lists.
-- **The id must be readable.** A capture rule that withholds the result content also withholds the object id inside it, and such receipts are reported as unmatchable, never as matched or missing. A rule that keeps `content` in clear (`result: { mode: "digest", clear: ["content"] }`) leaves the id readable. Likewise, keep the amount, currency, and beneficiary arguments in clear, or those comparisons are reported as unmatchable. Reading values from disclosures is still to come.
+- **The id must be readable.** The command takes no capture key, so it cannot read a value that encrypted capture holds. A capture rule that withholds the result content also withholds the object id inside it, and such receipts are reported as unmatchable, never as matched or missing. A rule that keeps `content` in clear (`result: { mode: "digest", clear: ["content"] }`) leaves the id readable. Likewise, keep the amount, currency, and beneficiary arguments in clear, or those comparisons are reported as unmatchable. Reading values from disclosures is still to come.
 - **Door receipts are matched from the provider's side only.** See [Door receipts](#door-receipts).
 - **Stripe and GitHub.** Other providers, and on-chain transfers from an agent's wallet, are `ProviderSource` implementations still to come.
 
-In code, `checkCompleteness({ receiptsDir, verify, source, tools, sinceMs, untilMs, receiptIdPath })` returns the report, `stripeSource({ secretKey, object })` lists Stripe objects, `githubSource({ token, repo, object })` lists GitHub objects, and `formatCompleteness(report)` prints it. Example 35 runs the whole check against a stand-in for Stripe's list API, and example 53 runs it against a stand-in for GitHub's activity list.
+In code, `checkCompleteness({ receiptsDir, verify, controlPointKeys, source, tools, sinceMs, untilMs, receiptIdPath })` returns the report, `stripeSource({ secretKey, object })` lists Stripe objects, `githubSource({ token, repo, object })` lists GitHub objects, and `formatCompleteness(report)` prints it. Example 35 runs the whole check against a stand-in for Stripe's list API, and example 53 runs it against a stand-in for GitHub's activity list.
