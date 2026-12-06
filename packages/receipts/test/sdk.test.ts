@@ -93,6 +93,28 @@ describe("sdk wrap()", () => {
   });
 });
 
+describe("sdk decide()", () => {
+  // The evaluator throws on a value it cannot hold, such as a BigInt. An adapter that got the exception would have no
+  // decision to act on, and one that swallowed it would run the tool.
+  it("answers a call the evaluator throws on with a deny that carries the error, in both modes", () => {
+    const thrown = { tool: "stripe.refund", args: { amount: 10n } as unknown as Record<string, unknown> };
+    const decision = sdk.decide(thrown)!;
+    expect(decision).toMatchObject({ decision: "deny", reasons: [] });
+    expect(decision.errors).toHaveLength(1);
+    expect(decision.policyDigest).toBe(sdk.decide({ tool: "stripe.refund", args: { amount: 1 } })!.policyDigest);
+    expect(decision.enforced).toBeUndefined();
+    const observing = createSdkIssuer({ ...loadSdkConfig(configFile), mode: "observe" });
+    expect(observing.decide(thrown)).toMatchObject({ decision: "deny", enforced: false });
+  });
+
+  it("wrap() does not run a tool whose call the evaluator throws on", async () => {
+    let ran = false;
+    const refund = sdk.wrap("stripe.refund", () => { ran = true; });
+    await expect(refund({ amount: 10n } as unknown as Record<string, unknown>)).rejects.toThrow();
+    expect(ran).toBe(false);
+  });
+});
+
 describe("Claude Code hook handler", () => {
   it("PreToolUse: denies an over-limit call with the documented JSON and a receipt id", async () => {
     const out = await handleHookEvent(sdk, { hook_event_name: "PreToolUse", session_id: "s1", tool_use_id: "t1", tool_name: "stripe.refund", tool_input: { amount: 999999 } });

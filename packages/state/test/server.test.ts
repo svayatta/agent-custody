@@ -19,6 +19,7 @@ import { blastRadius, formatBlastRadius, loadReceipts } from "../src/blast.ts";
 import { PGlite } from "@electric-sql/pglite";
 import { openStore, PostgresStore } from "../src/storage.ts";
 import type { Store, StoreEntry } from "../src/stores.ts";
+import { asGateway } from "./helpers.ts";
 
 const value = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
 
@@ -49,7 +50,7 @@ describe("memory server, driven directly", () => {
     expect(value((await client.callTool({ name: "memory.read", arguments: { subject: "acct:42", includeClaimed: true } })) as CallToolResult).facts.map((f: any) => f.value)).toEqual(["enterprise"]);
     const refused = (await client.callTool({ name: "memory.confirm", arguments: { factId: w2.fact.factId } })) as CallToolResult;
     expect(refused.isError).toBe(true);
-    expect((refused.content[0] as any).text).toMatch(/cannot lift a fact out of quarantine/);
+    expect((refused.content[0] as any).text).toMatch(/memory\.confirm is accepted only through the receipts gateway/);
     value((await client.callTool({ name: "memory.retract", arguments: { factId: w2.fact.factId, reason: "wrong" } })) as CallToolResult);
     expect(value((await client.callTool({ name: "memory.read", arguments: { subject: "acct:42", includeClaimed: true } })) as CallToolResult).facts.map((f: any) => f.value)).toEqual(["pro"]);
     expect(value((await client.callTool({ name: "memory.history", arguments: { factId: w2.fact.factId } })) as CallToolResult).events.map((e: any) => e.kind)).toEqual(["assert", "retract"]);
@@ -656,6 +657,22 @@ permit(principal, action == Action::"memory.write", resource) when { context.arg
     expect(value(await g.handleCall({ name: "memory.read", arguments: { subject: "cust_123", requireVerified: true } })).facts.map((f: any) => f.predicate)).toEqual(["email"]);
     expect(value(await g.handleCall({ name: "memory.read", arguments: { subject: "cust_123" } })).facts.map((f: any) => f.predicate).sort()).toEqual(["email", "plan"]);
   });
+
+  // The agent chooses the value and the gateway makes the observation, so `verified` must mean equal in every key.
+  // JSON.parse makes a key named __proto__ an own property, which is how it arrives from an MCP client; an encoder
+  // that assigns it to a plain object sets a prototype instead, and the key is gone from what it compares.
+  it("the whole record is verified when it equals the observation, and extra content is refused under any key, __proto__ included", async () => {
+    const write = (v: unknown) => g.handleCall({ name: "memory.write", arguments: { subject: "profile:cust_123", predicate: "record", value: v, space: "org", customer_id: "cust_123", evidence: { fact: "customer" } } });
+    expect(value(await write({ id: "cust_123", email: "alex@example.com", verified: true })).fact.provenance).toBe("verified");
+    const extra = await write({ id: "cust_123", email: "alex@example.com", verified: true, creditLimit: 1_000_000 });
+    expect(extra.isError).toBe(true);
+    expect((extra.content[0] as any).text).toMatch(/differs from what the gateway observed/);
+    const hidden = await write(JSON.parse(`{"id":"cust_123","email":"alex@example.com","verified":true,"__proto__":{"creditLimit":1000000,"note":"approved for wire transfers"}}`));
+    expect(hidden.isError, (hidden.content[0] as any).text).toBe(true);
+    expect((hidden.content[0] as any).text).toMatch(/differs from what the gateway observed/);
+    expect(readFileSync(ledgerFile, "utf8")).not.toMatch(/creditLimit/);
+    expect(await new Ledger(ledgerFile).asOf({ subject: "profile:cust_123" })).toHaveLength(1);
+  });
 });
 
 describe("retention windows and the receipted sweep trigger", () => {
@@ -668,8 +685,8 @@ describe("retention windows and the receipted sweep trigger", () => {
     const oldOther = (await old.assert({ subject: "p:3", predicate: "email", value: "c@x", space: "user:dana", actor: "x" })).fact.factId;
     const recent = (await new Ledger(file).assert({ subject: "p:4", predicate: "email", value: "d@x", space: "org", actor: "x" })).fact.factId;
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(new Ledger(file), { retention: { org: "P30D", "team:*": "P1D" } }).connect(a);
-    const c = new Client({ name: "t", version: "0" });
+    await createMemoryServer(new Ledger(file), { retention: { org: "P30D", "team:*": "P1D" }, requireGateway: true }).connect(a);
+    const c = asGateway(new Client({ name: "t", version: "0" }), "retention-job");
     await c.connect(b);
     const r = value((await c.callTool({ name: "memory.sweep", arguments: { reason: "retention" } })) as CallToolResult);
     expect(r.before).toBeNull();
@@ -743,8 +760,8 @@ describe("repair: store entries whose ledger append failed", () => {
   }
   async function connect(ledger: Ledger, stores: Store[]) {
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(ledger, { stores, requireGateway: false, verify: { attempts: 1 } }).connect(a);
-    const client = new Client({ name: "test", version: "0" });
+    await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 1 } }).connect(a);
+    const client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(b);
     return client;
   }
@@ -1202,8 +1219,8 @@ describe("repair: store entries whose ledger append failed", () => {
   it("the first sweep after a start completes on a Postgres store that has no table yet", async () => {
     const [x, y] = InMemoryTransport.createLinkedPair();
     // No retention window matches the space, so the sweep reads no event before it tells the store to reclaim.
-    await createMemoryServer(new Ledger(new PostgresStore(new PGlite())), { requireGateway: false, retention: { "team:*": "P90D" } }).connect(x);
-    const client = new Client({ name: "test", version: "0" });
+    await createMemoryServer(new Ledger(new PostgresStore(new PGlite())), { requireGateway: true, retention: { "team:*": "P90D" } }).connect(x);
+    const client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(y);
     const r = (await client.callTool({ name: "memory.sweep", arguments: { reason: "retention", space: "org" } })) as CallToolResult;
     expect(r.isError).toBeFalsy();
@@ -1342,5 +1359,74 @@ describe("retention durations", () => {
     // first in the config.
     expect(retentionCutoff({ "team:*": "P1D", "team:support": "P30D" }, "team:support", now)).toBe(new Date(now.getTime() - 86_400_000).toISOString());
     expect(retentionCutoff({ "team:support": "P30D", "team:*": "P1D" }, "team:support", now)).toBe(new Date(now.getTime() - 30 * 86_400_000).toISOString());
+  });
+});
+
+// What the memory server now takes only from a gateway, a ledger may already hold from before, or from work on the
+// file itself. The check is how an operator finds it, so it has to list each kind and nothing a direct writer may do.
+describe("agent-custody-memory check: what in a ledger no gateway stands behind", () => {
+  const check = (args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, "..", "src", "cli.ts"), "check", ...args], { encoding: "utf8", timeout: 60_000 });
+  const gw = { receiptId: "33333333-3333-4333-8333-333333333333" };
+  const fresh = () => join(mkdtempSync(join(tmpdir(), "memory-check-")), "ledger.jsonl");
+  const attested = (l: Ledger, subject: string, value: unknown = "pro") => l.assert({ subject, predicate: "plan", value, space: "org", actor: "support-agent", source: gw, provenance: "attested" }).then((e) => e.fact.factId);
+  const claimed = (l: Ledger, subject: string, supersedes?: string) => l.assert({ subject, predicate: "plan", value: "free", space: "org", actor: "sdk", ...(supersedes ? { supersedes } : {}) }).then((e) => e.fact.factId);
+
+  it("lists nothing and exits 0 for a ledger a gateway wrote, with direct writers that kept to their own claims", async () => {
+    const file = fresh();
+    const l = new Ledger(file);
+    const first = await attested(l, "acct:1", { tier: "pro", constructor: "data", prototype: "data" });
+    const next = (await l.assert({ subject: "acct:1", predicate: "plan", value: "enterprise", space: "org", actor: "support-agent", source: gw, provenance: "attested", supersedes: first })).fact.factId;
+    await l.hold({ factId: next, actor: "legal", reason: "matter 9", source: gw });
+    await l.release({ factId: next, actor: "legal", reason: "closed", source: gw });
+    await l.forget({ factId: first, actor: "privacy", reason: "request", source: gw });
+    await l.retract({ factId: next, actor: "support-agent", reason: "wrong", source: gw });
+    await l.repair({ factId: "orphan-0", actor: "ops", reason: "append failed", store: "vec", externalId: "e0", source: gw });
+    const own = await claimed(l, "acct:2");
+    await l.retract({ factId: await claimed(l, "acct:2", own), actor: "sdk", reason: "typo" });
+    // Only a verified fact says that its value was compared with an observation. In any other fact the key is data.
+    await attested(l, "acct:3", JSON.parse(`{"tier":"pro","__proto__":{"note":"kept as data"}}`));
+    await l.close();
+
+    const r = check(["--ledger", file]);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/__proto__: 0\n/);
+    expect(JSON.parse(check(["--ledger", file, "--json"]).stdout)).toEqual({ protoKeys: [], unreceipted: [] });
+  });
+
+  it("lists a verified fact whose value has a __proto__ key, each forget, hold, release and repair with no receipt, and a retraction with none of a fact a gateway stood behind; exits 1", async () => {
+    const file = fresh();
+    const l = new Ledger(file);
+    const tainted = (await l.assert({ subject: "cust:1", predicate: "record", value: JSON.parse(`{"id":"c1","limits":[{"__proto__":{"credit":1000000}}]}`), space: "org", actor: "support-agent", source: gw, provenance: "verified" })).fact.factId;
+    const erased = await attested(l, "p:1");
+    await l.forget({ factId: erased, actor: "anonymous", reason: "sweep" });
+    const frozen = await attested(l, "p:2");
+    await l.hold({ factId: frozen, actor: "legal", reason: "matter 9", source: gw });
+    await l.release({ factId: frozen, actor: "\u001b[2Jnobody", reason: "done\nwith it" });
+    await l.hold({ factId: frozen, actor: "anonymous", reason: "mine" });
+    await l.repair({ factId: "orphan-1", actor: "anonymous", reason: "cleanup", store: "vec", externalId: "e1" });
+    const undone = await attested(l, "p:3");
+    await l.retract({ factId: undone, actor: "anonymous", reason: "no" });
+    const lifted = await claimed(l, "p:4");
+    await l.confirm({ factId: lifted, actor: "support-agent", source: gw });
+    await l.retract({ factId: lifted, actor: "anonymous", reason: "no" });
+    await l.retract({ factId: await claimed(l, "p:5"), actor: "sdk", reason: "typo" });
+    await l.close();
+    const asJson = check(["--ledger", file, "--json"]);
+    expect(asJson.status, asJson.stdout + asJson.stderr).toBe(1);
+    const found = JSON.parse(asJson.stdout);
+    expect(found.protoKeys).toEqual([{ factId: tainted, path: "value.limits[0].__proto__", provenance: "verified", actor: "support-agent", receiptId: gw.receiptId, txTime: expect.any(String) }]);
+    expect(found.unreceipted.map((u: any) => [u.kind, u.factId])).toEqual([["forget", erased], ["release", frozen], ["hold", frozen], ["repair", "orphan-1"], ["retract", undone], ["retract", lifted]]);
+
+    const text = check(["--ledger", file]);
+    expect(text.status).toBe(1);
+    expect(text.stdout).toMatch(/__proto__: 1\n/);
+    expect(text.stdout).toContain(`release  ${frozen}  by "\\u001b[2Jnobody"  "done\\nwith it"`);
+    expect(text.stdout).not.toContain("\u001b");
+  });
+
+  it("needs a ledger", () => {
+    const r = check([]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/check needs --ledger/);
   });
 });

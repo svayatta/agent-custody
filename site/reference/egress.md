@@ -15,7 +15,8 @@ It sees the destination, the times, and the byte counts. It never sees payloads.
 | `identity.keyFile` | path | required | the witness's signing key |
 | `agents` | `{ id, secretEnv }[]` | required, at least one | each agent and the environment variable holding its proxy secret; ids are unique, with no colon or whitespace. Only the witness and that agent hold a secret, never the gateway, which could otherwise connect through the witness as that agent. In the docker compose lockdown each agent's secret is in `lockdown/agents/<agent>.env`, and the gateway image runs no command but `egress` with an `EGRESS_SECRET_*` variable in its environment ([credential custody](/guide/credential-custody)) |
 | `policyFile` | path | required | Cedar, or Rego when the name ends in `.rego` (compiled by `opa build`, which must be on `PATH` when it loads); re-read when it changes, and a file that does not parse or compile leaves the policy in force. A changed Rego file is compiled on the first connection after the change, synchronously: the whole witness waits for `opa build`, typically a few hundred milliseconds, so every other connection waits too. The compile has no deadline, so an `opa` that hangs stalls the witness until it exits or the process is killed. A file that does not compile is compiled once, not again until it changes |
-| `mode` | `enforce` \| `observe` | `enforce` | `observe` relays every connection from a verified agent and records `enforced: false`; it also relays when the log refuses the commit, and that receipt fails `egress open committed before relaying` |
+| `mode` | `enforce` \| `observe` | `enforce` | `observe` relays every connection from a verified agent, whatever the policy says, and records `enforced: false`; it also relays when the log refuses the commit, and that receipt fails `egress open committed before relaying`. It does not dial an internal address that `internalAddresses` does not name |
+| `internalAddresses` | string[] | `[]` | the internal addresses the witness may dial when an agent writes one as an IP literal: each entry an IP address or a CIDR range (`10.20.0.5`, `10.20.0.0/16`, `fd00:1::/32`); an IPv4 entry also names the IPv4-mapped IPv6 form of its addresses. An internal literal that no entry names is not dialled in either mode, whatever the policy says. A host name is never dialled at an internal address, listed or not. Read at start; an entry that is neither an address nor a range stops the witness |
 | `connectTimeoutMs` | integer | 10000 | wait for the destination to accept |
 | `idleTimeoutMs` | integer | 300000 | close a relayed connection idle this long |
 | `maxInFlight` | integer | 256 | connections at once; past it, 503 with no receipt |
@@ -40,7 +41,7 @@ const running = await serveEgress(host, { port: 8791, host: "0.0.0.0" });
 
 `createEgressHost(cfg, { log?, exporter?, autoFlush?, lookup? })` returns `{ keyid, policyDigest(), handleRequest(req, res), handleConnect(req, socket, head), flushOutbox(), pendingReceipts(), close() }`. `draftEgressPolicy(receiptsDir, { issuerKeys, logKeys?, logFile? })` returns `{ policy, agents, read, used, skipped }`: the draft text that `agent-custody egress draft-policy` prints, each agent with its destinations (`name`, `scheme`, `count`, `first`, `last`, `internal`), and each skipped file with its `kind` (`not-a-file`, `unverified`, `not-egress`, `no-agent`, `not-relayed`, `unsafe-name`) and reason. `DRAFT_WARNING` holds the lines the draft starts with. The guide is [writing egress policies](/guide/egress-policies).
 
-Also exported: `checkProxyCredential(header, agents)`, `parseAuthority(authority)`, `normalizeHost(host)`, `destinationName(host, port)`, `DESTINATION_FACT`, `EGRESS_VERSION`, `PROXY_REALM`.
+Also exported: `checkProxyCredential(header, agents)`, `parseAuthority(authority)`, `normalizeHost(host)`, `destinationName(host, port)`, `dialGuard(host, { internal?, resolve? })`, `DESTINATION_FACT`, `EGRESS_VERSION`, `PROXY_REALM`.
 
 ## Requests
 
@@ -53,7 +54,7 @@ Also exported: `checkProxyCredential(header, agents)`, `parseAuthority(authority
 
 - **Principal:** `Agent::"<id>"` if the credential verified, otherwise `Agent::"unknown"`.
 - **Action and resource:** `"host:port"`.
-- **Context:** `args: { method, host, port }`, and `facts.destination: { host, port, scheme, credential, declared?, remote }`.
+- **Context:** `args: { method, host, port }`, and `facts.destination: { host, port, internal, scheme, credential, declared?, remote }`. `internal` is true when the host is an IP address in an internal range, and false for a public address and for every host name.
 
 Without a verified credential, the connection is refused with 407 in every mode.
 
@@ -66,7 +67,7 @@ For a `.rego` policy file, the same request with plain strings, under `package a
 | `input.principal` | the agent id if the credential verified, otherwise `"unknown"` |
 | `input.action`, `input.resource` | `"host:port"` |
 | `input.context.args` | `{ method, host, port }`. **Provenance: claimed.** |
-| `input.context.facts.destination` | `{ host, port, scheme, credential, declared?, remote }`. **Provenance: observed.** |
+| `input.context.facts.destination` | `{ host, port, internal, scheme, credential, declared?, remote }`. **Provenance: observed.** |
 
 `deploy/gateway/lockdown/config/egress-policy.cedar` in Rego:
 
@@ -100,7 +101,7 @@ The receipt's `policyDigest` is the sha256 of the file's text, as for Cedar. An 
 | 403 | the policy refused | `denied` |
 | 407 | no valid credential (`Proxy-Authenticate: Basic realm="agent-custody egress"`) | `denied` |
 | 500 | the receipt of a refusal could not be written; nothing was relayed | none |
-| 502 | the destination could not be reached, or a host name resolved only to internal addresses | `error` |
+| 502 | the destination could not be reached, a host name resolved only to internal addresses, or the host is an internal address that `internalAddresses` does not name | `error` |
 | 503 | the log would not commit the connection first | `withheld` |
 | 503 | the witness stopped before the connection opened | `error` |
 | 503 | past `maxInFlight`, or the witness is stopping when the request arrives | none |
@@ -125,7 +126,9 @@ Answers with a receipt carry `x-agent-custody-receipt`. If the log did not take 
 
 The verifier checks are `egress receipt carries a policy decision`, `egress destination observed`, `egress relayed only for a checked agent`, `egress open committed before relaying`, and `egress peer matches the destination`.
 
-A host name is never dialled at an internal address: the resolver drops loopback, private, shared, link-local, metadata, multicast, and reserved addresses, and IPv4-mapped or NAT64 addresses that carry one, before the connection is made. An IP literal is dialled only when the policy names it. `publicOnlyLookup(resolve?)`, `internalAddress(ip)`, `sameAddress(a, b)`, and `isAddressLiteral(host)` are exported.
+A host name is never dialled at an internal address: the resolver drops loopback, private, shared, link-local, metadata, multicast, and reserved addresses, and IPv4-mapped, NAT64, or 6to4 addresses that carry one, before the connection is made. An IP literal in one of those ranges is dialled only when `internalAddresses` names it and the policy allows the connection; otherwise nothing is dialled, in observe mode as in enforce mode, and the receipt is an `error` that says why.
+
+`dialGuard(host, { internal?, resolve? })` is that guard for any connection made on someone else's word: it returns `{ lookup, refused? }`, where `refused` is the reason when `host` is an internal address literal that `internal` does not name, and `lookup` is the resolver to connect with, which drops internal addresses for a name. `publicOnlyLookup(resolve?)` is the resolver alone, and does not see a literal. `mayDial(address, allowed?)` is the decision for one address, and `internalAddress(ip)` says whether an address is internal.
 
 ## Not yet
 

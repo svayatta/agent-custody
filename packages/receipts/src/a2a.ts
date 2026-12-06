@@ -2,23 +2,26 @@
 // agent publishes an agent card, the caller sends a message, and gets back a task with its status and artifacts.
 // Here that delegation goes through the gateway, two ways.
 //
-// As an upstream, the remote agent is a tool: `<prefix>.send` delegates a task, `<prefix>.card` reads its card so a
-// policy can decide on the agent it is actually talking to. Everything the gateway does for any upstream applies:
-// scope, policy on facts it fetched itself, pre-commit for consequential delegations, a receipt either way.
+// As an upstream, the remote agent is a set of tools: `<prefix>.send` delegates a task, `<prefix>.card` reads its card
+// so a policy can decide on the agent it is actually talking to, and every other A2A method is a tool of its own
+// (`<prefix>.get`, `<prefix>.cancel`, `<prefix>.push.set` and the rest of A2A_TOOLS below). Everything the gateway
+// does for any upstream applies to each: scope, policy on facts it fetched itself, pre-commit for consequential
+// calls, a receipt either way. A grant therefore lists what its holder may do to the remote agent.
 //
 // As a front door (`serveA2a`), the gateway speaks A2A itself. An A2A client such as Google ADK's RemoteA2aAgent is
 // pointed at the gateway instead of at the remote agent; the gateway serves the agent card with its own address,
-// turns every SendMessage into a `<prefix>.send` call, and answers in A2A: a task that was allowed carries the receipt
-// id in its metadata, a task the policy refused comes back rejected with the reason and the receipt id, and nothing
-// reached the remote agent. Both the 1.0 wire format (SendMessage, ROLE_USER) and the 0.3 one (message/send, kind)
-// are understood; the remote agent's card says which it speaks.
+// turns every method into a call of that method's tool, and answers in A2A: a task that was allowed carries the
+// receipt id in its metadata, a task the policy refused comes back rejected with the reason and the receipt id, and
+// nothing reached the remote agent. A method that has no tool is not sent: the gateway's own credential for the
+// remote agent travels with every request, so the list of what it sends is in this file. Both the 1.0 wire format
+// (SendMessage, ROLE_USER) and the 0.3 one (message/send, kind) are understood; the remote agent's card says which
+// it speaks.
 //
 // A streamed delegation is relayed once the remote agent has finished: the receipt records the task's final state,
 // and the events the remote agent produced are then replayed to the caller in order.
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Readable } from "node:stream";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { A2aUpstreamConfig } from "./config.ts";
 import type { Envelope } from "./crypto.ts";
@@ -34,9 +37,29 @@ export const A2A_RECEIPT_METADATA_KEY = "agent-custody/receipt";
 /** on a `.send` result for a streamed delegation: the events the remote agent produced, in order */
 export const A2A_STREAM_META_KEY = "agent-custody/a2a-stream";
 
-const SEND_METHODS = new Set(["SendMessage", "message/send"]);
-const STREAM_METHODS = new Set(["SendStreamingMessage", "message/stream"]);
-const LEGACY_METHODS = new Set(["message/send", "message/stream"]);
+/**
+ * Every A2A method the gateway sends to a remote agent, by the tool that carries it: `v1` the 1.0 names, `v03` the
+ * 0.3 names, the first of each the one a call sends when it names none. Nothing else is ever sent.
+ */
+export const A2A_TOOLS: Record<string, { v1: string[]; v03: string[]; does: string }> = {
+  send: { v1: ["SendMessage", "SendStreamingMessage"], v03: ["message/send", "message/stream"], does: "delegate a task" },
+  get: { v1: ["GetTask"], v03: ["tasks/get"], does: "read a task by `id`: its status, artifacts and history" },
+  list: { v1: ["ListTasks"], v03: [], does: "list tasks" },
+  cancel: { v1: ["CancelTask"], v03: ["tasks/cancel"], does: "cancel the task `id`" },
+  subscribe: { v1: ["SubscribeToTask"], v03: ["tasks/resubscribe"], does: "follow the task `id` until its stream ends, and return its final state" },
+  "push.set": { v1: ["CreateTaskPushNotificationConfig"], v03: ["tasks/pushNotificationConfig/set"], does: "tell the agent to send a task's updates to a URL" },
+  "push.get": { v1: ["GetTaskPushNotificationConfig"], v03: ["tasks/pushNotificationConfig/get"], does: "read one of a task's push notification configs" },
+  "push.list": { v1: ["ListTaskPushNotificationConfigs"], v03: ["tasks/pushNotificationConfig/list"], does: "list a task's push notification configs" },
+  "push.delete": { v1: ["DeleteTaskPushNotificationConfig"], v03: ["tasks/pushNotificationConfig/delete"], does: "delete one of a task's push notification configs" },
+  "card.extended": { v1: ["GetExtendedAgentCard"], v03: ["agent/getAuthenticatedExtendedCard"], does: "read the extended card the agent gives an authenticated caller" },
+};
+/** Every tool name an A2A upstream with this prefix can offer: the card, and one per entry above. */
+export const a2aToolNames = (prefix: string): string[] => [`${prefix}.send`, `${prefix}.card`, ...Object.keys(A2A_TOOLS).filter((t) => t !== "send").map((t) => `${prefix}.${t}`)];
+/** method name to the tool that carries it */
+const TOOL_OF = new Map(Object.entries(A2A_TOOLS).flatMap(([tool, m]) => [...m.v1, ...m.v03].map((method) => [method, tool] as const)));
+const LEGACY_METHODS = new Set(Object.values(A2A_TOOLS).flatMap((m) => m.v03));
+/** answered as server-sent events */
+const STREAM_METHODS = new Set(["SendStreamingMessage", "message/stream", "SubscribeToTask", "tasks/resubscribe"]);
 
 export interface AgentInterface {
   url: string;
@@ -81,8 +104,12 @@ function resolveHeaders(name: string, cfg: A2aUpstreamConfig, env: Record<string
   return headers;
 }
 
-/** Fetches an agent card from a base URL or a card URL and works out the endpoint and wire format. */
-export async function fetchAgentCard(url: string, headers: Record<string, string>, f: typeof fetch, timeoutMs: number): Promise<ResolvedCard> {
+/**
+ * Fetches an agent card from a base URL or a card URL and works out the endpoint and wire format. The endpoint must
+ * be on the origin of `url` or on one of `endpointOrigins`: the caller's headers, a credential among them, are sent
+ * to it, and a card must not be able to name where they go.
+ */
+export async function fetchAgentCard(url: string, headers: Record<string, string>, f: typeof fetch, timeoutMs: number, endpointOrigins: string[] = []): Promise<ResolvedCard> {
   const u = new URL(url);
   const candidates = u.pathname.endsWith(".json") ? [u.toString()] : [new URL(A2A_CARD_PATH, u).toString(), new URL(A2A_LEGACY_CARD_PATH, u).toString()];
   let last = "";
@@ -103,6 +130,13 @@ export async function fetchAgentCard(url: string, headers: Record<string, string
     const iface = card.supportedInterfaces?.find((i) => !i.protocolBinding || i.protocolBinding === "JSONRPC") ?? null;
     const endpoint = iface?.url ?? card.url;
     if (!endpoint) throw new Error(`agent card ${cardUrl}: no JSON-RPC endpoint (neither supportedInterfaces nor url)`);
+    let origin: string;
+    try {
+      origin = new URL(endpoint).origin;
+    } catch {
+      throw new Error(`agent card ${cardUrl}: its endpoint ${JSON.stringify(endpoint)} is not a URL`);
+    }
+    if (origin !== u.origin && !endpointOrigins.some((o) => new URL(o).origin === origin)) throw new Error(`agent card ${cardUrl}: its endpoint ${endpoint} is on another origin than ${u.origin}; to accept it, name ${origin} in the upstream's endpointOrigins`);
     return { card, cardUrl, endpoint, legacy: !card.supportedInterfaces };
   }
   throw new Error(`no agent card at ${candidates.join(" or ")} (${last})`);
@@ -165,20 +199,20 @@ export function finalOfStream(events: unknown[]): unknown {
   return task ?? message ?? events.at(-1) ?? null;
 }
 
-/** A remote agent as an upstream: `<prefix>.send` delegates a task to it, `<prefix>.card` reads its card. */
+/** A remote agent as an upstream: `<prefix>.send` delegates a task to it, `<prefix>.card` reads its card, and each other A2A method is the tool A2A_TOOLS names. */
 export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptions = {}): UpstreamClient & { resolved(): Promise<ResolvedCard> } {
   const f = opts.fetch ?? fetch;
   const headers = resolveHeaders(name, cfg, opts.env ?? process.env);
   const sendTool = `${cfg.prefix}.send`;
   const cardTool = `${cfg.prefix}.card`;
   let resolved: Promise<ResolvedCard> | null = null;
-  const card = () => (resolved ??= fetchAgentCard(cfg.url, headers, f, cfg.timeoutMs));
+  const card = () => (resolved ??= fetchAgentCard(cfg.url, headers, f, cfg.timeoutMs, cfg.endpointOrigins));
   const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }], ...(isError ? { isError: true } : {}) });
 
   return {
     resolved: card,
     async listTools() {
-      const { card: c } = await card();
+      const { card: c, legacy } = await card();
       const skills = (c.skills ?? []).map((s) => `${s.id}${s.description ? `: ${s.description}` : ""}`).join("; ");
       const tools: Tool[] = [
         {
@@ -198,20 +232,32 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
         },
         { name: cardTool, description: `The agent card of "${c.name}", fetched afresh from the agent by the gateway: its name, description, skills, and the interfaces it serves. Call it to see what the agent can do before you delegate with ${sendTool}. A gateway config can also name it as a fact, so that a policy can read the card.`, inputSchema: { type: "object", properties: {} } },
       ];
+      // the other methods of the version the agent speaks, one tool each
+      for (const [tool, m] of Object.entries(A2A_TOOLS)) {
+        const method = (legacy ? m.v03 : m.v1)[0];
+        if (tool === "send" || !method) continue;
+        tools.push({ name: `${cfg.prefix}.${tool}`, description: `With the agent "${c.name}": ${m.does}. The A2A method ${method}; the arguments are its params, forwarded as they are. Returns the agent's answer as JSON text.`, inputSchema: { type: "object" } });
+      }
       return { tools };
     },
     async callTool(params): Promise<CallToolResult> {
       const r = await card();
       if (params.name === cardTool) {
-        const fresh = await fetchAgentCard(r.cardUrl, headers, f, cfg.timeoutMs);
+        const fresh = await fetchAgentCard(r.cardUrl, headers, f, cfg.timeoutMs, cfg.endpointOrigins);
         return text(fresh.card);
       }
-      if (params.name !== sendTool) throw new Error(`upstream ${name} has no tool "${params.name}"`);
-      const args = params.arguments ?? {};
-      const method = typeof args.method === "string" ? args.method : r.legacy ? "message/send" : "SendMessage";
+      const tool = params.name.startsWith(`${cfg.prefix}.`) ? params.name.slice(cfg.prefix.length + 1) : "";
+      const methods = Object.hasOwn(A2A_TOOLS, tool) ? A2A_TOOLS[tool]! : null;
+      if (!methods) throw new Error(`upstream ${name} has no tool "${params.name}"`);
+      const { method: named, ...rest } = params.arguments ?? {};
+      // A tool sends its own methods and no other: a call cannot turn a send into a cancel by naming one.
+      const method = named === undefined ? (r.legacy ? methods.v03 : methods.v1)[0] : named;
+      if (typeof method !== "string" || TOOL_OF.get(method) !== tool) return text({ code: -32601, message: method === undefined ? `the agent speaks A2A 0.3, which has no method for ${params.name}` : `${params.name} does not send the A2A method ${JSON.stringify(method)}` }, true);
       const stream = STREAM_METHODS.has(method);
-      const message = (args.message as Message | undefined) ?? buildMessage(typeof args.text === "string" ? args.text : "", r.legacy, args.taskId as string | undefined, args.contextId as string | undefined);
-      const rpc = { jsonrpc: "2.0", id: randomUUID(), method, params: { message, ...(args.configuration ? { configuration: args.configuration } : {}), ...(args.metadata ? { metadata: args.metadata } : {}) } };
+      const sent = tool !== "send"
+        ? rest
+        : { message: (rest.message as Message | undefined) ?? buildMessage(typeof rest.text === "string" ? rest.text : "", r.legacy, rest.taskId as string | undefined, rest.contextId as string | undefined), ...(rest.configuration ? { configuration: rest.configuration } : {}), ...(rest.metadata ? { metadata: rest.metadata } : {}) };
+      const rpc = { jsonrpc: "2.0", id: randomUUID(), method, params: sent };
       const res = await f(r.endpoint, {
         method: "POST",
         headers: { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", ...(r.legacy ? {} : { "a2a-version": "1.0" }), ...headers },
@@ -294,17 +340,16 @@ function withReceipt(value: unknown, receiptId: string): unknown {
 
 /**
  * Serves the gateway as an A2A agent in front of the A2A upstream `cfg` describes. Point an A2A client at the
- * returned URL: the card is served there with the gateway's own address, every SendMessage becomes a
- * `<prefix>.send` call under the grant (the default one, or the one in the request's grant header), and the
- * remaining methods are forwarded as they are.
+ * returned URL: the card is served there with the gateway's own address, and every method becomes a call of its
+ * tool (`<prefix>.send`, `<prefix>.cancel`, ...) under the grant, the default one or the one in the request's grant
+ * header. A method without a tool is refused and not sent.
  */
 export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: A2aServerOptions): Promise<RunningA2aServer> {
   const bind = opts.host ?? "127.0.0.1";
   const log = opts.log ?? ((m) => console.error(m));
   const f = fetch;
   const headers = resolveHeaders("a2a", cfg, process.env);
-  const upstream = await fetchAgentCard(cfg.url, headers, f, cfg.timeoutMs);
-  const sendTool = `${cfg.prefix}.send`;
+  const upstream = await fetchAgentCard(cfg.url, headers, f, cfg.timeoutMs, cfg.endpointOrigins);
   const sessions = new Map<string, Gateway>();
   let self = "";
 
@@ -321,8 +366,8 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
     return gw;
   };
 
-  const servedCard = async (): Promise<AgentCard> => {
-    const { card } = await fetchAgentCard(upstream.cardUrl, headers, f, cfg.timeoutMs);
+  /** A card of the remote agent as this server hands it out: the endpoint is the gateway. */
+  const ownCard = (card: AgentCard): AgentCard => {
     const out: AgentCard = { ...card };
     if (card.supportedInterfaces) {
       const first = card.supportedInterfaces.find((i) => !i.protocolBinding || i.protocolBinding === "JSONRPC") ?? card.supportedInterfaces[0]!;
@@ -333,18 +378,7 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
     delete out.signatures;
     return out;
   };
-
-  const forward = async (req: IncomingMessage, res: ServerResponse, body: string): Promise<void> => {
-    const r = await f(upstream.endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: req.headers.accept ?? "application/json", ...(typeof req.headers["a2a-version"] === "string" ? { "a2a-version": req.headers["a2a-version"] } : {}), ...headers },
-      body,
-      signal: AbortSignal.timeout(cfg.timeoutMs),
-    });
-    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store" });
-    if (!r.body) return void res.end();
-    Readable.fromWeb(r.body as import("node:stream/web").ReadableStream).pipe(res);
-  };
+  const servedCard = async (): Promise<AgentCard> => ownCard((await fetchAgentCard(upstream.cardUrl, headers, f, cfg.timeoutMs, cfg.endpointOrigins)).card);
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", self);
@@ -366,36 +400,39 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
     const restSend = url.pathname === "/message:send" ? "SendMessage" : url.pathname === "/message:stream" ? "SendStreamingMessage" : null;
     const method = restSend ?? (typeof parsed.method === "string" ? parsed.method : "");
     const id = restSend ? null : (parsed.id as string | number | null | undefined) ?? null;
-    const params = (restSend ? parsed : (parsed.params as Record<string, unknown> | undefined)) ?? {};
-    if (!SEND_METHODS.has(method) && !STREAM_METHODS.has(method)) {
-      // reads and cancels carry no receipt, but they still need a grant in force (issue #97)
-      let problem: string | null;
-      try {
-        const p = session(req).grantProblem();
-        problem = p && `the grant ${p}`;
-      } catch (e) {
-        problem = e instanceof Error ? e.message : String(e);
-      }
-      if (problem) return sendBody(res, 403, "application/json", JSON.stringify(restSend ? { error: problem } : { jsonrpc: "2.0", id, error: { code: -32000, message: problem } }));
-      return forward(req, res, body);
-    }
-
-    const legacy = LEGACY_METHODS.has(method);
-    const stream = STREAM_METHODS.has(method);
-    const message = (params.message ?? {}) as Message;
+    const rpcError = (status: number, code: number, message: string, receipt?: string) => sendBody(res, status, "application/json", JSON.stringify(restSend ? { error: message } : { jsonrpc: "2.0", id, error: { code, message, ...(receipt ? { data: { receipt } } : {}) } }));
     let gw: Gateway;
     try {
       gw = session(req);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return sendBody(res, 403, "application/json", JSON.stringify(restSend ? { error: msg } : { jsonrpc: "2.0", id, error: { code: -32000, message: msg } }));
+      return rpcError(403, -32000, e instanceof Error ? e.message : String(e));
     }
-    const args: Record<string, unknown> = { text: textOf(message), message, method, ...(message.taskId ? { taskId: message.taskId } : {}), ...(message.contextId ? { contextId: message.contextId } : {}), ...(params.configuration ? { configuration: params.configuration } : {}), ...(params.metadata ? { metadata: params.metadata } : {}) };
-    const result = await gw.handleCall({ name: sendTool, arguments: args });
+    // Only a method with a tool goes on: what is sent to the remote agent carries the gateway's own credential.
+    const tool = TOOL_OF.get(method);
+    if (!tool) {
+      log(`agent-custody gateway (a2a): refused the method ${JSON.stringify(method.slice(0, 80))} from agent=${gw.agentId}: the gateway does not send it`);
+      return rpcError(200, -32601, `the gateway does not send the A2A method ${JSON.stringify(method.slice(0, 80))}`);
+    }
+    const given = restSend ? parsed : parsed.params ?? {};
+    if (typeof given !== "object" || given === null || Array.isArray(given)) return rpcError(200, -32602, "params must be an object");
+    const params = given as Record<string, unknown>;
+
+    const legacy = LEGACY_METHODS.has(method);
+    const stream = STREAM_METHODS.has(method);
+    const message = (params.message ?? {}) as Message;
+    // A send keeps the argument shape a policy reads (`context.args.text`); any other method's arguments are its params.
+    const args: Record<string, unknown> = tool === "send"
+      ? { text: textOf(message), message, method, ...(message.taskId ? { taskId: message.taskId } : {}), ...(message.contextId ? { contextId: message.contextId } : {}), ...(params.configuration ? { configuration: params.configuration } : {}), ...(params.metadata ? { metadata: params.metadata } : {}) }
+      : { ...params, method };
+    const result = await gw.handleCall({ name: `${cfg.prefix}.${tool}`, arguments: args });
     const receiptId = String(result._meta?.[RECEIPT_META_KEY] ?? "");
     const refusal = refusalOf(result);
+    // A refused send is answered as a rejected task, which an A2A client shows; any other refused method as an error.
+    if (refusal && tool !== "send") return rpcError(refusal.kind === "rejected" ? 403 : 502, -32000, `agent-custody: ${refusal.reason} (receipt ${receiptId})`, receiptId);
     const first = result.content.find((c) => c.type === "text");
-    const answered: unknown = refusal ? null : first && first.type === "text" ? JSON.parse(first.text) : null;
+    let answered: unknown = refusal ? null : first && first.type === "text" ? JSON.parse(first.text) : null;
+    // the extended card names the remote agent's address, as the public one does
+    if (tool === "card.extended" && !result.isError && answered && typeof answered === "object") answered = ownCard(answered as AgentCard);
 
     const wrap = (v: unknown) => (restSend ? v : { jsonrpc: "2.0", id, result: v });
     if (stream) {

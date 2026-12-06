@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { auditExtends, canonicalize, digestOf, dsseVerify, formatReport, publicKeyFromPem, verifyBundle, verifyConsistency, verifyInclusion } from "./verify-web.ts";
-import { publicKeyFromPem as cliKeyFromPem } from "../../packages/receipts/src/crypto.ts";
+import { canonicalize as cliCanonicalize, digestOf as cliDigestOf, dsseSign, generateKeyPair, publicKeyFromPem as cliKeyFromPem } from "../../packages/receipts/src/crypto.ts";
 import { formatReport as cliFormatReport, verifyBundle as cliVerifyBundle } from "../../packages/receipts/src/verify.ts";
 
 const dir = join(import.meta.dirname, "..", "..", "packages", "receipts", "vectors");
@@ -106,5 +106,34 @@ describe("browser verifier against the conformance vectors", () => {
     const text = formatReport({ ...r, statement: { ...r.statement!, predicate } as any });
     expect(text).toMatch(/policy\s+-\s+\(none evaluated: a provider read, not a call\)/);
     expect(text).toMatch(/execution\s+\S+\s+provider read, executed/);
+  });
+  // The copy of the address rules in this verifier has no export of its own. So one receipt, a connection to a host name
+  // with its peer rewritten and the envelope signed again, goes through both verifiers for each form of an address.
+  it("judges the peer of a host name as the reference does, in each form of an internal address", async () => {
+    const kp = generateKeyPair();
+    const webKey = await publicKeyFromPem(kp.publicKey.export({ type: "spki", format: "pem" }) as string);
+    const vector = receipts.cases.find((x: any) => x.name === "resigned-egress-internal-peer").bundle;
+    const st = JSON.parse(Buffer.from(vector.envelope.payload, "base64").toString());
+    const peerPasses = async (peer: string) => {
+      const ex = st.predicate.execution;
+      ex.result = { ...ex.result, peer };
+      ex.resultDigest = cliDigestOf(ex.result);
+      const bundle = { ...vector, envelope: dsseSign(vector.envelope.payloadType, st, kp) };
+      const check = (r: { checks: { name: string; ok: boolean }[] }) => r.checks.find((c) => c.name === "egress peer matches the destination")!.ok;
+      return [check(await verifyBundle(bundle, { issuerKeys: [webKey], principalKeys: [], logKeys: [] })), check(cliVerifyBundle(bundle, { issuerKeys: [kp], principalKeys: [], logKeys: [] }))];
+    };
+    for (const peer of ["169.254.169.254", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2002:7f00:1::", "fec0::1", "::10.0.0.1"]) expect(await peerPasses(peer), peer).toEqual([false, false]);
+    for (const peer of ["104.16.1.1", "2606:4700::1111", "2002:808:808::1"]) expect(await peerPasses(peer), peer).toEqual([true, true]);
+  });
+  // A digest, and a memory write compared with what the gateway observed, hold only if both encoders write the same bytes for a value.
+  it("the browser encoder and the reference encoder write the same bytes: every vector file, and the keys an encoder is most likely to lose", () => {
+    // JSON.parse makes a key named __proto__ an own property; an encoder that assigns it to a plain object drops it
+    const special = [
+      JSON.parse(`{"b":1,"__proto__":{"z":1,"a":[{"__proto__":null}]},"a":2}`),
+      { constructor: 1, toString: 2, hasOwnProperty: 3, prototype: 4 },
+      { "10": "ten", "9": "nine", a: { c: undefined, b: [undefined, null, -0, 1e21] } },
+    ];
+    for (const v of [receipts, audit, merkle, canonical, ...canonical.values.map((x: any) => x.value), ...special]) expect(canonicalize(v)).toBe(cliCanonicalize(v));
+    expect(canonicalize(special[0])).toBe(`{"__proto__":{"a":[{"__proto__":null}],"z":1},"a":2,"b":1}`);
   });
 });

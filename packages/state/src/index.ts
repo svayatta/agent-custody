@@ -3,7 +3,7 @@ export { Ledger, forgetDigest } from "./ledger.ts";
 export { JsonlStore, PostgresStore, SqliteStore, openStore, selectAbout, selectFor } from "./storage.ts";
 export type { EventQuery, EventStore, PostgresLike, PostgresOptions } from "./storage.ts";
 export type { AsOf, AssertEvent, AssertInput, ConfirmEvent, ConfirmInput, Fact, FactProvenance, DigestKind, ForgetEvent, ForgetInput, HoldEvent, HoldInput, LedgerEvent, RepairEvent, RepairInput, SweepInput, RetractEvent, RetractInput, Source } from "./ledger.ts";
-export { AGENT_META_KEY, CHAIN_META_KEY, FACTS_META_KEY, OBSERVED_META_KEY, RECEIPT_META_KEY, REPAIR_MIN_AGE_MS, SERVER_VERSION, TOOLS, createMemoryServer, durationMs, retentionCutoff, serveStdio } from "./server.ts";
+export { AGENT_META_KEY, CHAIN_META_KEY, FACTS_META_KEY, MIN_CALLER, OBSERVED_META_KEY, RECEIPT_META_KEY, REPAIR_MIN_AGE_MS, SERVER_VERSION, TOOLS, createMemoryServer, durationMs, retentionCutoff, serveStdio } from "./server.ts";
 export type { MemoryServerOptions } from "./server.ts";
 export { SCENARIOS, formatReport, runAll, runScenario } from "./evals.ts";
 export type { MemoryUnderTest, Op, Report, Scenario, ScenarioScore } from "./evals.ts";

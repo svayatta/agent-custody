@@ -12,7 +12,8 @@ const walk = (d: string) => {
   for (const f of readdirSync(d)) {
     const p = join(d, f);
     if (statSync(p).isDirectory()) walk(p);
-    else if (f.endsWith(".ts") && f !== "cli.ts") files.push(p);
+    // the two entry points run when they are imported; their own tests run them under plain Node
+    else if (f.endsWith(".ts") && f !== "cli.ts" && f !== "hook.ts") files.push(p);
   }
 };
 walk(src);

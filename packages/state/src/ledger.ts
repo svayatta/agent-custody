@@ -255,6 +255,11 @@ export interface RetractInput {
   actor: string;
   reason: string;
   source?: Source;
+  /**
+   * Refuses a fact that is attested or confirmed. The check runs in the step that appends the retraction, so a
+   * confirmation cannot be recorded between the two.
+   */
+  claimedOnly?: boolean;
 }
 
 export interface AsOf {
@@ -369,8 +374,10 @@ export class Ledger {
 
   retract(input: RetractInput): Promise<RetractEvent> {
     return this.exclusive([input.factId], async () => {
-      if (!(await this.factById(input.factId))) throw new Error(`cannot retract unknown fact ${input.factId}`);
+      const prior = await this.factById(input.factId);
+      if (!prior) throw new Error(`cannot retract unknown fact ${input.factId}`);
       if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is already retracted`);
+      if (input.claimedOnly && prior.fact.provenance !== "claimed") throw new Error(`fact ${input.factId} is attested or confirmed; this retraction takes a claimed fact only`);
       const event: RetractEvent = {
         eventId: randomUUID(),
         kind: "retract",

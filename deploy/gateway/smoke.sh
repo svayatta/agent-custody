@@ -63,13 +63,15 @@ echo "smoke: ok (a leftover proxy secret refused, healthy, no-grant refused, dem
 
 mkdir "$work/egress"
 # the permitted destination: a TCP listener in a container on a network of its own, named by its address, because the
-# witness refuses a host name that resolves to a private address and dials an address only when the policy names it
+# witness refuses a host name that resolves to a private address, and dials a private address only when its config
+# names it (internalAddresses) and the policy permits it
 docker network create "$net" > /dev/null
 docker run -d --name "$uname" --network "$net" --entrypoint node "$image" \
   -e "require('net').createServer((s) => s.end('ok')).listen(9443)" > /dev/null
 upstream="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$uname"):9443"
-cat > "$work/egress/egress.json" <<'JSON'
+cat > "$work/egress/egress.json" <<JSON
 { "identity": { "keyFile": "/data/keys/egress.key" }, "agents": [{ "id": "smoke-agent", "secretEnv": "EGRESS_SECRET_SMOKE" }],
+  "internalAddresses": ["${upstream%:*}"],
   "policyFile": "policy.cedar", "receiptsDir": "/data/receipts", "logFile": "/data/log.jsonl" }
 JSON
 printf 'permit(principal == Agent::"smoke-agent", action == Action::"%s", resource);\n' "$upstream" > "$work/egress/policy.cedar"

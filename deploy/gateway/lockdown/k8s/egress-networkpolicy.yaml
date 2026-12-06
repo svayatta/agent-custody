@@ -1,7 +1,8 @@
 # The witness itself: only locked-down agents may connect to it, and it may not reach the cloud metadata addresses, loopback,
-# or the private ranges on their behalf. The witness already refuses an internal address for a host name before it
-# connects; this is the second layer, and the only one for an IP literal a policy names. Widen `except` to your own
-# internal networks. NetworkPolicy does not govern loopback, so 127.0.0.0/8 here is documentation as much as control.
+# or the private ranges on their behalf. The witness already refuses an internal address before it connects, for a host
+# name always and for an IP literal unless internalAddresses in egress.json names it; this is the second layer, and the
+# only one for an address named there. Widen `except` to your own internal networks. NetworkPolicy does not govern
+# loopback, so 127.0.0.0/8 here is documentation as much as control.
 # IPv6 stays denied because this block is IPv4: a later `::/0` rule needs the same exceptions (::1/128, fc00::/7, fe80::/10).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

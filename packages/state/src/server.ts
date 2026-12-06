@@ -113,6 +113,26 @@ export const TOOLS: Tool[] = [
   },
 ];
 
+/**
+ * The least caller each tool accepts. A gateway's call carries a receipt and the agent of a signed grant, and the
+ * gateway's policy has allowed it. A direct caller has neither: it may add claimed facts, read, and take back a fact
+ * that is still claimed. A tool that is not listed here needs the gateway, so a tool added later is closed to direct
+ * callers until it is listed.
+ */
+export const MIN_CALLER: ReadonlyMap<string, "direct" | "gateway"> = new Map<string, "direct" | "gateway">([
+  ["memory.write", "direct"],
+  ["memory.read", "direct"],
+  ["memory.get", "direct"],
+  ["memory.history", "direct"],
+  ["memory.retract", "direct"],
+  ["memory.confirm", "gateway"],
+  ["memory.forget", "gateway"],
+  ["memory.hold", "gateway"],
+  ["memory.release", "gateway"],
+  ["memory.sweep", "gateway"],
+  ["memory.repair", "gateway"],
+]);
+
 export interface MemoryServerOptions {
   /** Refuse calls that did not come through the gateway, i.e. carry no receipt id. On by default when served from the CLI. */
   requireGateway?: boolean;
@@ -356,6 +376,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     const source: Source = { receiptId, ...(chain && chain.length > 1 ? { actorChain: chain } : {}) };
     // A write is attested when it came through the gateway: the actor is from a signed grant and the receipt exists.
     const provenance: "attested" | "claimed" = receiptId && gatewayAgent ? "attested" : "claimed";
+    if (provenance !== "attested" && MIN_CALLER.get(name) !== "direct") return fail(`${name} is accepted only through the receipts gateway: a direct caller can write claimed facts, read, and retract a fact that is still claimed`);
     const seen = meta[OBSERVED_META_KEY];
     const observed = (seen && typeof seen === "object" ? seen : {}) as Record<string, unknown>;
     // Who this call is, carried as a value through the awaits below; never shared between concurrent calls.
@@ -397,9 +418,12 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         case "memory.retract": {
           const a = Retract.parse(args);
           const fact = await ledger.get(a.factId);
+          // A direct caller's reach ends at quarantine: once a gateway stands behind a fact, undoing it needs one too.
+          if (provenance !== "attested" && fact && (fact.provenance !== "claimed" || (await ledger.history(a.factId)).some((e) => e.kind === "confirm" && e.factId === a.factId))) return fail(`memory.retract of an attested or verified fact is accepted only through the receipts gateway`);
           // A retract can leave the value in a store. A second retract of that fact asks the stores again, and the ledger keeps its one event.
           const prior = inStores(fact) ? (await ledger.history(a.factId)).find((e): e is RetractEvent => e.kind === "retract" && e.factId === a.factId) : undefined;
-          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source }));
+          // A confirmation can be recorded after the check above, so for a direct caller the ledger checks again as it appends.
+          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source, claimedOnly: provenance !== "attested" }));
           // The ledger is retracted first: custody must not depend on a store being up. A store that fails to remove
           // is reported, so the caller knows recall may still serve the value.
           const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
@@ -408,7 +432,6 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           return json(out);
         }
         case "memory.confirm": {
-          if (provenance !== "attested") return fail("confirmation must come through the receipts gateway; a self-reported caller cannot lift a fact out of quarantine");
           const a = Confirm.parse(args);
           const ev = await ledger.confirm({ factId: a.factId, actor: actorFor(undefined), source });
           return json({ eventId: ev.eventId, factId: ev.factId, txTime: ev.txTime, actor: ev.actor, source: ev.source });
