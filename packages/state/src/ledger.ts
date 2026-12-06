@@ -9,13 +9,24 @@ import { openStore, type EventStore } from "./storage.ts";
 /** Where a write came from. A receipt id means the write went through a receipts producer and can be verified there. */
 export interface Source {
   receiptId: string | null;
+  /**
+   * Present only when the call came through the gateway under a delegated grant: the agent ids of the delegation
+   * chain, root first. The first id is the actor, the agent that the principal's signature attests. Each later id was
+   * given by the agent before it, in a grant whose signature the gateway verified. The last id made the call, and the
+   * receipt names it as the agent.
+   */
+  actorChain?: string[];
 }
+
+/** The actor of a fact or an event as a report shows it, with the delegation chain when the source holds one. */
+export const actorText = (e: { actor: string; source: Source }): string => (e.source.actorChain ? `${e.actor} (delegation chain ${e.source.actorChain.join(" → ")})` : e.actor);
 
 /**
  * How far the write can be trusted.
  *  - claimed:  it came from somewhere that only says who it is. Quarantined: not returned by default until confirmed.
  *  - attested: it came through the receipts gateway, so the actor is the agent named in a human-signed grant and the
- *              receipt exists. The value is still what the agent said.
+ *              receipt exists. The value is still what the agent said. Under a delegated grant the actor is the first
+ *              agent of the chain, and `source.actorChain` holds the chain: the principal attests only the actor.
  *  - verified: attested, and the value equals what the gateway itself fetched from the source system for this call.
  *              The actor and the value are both vouched for by something other than the agent.
  */

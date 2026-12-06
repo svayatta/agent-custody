@@ -3,24 +3,31 @@
 // call's _meta, which receipt it is and who the attested grant says is calling. Those become the fact's source and
 // actor; a caller cannot supply them. Run it directly and the source is null and the actor is whatever the caller
 // claims, which is recorded as such.
+//
+// The principal signs only the first grant of a delegation chain. For a delegated grant the actor is therefore the
+// first agent of the chain, and the source holds the whole chain, root first. The agent that made the call is the
+// last id: the agent before it gave it that id, and the gateway verified each signature of the chain.
 import { randomUUID } from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { canonicalize, signResult, type KeyPair } from "@agent-custody/receipts";
-import type { AssertEvent, Fact, ForgetEvent, Ledger, RetractEvent } from "./ledger.ts";
+import { canonicalize, MAX_DELEGATION_DEPTH, signResult, type KeyPair } from "@agent-custody/receipts";
+import type { AssertEvent, Fact, ForgetEvent, Ledger, RetractEvent, Source } from "./ledger.ts";
 import { entryOf, type RemovalOutcome, type Store, type StoreEntry } from "./stores.ts";
 
 export const SERVER_VERSION = "0.1.0";
 /** The same keys the receipts gateway sets on the upstream call. Duplicated here so this package needs no runtime import from receipts. */
 export const RECEIPT_META_KEY = "agent-custody/receipt";
 export const AGENT_META_KEY = "agent-custody/agent";
+/** Set by the gateway on the forwarded call: the agent ids of the verified delegation chain, root first; the last id is the value of `agent-custody/agent`. */
+export const CHAIN_META_KEY = "agent-custody/chain";
 /** Set on read results: the ids of the facts served, so the gateway can record what the agent was shown. */
 export const FACTS_META_KEY = "agent-custody/facts";
 /** Set by the gateway on the forwarded call: the values it fetched itself for this call, by fact name. */
 export const OBSERVED_META_KEY = "agent-custody/observed";
 
+const Chain = z.array(z.string().min(1)).min(1).max(MAX_DELEGATION_DEPTH);
 const iso = z.string().datetime({ offset: true });
 const Write = z.object({
   subject: z.string().min(1),
@@ -47,7 +54,7 @@ const Repair = z.object({ reason: z.string().min(1), before: iso.optional() });
 
 const str = { type: "string" as const };
 const isoStr = { type: "string" as const, description: "an ISO 8601 date-time with a UTC offset, for example 2026-10-15T09:00:00Z" };
-const actorStr = { type: "string" as const, description: "who acts; ignored behind the gateway, which records the agent named in the signed grant" };
+const actorStr = { type: "string" as const, description: "who acts; ignored behind the gateway, which records the agent that the principal's signed grant names" };
 export const TOOLS: Tool[] = [
   {
     name: "memory.write",
@@ -130,7 +137,7 @@ export interface MemoryServerOptions {
   /** Refuse calls that did not come through the gateway, i.e. carry no receipt id. On by default when served from the CLI. */
   requireGateway?: boolean;
   /**
-   * Believe the `_meta` the call carries: the receipt id, the agent, the principal, and the facts the gateway observed.
+   * Believe the `_meta` the call carries: the receipt id, the agent, the delegation chain, the principal, and the facts the gateway observed.
    * Only the gateway may be believed, because those keys are what make a write attested or verified. Default: true
    * only when `requireGateway` is true, i.e. when the one caller is the gateway. A server with no options believes no
    * caller. A server that accepts direct writers must run with it false for them (the HTTP server does this per
@@ -194,6 +201,9 @@ const repairTurns = new WeakMap<Ledger, Promise<void>>();
  * reason as the repair turns.
  */
 const unreclaimed = new WeakMap<Ledger, { gen: number; pending: boolean }>();
+
+/** True after this process printed that a gateway call had no delegation chain. At module level, for the same reason as the repair turns. */
+let warnedNoChain = false;
 
 const json = (v: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
 const STORE_LEVELS = ["attested", "verified", "all"] as const;
@@ -330,19 +340,19 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     }
   }
 
-  async function forgetOne(factId: string, reason: string, who: { actor: string; receiptId: string | null }, keepDigest?: boolean, compact = true) {
+  async function forgetOne(factId: string, reason: string, who: { actor: string; source: Source }, keepDigest?: boolean, compact = true) {
     const fact = await ledger.get(factId);
     // A forget can leave the value in a store, or in what the ledger's store did not reclaim. A second forget of that fact asks again, and the ledger keeps its one event.
     const prior = fact?.forgotten && (inStores(fact) || reclaim.pending) ? (await ledger.history(factId)).find((e): e is ForgetEvent => e.kind === "forget" && e.factId === factId) : undefined;
     // The compact comes last: when it does not complete, the event is recorded and the stores are already asked.
-    const ev = prior ?? (await ledger.forget({ factId, actor: who.actor, reason, source: { receiptId: who.receiptId }, ...(keepDigest === undefined ? {} : { keepDigest }), compact: false }));
+    const ev = prior ?? (await ledger.forget({ factId, actor: who.actor, reason, source: who.source, ...(keepDigest === undefined ? {} : { keepDigest }), compact: false }));
     if (!prior) markUnreclaimed();
     const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
     const ledgerHolds = compact ? await compactLedger() : null;
     if (ledgerHolds) stillHeld.push(ledgerHolds);
     return { factId: ev.factId, valueDigest: ev.valueDigest, digestKind: ev.digestKind, ...(ev.digestInput ? { digestInput: ev.digestInput } : {}), txTime: ev.txTime, actor: ev.actor, reason: ev.reason, source: ev.source, erasedFromLedger: ledgerHolds === null, removedFrom, stillHeld, verification };
   }
-  async function repairSweep(a: z.infer<typeof Repair>, who: { actor: string; receiptId: string | null }): Promise<CallToolResult> {
+  async function repairSweep(a: z.infer<typeof Repair>, who: { actor: string; source: Source }): Promise<CallToolResult> {
     // `before` can only move the cutoff earlier: a later one would reach the entries of a write in progress.
     const cutoff = Math.min(a.before ? Date.parse(a.before) : Infinity, Date.now() - REPAIR_MIN_AGE_MS);
     const repaired: { store: string; externalId: string; factId: string; outcome: RemovalOutcome; eventId: string | null }[] = [];
@@ -376,7 +386,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         // that the ledger knows gets no repair event: its own events say why the store must not hold it.
         let ev;
         try {
-          ev = (await ledger.get(entry.factId)) ? null : await ledger.repair({ factId: entry.factId, store: store.name, externalId: entry.externalId, actor: who.actor, reason: a.reason, source: { receiptId: who.receiptId } });
+          ev = (await ledger.get(entry.factId)) ? null : await ledger.repair({ factId: entry.factId, store: store.name, externalId: entry.externalId, actor: who.actor, reason: a.reason, source: who.source });
         } catch (e) {
           // The ledger now knows the fact: the write won, and its entry stays. Otherwise nothing was removed. A ledger
           // that cannot answer does not stop the sweep: the entries that it already removed keep their outcomes.
@@ -398,14 +408,26 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
   async function handle(name: string, args: Record<string, unknown>, meta: Record<string, unknown>, receiptId: string | null): Promise<CallToolResult> {
     const gatewayAgent = typeof meta[AGENT_META_KEY] === "string" ? (meta[AGENT_META_KEY] as string) : null;
     if (opts.requireGateway && !receiptId) return fail("memory server accepts calls only through the receipts gateway; no receipt id on this call");
-    const actorFor = (claimed: string | undefined) => gatewayAgent ?? claimed ?? "anonymous";
+    // The chain decides who the actor is, so a chain that is not well formed refuses the call. A gateway of an earlier
+    // version sends no chain, and its agent is the actor as before.
+    const chain = Object.hasOwn(meta, CHAIN_META_KEY) ? Chain.safeParse(meta[CHAIN_META_KEY]).data : undefined;
+    if (Object.hasOwn(meta, CHAIN_META_KEY) && (!chain || chain.at(-1) !== gatewayAgent)) return fail(`the gateway's delegation chain is malformed: it must be 1 to ${MAX_DELEGATION_DEPTH} agent ids, and the last id must be the gateway's agent; call refused`);
+    // A gateway of this version sends a chain on each call. One line, one time, lets an operator see an earlier gateway.
+    if (receiptId && gatewayAgent && !chain && !warnedNoChain) {
+      warnedNoChain = true;
+      console.error("agent-custody-memory: a gateway call carries no delegation chain, so it comes from a gateway of an earlier version. Under a delegated grant, the actor that this server records for such a call is an id that no principal attested. Update the gateway with the memory server. This line is printed one time.");
+    }
+    // The principal's signature attests only the first agent of a chain. That agent is the actor.
+    const gatewayActor = chain ? chain[0]! : gatewayAgent;
+    const actorFor = (claimed: string | undefined) => gatewayActor ?? claimed ?? "anonymous";
+    const source: Source = { receiptId, ...(chain && chain.length > 1 ? { actorChain: chain } : {}) };
     // A write is attested when it came through the gateway: the actor is from a signed grant and the receipt exists.
     const provenance: "attested" | "claimed" = receiptId && gatewayAgent ? "attested" : "claimed";
     if (provenance !== "attested" && MIN_CALLER.get(name) !== "direct") return fail(`${name} is accepted only through the receipts gateway: a direct caller can write claimed facts, read, and retract a fact that is still claimed`);
     const seen = meta[OBSERVED_META_KEY];
     const observed = (seen && typeof seen === "object" ? seen : {}) as Record<string, unknown>;
     // Who this call is, carried as a value through the awaits below; never shared between concurrent calls.
-    const who = { actor: actorFor(undefined), receiptId };
+    const who = { actor: actorFor(undefined), source };
     try {
       switch (name) {
         case "memory.write": {
@@ -420,7 +442,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
             if (canonicalize(expected) !== canonicalize(a.value ?? null)) return fail(`value differs from what the gateway observed in "${a.evidence.fact}${a.evidence.path ? "." + a.evidence.path : ""}"; write refused`);
             writeProvenance = "verified";
           }
-          const input = { subject: a.subject, predicate: a.predicate, value: a.value ?? null, space: a.space, actor: actorFor(a.actor), source: { receiptId }, provenance: writeProvenance, ...(a.validFrom ? { validFrom: a.validFrom } : {}), ...(a.confidence !== undefined ? { confidence: a.confidence } : {}), ...(a.supersedes ? { supersedes: a.supersedes } : {}) } as const;
+          const input = { subject: a.subject, predicate: a.predicate, value: a.value ?? null, space: a.space, actor: actorFor(a.actor), source, provenance: writeProvenance, ...(a.validFrom ? { validFrom: a.validFrom } : {}), ...(a.confidence !== undefined ? { confidence: a.confidence } : {}), ...(a.supersedes ? { supersedes: a.supersedes } : {}) } as const;
           // The stores are written first, so their ids can be recorded on the fact; the ledger's checks run beforehand
           // so a write the ledger would refuse never reaches a store. The fact id is chosen here, before the stores
           // see the fact, so the metadata they keep names the real id and a store may key its row by it.
@@ -455,7 +477,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           // A retract can leave the value in a store. A second retract of that fact asks the stores again, and the ledger keeps its one event.
           const prior = inStores(fact) ? (await ledger.history(a.factId)).find((e): e is RetractEvent => e.kind === "retract" && e.factId === a.factId) : undefined;
           // A confirmation can be recorded after the check above, so for a direct caller the ledger checks again as it appends.
-          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId }, claimedOnly: provenance !== "attested" }));
+          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source, claimedOnly: provenance !== "attested" }));
           // The ledger is retracted first: custody must not depend on a store being up. A store that fails to remove
           // is reported, so the caller knows recall may still serve the value.
           const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
@@ -465,7 +487,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         }
         case "memory.confirm": {
           const a = Confirm.parse(args);
-          const ev = await ledger.confirm({ factId: a.factId, actor: actorFor(undefined), source: { receiptId } });
+          const ev = await ledger.confirm({ factId: a.factId, actor: actorFor(undefined), source });
           const supersedes = (await ledger.history(a.factId)).find((e): e is AssertEvent => e.kind === "assert" && e.fact.factId === a.factId)?.supersedes;
           const prior = supersedes ? await ledger.get(supersedes) : undefined;
           // The write of this fact already ended a claimed fact, so a confirmation puts in force only the supersession of an attested one.
@@ -480,11 +502,11 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         }
         case "memory.hold": {
           const a = Hold.parse(args);
-          return json(await ledger.hold({ factId: a.factId, actor: actorFor(undefined), reason: a.reason, source: { receiptId } }));
+          return json(await ledger.hold({ factId: a.factId, actor: actorFor(undefined), reason: a.reason, source }));
         }
         case "memory.release": {
           const a = Hold.parse(args);
-          return json(await ledger.release({ factId: a.factId, actor: actorFor(undefined), reason: a.reason, source: { receiptId } }));
+          return json(await ledger.release({ factId: a.factId, actor: actorFor(undefined), reason: a.reason, source }));
         }
         case "memory.sweep": {
           const a = Sweep.parse(args);
@@ -533,7 +555,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           if (!f) return fail(`unknown fact ${a.factId}`);
           const retracted = (await ledger.history(a.factId)).some((e) => e.kind === "retract");
           // Cedar has no null: absent fields stay absent, so a policy tests them with `has`.
-          const clean = Object.fromEntries(Object.entries({ ...f, source: f.source.receiptId ?? undefined, retracted }).filter(([, v]) => v !== null && v !== undefined));
+          const clean = Object.fromEntries(Object.entries({ ...f, source: f.source.receiptId ?? undefined, actorChain: f.source.actorChain, retracted }).filter(([, v]) => v !== null && v !== undefined));
           return { ...json(clean), _meta: { [FACTS_META_KEY]: f.forgotten ? [] : [f.factId] } };
         }
         case "memory.history": {
