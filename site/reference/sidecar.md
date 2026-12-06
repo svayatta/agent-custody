@@ -36,7 +36,7 @@ The configured policy's decision for a call, without recording anything. `null` 
 { "decision": "deny", "reasons": [], "errors": ["no permit policy matched"], "policyDigest": "0e568d6e63ba…" }
 ```
 
-`reasons` are the ids of the policies that decided; `errors` are evaluation errors, and any error is a deny.
+`reasons` are the ids of the policies that decided; `errors` are evaluation errors and the messages of a Rego `deny` rule, and any error is a deny.
 
 ## `POST /record`
 
@@ -71,7 +71,7 @@ Issues one receipt: signs it, appends its hash to the log, writes `receipts/<id>
 
 The receipt id is inside the statement; every client exposes it (`receipt_id_of(bundle)` in Python). The predicate's `issuer.kind` is `sdk`, `principal.provenance` is `claimed`, and there is no `delegation`.
 
-**Errors**: `400 { "error": "…" }` for a malformed event or outcome; `502 { "error": "log … refused the append: …" }` when the log would not take the leaf; `404` for any other path.
+**Errors**: `400 { "error": "…" }` for a malformed event or outcome, and for a request target that is not a path; `502 { "error": "log … refused the append: …" }` when the log would not take the leaf; `404` for any other path; `500 { "error": "internal error" }` for a failure that none of these covers, with the detail on the sidecar's standard error.
 
 ## Clients
 

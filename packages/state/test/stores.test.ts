@@ -13,8 +13,9 @@ import { MemoryClient } from "mem0ai";
 import { ZepClient } from "@getzep/zep-cloud";
 import { Ledger } from "../src/ledger.ts";
 import { createMemoryServer } from "../src/server.ts";
-import { mem0Store, pgvectorStore, zepStore, type ZepLike } from "../src/stores.ts";
+import { mem0Store, pgvectorStore, zepStore, type PgLike, type ZepLike } from "../src/stores.ts";
 import type { Fact } from "../src/ledger.ts";
+import { asGateway } from "./helpers.ts";
 
 interface Seen { method: string; path: string; body: any; auth: string | undefined }
 /** A store index that keeps surfacing a deleted item for `lag` searches after the delete: the thing #10 exists to catch. */
@@ -98,8 +99,8 @@ describe("write-through stores", () => {
     ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "stores-")), "ledger.jsonl"));
     const stores = [mem0Store(new MemoryClient({ apiKey: "test-key", host: mem0.url }), { userId: "user_42" }), zepStore(new ZepClient({ apiKey: "test-key", baseUrl: zep.url }), { userId: "user_42" })];
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(ledger, { stores, verify: { attempts: 3, delayMs: 1 } }).connect(a);
-    client = new Client({ name: "test", version: "0" });
+    await createMemoryServer(ledger, { stores, requireGateway: true, allowPlainDigest: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
+    client = asGateway(new Client({ name: "test", version: "0" }));
     await client.connect(b);
   });
   afterAll(async () => {
@@ -118,7 +119,7 @@ describe("write-through stores", () => {
     expect(add.body.messages).toEqual([{ role: "user", content: "acct:42 plan: pro" }]);
     expect(add.body.user_id).toBe("user_42");
     expect(add.body.infer).toBe(false);
-    expect(add.body.metadata).toMatchObject({ space: "team:support", actor: "support-agent", provenance: "claimed", source: "agent-custody", storedAt: ISO });
+    expect(add.body.metadata).toMatchObject({ space: "team:support", actor: "support-agent", provenance: "attested", source: "agent-custody", storedAt: ISO });
     const graph = zep.seen.find((s) => s.path === "/graph")!;
     expect(graph.body.user_id).toBe("user_42");
     expect(graph.body.type).toBe("json");
@@ -166,7 +167,7 @@ describe("write-through stores", () => {
 
   it("forgetting erases the value from the ledger and removes it from both stores; the result is the certificate", async () => {
     const w = value((await client.callTool({ name: "memory.write", arguments: { subject: "person:9", predicate: "email", value: "dana@example.com", space: "team:support" } })) as CallToolResult);
-    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "deletion request" } })) as CallToolResult);
+    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "deletion request", keepDigest: true } })) as CallToolResult);
     expect(r).toMatchObject({ factId: w.fact.factId, erasedFromLedger: true, stillHeld: [] });
     expect(r.removedFrom.sort()).toEqual(["mem0", "zep"]);
     expect(r.valueDigest).toMatch(/^[0-9a-f]{64}$/);
@@ -215,8 +216,8 @@ describe("write-through stores", () => {
     const calls: string[] = [];
     const blind = { name: "blind", async put() { calls.push("put"); return "b1"; }, async delete() { calls.push("delete"); } };
     const [a, b] = InMemoryTransport.createLinkedPair();
-    await createMemoryServer(new Ledger(join(mkdtempSync(join(tmpdir(), "blind-")), "l.jsonl")), { stores: [blind] }).connect(a);
-    const c = new Client({ name: "t", version: "0" });
+    await createMemoryServer(new Ledger(join(mkdtempSync(join(tmpdir(), "blind-")), "l.jsonl")), { stores: [blind], requireGateway: true }).connect(a);
+    const c = asGateway(new Client({ name: "t", version: "0" }));
     await c.connect(b);
     const w = value((await c.callTool({ name: "memory.write", arguments: { subject: "s", predicate: "p", value: 1, space: "org" } })) as CallToolResult);
     const r = value((await c.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "r" } })) as CallToolResult);
@@ -331,6 +332,36 @@ describe("verification and refusals, against plain fake clients", () => {
     const store = zepStore({ graph: { add: async () => ({ uuid: "x" }), episode: { delete: async () => ({}) }, search } }, { graphId: "g1" });
     expect(await store.verifyDeleted!(entry)).toBe(false);
     edges = [{ uuid: "edge-1", fact: "acct:1 is on pro", episodes: ["ep_0"] }];
+    expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("mem0 verifyDeleted is unverified with infer: a memory that Mem0 extracted or rewrote can hold the value in other words", async () => {
+    const results: { id?: string; memory?: string }[] = [];
+    const client = { add: async () => [{ id: "m1" }], delete: async () => ({}), search: async () => ({ results }) };
+    expect(await mem0Store(client, { userId: "u" }).verifyDeleted!(entry)).toBe(true);
+    expect(await mem0Store(client, { userId: "u", infer: true }).verifyDeleted!(entry)).toBe("unverified");
+    results.push({ id: "ep_1" });
+    expect(await mem0Store(client, { userId: "u", infer: true }).verifyDeleted!(entry)).toBe(false);
+  });
+
+  it("zep verifyDeleted asks each scope by name: an episode that only an episode search finds still holds the value, and a node that a node search finds leaves the check unverified", async () => {
+    // As Zep Cloud does: a search without a scope searches edges only.
+    const graph = { episodes: [{ uuid: "ep_1", content: entry.text }], nodes: [{ uuid: "node-1" }] };
+    const search: NonNullable<ZepLike["graph"]["search"]> = async (r) => (r.scope === "episodes" ? { episodes: graph.episodes } : r.scope === "nodes" ? { nodes: graph.nodes } : { edges: [] });
+    const store = zepStore({ graph: { add: async () => ({ uuid: "x" }), episode: { delete: async () => ({}) }, search } }, { userId: "u" });
+    expect(await store.verifyDeleted!(entry)).toBe(false);
+    graph.episodes = [];
+    expect(await store.verifyDeleted!(entry)).toBe("unverified");
+    graph.nodes = [];
+    expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("pgvector verifyDeleted is false while the table holds the row by its key, also when the nearest rows are others", async () => {
+    const rows = new Set(["ep_1"]);
+    const client: PgLike = { query: async (sql, values) => ({ rows: sql.includes("WHERE id = $1") ? (rows.has(String(values?.[0])) ? [{}] : []) : sql.includes("ORDER BY") ? [{ id: "other-1" }, { id: "other-2" }] : [] }) };
+    const store = pgvectorStore(client, { embed: async () => [0, 0, 0], dimensions: 3, topK: 2 });
+    expect(await store.verifyDeleted!(entry)).toBe(false);
+    rows.clear();
     expect(await store.verifyDeleted!(entry)).toBe(true);
   });
 

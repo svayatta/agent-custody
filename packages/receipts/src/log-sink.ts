@@ -5,11 +5,11 @@
 // logHandler and serveLog are the other side: a reference log server over node:http, the same code a hosted log runs.
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIPv6, type AddressInfo } from "node:net";
 import { dsseSign, loadPublicKey, type Envelope, type KeyPair } from "./crypto.ts";
 import { createHash } from "node:crypto";
-import { MerkleLog } from "./log.ts";
-import { type AuditEntry, type QuotaState, fileBackend, RateLimiter, type LogBackend, type PostgresTenancy, type RateLimitOptions , type PolicyRecord } from "./log-store.ts";
+import { MerkleLog, verifyConsistency } from "./log.ts";
+import { type AuditEntry, type QuotaState, fileBackend, RateLimiter, type LogBackend, type LogHead, type PostgresTenancy, type RateLimitOptions , type PolicyRecord } from "./log-store.ts";
 import { localSigner, type Signer } from "./signer.ts";
 import type { Checkpoint, CheckpointStore } from "./checkpoints.ts";
 import { adminRoutes, type AdminOptions } from "./log-admin.ts";
@@ -28,9 +28,43 @@ async function signHead(e: { treeSize: number; rootHash: string }, signer: Signe
   return signer.sign(TREEHEAD_TYPE, head);
 }
 
-async function appendSigned(log: LogBackend, signer: Signer, leaf: { leaf: string } | { leafHash: string }, logId?: string): Promise<LogAppend> {
+/** True when a head that was signed for the log and the head `e` are one history: the larger extends the smaller. */
+async function oneHistory(log: LogBackend, signed: LogHead, e: LogHead): Promise<boolean> {
+  if (signed.treeSize === e.treeSize) return signed.rootHash === e.rootHash;
+  if (signed.treeSize < e.treeSize) return verifyConsistency(signed.treeSize, signed.rootHash, e.treeSize, e.rootHash, await log.consistencyProof(signed.treeSize, e.treeSize));
+  // the new head is the smaller one; a log that holds fewer leaves than a head it signed has no proof to give
+  return signed.treeSize <= (await log.size()) && verifyConsistency(e.treeSize, e.rootHash, signed.treeSize, signed.rootHash, await log.consistencyProof(e.treeSize, signed.treeSize));
+}
+
+/** The latest stored checkpoint of a log, where the server has a checkpoint store: what a log with no record of its own starts from. */
+type Seed = () => Promise<LogHead | null>;
+
+/**
+ * A log never signs two histories. Every head this server signs (after an append, for GET /head, and as a
+ * checkpoint) goes through here: it is signed only when it and the last head recorded as signed for the log are one
+ * history, by the backend's own consistency proof. The backend keeps that record with the log, so the rule holds
+ * after a restart and in every process that serves the log. A log with no record yet, as after an upgrade, starts
+ * from `seed`, the latest stored checkpoint. A head that fails is not signed, and the operator is told.
+ */
+async function signProven(log: LogBackend, signer: Signer, e: LogHead, logId?: string, seed?: Seed): Promise<Envelope> {
+  const recorded = await log.lastSigned();
+  const last = recorded ?? (await seed?.()) ?? null;
+  if (last && !(await oneHistory(log, last, e))) {
+    const reason = `the head at size ${e.treeSize} and the head signed at size ${last.treeSize} are not one history${logId ? ` (log ${logId})` : ""}; the new head was not signed`;
+    console.error(`agent-custody log: ALARM: ${reason}`);
+    throw new Error(reason);
+  }
+  // recorded before it is signed: a head that was signed and not recorded would be one that nothing is proven against
+  const top = last && last.treeSize > e.treeSize ? last : e;
+  if (top.treeSize > (recorded?.treeSize ?? 0)) await log.recordSigned({ treeSize: top.treeSize, rootHash: top.rootHash });
+  return signHead(e, signer, logId);
+}
+
+/** Appends a leaf and signs the head after it. A head that is refused leaves the leaf in the log, as a leaf with no receipt. */
+async function appendSigned(log: LogBackend, signer: Signer, leaf: { leaf: string } | { leafHash: string }, logId?: string, seed?: Seed): Promise<LogAppend> {
   const e = "leaf" in leaf ? await log.append(leaf.leaf) : await log.appendHash(leaf.leafHash);
-  return { inclusion: { leafIndex: e.leafIndex, treeSize: e.treeSize, hashes: e.hashes }, treeHead: await signHead(e, signer, logId) };
+  const treeHead = await signProven(log, signer, e, logId, seed);
+  return { inclusion: { leafIndex: e.leafIndex, treeSize: e.treeSize, hashes: e.hashes }, treeHead };
 }
 
 /** A local JSONL Merkle log. Tree heads are signed with the given key, normally the issuer's own. */
@@ -106,6 +140,23 @@ export function clientAddress(req: IncomingMessage, trustProxy = false): string 
     if (last) return last;
   }
   return req.socket.remoteAddress ?? "?";
+}
+
+/**
+ * The key of a client address for a rate limit. An IPv6 address counts by its /64, because one subscriber usually
+ * holds a whole /64. An IPv4 address, and an IPv6 address that holds an IPv4 address (IPv4-mapped or NAT64), count whole.
+ */
+export function addressKey(addr: string): string {
+  const a = addr.split("%")[0]!;
+  if (!isIPv6(a) || a.includes(".")) return addr;
+  const [head = "", tail = ""] = a.split("::");
+  const h = head ? head.split(":") : [];
+  const t = a.includes("::") && tail ? tail.split(":") : [];
+  const g = [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t].map((x) => parseInt(x, 16).toString(16));
+  // an IPv4-mapped address (::ffff:0:0/96) or a NAT64 one (64:ff9b::/96) names one IPv4 client
+  const first96 = g.slice(0, 6).join(":");
+  if (first96 === "0:0:0:0:0:ffff" || first96 === "64:ff9b:0:0:0:0") return addr;
+  return g.slice(0, 4).join(":") + "::/64";
 }
 
 /** One log as the handler sees it, whatever stands behind it. */
@@ -238,7 +289,7 @@ export class CheckpointPublisher {
         const last = await this.store.latest(name);
         if (last && last.treeSize >= size && Date.now() - Date.parse(last.signedAt) < this.heartbeatMs) continue;
         const rootHash = await r.backend.root(size);
-        const envelope = await signHead({ treeSize: size, rootHash }, this.signer, r.logId);
+        const envelope = await signProven(r.backend, this.signer, { treeSize: size, rootHash }, r.logId, async () => last);
         const c: Checkpoint = { tenant: name, logId: r.logId, treeSize: size, rootHash, signedAt: new Date().toISOString(), envelope };
         await this.store.save(c);
         out.push(c);
@@ -323,6 +374,8 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
     }
     if (!which) return json(404, { error: "unknown log" });
     const { backend: log, logId } = which;
+    const checkpoints = opts.checkpoints;
+    const seed: Seed | undefined = checkpoints ? () => checkpoints.latest(m ? m[1]! : "default") : undefined;
     try {
       if (req.method === "POST" && url.pathname.endsWith("/append")) {
         const token = bearer(req);
@@ -339,7 +392,7 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
             return json(429, { error: `monthly quota reached: ${q.used} of ${q.quota} appends on the ${q.plan} plan; it resets at the start of next month, or move to a larger plan` }, { "retry-after": String(Math.max(1, Math.ceil((monthEnd - now.getTime()) / 1000))) });
           }
         }
-        const limitKey = token ? createHash("sha256").update(token).digest("hex").slice(0, 16) : `addr:${clientAddress(req, opts.trustProxy)}`;
+        const limitKey = token ? createHash("sha256").update(token).digest("hex").slice(0, 16) : `addr:${addressKey(clientAddress(req, opts.trustProxy))}`;
         if (!limiter.take(limitKey)) return json(429, { error: "too many appends; retry shortly" }, { "retry-after": "1" });
         let body = "";
         for await (const chunk of req) {
@@ -354,13 +407,13 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
         }
         if (typeof parsed.leafHash === "string") {
           if (!/^[0-9a-f]{64}$/.test(parsed.leafHash)) return json(400, { error: "leafHash must be 64 lowercase hex characters" });
-          const r = await appendSigned(log, signer, { leafHash: parsed.leafHash }, logId);
+          const r = await appendSigned(log, signer, { leafHash: parsed.leafHash }, logId, seed);
           which.appended?.();
           return json(200, r);
         }
         if (opts.hashOnly) return json(400, { error: "this log accepts leaf hashes only; set \"hashOnly\": true in your log config so the receipt never leaves your machine" });
         if (typeof parsed.leaf !== "string" || parsed.leaf.length === 0) return json(400, { error: "leaf must be a non-empty string, or send leafHash" });
-        const r = await appendSigned(log, signer, { leaf: parsed.leaf }, logId);
+        const r = await appendSigned(log, signer, { leaf: parsed.leaf }, logId, seed);
         which.appended?.();
         return json(200, r);
       }
@@ -405,7 +458,7 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
         return json(200, { oldSize, newSize, hashes: await log.consistencyProof(oldSize, newSize) });
       }
       if (req.method === "GET" && url.pathname.endsWith("/head")) {
-        return json(200, { treeHead: await signHead({ treeSize: current, rootHash: await log.root(current) }, signer, logId) });
+        return json(200, { treeHead: await signProven(log, signer, { treeSize: current, rootHash: await log.root(current) }, logId, seed) });
       }
       if (req.method === "GET" && url.pathname.endsWith("/checkpoints")) {
         const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : -1;

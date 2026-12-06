@@ -111,7 +111,7 @@ export function selectFor(events: LedgerEvent[], factId: string): LedgerEvent[] 
   return events.filter((e) => (e.kind === "assert" ? e.fact.factId === factId || e.supersedes === factId : e.factId === factId));
 }
 
-/** The age at which a lock file is a leftover, when its owner is on another host and cannot be asked. */
+/** The age at which a lock file is a leftover, when its owner is in another PID space (host or container) and cannot be asked. */
 const LOCK_STALE_MS = 60_000;
 
 /** The file that a JSONL store read last. The descriptor of a store that was dropped without close() is closed when the store is collected. */

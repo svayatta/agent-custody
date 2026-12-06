@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { describe, expect, it } from "vitest";
+import { internalLiteral } from "../src/addresses.ts";
 import { destinationName, parseAuthority, type Destination } from "../src/egress.ts";
 import { evaluate } from "../src/policy.ts";
 
@@ -15,14 +16,14 @@ function ask(i: number, agent: string, authority: string, scheme: Destination["s
   if (!target) throw new Error(`not an authority: ${authority}`);
   const { host, port } = target;
   const verified = agent !== "unknown";
-  const destination: Destination = { host, port, scheme, credential: verified ? "verified" : "absent", remote: "10.1.2.3" };
+  const destination: Destination = { host, port, internal: internalLiteral(host), scheme, credential: verified ? "verified" : "absent", remote: "10.1.2.3" };
   return evaluate(blocks[i]!, { agentId: agent, tool: destinationName(host, port), context: { args: { method: scheme === "connect" ? "CONNECT" : "GET", host, port }, facts: { destination } } });
 }
 const decide = (i: number, agent: string, authority: string, scheme?: Destination["scheme"]) => ask(i, agent, authority, scheme).decision;
 
 describe("site/guide/egress-policies.md examples", () => {
   it("contains the expected number of examples", () => {
-    expect(blocks.length).toBe(8);
+    expect(blocks.length).toBe(9);
   });
 
   it("every block parses as a Cedar policy set", () => {
@@ -79,29 +80,42 @@ describe("site/guide/egress-policies.md examples", () => {
     expect(destinationName(parseAuthority("[0:0::1]:443")!.host, 443)).toBe("[::1]:443");
   });
 
-  it("5: a rule with no condition on the destination permits the metadata address", () => {
-    expect(decide(5, "research-agent", "169.254.169.254:80", "http")).toBe("allow");
-    expect(decide(5, "research-agent", "10.0.0.1:443")).toBe("allow");
+  it("5: a rule on internal permits any public destination, a name or an address, and no internal address", () => {
+    expect(decide(5, "research-agent", "docs.python.org:443")).toBe("allow");
+    expect(decide(5, "research-agent", "8.8.8.8:443")).toBe("allow");
+    expect(decide(5, "research-agent", "[2606:4700::1111]:443")).toBe("allow");
+    for (const inside of ["10.20.0.5:443", "169.254.169.254:443", "127.0.0.1:443", "2130706433:443", "[::1]:443", "[::ffff:10.20.0.5]:443"]) expect(decide(5, "research-agent", inside), inside).toBe("deny");
+    expect(decide(5, "research-agent", "docs.python.org:80", "http")).toBe("deny");
+    expect(decide(5, "build-agent", "docs.python.org:443")).toBe("deny");
+    // a receipt from before the field existed: the rule fails on it, and a rule that fails denies
+    const old = evaluate(blocks[5]!, { agentId: "research-agent", tool: "docs.python.org:443", context: { args: {}, facts: { destination: { host: "docs.python.org", port: 443, scheme: "connect", credential: "verified", remote: "10.1.2.3" } } } });
+    expect(old.decision).toBe("deny");
+    expect(old.errors.join(" ")).toMatch(/internal/);
   });
 
-  it("6: ip() on a host name is an error, and the error denies every name", () => {
-    const named = ask(6, "research-agent", "docs.python.org:443");
+  it("6: a rule with no condition on the destination permits every address, so only the config's list stands before an internal one", () => {
+    expect(decide(6, "research-agent", "169.254.169.254:80", "http")).toBe("allow");
+    expect(decide(6, "research-agent", "10.0.0.1:443")).toBe("allow");
+  });
+
+  it("7: ip() on a host name is an error, and the error denies every name", () => {
+    const named = ask(7, "research-agent", "docs.python.org:443");
     expect(named.decision).toBe("deny");
     expect(named.errors.join(" ")).toMatch(/invalid IP address: docs\.python\.org/);
   });
 
-  it("7: forbid overrides the broad permit, for a carve-out and for the providers", () => {
-    expect(decide(7, "research-agent", "docs.example.com:443")).toBe("allow");
-    expect(decide(7, "build-agent", "cdn.example.com:443")).toBe("allow");
-    expect(decide(7, "build-agent", "paste.example.com:443")).toBe("deny");
-    expect(decide(7, "build-agent", "api.stripe.com:443")).toBe("deny");
-    expect(decide(7, "build-agent", "docs.example.com:80")).toBe("deny");
+  it("8: forbid overrides the broad permit, for a carve-out and for the providers", () => {
+    expect(decide(8, "research-agent", "docs.example.com:443")).toBe("allow");
+    expect(decide(8, "build-agent", "cdn.example.com:443")).toBe("allow");
+    expect(decide(8, "build-agent", "paste.example.com:443")).toBe("deny");
+    expect(decide(8, "build-agent", "api.stripe.com:443")).toBe("deny");
+    expect(decide(8, "build-agent", "docs.example.com:80")).toBe("deny");
     // an agent whose credential did not verify does not meet credential == "verified" (and the witness answers 407 anyway)
-    expect(decide(7, "unknown", "docs.example.com:443")).toBe("deny");
+    expect(decide(8, "unknown", "docs.example.com:443")).toBe("deny");
     // a forbid that wins is named by its position, which is what the 403 reason carries
-    expect(ask(7, "build-agent", "paste.example.com:443").reasons).toEqual(["policy1"]);
+    expect(ask(8, "build-agent", "paste.example.com:443").reasons).toEqual(["policy1"]);
     // with a permit on the provider added later, the forbid still wins
-    const later = blocks[7]! + `\npermit(principal == Agent::"build-agent", action == Action::"api.stripe.com:443", resource);\n`;
+    const later = blocks[8]! + `\npermit(principal == Agent::"build-agent", action == Action::"api.stripe.com:443", resource);\n`;
     expect(evaluate(later, { agentId: "build-agent", tool: "api.stripe.com:443", context: { args: {}, facts: { destination: { host: "api.stripe.com", port: 443, scheme: "connect", credential: "verified", remote: "10.1.2.3" } } } }).decision).toBe("deny");
   });
 

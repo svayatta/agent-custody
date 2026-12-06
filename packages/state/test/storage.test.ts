@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Ledger } from "../src/ledger.ts";
 import { PGlite } from "@electric-sql/pglite";
+import { testDb } from "../../receipts/test/pg.ts";
 import { JsonlStore, PostgresStore, SqliteStore, openStore } from "../src/storage.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "storage-"));
@@ -43,7 +44,7 @@ describe("storage backends", () => {
         const l = new Ledger(f);
         const secret = await l.assert({ subject: "p:1", predicate: "ssn", value: "SSN-987-65-4321", space: "org", actor: "x" });
         await l.assert({ subject: "p:1", predicate: "plan", value: "pro", space: "org", actor: "x" });
-        await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request" });
+        await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
         await l.close();
         const bytes = readFileSync(f, "latin1");
         expect(bytes).not.toContain("SSN-987-65-4321");
@@ -147,7 +148,7 @@ describe("sqlite: a ledger written before the query columns existed", () => {
 
 describe("postgres", () => {
   it("one table is one ledger for every server that opens it: a write through one store is read through another", async () => {
-    const db = new PGlite();
+    const db = await testDb();
     const writer = new Ledger(new PostgresStore(db, { table: "shared" }));
     const reader = new Ledger(new PostgresStore(db, { table: "shared" }));
     const a = await writer.assert({ subject: "s", predicate: "p", value: "from-writer", space: "org", actor: "x" });
@@ -159,7 +160,7 @@ describe("postgres", () => {
   });
 
   it("spaces() lists the distinct spaces, sorted, and none on an empty ledger", async () => {
-    const db = new PGlite();
+    const db = await testDb();
     const store = new PostgresStore(db, { table: "spaces" });
     expect(await store.spaces()).toEqual([]);
     const l = new Ledger(store);
@@ -177,7 +178,7 @@ describe("postgres", () => {
     const l = new Ledger(new PostgresStore(db, { table: "custody" }));
     const secret = await l.assert({ subject: "p:1", predicate: "ssn", value: "SSN-987-65-4321", space: "org", actor: "x" });
     await l.assert({ subject: "p:1", predicate: "plan", value: "pro", space: "org", actor: "x" });
-    await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request" });
+    await l.forget({ factId: secret.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
     expect((await l.facts()).find((x) => x.factId === secret.fact.factId)?.forgotten?.digestKind).toBe("sha256");
     expect((await l.export()).map((e) => e.kind)).toEqual(["assert", "assert", "forget"]);
     await db.query("CHECKPOINT");

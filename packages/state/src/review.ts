@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { APP_HEADER_CSS, appHeader, DESIGN_CSS, THEME_SCRIPT, structuralProblem, verifyBundle, type ReceiptBundle, type VerifyOptions, type VerifyResult } from "@agent-custody/receipts";
-import { buildActionPack, decodeStatement, formatExplain, type ActionPack } from "./explain.ts";
+import { buildActionPack, decodeStatement, formatExplain, oneLine, type ActionPack } from "./explain.ts";
 import type { Ledger } from "./ledger.ts";
 import { matchesReceiptSearch, receiptSearchTerms, validateReceiptSearch, type ReceiptSearch } from "./search.ts";
 import { buildCaseFile, renderCaseFile } from "./case-file.ts";
@@ -197,7 +197,7 @@ export function renderReceipt(pack: ActionPack, verification: VerifyResult | nul
   // pack.receiptId is the file name. A record that names another id inside was changed after it was issued.
   const mismatch = pack.receiptId !== p.receiptId;
   const failed = mismatch || (!!verification && !verification.ok);
-  const lines = [...(mismatch ? ["FAIL  file name matches receipt id  (file name does not match receipt id)"] : []), ...(verification ? verification.checks.map((c) => `${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`) : [])];
+  const lines = [...(mismatch ? ["FAIL  file name matches receipt id  (file name does not match receipt id)"] : []), ...(verification ? verification.checks.map((c) => oneLine(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`)) : [])];
   const report = verification || mismatch ? `${lines.join("\n")}\n\nRESULT: ${failed ? "NOT VERIFIED" : "VERIFIED"}` : "Not checked: start the review with --issuer-key and --principal-key to verify every receipt here.";
   const body = `
 <p><a href="${esc(backLink)}">All receipts</a></p>
@@ -233,7 +233,7 @@ function renderDamaged(file: string, reason: string, backLink: string, rawLink: 
 <p><a href="${esc(backLink)}">All receipts</a></p>
 <h1>A record that cannot be shown <span class="bad">NOT VERIFIED</span></h1>
 <p class="sub">file <span class="mono">${esc(file)}</span></p>
-<pre>${esc(`FAIL  the record has the parts of a receipt  (${reason})\n\nRESULT: NOT VERIFIED`)}</pre>
+<pre>${esc(`FAIL  the record has the parts of a receipt  (${oneLine(reason)})\n\nRESULT: NOT VERIFIED`)}</pre>
 <p><a href="${esc(rawLink)}">The file as stored</a>. Check it with <code>agent-custody verify</code> and the public keys.</p>`);
 }
 
@@ -244,7 +244,11 @@ function verifyOf(bundle: ReceiptBundle, o: ReviewOptions): VerifyResult | null 
 /** Serves the review on loopback: / is the index, /r/<id> a receipt, /r/<id>.json the bundle. */
 export function reviewHandler(o: ReviewOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
+    if (!url) {
+      res.writeHead(400, { "content-type": "text/plain", "cache-control": "no-store" });
+      return void res.end("the request target is not a path");
+    }
     const send = (status: number, type: string, body: string, caseFile = false) => {
       res.writeHead(status, { "content-type": type, "cache-control": "no-store", "x-frame-options": "DENY", "x-content-type-options": "nosniff", ...(caseFile ? { "content-disposition": `attachment; filename="${url.pathname.split('/').at(-1)}"` } : { "content-security-policy": REVIEW_CSP }) });
       res.end(body);
@@ -288,7 +292,12 @@ export function serveReview(o: ReviewOptions, opts: { port: number; host?: strin
   const host = opts.host ?? "127.0.0.1";
   const handler = reviewHandler(o);
   const server = createServer((req, res) => {
-    void handler(req, res);
+    // A handler that rejects answers 500. A rejection that nothing handles ends the process.
+    void handler(req, res).catch((e) => {
+      console.error(`agent-custody-memory review: ${req.method} request failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      if (res.headersSent) return void res.end();
+      res.writeHead(500, { "content-type": "text/plain", "cache-control": "no-store" }).end("internal error");
+    });
   });
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {

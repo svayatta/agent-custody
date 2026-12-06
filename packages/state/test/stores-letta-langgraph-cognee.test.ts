@@ -16,6 +16,7 @@ import { InMemoryStore } from "@langchain/langgraph";
 import { Ledger, type Fact } from "../src/ledger.ts";
 import { createMemoryServer } from "../src/server.ts";
 import { cogneeStore, langgraphStore, lettaStore, type LettaLike } from "../src/stores.ts";
+import { asGateway } from "./helpers.ts";
 
 interface Seen { method: string; path: string; body: string; headers: Record<string, string | string[] | undefined> }
 function fake(routes: (req: Seen) => { status: number; body: unknown } | undefined): Promise<{ url: string; seen: Seen[]; close(): void; fail: { on: boolean } }> {
@@ -41,8 +42,8 @@ const expected = (n: number, externalId: string) => ({ externalId, factId: `fact
 async function serverWith(stores: NonNullable<Parameters<typeof createMemoryServer>[1]>["stores"]) {
   const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "stores3-")), "ledger.jsonl"));
   const [a, b] = InMemoryTransport.createLinkedPair();
-  await createMemoryServer(ledger, { stores, verify: { attempts: 3, delayMs: 1 } }).connect(a);
-  const client = new Client({ name: "test", version: "0" });
+  await createMemoryServer(ledger, { stores, requireGateway: true, verify: { attempts: 3, delayMs: 1 } }).connect(a);
+  const client = asGateway(new Client({ name: "test", version: "0" }));
   await client.connect(b);
   return { ledger, client };
 }
@@ -85,7 +86,7 @@ describe("Letta archival memory, through the real client", () => {
     expect(create.headers.authorization).toBe("Bearer test-key");
     const body = JSON.parse(create.body);
     expect(body.text).toBe("acct:42 plan: pro");
-    expect(body.tags).toEqual(["agent-custody", `fact:${w.fact.factId}`, "space:team:support", expect.stringMatching(/^stored:\d{4}-\d\d-\d\dT/), "support"]);
+    expect(body.tags).toEqual(["agent-custody", `fact:${w.fact.factId}`, "space:team:support", expect.stringMatching(/^stored:\d{4}-\d\d-\d\dT/), `receipt:${w.fact.source.receiptId}`, "support"]);
     const r = value((await ctx.client.callTool({ name: "memory.retract", arguments: { factId: w.fact.factId, reason: "wrong" } })) as CallToolResult);
     expect(r).toMatchObject({ removedFrom: ["letta"], verification: { letta: "verified" } });
     expect(letta.seen.some((s) => s.method === "DELETE" && s.path === "/v1/agents/agent-1/archival-memory/passage-1")).toBe(true);
@@ -224,7 +225,7 @@ describe("a LangGraph store, where LangMem keeps its memories, the real InMemory
     const w = value((await ctx.client.callTool({ name: "memory.write", arguments: { subject: "acct:42", predicate: "plan", value: "pro", space: "team:support", actor: "support-agent" } })) as CallToolResult);
     expect(w.fact.external).toEqual({ langgraph: w.fact.factId });
     const item = await store.get(["memories", "user_42"], w.fact.factId);
-    expect(item?.value).toMatchObject({ content: "acct:42 plan: pro", subject: "acct:42", predicate: "plan", value: "pro", space: "team:support", actor: "support-agent", provenance: "claimed", source: "agent-custody" });
+    expect(item?.value).toMatchObject({ content: "acct:42 plan: pro", subject: "acct:42", predicate: "plan", value: "pro", space: "team:support", actor: "support-agent", provenance: "attested", source: "agent-custody" });
     expect((await store.search(["memories", "user_42"], { filter: { factId: w.fact.factId } })).map((h) => h.key)).toEqual([w.fact.factId]);
     const r = value((await ctx.client.callTool({ name: "memory.retract", arguments: { factId: w.fact.factId, reason: "wrong" } })) as CallToolResult);
     expect(r).toMatchObject({ removedFrom: ["langgraph"], verification: { langgraph: "verified" } });
@@ -293,11 +294,12 @@ describe("Cognee, through its REST API", () => {
     expect(add.body).toContain('name="datasetId"\r\n\r\nds-1');
     expect(add.body).toMatch(/name="external_metadata"\r\n\r\n\[\{"factId":"[^"]+","space":"team:support"/);
     const r = value((await ctx.client.callTool({ name: "memory.retract", arguments: { factId: w.fact.factId, reason: "wrong" } })) as CallToolResult);
-    expect(r).toMatchObject({ removedFrom: ["cognee"], verification: { cognee: "verified" } });
+    // The listing shows data items only, not what cognify made from them: the check cannot prove the value gone.
+    expect(r).toMatchObject({ removedFrom: ["cognee"], verification: { cognee: "unverified" } });
     expect(cognee.seen.some((s) => s.method === "DELETE" && s.path === "/api/v1/datasets/ds-1/data/data-1")).toBe(true);
     const w2 = value((await ctx.client.callTool({ name: "memory.write", arguments: { subject: "person:1", predicate: "email", value: "d@example.com", space: "team:support", actor: "support-agent" } })) as CallToolResult);
     const fg = value((await ctx.client.callTool({ name: "memory.forget", arguments: { factId: w2.fact.factId, reason: "deletion request" } })) as CallToolResult);
-    expect(fg).toMatchObject({ erasedFromLedger: true, removedFrom: ["cognee"], verification: { cognee: "verified" } });
+    expect(fg).toMatchObject({ erasedFromLedger: true, removedFrom: ["cognee"], verification: { cognee: "unverified" } });
     expect(items).toEqual([]);
   });
 
@@ -344,8 +346,56 @@ describe("verifyDeleted and listing edges, against plain fake clients", () => {
     expect(await store.verifyDeleted!(entry)).toBe(false);
     passages = [{ id: "id-9", content: entry.text, tags: ["fact:fact-1"] }];
     expect(await store.verifyDeleted!(entry)).toBe(false);
+    // A passage with the fact's tag is a part of the fact that Letta split off, so the fact is not gone.
     passages = [{ id: "id-9", content: "other", tags: ["fact:fact-1"] }, { id: "id-1", content: entry.text, tags: ["fact:fact-2"] }];
+    expect(await store.verifyDeleted!(entry)).toBe(false);
+    passages = [{ id: "id-1", content: entry.text, tags: ["fact:fact-2"] }];
     expect(await store.verifyDeleted!(entry)).toBe(true);
+  });
+
+  it("letta keeps every passage of a fact that it split, deletes each one also when another delete fails, and verifies none is left", async () => {
+    const stored = new Map<string, { content: string; tags: string[] }>();
+    const failing = new Set<string>();
+    const store = lettaStore(letta({
+      // Letta splits the text in two passages.
+      create: async (_agent, body) => ["p1", "p2"].map((id, i) => (stored.set(id, { content: body.text.slice(i * 6, i * 6 + 6), tags: body.tags ?? [] }), { id })),
+      delete: async (id) => {
+        if (failing.has(id) || !stored.delete(id)) throw new Error(`cannot delete ${id}`);
+        return {};
+      },
+      search: async (_agent, q) => ({ results: [...stored].filter(([, p]) => q.tags!.some((t) => p.tags.includes(t))).map(([id, p]) => ({ id, ...p })) }),
+    }), { agentId: "a" });
+    const e = { externalId: await store.put(aFact(1)), factId: "fact-1", text: "acct:1 plan: pro" };
+    expect(e.externalId).toBe("p1,p2");
+    failing.add("p2");
+    await expect(store.delete(e)).rejects.toThrow("cannot delete p2");
+    expect(await store.verifyDeleted!(e)).toBe(false);
+    failing.clear();
+    // p1 is gone already, so its delete fails; the delete of p2 still runs.
+    await expect(store.delete(e)).rejects.toThrow("cannot delete p1");
+    expect(stored.size).toBe(0);
+    expect(await store.verifyDeleted!(e)).toBe(true);
+    await expect(lettaStore(letta({ create: async () => [{ id: "p1" }, {}] }), { agentId: "a" }).put(aFact(1))).rejects.toThrow("letta returned a passage without an id");
+  });
+
+  it("a forget of a split fact is an error while one of its passages stays, for a client with a listing and no search, on the first call and on a retry", async () => {
+    const stored = new Map<string, { text: string; tags: string[] }>();
+    const ctx = await serverWith([lettaStore(letta({
+      create: async (_agent, body) => ["p1", "p2"].map((id) => (stored.set(id, { text: body.text, tags: body.tags ?? [] }), { id })),
+      delete: async (id) => {
+        if (id === "p2" || !stored.delete(id)) throw new Error(`cannot delete ${id}`);
+        return {};
+      },
+      list: async () => [...stored].map(([id, p]) => ({ id, ...p })),
+    }), { agentId: "a" })]);
+    const w = value((await ctx.client.callTool({ name: "memory.write", arguments: { subject: "acct:1", predicate: "plan", value: "pro", space: "org" } })) as CallToolResult);
+    expect(w.fact.external).toEqual({ letta: "p1,p2" });
+    const forget = () => ctx.client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "request" } }) as Promise<CallToolResult>;
+    // The listing holds p2 under its own id, not under "p1,p2": the fact id shows that the fact is still there.
+    expect((await forget()).isError).toBe(true);
+    expect((await forget()).isError).toBe(true);
+    expect([...stored.keys()]).toEqual(["p2"]);
+    await ctx.client.close();
   });
 
   const custody = (id: string | undefined) => ({ ...(id ? { id } : {}), text: `t ${id}`, tags: ["agent-custody", `fact:f-${id}`] });
@@ -391,20 +441,30 @@ describe("verifyDeleted and listing edges, against plain fake clients", () => {
     return { seen, store: cogneeStore({ url: "http://cognee.invalid", datasetId: "ds-1", fetch, env, ...(tokenEnv ? { tokenEnv } : {}) }) };
   };
 
-  it("cognee verifyDeleted is false while the dataset lists an item with the fact id under another id, and true once it is gone", async () => {
+  it("cognee verifyDeleted is false while the dataset lists an item with the fact id under another id, and unverified once it is gone", async () => {
     const items = [{ id: "data-7", external_metadata: { source: "agent-custody", factId: "fact-1" } }];
     const { store } = cognee(items);
     expect(await store.verifyDeleted!(entry)).toBe(false);
     items.length = 0;
-    expect(await store.verifyDeleted!(entry)).toBe(true);
+    expect(await store.verifyDeleted!(entry)).toBe("unverified");
   });
 
-  it("cognee verifyDeleted is false while the dataset lists an item under the same id, and true once it is gone", async () => {
+  it("cognee verifyDeleted is false while the dataset lists an item under the same id, and unverified once it is gone", async () => {
     const items = [{ id: "id-1", external_metadata: { source: "agent-custody", factId: "fact-other" } }];
     const { store } = cognee(items);
     expect(await store.verifyDeleted!(entry)).toBe(false);
     items.length = 0;
-    expect(await store.verifyDeleted!(entry)).toBe(true);
+    expect(await store.verifyDeleted!(entry)).toBe("unverified");
+  });
+
+  it("cognee puts each id in the path as one encoded segment, and refuses an id that is a dot segment", async () => {
+    const paths: string[] = [];
+    const fetch = (async (url: URL) => (paths.push(url.pathname), new Response(""))) as typeof globalThis.fetch;
+    await cogneeStore({ url: "http://cognee.invalid", datasetId: "team a/b", fetch }).delete({ externalId: "x/../y?z", factId: "f", text: "" });
+    expect(paths).toEqual(["/api/v1/datasets/team%20a%2Fb/data/x%2F..%2Fy%3Fz"]);
+    await expect(cogneeStore({ url: "http://cognee.invalid", datasetId: "ds-1", fetch }).delete({ externalId: "..", factId: "f", text: "" })).rejects.toThrow('cognee: ".." is not an id');
+    expect(() => cogneeStore({ url: "http://cognee.invalid", datasetId: ".", fetch })).toThrow('cognee: "." is not an id');
+    expect(paths).toHaveLength(1);
   });
 
   it("cognee throws when the add succeeds but the dataset lists no item for the fact", async () => {

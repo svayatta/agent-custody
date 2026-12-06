@@ -29,7 +29,7 @@ const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d+)
  * a text that is not an ISO 8601 date-time with Z or an offset, and for a time outside the years 0000 to 9999. The
  * form cuts the digits past the millisecond.
  */
-function fixedWidth(value: string): string | null {
+export function fixedWidth(value: string): string | null {
   const day = typeof value === "string" ? ISO_INSTANT.exec(value)?.[1] : undefined;
   const midnight = day === undefined ? NaN : Date.parse(`${day}T00:00:00Z`);
   // Date.parse moves a day that the month does not have into the next month. Such a value is refused.
@@ -216,7 +216,7 @@ export interface ForgetInput {
   actor: string;
   reason: string;
   source?: Source;
-  /** false keeps no digest at all; default true */
+  /** false keeps no digest at all. The default keeps one only with a forget key; true without a key keeps the plain SHA-256. */
   keepDigest?: boolean;
 }
 
@@ -244,6 +244,11 @@ export interface RetractInput {
   actor: string;
   reason: string;
   source?: Source;
+  /**
+   * Refuses a fact that is attested or confirmed. The check runs in the step that appends the retraction, so a
+   * confirmation cannot be recorded between the two.
+   */
+  claimedOnly?: boolean;
 }
 
 export interface AsOf {
@@ -270,13 +275,18 @@ export class Ledger {
   /**
    * `location` is a path (JSONL by default, SQLite when it ends in .sqlite or .db) or a postgres:// URL; or pass a
    * store. The ledger holds no events itself: every question is a query to the store, so a shared store means a
-   * shared ledger. forgetKey: a secret kept outside the store; with it, forgotten values leave an HMAC rather than a
-   * plain hash.
+   * shared ledger. forgetKey: a secret kept outside the store; with it, forgotten values leave an HMAC. Without it,
+   * they leave no digest unless a forget asks for the plain hash with keepDigest true.
    */
   constructor(location: string | EventStore, opts: { now?: () => Date; forgetKey?: string | Buffer } = {}) {
     this.store = typeof location === "string" ? openStore(location) : location;
     this.now = opts.now ?? (() => new Date());
     this.forgetKey = opts.forgetKey ? Buffer.from(opts.forgetKey) : null;
+  }
+
+  /** Whether forgotten values leave an HMAC under a forget key, not a plain hash. */
+  get hasForgetKey(): boolean {
+    return this.forgetKey !== null;
   }
 
   /** Where the events live, for reports. */
@@ -358,8 +368,10 @@ export class Ledger {
 
   retract(input: RetractInput): Promise<RetractEvent> {
     return this.exclusive([input.factId], async () => {
-      if (!(await this.factById(input.factId))) throw new Error(`cannot retract unknown fact ${input.factId}`);
+      const prior = await this.factById(input.factId);
+      if (!prior) throw new Error(`cannot retract unknown fact ${input.factId}`);
       if (await this.retractedAt(input.factId)) throw new Error(`fact ${input.factId} is already retracted`);
+      if (input.claimedOnly && prior.fact.provenance !== "claimed") throw new Error(`fact ${input.factId} is attested or confirmed; this retraction takes a claimed fact only`);
       const event: RetractEvent = {
         eventId: randomUUID(),
         kind: "retract",
@@ -521,7 +533,8 @@ export class Ledger {
       if (prior.fact.forgotten) throw new Error(`fact ${input.factId} is already forgotten`);
       if (await this.held(input.factId)) throw new Error(`fact ${input.factId} is on legal hold; release it first`);
       const txTime = this.now().toISOString();
-      const digestKind: DigestKind = input.keepDigest === false ? "none" : this.forgetKey ? "hmac-sha256" : "sha256";
+      // Anyone can test a guess of a short value against a plain hash, so without a key it is kept only on request.
+      const digestKind: DigestKind = input.keepDigest === false ? "none" : this.forgetKey ? "hmac-sha256" : input.keepDigest === true ? "sha256" : "none";
       const valueDigest = digestKind === "none" ? null : forgetDigest(input.factId, prior.fact.value, this.forgetKey ?? undefined);
       for (const e of await this.store.eventsFor(input.factId)) {
         if (e.kind === "assert" && e.fact.factId === input.factId) {

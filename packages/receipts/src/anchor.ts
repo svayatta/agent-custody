@@ -64,6 +64,12 @@ export interface AnchorChain {
 export interface AnchorOptions {
   /** the log's API base; the key document and consistency proofs come from here */
   logUrl: string;
+  /**
+   * the log's public keys: a checkpoint verifies only under one of them, and the key document is not read. Without
+   * them, the first key document read pins its keyids in the state, and later checkpoints verify only under those
+   * keys, which the key document must still list.
+   */
+  logKeys?: PublicKeyRef[];
   /** where the log publishes checkpoints */
   checkpointsUrl: string;
   /** "default" for the root paths, else tenant names */
@@ -126,6 +132,8 @@ interface State {
   pending?: { txHash: string; root: string; sentAt: string; entries: Entry[]; blockNumber?: number; lostAt?: string; fees?: Record<string, string> };
   /** logs anchored before that the address's newest transaction does not cover: the next run that verifies one sends for it */
   behind?: string[];
+  /** the log's keys that checkpoints verify under; absent in a state written before keys were pinned */
+  logKeyids?: string[];
 }
 
 const sentOf = (sent: string | AnchorSent): AnchorSent => (typeof sent === "string" ? { txHash: sent } : sent);
@@ -190,7 +198,8 @@ export class Anchor {
     } catch {
       /* not JSON: refused below */
     }
-    if (!s || typeof s !== "object" || !s.anchored || typeof s.anchored !== "object") throw new Error(`${file} does not hold the anchor's state; nothing is sent until it is restored`);
+    const ids = s?.logKeyids;
+    if (!s || typeof s !== "object" || !s.anchored || typeof s.anchored !== "object" || (ids !== undefined && !(Array.isArray(ids) && ids.length > 0 && ids.every((k) => typeof k === "string")))) throw new Error(`${file} does not hold the anchor's state; nothing is sent until it is restored`);
     return s;
   }
 
@@ -252,9 +261,23 @@ export class Anchor {
     if (state.pending) return { tenants: [], tx: await this.settle(state) };
     let keys: PublicKeyRef[];
     try {
-      keys = (await fetchLogKeys(slash(this.o.logUrl), this.f)).keys;
+      keys = this.o.logKeys?.length ? this.o.logKeys : (await fetchLogKeys(slash(this.o.logUrl), this.f)).keys;
     } catch (e) {
       return unavailable(e instanceof Error ? e.message : String(e));
+    }
+    // Configured keys replace the pin. Otherwise the key document must still list every pinned key, and a key that it
+    // lists beside them signs nothing that this anchor accepts: a new log key needs the operator (--log-key).
+    const pin = this.o.logKeys?.length ? undefined : state.logKeyids;
+    const missing = pin?.filter((id) => !keys.some((k) => k.keyid === id)) ?? [];
+    if (missing.length) {
+      const reason = `the log's key document does not list the pinned key(s) ${missing.map((id) => id.slice(0, 12)).join(", ")}; nothing is anchored until the operator pins the log's keys again (--log-key)`;
+      return { tenants: this.o.tenants.map((tenant) => this.refuse(tenant, reason)), tx: { outcome: "none" } };
+    }
+    if (pin) keys = keys.filter((k) => pin.includes(k.keyid));
+    const logKeyids = keys.map((k) => k.keyid).sort();
+    if (String(state.logKeyids) !== String(logKeyids)) {
+      state.logKeyids = logKeyids;
+      this.save(state);
     }
     const tenants: AnchorTenantOutcome[] = [];
     const entries: Entry[] = [];
@@ -303,7 +326,7 @@ export class Anchor {
     const cp = await this.latest(tenant);
     if (!cp) return { outcome: { tenant, outcome: "unavailable", reason: "no checkpoint published yet" } };
     const v = dsseVerify(cp.envelope, keys);
-    if (!v.ok || cp.envelope.payloadType !== TREEHEAD_TYPE) return { outcome: this.refuse(tenant, `checkpoint does not verify against the log's published keys: ${v.ok ? "not a tree head" : v.error}`, cp.envelope) };
+    if (!v.ok || cp.envelope.payloadType !== TREEHEAD_TYPE) return { outcome: this.refuse(tenant, `checkpoint does not verify against the log's pinned keys: ${v.ok ? "not a tree head" : v.error}`, cp.envelope) };
     const head = treeHeadOf(v.payload);
     if (!head) return { outcome: this.refuse(tenant, "the log signed a checkpoint that is not a tree head: its size, root, time, or log id is malformed", cp.envelope) };
     const prev = Object.hasOwn(state.anchored, tenant) ? state.anchored[tenant] : undefined;
@@ -394,7 +417,7 @@ export class Anchor {
   }
 
   /** An alarm is written where the records would have gone, so whoever reads the anchor's host sees it. */
-  private refuse(tenant: string, reason: string, envelope: Envelope): AnchorTenantOutcome {
+  private refuse(tenant: string, reason: string, envelope?: Envelope): AnchorTenantOutcome {
     const dir = join(this.o.outDir, tenantFolder(tenant));
     mkdirSync(dir, { recursive: true });
     const at = new Date().toISOString();

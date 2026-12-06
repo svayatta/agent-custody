@@ -26,6 +26,7 @@ import { DoorNonce, durableNonceStore, type DurableObjectNamespaceLike, type Dur
 import { grantHeader } from "../src/gateway-http.ts";
 import type { LogSink } from "../src/log-sink.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
+import { simulatePolicy } from "../src/simulate.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { buildDoorFixture, startOrigin, type DoorFixture, type Origin } from "../scripts/door-fixture.ts";
 import { contentDigestMatches, createMemoryNonceStore, createWebBotAuthVerifier, DIRECTORY_MEDIA_TYPE, DIRECTORY_PATH, jwkThumbprint, parseDictionary, signatureBase, type NonceStore, type SfInnerList, type SignedRequest, type WebBotAuthOptions } from "../src/web-bot-auth.ts";
@@ -741,6 +742,8 @@ describe("the door", () => {
     const api = await call("GET", "/api/orders", { headers: { [AGENT_HEADER]: "crawler-7" } });
     expect(api.res.status).toBe(403);
     expect(verified(api.bundle).ok).toBe(true);
+    // a replay decides as the door did, for "unknown": a permit that names the claimed agent changes nothing
+    expect(simulatePolicy('permit(principal == Agent::"crawler-7", action, resource);', [api.p])).toMatchObject({ evaluated: 1, changes: [] });
   });
 
   it("a permit that names an agent is satisfied by that agent's verified grant alone, never by a declared name or a rejected grant; `check` warns about the permit", async () => {
@@ -1161,12 +1164,13 @@ describe("the door", () => {
   it("with trustProxy the arrival's address is the last one the proxy appended, and the proxy's chain and scheme are kept on the relay; without it the client's headers are replaced", async () => {
     const headers = { "x-forwarded-for": "6.6.6.6, 203.0.113.9", "x-forwarded-proto": "https", "x-forwarded-host": "shop.example" };
     // an origin that reads the client's address from any of these would otherwise trust what the client wrote
-    const spoofed = { forwarded: "for=10.0.0.5", "x-real-ip": "10.0.0.5", "true-client-ip": "10.0.0.5", "cf-connecting-ip": "10.0.0.5", "x-forwarded-port": "443", "x-forwarded-prefix": "/admin" };
-    const direct = await call("GET", "/catalogue/x", { headers: { ...headers, ...spoofed } });
+    // and the same under `_` names, which Rack and PHP read as `-`
+    const spoofed = { forwarded: "for=10.0.0.5", "x-real-ip": "10.0.0.5", "true-client-ip": "10.0.0.5", "cf-connecting-ip": "10.0.0.5", "x-forwarded-port": "443", "x-forwarded-prefix": "/admin", true_client_ip: "10.0.0.5", x_forwarded_port: "443" };
+    const direct = await call("GET", "/catalogue/x", { headers: { ...headers, ...spoofed, x_agent_custody_class: "verified" } });
     expect(direct.arrival.remote).toBe("127.0.0.1");
     const seenDirect = origin.seen.at(-1)!.headers;
     expect(seenDirect).toMatchObject({ "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http", "x-forwarded-host": `127.0.0.1:${new URL(door.url).port}`, "x-real-ip": "127.0.0.1" });
-    for (const name of ["forwarded", "true-client-ip", "cf-connecting-ip", "x-forwarded-port", "x-forwarded-prefix"]) expect(seenDirect[name]).toBeUndefined();
+    for (const name of ["forwarded", "true-client-ip", "cf-connecting-ip", "x-forwarded-port", "x-forwarded-prefix", "true_client_ip", "x_forwarded_port", "x_agent_custody_class"]) expect(seenDirect[name]).toBeUndefined();
 
     const behind = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-proxied-")), origin.url, { trustProxy: true });
     const h = await createDoorHost(loadDoorConfig(behind.configFile));

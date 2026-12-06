@@ -9,7 +9,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { canonicalize, signResult, type KeyPair } from "@agent-custody/receipts";
-import type { Fact, ForgetEvent, Ledger, RetractEvent } from "./ledger.ts";
+import type { AssertEvent, Fact, ForgetEvent, Ledger, RetractEvent } from "./ledger.ts";
 import { entryOf, type RemovalOutcome, type Store, type StoreEntry } from "./stores.ts";
 
 export const SERVER_VERSION = "0.1.0";
@@ -71,7 +71,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "memory.forget",
-    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key; none when keepDigest is false), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value, or while the ledger's own store could not reclaim it (erasedFromLedger is then false); a second forget of that fact asks the stores again, runs the reclaim again, and adds no second event.",
+    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key, none without one, and none when keepDigest is false; without a forget key, keepDigest true is refused unless the operator started the server with --allow-plain-digest, and then keeps the plain SHA-256), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value, or while the ledger's own store could not reclaim it (erasedFromLedger is then false); a second forget of that fact asks the stores again, runs the reclaim again, and adds no second event.",
     inputSchema: { type: "object", properties: { factId: str, reason: str, keepDigest: { type: "boolean" } }, required: ["factId", "reason"] },
   },
   {
@@ -86,7 +86,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "memory.sweep",
-    description: "Retention: forget every fact the ledger learned of before an instant, in one space or all, skipping held facts, and remove each from every store. Without `before`, the server's configured retention windows decide per space. The receipt is the record of the sweep. The result is an error when the ledger's own store could not reclaim the erased values (erasedFromLedger is then false); the next sweep runs the reclaim again.",
+    description: "Retention: forget every fact the ledger learned of before an instant, in one space or all, skipping held facts, and remove each from every store. Each forget keeps a digest as memory.forget does: without a forget key, keepDigest true is refused unless the operator started the server with --allow-plain-digest. Without `before`, the server's configured retention windows decide per space. The receipt is the record of the sweep. The result is an error when the ledger's own store could not reclaim the erased values (erasedFromLedger is then false); the next sweep runs the reclaim again.",
     inputSchema: { type: "object", properties: { before: isoStr, space: str, reason: str, keepDigest: { type: "boolean" } }, required: ["reason"] },
   },
   {
@@ -106,6 +106,26 @@ export const TOOLS: Tool[] = [
   },
 ];
 
+/**
+ * The least caller each tool accepts. A gateway's call carries a receipt and the agent of a signed grant, and the
+ * gateway's policy has allowed it. A direct caller has neither: it may add claimed facts, read, and take back a fact
+ * that is still claimed. A tool that is not listed here needs the gateway, so a tool added later is closed to direct
+ * callers until it is listed.
+ */
+export const MIN_CALLER: ReadonlyMap<string, "direct" | "gateway"> = new Map<string, "direct" | "gateway">([
+  ["memory.write", "direct"],
+  ["memory.read", "direct"],
+  ["memory.get", "direct"],
+  ["memory.history", "direct"],
+  ["memory.retract", "direct"],
+  ["memory.confirm", "gateway"],
+  ["memory.forget", "gateway"],
+  ["memory.hold", "gateway"],
+  ["memory.release", "gateway"],
+  ["memory.sweep", "gateway"],
+  ["memory.repair", "gateway"],
+]);
+
 export interface MemoryServerOptions {
   /** Refuse calls that did not come through the gateway, i.e. carry no receipt id. On by default when served from the CLI. */
   requireGateway?: boolean;
@@ -124,6 +144,8 @@ export interface MemoryServerOptions {
   identity?: KeyPair;
   /** Retention windows by space pattern, ISO 8601 durations: { "org": "P365D", "team:*": "P90D" }. memory.sweep without `before` uses them. */
   retention?: Record<string, string>;
+  /** Accept keepDigest true on memory.forget and memory.sweep when the ledger has no forget key. It then keeps a plain SHA-256, which anyone can test a guess against, so only the operator turns it on. Default false: without a forget key the call is refused. With a forget key the call is accepted and keeps an HMAC. */
+  allowPlainDigest?: boolean;
   /** After a removal, how many times to ask a store's search whether the value is gone, and the first wait between asks (doubling). Default 3 and 200 ms. */
   verify?: { attempts?: number; delayMs?: number };
 }
@@ -152,6 +174,13 @@ export function retentionCutoff(retention: Record<string, string>, space: string
 export const REPAIR_MIN_AGE_MS = 10 * 60_000;
 
 /**
+ * How far a write's `validFrom` can be later than now and the stores still take the fact: the clock of the caller can
+ * run ahead. It must stay below REPAIR_MIN_AGE_MS: then the fact is valid before its entry is old enough for
+ * memory.repair, and the sweep does not remove the entry of a fact that only the skew kept out of `asOf`.
+ */
+const VALID_FROM_SKEW_MS = 60_000;
+
+/**
  * The tail of the repair sweeps queued in this process, by ledger. The turn is not in the server instance, because the
  * HTTP server makes one instance for each request.
  */
@@ -167,7 +196,13 @@ const repairTurns = new WeakMap<Ledger, Promise<void>>();
 const unreclaimed = new WeakMap<Ledger, { gen: number; pending: boolean }>();
 
 const json = (v: unknown): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
+const STORE_LEVELS = ["attested", "verified", "all"] as const;
+/** The level of a store: the least provenance of a fact that it holds. */
+const levelOf = (store: Store) => store.include ?? "attested";
+/** Whether a fact of this provenance is at or above the store's level. */
+const atLevel = (store: Store, provenance: Fact["provenance"]) => levelOf(store) === "all" || provenance === "verified" || provenance === levelOf(store);
 const fail = (msg: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: msg }] });
+const PLAIN_DIGEST_REFUSED = "keepDigest true is refused: this server has no forget key, and it does not allow a caller to ask for a plain digest. Leave keepDigest out, or ask the operator to set a forget key (--forget-key-env) or to start the server with --allow-plain-digest";
 
 export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {}): Server {
   const server = new Server({ name: "agent-custody-memory", version: SERVER_VERSION }, { capabilities: { tools: {} } });
@@ -176,6 +211,8 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
   // A store written for remove(externalId, fact) and verifyRemoved would get an entry where it expects an id, and its
   // check could then report an entry as gone that is still there: a false erasure certificate. Refuse it.
   for (const store of opts.stores ?? []) if (typeof store.delete !== "function") throw new Error(`store ${store.name} has no delete(entry); remove(externalId, fact) and verifyRemoved are now delete(entry) and verifyDeleted(entry)`);
+  // An unknown level would make no fact believed in the store, and memory.repair would then remove every entry.
+  for (const store of opts.stores ?? []) if (store.include !== undefined && !(STORE_LEVELS as readonly unknown[]).includes(store.include)) throw new Error(`store ${store.name} has include ${JSON.stringify(store.include)}; use one of ${STORE_LEVELS.join(", ")}`);
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     // A caller that is not the gateway gets no say in who it is or what was observed: its _meta is dropped whole.
     const meta = trustMeta ? ((req.params._meta ?? {}) as Record<string, unknown>) : {};
@@ -204,7 +241,9 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     for (let i = 0; i < attempts; i++) {
       if (i > 0) await new Promise((r) => setTimeout(r, delayMs * 2 ** (i - 1)));
       try {
-        if (await store.verifyDeleted(entry)) return "verified";
+        const gone = await store.verifyDeleted(entry);
+        if (gone === "unverified") return "unverified";
+        if (gone) return "verified";
       } catch {
         // The store could not be asked; that is not the same as the value being gone.
         return "unverified";
@@ -234,15 +273,39 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
       const found = listed?.find((e) => e.externalId === id);
       const entry = found ?? entryOf(fact!, id);
       let { outcome, error } = await removeEntry(store, entry);
-      if (error && listed && !found) ({ outcome, error } = { outcome: await verifyEntry(store, entry), error: undefined });
       // Without the listing, the text of a forgotten fact has no value, and a search for that text can miss the entry.
-      if (retry && fact!.forgotten && !found && outcome === "verified") outcome = "unverified";
+      const blind = retry && !!fact!.forgotten && !found;
+      // A store can fail the delete of an entry that is gone, for example one that the supersession of the fact removed.
+      // The listing decides, by the id and by the fact: an id can name several entries (Letta's passages). Without a
+      // listing, only a check that proves the value gone clears the error, and a blind check proves nothing.
+      if (error) {
+        const after = retry ? listed : await store.list?.().catch(() => undefined);
+        if (!after?.some((e) => e.externalId === id || e.factId === fact!.factId)) {
+          const checked = await verifyEntry(store, entry);
+          if (after || (checked === "verified" && !blind)) ({ outcome, error } = { outcome: checked, error: undefined });
+        }
+      }
+      if (blind && outcome === "verified") outcome = "unverified";
       verification[store.name] = outcome;
       if (outcome === "stillIndexed") error = `${store.name}: the search of the store still serves the value`;
       if (error) stillHeld.push(error);
       else removedFrom.push(store.name);
     }
     return { removedFrom, stillHeld, verification };
+  }
+
+  /**
+   * A fact that a replacement in force has ended leaves every store, also when the replacement becomes valid later. A
+   * write and a confirmation put a supersession in force. Returns what to report when a store still holds the fact.
+   */
+  async function dropSuperseded(prior: Fact | undefined, done: string, out: unknown): Promise<CallToolResult> {
+    const { stillHeld, removedFrom } = await removeFromStores(prior?.validTo ? prior : undefined);
+    const held = (opts.stores ?? []).filter((s) => prior?.external?.[s.name] && !removedFrom.includes(s.name));
+    const [listed, unlisted] = [held.filter((s) => s.list).map((s) => s.name), held.filter((s) => !s.list).map((s) => s.name)];
+    const cannot = `cannot remove it from ${unlisted.join(", ")}, which cannot list its entries`;
+    const next = unlisted.length === 0 ? "memory.repair removes it" : listed.length === 0 ? `memory.repair ${cannot}` : `memory.repair removes it from ${listed.join(", ")}, and ${cannot}`;
+    if (stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `${done}, but the fact that it supersedes is still held by ${stillHeld.join("; ")}; ${next}` }, { type: "text", text: JSON.stringify(out) }] };
+    return json(out);
   }
 
   const reclaim = unreclaimed.get(ledger) ?? { gen: 0, pending: true };
@@ -282,7 +345,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
   async function repairSweep(a: z.infer<typeof Repair>, who: { actor: string; receiptId: string | null }): Promise<CallToolResult> {
     // `before` can only move the cutoff earlier: a later one would reach the entries of a write in progress.
     const cutoff = Math.min(a.before ? Date.parse(a.before) : Infinity, Date.now() - REPAIR_MIN_AGE_MS);
-    const repaired: { store: string; externalId: string; factId: string; outcome: RemovalOutcome; eventId: string }[] = [];
+    const repaired: { store: string; externalId: string; factId: string; outcome: RemovalOutcome; eventId: string | null }[] = [];
     const unrecorded: { store: string; externalId: string; factId: string; error: string }[] = [];
     const unlisted: string[] = [];
     const stillHeld: string[] = [];
@@ -292,8 +355,11 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         continue;
       }
       let entries: StoreEntry[];
+      let believed: Set<string>;
       try {
         entries = await store.list();
+        // An entry of a fact that the ledger does not believe now, at the level of the store, does not belong in it.
+        believed = new Set((await ledger.asOf({ include: levelOf(store) })).map((f) => f.factId));
       } catch (e) {
         stillHeld.push(`${store.name}: cannot list: ${e instanceof Error ? e.message : String(e)}`);
         continue;
@@ -304,12 +370,13 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         seen.add(entry.externalId);
         // A young entry may be a write in progress. So is one whose time is missing or does not parse.
         if (!(Date.parse(entry.storedAt ?? "") < cutoff)) continue;
+        if (believed.has(entry.factId)) continue;
         // The ledger records the repair first, as a retraction does. A write that is still in progress then fails at
-        // its own append, and a write that has appended makes this refuse. Either way the first record wins.
+        // its own append, and a write that has appended makes this refuse. Either way the first record wins. A fact
+        // that the ledger knows gets no repair event: its own events say why the store must not hold it.
         let ev;
         try {
-          if (await ledger.get(entry.factId)) continue;
-          ev = await ledger.repair({ factId: entry.factId, store: store.name, externalId: entry.externalId, actor: who.actor, reason: a.reason, source: { receiptId: who.receiptId } });
+          ev = (await ledger.get(entry.factId)) ? null : await ledger.repair({ factId: entry.factId, store: store.name, externalId: entry.externalId, actor: who.actor, reason: a.reason, source: { receiptId: who.receiptId } });
         } catch (e) {
           // The ledger now knows the fact: the write won, and its entry stays. Otherwise nothing was removed. A ledger
           // that cannot answer does not stop the sweep: the entries that it already removed keep their outcomes.
@@ -321,7 +388,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         // the store no longer holds the entry, the delete is done, and the usual check decides the outcome.
         if (error && (await store.list().then((now) => !now.some((e) => e.externalId === entry.externalId), () => false))) ({ outcome, error } = { outcome: await verifyEntry(store, entry), error: undefined });
         if (error) stillHeld.push(error);
-        repaired.push({ store: store.name, externalId: entry.externalId, factId: entry.factId, outcome, eventId: ev.eventId });
+        repaired.push({ store: store.name, externalId: entry.externalId, factId: entry.factId, outcome, eventId: ev?.eventId ?? null });
       }
     }
     const out = { before: new Date(cutoff).toISOString(), repaired, unlisted, stillHeld, unrecorded };
@@ -334,6 +401,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     const actorFor = (claimed: string | undefined) => gatewayAgent ?? claimed ?? "anonymous";
     // A write is attested when it came through the gateway: the actor is from a signed grant and the receipt exists.
     const provenance: "attested" | "claimed" = receiptId && gatewayAgent ? "attested" : "claimed";
+    if (provenance !== "attested" && MIN_CALLER.get(name) !== "direct") return fail(`${name} is accepted only through the receipts gateway: a direct caller can write claimed facts, read, and retract a fact that is still claimed`);
     const seen = meta[OBSERVED_META_KEY];
     const observed = (seen && typeof seen === "object" ? seen : {}) as Record<string, unknown>;
     // Who this call is, carried as a value through the awaits below; never shared between concurrent calls.
@@ -362,10 +430,17 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           const preview: Fact = { ...input, factId, validFrom: input.validFrom ?? new Date().toISOString(), validTo: null, confidence: input.confidence ?? null };
           // A failed append leaves the stores holding a fact the ledger lacks; memory.repair finds and removes it.
           const started = Date.now();
-          for (const store of opts.stores ?? []) external[store.name] = await store.put(preview);
+          // A store holds only what the ledger believes now at the store's level: not a fact below it, and not one valid
+          // only later, beyond the clock skew. The result names each store that the write skipped, and why.
+          const skipped: Record<string, string> = {};
+          for (const store of opts.stores ?? []) {
+            if (!atLevel(store, writeProvenance)) skipped[store.name] = `the store holds ${levelOf(store)} facts, and this fact is ${writeProvenance}`;
+            else if (Date.parse(preview.validFrom) > started + VALID_FROM_SKEW_MS) skipped[store.name] = "validFrom is more than a minute later than now, and the store does not take a fact when it becomes valid";
+            else external[store.name] = await store.put(preview);
+          }
           if (Date.now() - started > REPAIR_MIN_AGE_MS / 2) return fail(`the stores took more than ${REPAIR_MIN_AGE_MS / 120_000} minutes; the write is refused, and memory.repair removes what the stores took`);
           const ev = await ledger.assert({ ...input, factId, external });
-          return json({ fact: ev.fact, eventId: ev.eventId, txTime: ev.txTime, supersedes: ev.supersedes });
+          return await dropSuperseded(ev.supersedes ? await ledger.get(ev.supersedes) : undefined, "written to the ledger", { fact: ev.fact, eventId: ev.eventId, txTime: ev.txTime, supersedes: ev.supersedes, ...(Object.keys(skipped).length > 0 ? { skipped } : {}) });
         }
         case "memory.read": {
           const { includeClaimed, requireVerified, ...q } = Read.parse(args);
@@ -375,9 +450,12 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         case "memory.retract": {
           const a = Retract.parse(args);
           const fact = await ledger.get(a.factId);
+          // A direct caller's reach ends at quarantine: once a gateway stands behind a fact, undoing it needs one too.
+          if (provenance !== "attested" && fact && (fact.provenance !== "claimed" || (await ledger.history(a.factId)).some((e) => e.kind === "confirm" && e.factId === a.factId))) return fail(`memory.retract of an attested or verified fact is accepted only through the receipts gateway`);
           // A retract can leave the value in a store. A second retract of that fact asks the stores again, and the ledger keeps its one event.
           const prior = inStores(fact) ? (await ledger.history(a.factId)).find((e): e is RetractEvent => e.kind === "retract" && e.factId === a.factId) : undefined;
-          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId } }));
+          // A confirmation can be recorded after the check above, so for a direct caller the ledger checks again as it appends.
+          const ev = prior ?? (await ledger.retract({ factId: a.factId, actor: actorFor(a.actor), reason: a.reason, source: { receiptId }, claimedOnly: provenance !== "attested" }));
           // The ledger is retracted first: custody must not depend on a store being up. A store that fails to remove
           // is reported, so the caller knows recall may still serve the value.
           const { removedFrom, stillHeld, verification } = await removeFromStores(fact, prior !== undefined);
@@ -386,13 +464,16 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           return json(out);
         }
         case "memory.confirm": {
-          if (provenance !== "attested") return fail("confirmation must come through the receipts gateway; a self-reported caller cannot lift a fact out of quarantine");
           const a = Confirm.parse(args);
           const ev = await ledger.confirm({ factId: a.factId, actor: actorFor(undefined), source: { receiptId } });
-          return json({ eventId: ev.eventId, factId: ev.factId, txTime: ev.txTime, actor: ev.actor, source: ev.source });
+          const supersedes = (await ledger.history(a.factId)).find((e): e is AssertEvent => e.kind === "assert" && e.fact.factId === a.factId)?.supersedes;
+          const prior = supersedes ? await ledger.get(supersedes) : undefined;
+          // The write of this fact already ended a claimed fact, so a confirmation puts in force only the supersession of an attested one.
+          return await dropSuperseded(prior?.provenance === "claimed" ? undefined : prior, "confirmed in the ledger", { eventId: ev.eventId, factId: ev.factId, txTime: ev.txTime, actor: ev.actor, source: ev.source });
         }
         case "memory.forget": {
           const a = Forget.parse(args);
+          if (a.keepDigest === true && !opts.allowPlainDigest && !ledger.hasForgetKey) return fail(PLAIN_DIGEST_REFUSED);
           const out = await forgetOne(a.factId, a.reason, who, a.keepDigest);
           if (out.stillHeld.length > 0) return { isError: true, content: [{ type: "text", text: `${out.erasedFromLedger ? "erased from the ledger, but" : "the forget is recorded, but the value is"} still held by ${out.stillHeld.join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };
           return json(out);
@@ -407,6 +488,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
         }
         case "memory.sweep": {
           const a = Sweep.parse(args);
+          if (a.keepDigest === true && !opts.allowPlainDigest && !ledger.hasForgetKey) return fail(PLAIN_DIGEST_REFUSED);
           if (!a.before && !opts.retention) return fail("sweep needs `before`, or a server started with retention windows");
           // One query per space, each answered by the store's index: the facts learned before that space's cutoff.
           const now = new Date();
@@ -452,10 +534,13 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           const retracted = (await ledger.history(a.factId)).some((e) => e.kind === "retract");
           // Cedar has no null: absent fields stay absent, so a policy tests them with `has`.
           const clean = Object.fromEntries(Object.entries({ ...f, source: f.source.receiptId ?? undefined, retracted }).filter(([, v]) => v !== null && v !== undefined));
-          return json(clean);
+          return { ...json(clean), _meta: { [FACTS_META_KEY]: f.forgotten ? [] : [f.factId] } };
         }
-        case "memory.history":
-          return json({ events: await ledger.history(History.parse(args).factId) });
+        case "memory.history": {
+          const events = await ledger.history(History.parse(args).factId);
+          // An assert event carries its fact's value: the fact asked for, and the fact that superseded it. A forgotten fact has no value.
+          return { ...json({ events }), _meta: { [FACTS_META_KEY]: [...new Set(events.flatMap((e) => (e.kind === "assert" && !e.fact.forgotten ? [e.fact.factId] : [])))] } };
+        }
         default:
           return fail(`unknown tool ${name}`);
       }

@@ -270,10 +270,16 @@ CEDAR;
 
 	// ---- the arrival ----
 
-	/** The segments of a path: decoded once, in lower case, with no empty, `.` or `..` segment. */
+	/**
+	 * The segments of a path: decoded once, in lower case, with no backslash or line break at the end, and with no
+	 * empty, `.` or `..` segment. WordPress removes the slashes and backslashes at the end of a REST route
+	 * (`untrailingslashit`), and then matches the route with `$`, which also matches before a line break at the end. The
+	 * door removes these characters in each order, so it matches each spelling that WordPress matches.
+	 */
 	private static function segments( $path ) {
 		$out = array();
 		foreach ( explode( '/', strtolower( rawurldecode( (string) $path ) ) ) as $segment ) {
+			$segment = rtrim( $segment, "\\\r\n" );
 			if ( '..' === $segment ) {
 				array_pop( $out );
 			} elseif ( '' !== $segment && '.' !== $segment ) {
@@ -347,6 +353,23 @@ CEDAR;
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * The route of a part of a REST batch request (`/batch/v1`) that the door protects, or null. `requests` is the
+	 * batch's `requests` parameter. The door decides one request at a time, so the plugin refuses a batch with such a part.
+	 */
+	public static function batch_route( $requests, array $protect, array $paths, $rest = 'wp-json' ) {
+		$parts = array();
+		foreach ( is_array( $requests ) ? $requests : array() as $part ) {
+			$path = is_array( $part ) && isset( $part['path'] ) && is_string( $part['path'] ) ? $part['path'] : '';
+			// The path as wp_parse_url reads it, which WordPress uses for each part.
+			if ( '/' === substr( $path, 0, 1 ) ) {
+				$path = ( '/' === substr( $path, 1, 1 ) ? 'placeholder:' : 'placeholder://placeholder' ) . $path;
+			}
+			$parts[] = '/' . $rest . '/' . parse_url( $path, PHP_URL_PATH );
+		}
+		return self::route( '', '', $parts, $protect, $paths, '', $rest );
 	}
 
 	/**

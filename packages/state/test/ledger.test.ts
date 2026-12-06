@@ -3,8 +3,8 @@
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
-import { PGlite } from "@electric-sql/pglite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { testDb, type TestDb } from "../../receipts/test/pg.ts";
 import { Ledger, forgetDigest, type AssertEvent, type Fact } from "../src/ledger.ts";
 import { PostgresStore, openStore, type EventStore } from "../src/storage.ts";
 
@@ -14,17 +14,23 @@ function clock(start = "2026-09-01T00:00:00.000Z") {
   return { now: () => t, set: (iso: string) => (t = new Date(iso)) };
 }
 
-/** Postgres runs in-process through PGlite, the real engine compiled to WebAssembly, one table per test; the same SQL a pg Pool would run. */
-let pg: PGlite | null = null;
+/**
+ * Postgres runs in-process through PGlite, the real engine compiled to WebAssembly, or on the server that
+ * TEST_DATABASE_URL names (receipts/test/pg.ts), one table per test; the same SQL a pg Pool would run.
+ */
+let pg: TestDb;
 let tables = 0;
+beforeAll(async () => {
+  pg = await testDb();
+});
 afterAll(async () => {
-  await pg?.close();
+  await pg.close();
 });
 
 const backends: [string, () => string | EventStore][] = [
   ["jsonl", () => join(mkdtempSync(join(tmpdir(), "state-ledger-")), "ledger.jsonl")],
   ["sqlite", () => join(mkdtempSync(join(tmpdir(), "state-ledger-")), "ledger.sqlite")],
-  ["postgres", () => new PostgresStore((pg ??= new PGlite()), { table: `ledger_${++tables}` })],
+  ["postgres", () => new PostgresStore(pg, { table: `ledger_${++tables}` })],
 ];
 
 /** An assert event as a store holds it, for the tests that put events in a store without the ledger's checks. */
@@ -173,10 +179,14 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     await expect(l.confirm({ factId: claimed.fact.factId, actor: "x" })).rejects.toThrow(/already attested/);
     await expect(l.confirm({ factId: attested.fact.factId, actor: "x" })).rejects.toThrow(/already attested/);
     await expect(l.confirm({ factId: "nope", actor: "x" })).rejects.toThrow(/unknown fact/);
+    // a retraction that is for a claimed fact only is refused once the fact has left quarantine, however it left
+    for (const fact of [claimed, attested]) await expect(l.retract({ factId: fact.fact.factId, actor: "sdk-bot", reason: "wrong", claimedOnly: true })).rejects.toThrow(/attested or confirmed/);
     await l.retract({ factId: claimed.fact.factId, actor: "x", reason: "wrong" });
     await expect(l.confirm({ factId: claimed.fact.factId, actor: "x" })).rejects.toThrow(/is retracted/);
+    const draft = await l.assert({ subject: "acct:42", predicate: "note", value: "call back", space: "org", actor: "sdk-bot" });
+    expect((await l.retract({ factId: draft.fact.factId, actor: "sdk-bot", reason: "wrong", claimedOnly: true })).kind).toBe("retract");
     const reopened = new Ledger(f, c);
-    expect(await reopened.count()).toBe(4);
+    expect(await reopened.count()).toBe(6);
   });
 
   it("forgetting erases the value from the file, keeps its digest, stops believing it, and survives reopening", async () => {
@@ -186,7 +196,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     const secret = await l.assert({ subject: "person:1", predicate: "ssn", value: "123-45-6789", space: "org", actor: "intake", provenance: "attested", source: { receiptId: "r-1" } });
     await l.assert({ subject: "person:1", predicate: "plan", value: "pro", space: "org", actor: "intake" });
     c.set("2026-09-03T00:00:00.000Z");
-    const ev = await l.forget({ factId: secret.fact.factId, actor: "user:dpo", reason: "deletion request 4471", source: { receiptId: "r-9" } });
+    const ev = await l.forget({ factId: secret.fact.factId, actor: "user:dpo", reason: "deletion request 4471", source: { receiptId: "r-9" }, keepDigest: true });
     expect(ev.kind).toBe("forget");
     expect(ev.valueDigest).toMatch(/^[0-9a-f]{64}$/);
     if (typeof f === "string") {
@@ -242,7 +252,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     expect((await l.history(kept.fact.factId)).map((e) => e.kind)).toEqual(["assert", "hold", "release", "forget"]);
   });
 
-  it("a forget key turns the kept digest into an HMAC, and keepDigest false keeps nothing", async () => {
+  it("a forget key turns the kept digest into an HMAC, without a key a forget keeps a plain digest only on request, and keepDigest false keeps nothing", async () => {
     const f1 = file();
     const a = new Ledger(f1, { ...clock(), forgetKey: "secret-one" });
     const b = new Ledger(file(), { ...clock(), forgetKey: "secret-two" });
@@ -250,7 +260,9 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
     const write = async (l: Ledger) => (await l.assert({ subject: "p:1", predicate: "email", value: "dana@example.com", space: "org", actor: "x" })).fact.factId;
     const ea = await a.forget({ factId: await write(a), actor: "dpo", reason: "request" });
     const eb = await b.forget({ factId: await write(b), actor: "dpo", reason: "request" });
-    const ep = await plain.forget({ factId: await write(plain), actor: "dpo", reason: "request" });
+    const ep = await plain.forget({ factId: await write(plain), actor: "dpo", reason: "request", keepDigest: true });
+    // Anyone can test a guess of a short value against a plain hash: without a key, the default keeps none.
+    expect(await plain.forget({ factId: await write(plain), actor: "dpo", reason: "request" })).toMatchObject({ digestKind: "none", valueDigest: null });
     expect(ea.digestKind).toBe("hmac-sha256");
     expect(eb.digestKind).toBe("hmac-sha256");
     expect(ep.digestKind).toBe("sha256");
@@ -589,8 +601,8 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
       const l = new Ledger(file(), { ...clock(), ...(forgetKey ? { forgetKey } : {}) });
       const alice = await l.assert({ subject: "user:alice", predicate: "opted_in", value: true, space: "org", actor: "x" });
       const bob = await l.assert({ subject: "user:bob", predicate: "opted_in", value: true, space: "org", actor: "x" });
-      const ea = await l.forget({ factId: alice.fact.factId, actor: "dpo", reason: "request" });
-      const eb = await l.forget({ factId: bob.fact.factId, actor: "dpo", reason: "request" });
+      const ea = await l.forget({ factId: alice.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
+      const eb = await l.forget({ factId: bob.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
       expect(ea.valueDigest).not.toBe(eb.valueDigest);
       expect(ea.digestInput).toBe("factId+value");
       expect((await l.get(alice.fact.factId))?.forgotten).toEqual({ valueDigest: ea.valueDigest, digestKind: ea.digestKind, digestInput: "factId+value", at: ea.txTime });
@@ -600,7 +612,7 @@ describe.each(backends)("fact ledger on %s", (name, file) => {
       // every key of the value is in the digest, a key named __proto__ too
       const value = JSON.parse('{"a":1,"__proto__":{"b":2}}');
       const keyed = await l.assert({ subject: "user:carol", predicate: "profile", value, space: "org", actor: "x" });
-      const ec = await l.forget({ factId: keyed.fact.factId, actor: "dpo", reason: "request" });
+      const ec = await l.forget({ factId: keyed.fact.factId, actor: "dpo", reason: "request", keepDigest: true });
       expect(ec.valueDigest).toBe(forgetDigest(keyed.fact.factId, value, forgetKey));
       expect(ec.valueDigest).not.toBe(forgetDigest(keyed.fact.factId, { a: 1 }, forgetKey));
     }

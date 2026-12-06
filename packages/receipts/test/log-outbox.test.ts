@@ -2,7 +2,7 @@
 // receipt waits in the outbox and is appended when the log is back.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { checkConfig } from "../src/check.ts";
@@ -10,13 +10,13 @@ import { loadConfig } from "../src/config.ts";
 import { dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, type Envelope } from "../src/crypto.ts";
 import { createGatewayHost, LOG_PENDING_META_KEY, RECEIPT_META_KEY } from "../src/gateway.ts";
 import { fileLog, type LogSink } from "../src/log-sink.ts";
-import { ownProcessSpace } from "../src/lock.ts";
 import { pathKey } from "../src/capture.ts";
 import { RECEIPT_TYPE, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { financialFixture } from "../scripts/financial-fixture.ts";
 import { buildFixture } from "../scripts/fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
+import { takeLock } from "../src/lock.ts";
 
 const REFUND = { name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -287,11 +287,11 @@ describe("the outbox flush", () => {
       const id = await o.pendingCall();
       o.state.down = false;
       const lock = join(o.outbox, ".lock");
-      writeFileSync(lock, JSON.stringify({ token: "x", pid: process.pid, host: hostname(), ...ownProcessSpace() }));
+      takeLock(lock, 60_000);
       expect(await o.host.flushOutbox()).toEqual({ sent: 0, pending: 1, setAside: 0, foreign: 0 });
       expect(o.state.appended).toEqual([]);
       const gone = spawnSync(process.execPath, ["-e", "0"]).pid!;
-      writeFileSync(lock, JSON.stringify({ token: "x", pid: gone, host: hostname(), ...ownProcessSpace() }));
+      writeFileSync(lock, JSON.stringify({ ...JSON.parse(readFileSync(lock, "utf8")), pid: gone }));
       expect(await o.host.flushOutbox()).toMatchObject({ sent: 1, pending: 0 });
       expect(o.state.appended).toEqual([id]);
       expect(existsSync(lock)).toBe(false);

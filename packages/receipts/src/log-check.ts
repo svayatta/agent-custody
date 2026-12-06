@@ -4,8 +4,10 @@
 // countersigning. Run it from cron on a machine that is not the log's, or from a scheduled workflow; the exit code
 // is the alert.
 import { checkAnchorRecord, type AnchorRecord } from "./anchor.ts";
+import type { CheckpointStore } from "./checkpoints.ts";
 import { dsseVerify, dsseVerifiers, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { verifyConsistency } from "./log.ts";
+import type { LogBackend } from "./log-store.ts";
 import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
 import { fetchLogKeys } from "./signer.ts";
 import { fetchWitnessKeys, tenantFolder } from "./witness.ts";
@@ -13,6 +15,11 @@ import { treeHeadOf } from "./receipt.ts";
 
 export interface LogCheckOptions {
   logUrl: string;
+  /**
+   * the log's public keys, pinned from a source other than the log's host: heads and checkpoints verify only under
+   * them, and the key document must list each of them. Without them, the key document of this run is trusted.
+   */
+  logKeys?: PublicKeyRef[];
   checkpointsUrl?: string;
   witnessUrl?: string;
   /** which logs to probe: "default" for the root paths, else tenant names */
@@ -132,6 +139,11 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
     add(null, "key document served", false, e instanceof Error ? e.message : String(e));
     return { ok: false, checks };
   }
+  if (o.logKeys?.length) {
+    const missing = o.logKeys.filter((p) => !keys.some((k) => k.keyid === p.keyid)).map((p) => short(p.keyid));
+    add(null, "key document lists the pinned keys", missing.length === 0, missing.length ? `the key document does not list ${missing.join(", ")}` : undefined);
+    keys = o.logKeys;
+  }
   let witnessKeys: PublicKeyRef[] = [];
   if (o.witnessUrl) {
     try {
@@ -149,9 +161,9 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
       const { treeHead } = (await get(path("head"))) as { treeHead: Envelope };
       const v = dsseVerify(treeHead, keys);
       head = v.ok && treeHead.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
-      add(tenant, "head verifies against the published keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
+      add(tenant, "head verifies against the trusted keys", head !== null, head ? `size ${head.treeSize}, signed by ${short(v.ok ? v.keyid : "?")}` : v.ok ? "not a tree head" : v.error);
     } catch (e) {
-      add(tenant, "head verifies against the published keys", false, e instanceof Error ? e.message : String(e));
+      add(tenant, "head verifies against the trusted keys", false, e instanceof Error ? e.message : String(e));
       continue;
     }
     if (!head) continue;
@@ -233,8 +245,49 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
   return { ok: checks.every((c) => c.ok), checks };
 }
 
-export function formatLogCheck(r: LogCheckResult): string {
+/**
+ * The operator's check of the past, run beside the log's own storage and not from outside: every head the log signed
+ * and kept names the root its leaves have at that size. `stores` are wherever heads were kept, by name: the rows the
+ * API lists from, the directory the checkpoints host serves, a copy of the witness's directory. A head that fails is
+ * one the log's history does not contain, and whoever holds it can show that. A head counts only when one of
+ * `logKeys` signed it as a tree head: what a holder can show is a signature.
+ */
+export async function checkStoredHeads(logOf: (tenant: string) => Promise<Pick<LogBackend, "size" | "root">>, tenants: string[], stores: Record<string, CheckpointStore>, logKeys: PublicKeyRef[]): Promise<LogCheckResult> {
+  const checks: LogCheck[] = [];
+  for (const tenant of tenants) {
+    const log = await logOf(tenant);
+    const size = await log.size();
+    for (const [source, store] of Object.entries(stores)) {
+      const heads = await store.list(tenant);
+      let good = 0;
+      for (const c of heads) {
+        let problem: string | null;
+        try {
+          // what was signed is what a holder has: the fields stored beside the envelope only index it
+          const v = dsseVerify(c.envelope, logKeys);
+          const signed = v.ok && c.envelope.payloadType === TREEHEAD_TYPE ? treeHeadOf(v.payload) : null;
+          if (!v.ok) problem = "it is not signed by a key of the log";
+          else if (!signed) problem = "what is signed is not a tree head";
+          else if (signed.treeSize !== c.treeSize || signed.rootHash !== c.rootHash) problem = `it is signed as size ${signed.treeSize} with root ${short(String(signed.rootHash))}, and stored as size ${c.treeSize} with root ${short(String(c.rootHash))}`;
+          else if (c.treeSize > size) problem = `the log holds ${size} leaves`;
+          else {
+            const root = await log.root(c.treeSize);
+            problem = root === c.rootHash ? null : `the log's root at that size is ${short(root)}, the head names ${short(c.rootHash)}`;
+          }
+        } catch (e) {
+          problem = e instanceof Error ? e.message : String(e);
+        }
+        if (problem === null) good++;
+        else checks.push({ tenant, name: `${source}: the head at size ${c.treeSize} names the log's root at that size`, ok: false, detail: problem });
+      }
+      checks.push({ tenant, name: `${source}: ${good} of ${heads.length} stored heads name the log's root at their size`, ok: good === heads.length });
+    }
+  }
+  return { ok: checks.every((c) => c.ok), checks };
+}
+
+export function formatLogCheck(r: LogCheckResult, verdict: [ok: string, failed: string] = ["LOG HEALTHY", "LOG NEEDS ATTENTION"]): string {
   const lines = r.checks.map((c) => `${c.ok ? "PASS" : "FAIL"}  ${c.tenant ? `${c.tenant.padEnd(16)} ` : "".padEnd(17)}${c.name}${c.detail ? `  (${c.detail})` : ""}`);
-  lines.push("", r.ok ? "RESULT: LOG HEALTHY" : "RESULT: LOG NEEDS ATTENTION");
+  lines.push("", `RESULT: ${verdict[r.ok ? 0 : 1]}`);
   return lines.join("\n");
 }

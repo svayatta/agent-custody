@@ -12,7 +12,7 @@ import { lookup as dnsLookup } from "node:dns";
 import { connect, isIP, type AddressInfo, type LookupFunction, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import type { EgressConfig } from "./config.ts";
-import { internalAddress } from "./addresses.ts";
+import { internalLiteral, mayDial } from "./addresses.ts";
 import { digestOf, loadPrivateKey } from "./crypto.ts";
 import { RECEIPT_HEADER } from "./door.ts";
 import { createIssuer, ReceiptPending, type FlushResult } from "./issue.ts";
@@ -31,6 +31,8 @@ export const PROXY_REALM = "agent-custody egress";
 export interface Destination {
   host: string;
   port: number;
+  /** the host is an IP address in an internal range: loopback, private, link-local (the cloud metadata address), or reserved. False for every host name: a name is never dialled at an internal address */
+  internal: boolean;
   /** `connect`: a CONNECT tunnel, opaque to the witness. `http`: a plain HTTP request in absolute form */
   scheme: "connect" | "http";
   /** what became of the proxy credential: it matched the secret the witness holds for that agent, it did not, or none was sent */
@@ -138,20 +140,31 @@ export function checkProxyCredential(header: string | undefined, agents: Readonl
  * Wraps a resolver so that a host name never leads to an internal address: the policy decided on the name, and a name
  * the agent chose (or a DNS answer someone else chose) must not turn a permit for a public host into a request to the
  * metadata service, loopback, or the private network. Addresses that are internal are dropped before any connection is
- * made; a name with none left fails. An IP literal is never looked up: it is the Cedar action itself, so a rule permits
- * it by name. The check sits in the resolver the socket connects with, so there is no second lookup to rebind.
+ * made; a name with none left fails. The check sits in the resolver the socket connects with, so there is no second
+ * lookup to rebind. An IP literal is never looked up, so this alone does not guard a connection: use `dialGuard`.
  */
 export function publicOnlyLookup(resolve: LookupFunction = dnsLookup as unknown as LookupFunction): LookupFunction {
   return ((hostname: string, options: { all?: boolean }, callback: (err: NodeJS.ErrnoException | null, address?: string | { address: string; family: number }[], family?: number) => void) => {
     resolve(hostname, { ...options, all: true }, ((err: NodeJS.ErrnoException | null, found: { address: string; family: number }[]) => {
       if (err) return callback(err);
       const list = Array.isArray(found) ? found : [];
-      const usable = list.filter((a) => !internalAddress(a.address));
+      const usable = list.filter((a) => mayDial(a.address));
       if (!usable.length) return callback(Object.assign(new Error(`${hostname} resolves only to internal addresses (${list.map((a) => a.address).join(", ") || "none"}); the witness does not dial them for a host name`), { code: "EGRESS_INTERNAL" }));
       if (options.all) callback(null, usable);
       else callback(null, usable[0]!.address, usable[0]!.family);
     }) as never);
   }) as LookupFunction;
+}
+
+/**
+ * The guard on a connection made on someone else's word, for a host that is a name and for one that is an address. The
+ * witness and the registry client both dial through it, so neither puts the two halves together itself. An address
+ * literal in an internal range is refused, unless `internal` names it: `refused` then says why. A name is resolved by
+ * the `lookup` returned here, which drops every internal address, whatever `internal` names.
+ */
+export function dialGuard(host: string, o: { internal?: readonly string[]; resolve?: LookupFunction } = {}): { lookup: LookupFunction; refused?: string } {
+  const lookup = publicOnlyLookup(o.resolve);
+  return isIP(host) !== 0 && !mayDial(host, o.internal) ? { lookup, refused: `${host} is an internal address` } : { lookup };
 }
 
 /** Headers that belong to the connection to the witness, never relayed to the destination. Proxy-Authorization is the agent's secret. */
@@ -261,7 +274,7 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
     const timestamp = new Date().toISOString();
     const header = req.headers["proxy-authorization"];
     const checked = checkProxyCredential(typeof header === "string" ? header : undefined, agents);
-    const destination: Destination = { host, port, scheme, credential: checked.credential, ...(checked.declared ? { declared: checked.declared } : {}), remote: req.socket.remoteAddress ?? "unknown" };
+    const destination: Destination = { host, port, internal: internalLiteral(host), scheme, credential: checked.credential, ...(checked.declared ? { declared: checked.declared } : {}), remote: req.socket.remoteAddress ?? "unknown" };
     const name = destinationName(host, port);
     const method = (req.method ?? "GET").toUpperCase();
     const args = { method, host, port };
@@ -332,7 +345,11 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
     }
   }
 
-  const lookup = publicOnlyLookup(options.lookup);
+  // An internal address is dialled only when the config names it, in observe mode too: no policy decision opens it.
+  const dial = (host: string) => {
+    const guard = dialGuard(host, { internal: cfg.internalAddresses, resolve: options.lookup });
+    return guard.refused ? { ...guard, refused: `${guard.refused}, and the witness dials one only when internalAddresses in its config names it` } : guard;
+  };
   const STOPPED = "the witness stopped before the connection opened";
 
   const tracked = <T>(p: Promise<T>): Promise<T> => {
@@ -394,18 +411,22 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
         const r = await record(d, { status: "withheld", reason: withheld, provenance: "observed" });
         return answerSocket(client, 503, "Service Unavailable", { [RECEIPT_HEADER]: d.receiptId, ...(r.logPending ? { "x-agent-custody-log-pending": "true" } : {}) }, { error: "not relayed", reason: withheld, receipt: d.receiptId });
       }
-      const socket = connect({ host: target.host, port: target.port, lookup });
-      upstream = socket;
-      socket.on("error", () => undefined);
-      if (stopped) socket.destroy();
-      connected = stopped ? { ok: false, error: STOPPED } : await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
-        const timer = setTimeout(() => { socket.destroy(); resolve({ ok: false, error: `no connection within ${cfg.connectTimeoutMs} ms` }); }, cfg.connectTimeoutMs);
-        const done = (v: { ok: true } | { ok: false; error: string }) => { clearTimeout(timer); resolve(v); };
-        wake = () => done({ ok: false, error: STOPPED });
-        socket.once("connect", () => done({ ok: true }));
-        socket.once("error", (e) => done({ ok: false, error: e.message }));
-        client.once("close", () => { socket.destroy(); done({ ok: false, error: "the agent closed the connection before the destination answered" }); });
-      });
+      const guard = dial(target.host);
+      if (guard.refused) connected = { ok: false, error: guard.refused };
+      else {
+        const socket = connect({ host: target.host, port: target.port, lookup: guard.lookup });
+        upstream = socket;
+        socket.on("error", () => undefined);
+        if (stopped) socket.destroy();
+        connected = stopped ? { ok: false, error: STOPPED } : await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+          const timer = setTimeout(() => { socket.destroy(); resolve({ ok: false, error: `no connection within ${cfg.connectTimeoutMs} ms` }); }, cfg.connectTimeoutMs);
+          const done = (v: { ok: true } | { ok: false; error: string }) => { clearTimeout(timer); resolve(v); };
+          wake = () => done({ ok: false, error: STOPPED });
+          socket.once("connect", () => done({ ok: true }));
+          socket.once("error", (e) => done({ ok: false, error: e.message }));
+          client.once("close", () => { socket.destroy(); done({ ok: false, error: "the agent closed the connection before the destination answered" }); });
+        });
+      }
     } finally {
       open.delete(stopEarly);
     }
@@ -514,10 +535,12 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
     let peer = "unknown";
     let status: number | undefined;
     let sent = false;
-    const outcome = await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+    const guard = dial(host);
+    if (guard.refused) req.resume();
+    const outcome = guard.refused ? { ok: false as const, error: guard.refused } : await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
       let settled = false;
       const settle = (v: { ok: true } | { ok: false; error: string }) => { if (!settled) { settled = true; open.delete(stop); resolve(v); } };
-      const up = httpRequest({ host, port, method: req.method, path: `${url.pathname}${url.search}`, headers, agent: false, setHost: false, lookup });
+      const up = httpRequest({ host, port, method: req.method, path: `${url.pathname}${url.search}`, headers, agent: false, setHost: false, lookup: guard.lookup });
       const stop = () => { end = "witness-stopped"; up.destroy(); res.destroy(); settle({ ok: true }); };
       open.add(stop);
       const connectTimer = setTimeout(() => up.destroy(new Error(`no connection within ${cfg.connectTimeoutMs} ms`)), cfg.connectTimeoutMs);

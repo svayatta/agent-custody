@@ -8,17 +8,18 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
+import { a2aToolNames } from "./a2a.ts";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import { approvalRequestPayload, approvalRequestSigners, denyApprovalRequest, listApprovalRequests, signApprovalRequest } from "./approval-requests.ts";
 import { checkConfig } from "./check.ts";
 import { loadConfig, type GatewayConfig } from "./config.ts";
 import { loadPrivateKey, loadPublicKey, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, delegationValidAt, grantDigest, verifyDelegation } from "./delegation.ts";
-import { writeRevokedGrants } from "./gateway.ts";
 import { CONSOLE_CSP, CONSOLE_HTML } from "./console-page.ts";
 import { hasPermitRule, policyDigest } from "./policy.ts";
 import { isRegoFile } from "./policy-rego.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
+import { revokeGrant } from "./revocation.ts";
 import { simulatePolicy } from "./simulate.ts";
 import { verifyBundle } from "./verify.ts";
 
@@ -219,7 +220,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     (cfg.upstreams ?? (cfg.upstream ? [{ name: "upstream", ...cfg.upstream }] : [])).map((u) => {
       const name = "name" in u ? u.name : "upstream";
       if ("rest" in u) return { name, kind: "rest", target: u.rest.baseUrl, tools: u.rest.tools.map((t) => t.name) };
-      if ("a2a" in u) return { name, kind: "a2a", target: u.a2a.url, tools: [`${u.a2a.prefix}.send`, `${u.a2a.prefix}.card`] };
+      if ("a2a" in u) return { name, kind: "a2a", target: u.a2a.url, tools: a2aToolNames(u.a2a.prefix) };
       if ("url" in u) return { name, kind: "mcp-http", target: u.url, tools: null };
       return { name, kind: "mcp-stdio", target: [u.command, ...u.args].join(" "), tools: null };
     });
@@ -425,9 +426,8 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const decoded = decodeDelegation(env);
       if (!decoded) throw new HttpError(400, "this is not a delegation grant");
       const digest = grantDigest(env);
-      const list = revokedList(cfg);
-      if (!list.includes(digest)) writeRevokedGrants(cfg.revokedGrants, [...list, digest]);
-      audit("grant.revoke", { agent: decoded.agent, principal: decoded.principal, digest, already: list.includes(digest) }, by);
+      const { already } = revokeGrant(cfg.revokedGrants, digest);
+      audit("grant.revoke", { agent: decoded.agent, principal: decoded.principal, digest, already }, by);
       return { digest, agent: decoded.agent, note: "the gateway refuses this grant, and every grant delegated from it, on its next call" };
     },
 

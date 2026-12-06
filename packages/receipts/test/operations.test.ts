@@ -180,6 +180,36 @@ describe("operation owner liveness", () => {
     expect(ownerAlive({ ownerPid: pid })).toBe(false);
   });
 
+  const psState = (pid: number) => execFileSync("/bin/ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const psHasState = (() => {
+    try {
+      return psState(process.pid) !== "";
+    } catch {
+      return false;
+    }
+  })();
+
+  // The test finds the zombie state through `ps -o stat=`, which some ps programs (BusyBox) do not support.
+  it.skipIf(!psHasState)("takes a zombie for dead (skipped where ps cannot print the process state)", async () => {
+    // `sleep 0.2` exits after the shell became `sleep 30`, which never reaps it: it stays a zombie until the parent ends
+    const parent = spawn("/bin/sh", ["-c", "sleep 0.2 & echo $!; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      const zombie = Number(await new Promise<string>((done) => parent.stdout.once("data", (d) => done(String(d)))));
+      for (const until = Date.now() + 5000; !psState(zombie).startsWith("Z") && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+      expect(psState(zombie)).toMatch(/^Z/);
+      expect(ownerAlive({ ownerPid: zombie })).toBe(false);
+      const start = processStamp(zombie);
+      if (start) expect(ownerAlive({ ownerPid: zombie, ownerStart: start })).toBe(false);
+    } finally {
+      parent.kill();
+    }
+  });
+
+  it("takes a PID that no process can have for dead", () => {
+    // 0 and -1 address process groups, so a signal to them reaches live processes
+    for (const pid of [0, -1, 1.5, 2 ** 40]) expect(ownerAlive({ ownerPid: pid })).toBe(false);
+  });
+
   it("waits when the start times cannot be compared", () => {
     expect(ownerAlive({ ownerPid: process.pid })).toBe(true);
     expect(ownerAlive({ ownerPid: process.pid, ownerStart: `${own!.startsWith("proc:") ? "ps" : "proc"}:other source` })).toBe(true);

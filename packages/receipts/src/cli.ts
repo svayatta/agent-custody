@@ -15,7 +15,7 @@ import { approvalRequestExpiresAt, approvalRequestSigners, approveApprovalReques
 import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
-import { createGateway, createGatewayHost, serveStdio, writeRevokedGrants } from "./gateway.ts";
+import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
 import { bothCheckpoints, dirCheckpoints, postgresCheckpoints, type CheckpointStore } from "./checkpoints.ts";
@@ -23,7 +23,7 @@ import { connectSigner, fetchLogKeys, localSigner, serveSigner, type RetiredKey,
 import { registrationProof } from "./registry.ts";
 import { createErc8004Resolver } from "./erc8004.ts";
 import { fetchWitnessKeys, Witness } from "./witness.ts";
-import { checkLog, formatLogCheck } from "./log-check.ts";
+import { checkLog, checkStoredHeads, formatLogCheck } from "./log-check.ts";
 import { Anchor, ANCHOR_CHAINS, resolveAnchorChain } from "./anchor.ts";
 import { checkCompleteness, formatCompleteness, githubSource, stripeSource, type GitHubObject, type StripeObject } from "./completeness.ts";
 import { evmChain } from "./anchor-evm.ts";
@@ -45,6 +45,7 @@ import { CheckpointPublisher, fileResolver, type LogResolver } from "./log-sink.
 import type { AdminOptions } from "./log-admin.ts";
 import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
+import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
 import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig } from "./check.ts";
 import { serveConsole } from "./console.ts";
@@ -55,7 +56,7 @@ import { initClaudeCode } from "./claude-init.ts";
 import { initRefunds, runRefunds, STRIPE_KEY_ENV } from "./refunds-init.ts";
 import { denyReport, formatDenyReport } from "./deny-report.ts";
 import { fileURLToPath } from "node:url";
-import { handleHookEvent, type HookInput } from "./sdk/claude.ts";
+import { runHook } from "./claude-hook.ts";
 import { auditExtends, formatReport, verifyBundle, type VerifyOptions } from "./verify.ts";
 import { CLEAR_WARNING, exportReceipts, formatReceiptExport as formatExportLines } from "./export.ts";
 import { formatSummaryMarkdown, receiptFiles, summarizeReceipts } from "./pr-summary.ts";
@@ -207,7 +208,10 @@ const USAGE = `agent-custody <command>
           a read-only preview: which of your past Claude Code tool calls the policy would have denied, from the transcripts; writes nothing
   report  --config <sdk.json>                      the calls that the policy would have denied, from the receipts: tool, command or path, rule, receipt id;
                                                    a receipt that does not verify is counted apart. Exits 1 when any receipt does not verify
-  hook    [--config <sdk.json>]        Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG)
+  hook    [--config <sdk.json>] [--enforce] [--check]
+                                       Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG). --enforce blocks a
+                                       denied call whatever mode the config has. A hook that cannot decide refuses the call, unless the
+                                       config says observe. --check reads no event: it says whether the hook can decide, and exits 1 if not
   serve   --config <sdk.json> [--port 8788] [--host 127.0.0.1]   the SDK as a local HTTP API for agents in other languages
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
@@ -220,14 +224,15 @@ const USAGE = `agent-custody <command>
                                                    copies the verified receipt bundles that keep their values private into a directory for a pull request, byte for byte.
                                                    Reads only <id>.json at the top level; never salts/, outbox/, or *.authorization.json. Exits 1 when it refuses a receipt, and when it copies none
   policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--json] [--out <file>]
-  completeness --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
+  completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
                [--id-path id] [--receipt-id-path metadata.agent_custody_receipt] [--amount-field amount] [--currency-field currency] [--beneficiary <arg>=<field>]... [--json]
                                                  for an auditor: lists the provider's objects in the window with a read-only key, and
                                                  matches each to a verified receipt: a gateway receipt by the provider's object id, a door
                                                  receipt by the receipt id the object carries; reports actions with no
-                                                 receipt, receipts the provider does not have, and mismatched amounts; exits 1 unless complete
+                                                 receipt, receipts the provider does not have, and mismatched amounts. Only a receipt a
+                                                 --control-point-key (a gateway or door key) signed counts toward complete; exits 1 unless complete
                                                    replay verified local receipts against a proposed policy using their recorded inputs;
                                                    --out saves the full JSON report. Exits 1 when any call could not be evaluated.
   log     ... --db-env NAME                     the same server over Postgres: tenants and tokens from the database, one writer per tenant,
@@ -238,10 +243,11 @@ const USAGE = `agent-custody <command>
                                                  database, to its heads table); serve the key document at /.well-known/agent-custody-log.json
   log     ... [--trust-proxy]                    behind a reverse proxy you run: key per-address limits by the address the proxy appended
   log     ... [--hash-only]                      accept only leaf hashes on append; a log run for other people must never receive a receipt
-  log     ... --db-env NAME --admin-token-env NAME [--public-url <https://log.example.com/>] [--checkpoints-url <https://checkpoints.example.com/>]
-                                                 the operator's admin page at /admin and its API, behind the admin token: tenants, tokens shown once,
-                                                 the welcome sheet; the public URLs fill the sheet in
-  log-check --log-url <url> [--checkpoints-url <url>] [--witness-url <url>] [--tenant <name>]... [--max-lag <seconds>]
+  log     ... --db-env NAME --admin-host <admin.example.com> [--public-url <https://log.example.com/>] [--checkpoints-url <https://checkpoints.example.com/>]
+                                                 the operator's admin page at /admin and its API, served for that host name only and to operators
+                                                 with a token of their own (log-admin operator add): tenants, tokens shown once, the welcome sheet;
+                                                 the public URLs fill the sheet in
+  log-check --log-url <url> [--log-key <pub>]... [--checkpoints-url <url>] [--witness-url <url>] [--tenant <name>]... [--max-lag <seconds>]
             [--anchor-url <url> --anchor-address <0x...> --anchor-rpc-env NAME... --anchor-log-id <tenant>=<log id>...
              [--anchor-chain ethereum] [--max-anchor-lag <seconds>]] [--json]
   log-export --log-url <url> [--tenant <name>] --token-env NAME --out <dir> [--month YYYY-MM]... [--json]
@@ -250,11 +256,12 @@ const USAGE = `agent-custody <command>
                                                  the outside monitor: verifies the head against the published keys, that checkpoints keep up
                                                  with the head and the head extends them, and that the witness countersigns and raises no
                                                  alarm; exits 1 on any failure. Run it from cron or a scheduled workflow elsewhere.
-  witness --key <witness.key> --log-url <url> --checkpoints-url <url> --out <dir> [--tenant <name>]... [--every <seconds>] [--once]
+  witness --key <witness.key> --log-url <url> [--log-key <pub>]... --checkpoints-url <url> --out <dir> [--tenant <name>]... [--every <seconds>] [--once]
                                                  a second signer, run by someone who is not the log's operator: fetches the log's latest
                                                  checkpoint per watched log, proves it extends the last one it signed, and countersigns it
                                                  into <dir>; refuses and writes an alarm otherwise. Serve <dir> from a host of your own.
-  anchor  --log-url <url> --checkpoints-url <url> --out <dir> --rpc-url-env NAME --key-env NAME [--tenant <name>]...
+                                                 Heads verify only under --log-key, or else under the keys pinned at the first head signed.
+  anchor  --log-url <url> [--log-key <pub>]... --checkpoints-url <url> --out <dir> --rpc-url-env NAME --key-env NAME [--tenant <name>]...
           [--chain ethereum|base|arbitrum|optimism|polygon|<chain id>] [--max-fee-gwei <gwei>] [--every <seconds>] [--once]
                                                  anchors the log's checkpoints on an EVM chain, Ethereum by default: proves each new one extends the last one
                                                  anchored, sends one transaction with a Merkle root over them from the key's address,
@@ -263,9 +270,16 @@ const USAGE = `agent-custody <command>
   signer  --key <log.key> --port 8790 [--host 127.0.0.1] [--token-env NAME] [--retired-key <pub>]... [--signs treehead|passport]
                                                  the one process that holds the log's key: POST /sign, GET /keys; signs tree heads
                                                  only, or with --signs passport a registry's passports only
-  log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant plan <id> <free|team|enterprise>
+  log-admin --db-env NAME tenant add <id> [--log-id <id>] | tenant list | tenant disable <id> | tenant enable <id> | tenant plan <id> <free|team|enterprise>
+  log-admin --db-env NAME operator add <name> | operator list | operator revoke <name>
+                                                 the people who may use the admin page: each has a name, which the audit trail records, and a
+                                                 token of their own, printed once
   log-admin --db-env NAME token add <tenant> --label <text> | token list <tenant> | token revoke <tenant> <hash-prefix>
   log-admin --db-env NAME audit [--tenant <id>]   who did what to tenants and tokens, newest first
+  log-admin --db-env NAME heads check (--log-url <url> | --log-key <pub>...) [<tenant>]... [--checkpoint-dir <dir>]...
+                                                 the operator's check of the past: every checkpoint in the database, and in each directory
+                                                 given (the published checkpoints, a copy of the witness's), is signed by a key of the log
+                                                 and names the root the log's leaves have at that size; exit status 1 when one fails
   log-admin --db-env NAME sso set <tenant> --domains a.com,b.com [--default-role readonly] [--enforce]
             (--oidc-issuer <url> --oidc-client-id <id> --oidc-secret-env NAME | --saml-entry-point <url> --saml-cert <pem file> [--saml-idp-issuer <id>])
   log-admin --db-env NAME sso show <tenant> | sso remove <tenant>   enterprise sign-in through the tenant's own identity provider
@@ -273,12 +287,13 @@ const USAGE = `agent-custody <command>
   portal  --db-env NAME --secret-env NAME --public-url <log url> [--checkpoints-url <url>] [--portal-url <url>] [--port 8792] [--host 127.0.0.1]
           [--stripe-key-env NAME --stripe-webhook-env NAME --stripe-price-team <price id>] [--trust-proxy]
           [--registry-key-env NAME | --registry-signer-url <url> [--registry-signer-token-env NAME]] [--passport-seconds 86400]
-          [--erc8004-rpc-env <chain id>=NAME]... [--ipfs-gateway <https url>] [--erc8004-recheck-seconds 3600]
+          [--erc8004-rpc-env <chain id>=NAME]... [--erc8004-registry eip155:<chain id>:<address>]... [--ipfs-gateway <https url>] [--erc8004-recheck-seconds 3600]
                                                    the tenant portal: register, first key, usage against plan, keys, billing, export
                                                    with a registry key, also the agent registry: register agents, sign their passports
-                                                   with an RPC per chain, it links agents to ERC-8004 identities it checks on chain
+                                                   with an RPC per chain, it links agents to ERC-8004 identities it checks on chain,
+                                                   only in the Identity Registry contracts that --erc8004-registry names
   registry proof --key <agent.key> --registry <portal url> --tenant <id>
-                                                   prints { agent, proof }: the agent's did:key and its signature for registering it
+                                                   prints { agent, proof, proofIssuedAt }: the agent's did:key and its signature for registering it
   log-admin --db-env NAME import --file <log.jsonl> [--tenant default]      copies a file log into the database as hashes
   portal-followup --db-env NAME --secret-env NAME --mail-key-env NAME --mail-from <address> [--mail-notify <address>] [--mail-reply-to <address>]
                   [--signer <name>] [--signer-role <role>] [--portal-url <url>] [--dry-run]
@@ -459,9 +474,8 @@ async function main(argv: string[]): Promise<number> {
       const chain = decodeDelegation(envelope);
       if (!chain) throw new Error(`${values.grant} is not a delegation grant`);
       const digest = grantDigest(envelope);
-      const list = existsSync(cfg.revokedGrants) ? (JSON.parse(readFileSync(cfg.revokedGrants, "utf8")) as string[]) : [];
-      if (!list.includes(digest)) writeRevokedGrants(cfg.revokedGrants, [...list, digest]);
-      console.log(`revoked ${chain.agent}'s grant from ${chain.principal} (${digest.slice(0, 12)}…): ${cfg.revokedGrants} now lists ${list.includes(digest) ? list.length : list.length + 1} grant(s); ${door ? "a running door classifies it as revoked on its next arrival" : "a running gateway refuses it on its next call"}`);
+      const { count } = revokeGrant(cfg.revokedGrants, digest);
+      console.log(`revoked ${chain.agent}'s grant from ${chain.principal} (${digest.slice(0, 12)}…): ${cfg.revokedGrants} now lists ${count} grant(s); ${door ? "a running door classifies it as revoked on its next arrival" : "a running gateway refuses it on its next call"}`);
       return 0;
     }
     case "gateway": {
@@ -477,7 +491,7 @@ async function main(argv: string[]): Promise<number> {
         const host = await createGatewayHost(cfg, { autoFlush: true });
         const grant = cfg.grantFile ? (JSON.parse(readFileSync(cfg.grantFile, "utf8")) as Envelope) : undefined;
         const running = await serveA2a(host, a2a, { port: Number(values.port), host: values.host, ...(grant ? { grant } : {}) });
-        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as ${a2a.prefix}.send; card at ${running.url}/.well-known/agent-card.json`);
+        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as the ${a2a.prefix}.* tools; card at ${running.url}/.well-known/agent-card.json`);
         await untilStopped();
         await running.close();
         await host.close();
@@ -666,15 +680,8 @@ async function main(argv: string[]): Promise<number> {
       console.log(formatDenyReport(report));
       return report.unverified.length ? 1 : 0;
     }
-    case "hook": {
-      const { values } = parseArgs({ args: rest, options: { config: { type: "string" } } });
-      const configPath = values.config ?? process.env.AGENT_CUSTODY_CONFIG;
-      if (!configPath) throw new Error("hook needs --config or AGENT_CUSTODY_CONFIG");
-      const input = JSON.parse(readFileSync(0, "utf8")) as HookInput;
-      const out = await handleHookEvent(createSdkIssuer(loadSdkConfig(configPath)), input);
-      console.log(JSON.stringify(out));
-      return 0;
-    }
+    case "hook":
+      return runHook(rest);
     case "serve": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, port: { type: "string", default: "8788" }, host: { type: "string", default: "127.0.0.1" } } });
       if (!values.config) throw new Error("serve needs --config");
@@ -686,7 +693,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "log-check": {
-      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "checkpoints-url": { type: "string" }, "witness-url": { type: "string" }, tenant: { type: "string", multiple: true }, "max-lag": { type: "string", default: "900" }, "anchor-url": { type: "string" }, "anchor-address": { type: "string" }, "anchor-rpc-env": { type: "string", multiple: true }, "anchor-log-id": { type: "string", multiple: true }, "anchor-chain": { type: "string", default: "ethereum" }, "max-anchor-lag": { type: "string", default: "46800" }, json: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "log-key": { type: "string", multiple: true }, "checkpoints-url": { type: "string" }, "witness-url": { type: "string" }, tenant: { type: "string", multiple: true }, "max-lag": { type: "string", default: "900" }, "anchor-url": { type: "string" }, "anchor-address": { type: "string" }, "anchor-rpc-env": { type: "string", multiple: true }, "anchor-log-id": { type: "string", multiple: true }, "anchor-chain": { type: "string", default: "ethereum" }, "max-anchor-lag": { type: "string", default: "46800" }, json: { type: "boolean", default: false } } });
       if (!values["log-url"]) throw new Error("log-check needs --log-url");
       let anchor = {};
       if (values["anchor-url"]) {
@@ -704,7 +711,7 @@ async function main(argv: string[]): Promise<number> {
         }
         anchor = { anchorUrl: values["anchor-url"], anchorAddress: values["anchor-address"], anchorRpcUrls: rpcUrls, anchorLogIds, anchorChainId: resolveAnchorChain(values["anchor-chain"]).chainId, maxAnchorLagMs: Number(values["max-anchor-lag"]) * 1000 };
       }
-      const r = await checkLog({ logUrl: values["log-url"], ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}), ...(values["witness-url"] ? { witnessUrl: values["witness-url"] } : {}), tenants: values.tenant?.length ? values.tenant : ["default"], maxLagMs: Number(values["max-lag"]) * 1000, ...anchor });
+      const r = await checkLog({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}), ...(values["witness-url"] ? { witnessUrl: values["witness-url"] } : {}), tenants: values.tenant?.length ? values.tenant : ["default"], maxLagMs: Number(values["max-lag"]) * 1000, ...anchor });
       console.log(values.json ? JSON.stringify(r, null, 2) : formatLogCheck(r));
       return r.ok ? 0 : 1;
     }
@@ -718,9 +725,9 @@ async function main(argv: string[]): Promise<number> {
       return r.problems.length ? 1 : 0;
     }
     case "witness": {
-      const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, "log-url": { type: "string" }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, every: { type: "string", default: "300" }, once: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, "log-url": { type: "string" }, "log-key": { type: "string", multiple: true }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, every: { type: "string", default: "300" }, once: { type: "boolean", default: false } } });
       if (!values.key || !values["log-url"] || !values["checkpoints-url"] || !values.out) throw new Error("witness needs --key, --log-url, --checkpoints-url, and --out");
-      const w = new Witness({ logUrl: values["log-url"], checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], key: loadPrivateKey(values.key), outDir: values.out });
+      const w = new Witness({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], key: loadPrivateKey(values.key), outDir: values.out });
       const everyMs = Number(values.every) * 1000;
       if (!(everyMs > 0)) throw new Error("--every must be a positive number of seconds");
       if (values.once) {
@@ -736,7 +743,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "anchor": {
-      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, "rpc-url-env": { type: "string" }, "key-env": { type: "string" }, chain: { type: "string", default: "ethereum" }, "max-fee-gwei": { type: "string" }, every: { type: "string", default: "21600" }, once: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { "log-url": { type: "string" }, "log-key": { type: "string", multiple: true }, "checkpoints-url": { type: "string" }, out: { type: "string" }, tenant: { type: "string", multiple: true }, "rpc-url-env": { type: "string" }, "key-env": { type: "string" }, chain: { type: "string", default: "ethereum" }, "max-fee-gwei": { type: "string" }, every: { type: "string", default: "21600" }, once: { type: "boolean", default: false } } });
       if (!values["log-url"] || !values["checkpoints-url"] || !values.out || !values["rpc-url-env"] || !values["key-env"]) throw new Error("anchor needs --log-url, --checkpoints-url, --out, --rpc-url-env, and --key-env");
       const rpcUrl = process.env[values["rpc-url-env"]];
       if (!rpcUrl) throw new Error(`environment variable ${values["rpc-url-env"]} is not set`);
@@ -748,9 +755,10 @@ async function main(argv: string[]): Promise<number> {
       const maxFeeGwei = values["max-fee-gwei"] === undefined ? target.maxFeeGwei : Number(values["max-fee-gwei"]);
       if (maxFeeGwei === undefined) throw new Error(`chain ${target.chainId} has no default fee cap; give --max-fee-gwei (the named chains are ${Object.keys(ANCHOR_CHAINS).join(", ")})`);
       const chain = await evmChain({ rpcUrl, privateKey, chainId: target.chainId, maxFeeGwei });
-      const a = new Anchor({ logUrl: values["log-url"], checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], chain, outDir: values.out });
+      const a = new Anchor({ logUrl: values["log-url"], ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), checkpointsUrl: values["checkpoints-url"], tenants: values.tenant?.length ? values.tenant : ["default"], chain, outDir: values.out });
       if (values.once) {
         const run = await a.runOnce();
+        if (!run.tenants.length) console.log("no log checked: this pass only followed the transaction in flight, and wrote no key pin; run it again");
         for (const t of run.tenants) console.log(`${t.tenant.padEnd(20)} ${t.outcome}${"treeSize" in t ? ` at ${t.treeSize}` : ""}${"reason" in t ? `: ${t.reason}` : ""}`);
         const tx = run.tx;
         console.log(`transaction: ${tx.outcome}${"txHash" in tx ? ` ${tx.txHash}` : ""}${"blockNumber" in tx ? ` in block ${tx.blockNumber}` : ""}${"reason" in tx ? `: ${tx.reason}` : ""}`);
@@ -797,7 +805,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "portal": {
-      const { values } = parseArgs({ args: rest, options: { "db-env": { type: "string" }, "secret-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "portal-url": { type: "string" }, port: { type: "string", default: "8792" }, host: { type: "string", default: "127.0.0.1" }, "stripe-key-env": { type: "string" }, "stripe-webhook-env": { type: "string" }, "stripe-price-team": { type: "string" }, "mail-key-env": { type: "string" }, "mail-from": { type: "string" }, "mail-notify": { type: "string" }, "mail-reply-to": { type: "string" }, "github-client-id": { type: "string" }, "github-secret-env": { type: "string" }, "google-client-id": { type: "string" }, "google-secret-env": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "registry-key-env": { type: "string" }, "registry-signer-url": { type: "string" }, "registry-signer-token-env": { type: "string" }, "passport-seconds": { type: "string" }, "erc8004-rpc-env": { type: "string", multiple: true }, "ipfs-gateway": { type: "string" }, "erc8004-recheck-seconds": { type: "string" } } });
+      const { values } = parseArgs({ args: rest, options: { "db-env": { type: "string" }, "secret-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "portal-url": { type: "string" }, port: { type: "string", default: "8792" }, host: { type: "string", default: "127.0.0.1" }, "stripe-key-env": { type: "string" }, "stripe-webhook-env": { type: "string" }, "stripe-price-team": { type: "string" }, "mail-key-env": { type: "string" }, "mail-from": { type: "string" }, "mail-notify": { type: "string" }, "mail-reply-to": { type: "string" }, "github-client-id": { type: "string" }, "github-secret-env": { type: "string" }, "google-client-id": { type: "string" }, "google-secret-env": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "registry-key-env": { type: "string" }, "registry-signer-url": { type: "string" }, "registry-signer-token-env": { type: "string" }, "passport-seconds": { type: "string" }, "erc8004-rpc-env": { type: "string", multiple: true }, "erc8004-registry": { type: "string", multiple: true }, "ipfs-gateway": { type: "string" }, "erc8004-recheck-seconds": { type: "string" } } });
       if (!values["db-env"] || !values["secret-env"] || !values["public-url"]) throw new Error("portal needs --db-env, --secret-env, and --public-url");
       // the registry's key is its own, never the log's: in the environment, or held by a signer process
       let registry: { signer: Signer; passportSeconds?: number } | undefined;
@@ -825,8 +833,8 @@ async function main(argv: string[]): Promise<number> {
           if (!rpcUrl) throw new Error(`portal: environment variable ${env} is not set`);
           rpc[chain] = rpcUrl;
         }
-        if (!Object.keys(rpc).length && (values["ipfs-gateway"] || values["erc8004-recheck-seconds"])) throw new Error("--ipfs-gateway and --erc8004-recheck-seconds need --erc8004-rpc-env");
-        const erc8004 = Object.keys(rpc).length ? createErc8004Resolver({ rpc, ...(values["ipfs-gateway"] ? { ipfsGateway: values["ipfs-gateway"] } : {}) }) : undefined;
+        if (!Object.keys(rpc).length && (values["ipfs-gateway"] || values["erc8004-recheck-seconds"] || values["erc8004-registry"])) throw new Error("--ipfs-gateway, --erc8004-recheck-seconds, and --erc8004-registry need --erc8004-rpc-env");
+        const erc8004 = Object.keys(rpc).length ? createErc8004Resolver({ rpc, registries: values["erc8004-registry"] ?? [], ...(values["ipfs-gateway"] ? { ipfsGateway: values["ipfs-gateway"] } : {}) }) : undefined;
         registry = { signer, ...(values["passport-seconds"] ? { passportSeconds: Number(values["passport-seconds"]) } : {}), ...(erc8004 ? { erc8004 } : {}), ...(values["erc8004-recheck-seconds"] ? { erc8004RecheckSeconds: Number(values["erc8004-recheck-seconds"]) } : {}) };
       } else if (values["passport-seconds"] || values["registry-signer-token-env"] || values["erc8004-rpc-env"]) throw new Error("--passport-seconds, --registry-signer-token-env, and --erc8004-rpc-env need --registry-key-env or --registry-signer-url");
       let oauth: OAuthOptions | undefined;
@@ -872,7 +880,7 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "log-admin": {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { "db-env": { type: "string" }, "log-id": { type: "string" }, label: { type: "string" }, file: { type: "string" }, tenant: { type: "string", default: "default" }, domains: { type: "string" }, "default-role": { type: "string", default: "readonly" }, enforce: { type: "boolean", default: false }, "oidc-issuer": { type: "string" }, "oidc-client-id": { type: "string" }, "oidc-secret-env": { type: "string" }, "saml-entry-point": { type: "string" }, "saml-cert": { type: "string" }, "saml-idp-issuer": { type: "string" } } });
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { "db-env": { type: "string" }, "log-id": { type: "string" }, "log-key": { type: "string", multiple: true }, "log-url": { type: "string" }, label: { type: "string" }, file: { type: "string" }, "checkpoint-dir": { type: "string", multiple: true }, tenant: { type: "string", default: "default" }, domains: { type: "string" }, "default-role": { type: "string", default: "readonly" }, enforce: { type: "boolean", default: false }, "oidc-issuer": { type: "string" }, "oidc-client-id": { type: "string" }, "oidc-secret-env": { type: "string" }, "saml-entry-point": { type: "string" }, "saml-cert": { type: "string" }, "saml-idp-issuer": { type: "string" } } });
       if (!values["db-env"]) throw new Error("log-admin needs --db-env NAME");
       const tenancy = new PostgresTenancy(openPostgres(values["db-env"]));
       const [what, verb, ...args] = positionals;
@@ -885,9 +893,19 @@ async function main(argv: string[]): Promise<number> {
       } else if (what === "tenant" && verb === "plan" && args[0] && args[1]) {
         const t = await tenancy.setPlan(args[0], args[1] as Plan, actor);
         console.log(`tenant ${t.id} on plan ${t.plan}`);
-      } else if (what === "tenant" && verb === "disable" && args[0]) {
-        await tenancy.disableTenant(args[0], actor);
-        console.log(`tenant ${args[0]} disabled`);
+      } else if (what === "tenant" && (verb === "disable" || verb === "enable") && args[0]) {
+        if (verb === "disable") await tenancy.disableTenant(args[0], actor);
+        else await tenancy.enableTenant(args[0], actor);
+        console.log(`tenant ${args[0]} ${verb}d`);
+      } else if (what === "operator" && verb === "add" && args[0]) {
+        const { token, tokenHash } = await tenancy.addOperator(args[0], actor);
+        console.error(`token for the operator ${args[0]}; shown once, stored as hash ${tokenHash.slice(0, 12)}…:`);
+        console.log(token);
+      } else if (what === "operator" && verb === "list") {
+        for (const o of await tenancy.listOperators()) console.log(`${o.name.padEnd(32)} ${o.tokenHash.slice(0, 12)}  created ${o.createdAt}${o.revokedAt ? `  REVOKED ${o.revokedAt}` : ""}`);
+      } else if (what === "operator" && verb === "revoke" && args[0]) {
+        if (!(await tenancy.revokeOperator(args[0], actor))) throw new Error(`no operator ${args[0]} with a live token`);
+        console.log(`operator ${args[0]} revoked`);
       } else if (what === "token" && verb === "add" && args[0]) {
         if (!values.label) throw new Error("token add needs --label");
         const { token, tokenHash } = await tenancy.addToken(args[0], values.label, actor);
@@ -935,6 +953,15 @@ async function main(argv: string[]): Promise<number> {
         console.log(`MFA reset for ${args[0]}`);
       } else if (what === "audit") {
         for (const e of await tenancy.audit({ ...(values.tenant !== "default" ? { tenant: values.tenant } : {}), limit: 100 })) console.log(`${e.at}  ${e.actor.padEnd(40)} ${e.action.padEnd(14)} ${(e.tenantId ?? "").padEnd(20)} ${Object.entries(e.detail).map(([k, v]) => `${k}=${v}`).join(" ")}`);
+      } else if (what === "heads" && verb === "check") {
+        for (const id of args) if (!(await tenancy.tenant(id))) throw new Error(`unknown tenant ${id}`);
+        const logKeys = [...(values["log-key"] ?? []).map(loadPublicKey), ...(values["log-url"] ? (await fetchLogKeys(values["log-url"])).keys : [])];
+        if (!logKeys.length) throw new Error("heads check needs --log-url <url> or --log-key <pub>: a stored head counts only when a key of the log signed it");
+        const stores: Record<string, CheckpointStore> = { database: postgresCheckpoints(openPostgres(values["db-env"])) };
+        for (const dir of values["checkpoint-dir"] ?? []) stores[dir] = dirCheckpoints(dir, { strict: true });
+        const r = await checkStoredHeads((id) => tenancy.log(id), args.length ? args : (await tenancy.listTenants()).map((t) => t.id), stores, logKeys);
+        console.log(formatLogCheck(r, ["EVERY STORED HEAD IS IN THE LOG'S HISTORY", "A STORED HEAD IS NOT IN THE LOG'S HISTORY"]));
+        return r.ok ? 0 : 1;
       } else if (what === "import") {
         if (!values.file) throw new Error("import needs --file <log.jsonl>");
         if (!(await tenancy.tenant(values.tenant))) throw new Error(`unknown tenant ${values.tenant}; add it first`);
@@ -958,8 +985,9 @@ async function main(argv: string[]): Promise<number> {
     case "log": {
       const { values } = parseArgs({
         args: rest,
-        options: { file: { type: "string" }, key: { type: "string" }, port: { type: "string", default: "8787" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "log-id": { type: "string" }, tenants: { type: "string" }, "db-env": { type: "string" }, "signer-url": { type: "string" }, "signer-token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, "checkpoint-dir": { type: "string" }, "checkpoint-every": { type: "string", default: "300" }, "checkpoint-heartbeat": { type: "string", default: "21600" }, "admin-token-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "hash-only": { type: "boolean", default: false } },
+        options: { file: { type: "string" }, key: { type: "string" }, port: { type: "string", default: "8787" }, host: { type: "string", default: "127.0.0.1" }, "token-env": { type: "string" }, "log-id": { type: "string" }, tenants: { type: "string" }, "db-env": { type: "string" }, "signer-url": { type: "string" }, "signer-token-env": { type: "string" }, "retired-key": { type: "string", multiple: true }, "checkpoint-dir": { type: "string" }, "checkpoint-every": { type: "string", default: "300" }, "checkpoint-heartbeat": { type: "string", default: "21600" }, "admin-host": { type: "string" }, "admin-token-env": { type: "string" }, "public-url": { type: "string" }, "checkpoints-url": { type: "string" }, "trust-proxy": { type: "boolean", default: false }, "hash-only": { type: "boolean", default: false } },
       });
+      if (values["admin-token-env"]) throw new Error("--admin-token-env is gone: the admin page is served for --admin-host <name>, and each operator signs in with a token of their own (log-admin operator add <name>)");
       if (!values.key === !values["signer-url"]) throw new Error("log needs exactly one of --key or --signer-url");
       const token = values["token-env"] ? process.env[values["token-env"]] : undefined;
       if (values["token-env"] && !token) throw new Error(`log: environment variable ${values["token-env"]} is not set`);
@@ -988,14 +1016,10 @@ async function main(argv: string[]): Promise<number> {
         resolver = postgresResolver(tenancy, { defaultTenant: "default", ...(token ? { staticTokens: [token] } : {}) });
         const table = postgresCheckpoints(client);
         checkpoints = checkpoints ? bothCheckpoints(table, checkpoints) : table;
-        if (values["admin-token-env"]) {
-          const adminToken = process.env[values["admin-token-env"]];
-          if (!adminToken) throw new Error(`log: environment variable ${values["admin-token-env"]} is not set`);
-          admin = { tenancy, token: adminToken, portal: new PortalStore(client), ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}) };
-        }
+        if (values["admin-host"]) admin = { tenancy, host: values["admin-host"], portal: new PortalStore(client), ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}), ...(values["checkpoints-url"] ? { checkpointsUrl: values["checkpoints-url"] } : {}) };
         where = `store=postgres default-log=${(await tenancy.tenant("default"))?.logId} ${token ? "environment token accepted for the default log; " : ""}tokens from the database`;
       } else {
-        if (values["admin-token-env"]) throw new Error("the admin page needs --db-env; tenants live in the database");
+        if (values["admin-host"]) throw new Error("the admin page needs --db-env; tenants live in the database");
         if (!values.file) throw new Error("log needs --file, or --db-env");
         // --tenants names a JSON file { "<tenant>": { "file": "...", "tokenEnv": "NAME", "logId": "..." } }; each is reached at /t/<tenant>/.
         const tenants = values.tenants ? loadTenants(values.tenants) : undefined;
@@ -1119,6 +1143,7 @@ async function main(argv: string[]): Promise<number> {
         options: {
           receipts: { type: "string" },
           "issuer-key": { type: "string", multiple: true },
+          "control-point-key": { type: "string", multiple: true },
           "principal-key": { type: "string", multiple: true },
           "approval-key": { type: "string", multiple: true },
           "log-key": { type: "string", multiple: true },
@@ -1139,7 +1164,8 @@ async function main(argv: string[]): Promise<number> {
           json: { type: "boolean", default: false },
         },
       });
-      if (!values.receipts || !values["issuer-key"]?.length || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --issuer-key, --provider, --key-env, --tool, --since and --until");
+      if (!values.receipts || !values["key-env"] || !values.tool?.length || !values.since || !values.until) throw new Error("completeness needs --receipts, --control-point-key, --provider, --key-env, --tool, --since and --until");
+      if (!values["control-point-key"]?.length) throw new Error("completeness needs --control-point-key: the key of each gateway and door, the only receipts that count toward complete");
       if (values.provider !== "stripe" && values.provider !== "github") throw new Error(`completeness supports --provider stripe or github; got "${values.provider ?? ""}"`);
       const github = values.provider === "github";
       if (github && !values.repo) throw new Error("--provider github needs --repo <owner>/<name>");
@@ -1159,13 +1185,14 @@ async function main(argv: string[]): Promise<number> {
       const report = await checkCompleteness({
         receiptsDir: values.receipts,
         verify: {
-          issuerKeys: values["issuer-key"].map(loadPublicKey),
+          issuerKeys: (values["issuer-key"] ?? []).map(loadPublicKey),
           principalKeys: (values["principal-key"] ?? []).map(loadPublicKey),
           ...(values["approval-key"] ? { approvalKeys: values["approval-key"].map(loadPublicKey) } : {}),
           ...(values["log-key"] ? { logKeys: values["log-key"].map(loadPublicKey) } : {}),
           ...(values.log ? { logFile: values.log } : {}),
           ...(values["log-id"] ? { logId: values["log-id"] } : {}),
         },
+        controlPointKeys: (values["control-point-key"] ?? []).map(loadPublicKey),
         source: github ? githubSource({ token: secretFrom(values["key-env"]), repo: values.repo!, object: object as GitHubObject }) : stripeSource({ secretKey: secretFrom(values["key-env"]), object: object as StripeObject }),
         tools: values.tool,
         sinceMs,

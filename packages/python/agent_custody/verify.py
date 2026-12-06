@@ -74,7 +74,7 @@ def _internal_address(ip: str) -> bool:
         addr = addr.sixtofour
     return any(addr.version == n.version and addr in n for n in _INTERNAL_NETWORKS)
 STATUSES = ("executed", "failed", "denied", "error", "withheld")
-MAX_CHAIN_DEPTH = 3
+MAX_CHAIN_DEPTH = 4
 STRIPE_TOLERANCE_SECONDS = 300
 MAX_SAFE_INTEGER = 2**53 - 1
 
@@ -104,8 +104,9 @@ def _key_order(keys: Iterable[str]) -> list[str]:
 
 
 def _number(value: float) -> str:
+    # JSON.stringify writes a number that is not finite, such as 1e400 as a parser reads it, as null
     if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError("JSON has no NaN or Infinity")
+        return "null"
     if value == 0:
         return "0"
     sign = "-" if value < 0 else ""
@@ -143,7 +144,12 @@ def canonical_json(value: Any) -> str:
     if value is False:
         return "false"
     if isinstance(value, int):
-        return str(value) if abs(value) <= MAX_SAFE_INTEGER else _number(float(value))
+        if abs(value) <= MAX_SAFE_INTEGER:
+            return str(value)
+        try:
+            return _number(float(value))
+        except OverflowError:
+            return "null"
     if isinstance(value, float):
         return _number(value)
     if isinstance(value, str):
@@ -172,8 +178,13 @@ def _strict_object(pairs: list) -> dict:
     return out
 
 
+def _not_json(literal: str) -> Any:
+    # json.loads reads NaN, Infinity and -Infinity; JSON.parse refuses them, and so does every verifier
+    raise ValueError(f"{literal} is not JSON")
+
+
 def parse_json(data: bytes | str) -> Any:
-    return json.loads(data, object_pairs_hook=_strict_object)
+    return json.loads(data, object_pairs_hook=_strict_object, parse_constant=_not_json)
 
 
 # Keys and DSSE
@@ -248,6 +259,28 @@ def dsse_signers(env: Any, keys: Iterable[PublicKey]) -> list[str]:
         found.append(key.keyid)
     return found
 
+
+def dsse_first_signer(env: Any, keys: Iterable[PublicKey]) -> list[str]:
+    """As dsseVerify reads an envelope with one signer: the first signature by one of the keys decides, and no later
+    signature is read. The keyid of that signature when it verifies, else nothing. Approvals and witness cosignatures
+    have several signers, and use dsse_signers."""
+    if not _is_envelope(env) or not env["signatures"]:
+        return []
+    payload = _b64(env["payload"])
+    if payload is None:
+        return []
+    by_id = {k.keyid: k for k in keys}
+    sig = next((s for s in env["signatures"] if s["keyid"] in by_id), None)
+    if sig is None:
+        return []
+    raw = _b64(sig["sig"])
+    try:
+        if raw is None:
+            return []
+        by_id[sig["keyid"]].key.verify(raw, pae(env["payloadType"], payload))
+    except InvalidSignature:
+        return []
+    return [sig["keyid"]]
 
 def dsse_payload(env: Any) -> Any:
     if not _is_envelope(env):
@@ -687,7 +720,7 @@ def _delegation_chain(env: Any, principal_keys: list[PublicKey]) -> tuple[Option
         if "parent" not in payload:
             break
         current = payload["parent"]
-    root_signers = dsse_signers(envelopes[-1], principal_keys)
+    root_signers = dsse_first_signer(envelopes[-1], principal_keys)
     if not root_signers:
         return None, "the root grant is not signed by a trusted principal key", []
     for child, child_env, parent in zip(links, envelopes, links[1:]):
@@ -697,7 +730,7 @@ def _delegation_chain(env: Any, principal_keys: list[PublicKey]) -> tuple[Option
             delegator = load_public_key(parent["agentKey"])
         except ValueError:
             return None, f"{parent['agent']}'s key is not an Ed25519 public key", root_signers
-        if not dsse_signers(child_env, [delegator]):
+        if not dsse_first_signer(child_env, [delegator]):
             return None, f"the grant to {child['agent']} is not signed by {parent['agent']}'s key", root_signers
         if not set(child["scopes"]) <= set(parent["scopes"]):
             return None, f"the grant to {child['agent']} holds a scope {parent['agent']} lacks", root_signers
@@ -773,8 +806,8 @@ def _tree_head(env: Any, trust: Trust, report: Report, prefix: str = "") -> Opti
     if _is_envelope(env) and env["payloadType"] == TREEHEAD and isinstance(payload, dict):
         # a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree
         # head only when no log key is given
-        log_signers = dsse_signers(env, trust.log)
-        issuer_signers = [] if trust.log else dsse_signers(env, trust.issuer)
+        log_signers = dsse_first_signer(env, trust.log)
+        issuer_signers = [] if trust.log else dsse_first_signer(env, trust.issuer)
         signer = f"log key {log_signers[0][:12]}" if log_signers else f"issuer key {issuer_signers[0][:12]}" if issuer_signers else ""
     ok = bool(signer) and _is_size(payload.get("treeSize")) and _is_str(payload.get("rootHash")) and bool(HEX64.fullmatch(payload["rootHash"]))
     report.add(prefix + "tree head signature", ok, f"signed by the {signer}" if ok else "no trusted log key signed this tree head" if trust.log else "no trusted issuer key signed this tree head")
@@ -807,10 +840,11 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         return report.add(prefix + name, ok, detail)
 
     env = bundle.get("envelope") if isinstance(bundle, dict) else None
-    signers = dsse_signers(env, trust.issuer)
-    if not add("receipt signature (issuer key)", bool(signers), f"signed by {signers[0][:12]}" if signers else "no trusted issuer key signed this envelope"):
+    signers = dsse_first_signer(env, trust.issuer)
+    # as dsseVerify does, a signed payload that is not JSON fails the signature check
+    statement = dsse_payload(env) if signers else None
+    if not add("receipt signature (issuer key)", statement is not None, f"signed by {signers[0][:12]}" if statement is not None else "payload is not JSON" if signers else "no trusted issuer key signed this envelope"):
         return
-    statement = dsse_payload(env)
     typed = env["payloadType"] == IN_TOTO and isinstance(statement, dict) and statement.get("_type") == STATEMENT_TYPE and statement.get("predicateType") == RECEIPT_PREDICATE
     if not add("receipt payload type", typed, "" if typed else "not an in-toto statement with the receipt predicate type"):
         return
@@ -974,7 +1008,7 @@ def _strict_checks(issuer: dict, tree_head: Any, trust: Trust, add) -> None:
     add("strict mode in force", issuer.get("kind") == "gateway" and issuer.get("strict") is True)
     # strict mode logs to a log that the operator does not run, and only that log's key shows that a tree head is its own
     # a tree head whose payload does not parse is no tree head, whoever signed it
-    by_log_key = bool(dsse_signers(tree_head, trust.log)) and dsse_payload(tree_head) is not None
+    by_log_key = bool(dsse_first_signer(tree_head, trust.log)) and dsse_payload(tree_head) is not None
     add("strict: tree head signed by a log key", by_log_key, "" if by_log_key else "none of the given log keys signed the tree head" if trust.log else "give the public key of the gateway's remote log (--log-key); an issuer key does not show that the log is remote")
 
 
@@ -1002,7 +1036,7 @@ def _signed_approval(a: dict, trust: Trust) -> Optional[dict]:
 
 def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withheld: bool, args_withheld: bool) -> None:
     a = p["approval"]
-    signer_ids = set(a["approverKeyids"])
+    ids = a["approverKeyids"]
     if not forwarded:
         add("approval consistent with execution", True, f"a refusal ({p['execution']['status']}) records the approval without endorsing it")
         return
@@ -1016,11 +1050,11 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
         fault = _approval_payload_fault(payload) if payload is not None else "no approval envelope"
         signers = dsse_signers(env, trust.approval) if not fault else []
         enough = len(signers) >= a["requiredApprovers"]
-        add("approval signatures (human keys)", not fault and enough, fault or f"{len(signers)} of {a['requiredApprovers']} trusted approvers")
+        # an approver key id counts only when it names a trusted signature that verified over this approval
+        named = len(set(ids)) >= a["requiredApprovers"] and set(ids) <= set(signers)
+        add("approval signatures (human keys)", not fault and enough and named, fault or (f"{len(signers)} of {a['requiredApprovers']} trusted approvers" if named else "an approver key id names no verified signature"))
         if fault:
             payload = None
-        else:
-            signer_ids = signer_ids if signer_ids == {s["keyid"] for s in env["signatures"]} else None
 
     consumed = parse_instant(a.get("consumedAt"))
     checked = parse_instant(a["checkedAt"])
@@ -1040,8 +1074,7 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
         and checked <= consumed
         and parse_instant(p.get("timestamp")) is not None
         and parse_instant(p["timestamp"]) <= checked
-        and signer_ids is not None
-        and len(signer_ids) == len(a["approverKeyids"]) >= a["requiredApprovers"]
+        and len(set(ids)) == len(ids) >= a["requiredApprovers"]
     )
     add("approval consistent with execution", consistent)
 
@@ -1121,7 +1154,7 @@ def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
             payload = dsse_payload(env)
             ok = (
                 env["payloadType"] == UPSTREAM
-                and bool(dsse_signers(env, trust.upstream))
+                and bool(dsse_first_signer(env, trust.upstream))
                 and isinstance(payload, dict)
                 and payload.get("receiptId") == p["receiptId"]
                 and payload.get("tool") == p["tool"]["name"]
@@ -1166,7 +1199,7 @@ def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
     content = {"content": result.get("content"), "isError": result.get("isError", False)} if isinstance(result, dict) else None
     ok = (
         env["payloadType"] == UPSTREAM
-        and bool(dsse_signers(env, trust.upstream))
+        and bool(dsse_first_signer(env, trust.upstream))
         and isinstance(payload, dict)
         and payload.get("receiptId") == p["receiptId"]
         and payload.get("tool") == p["tool"]["name"]
@@ -1269,7 +1302,7 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
     p = statement["predicate"]
     a = p["authorization"]
     env = a["envelope"]
-    signers = dsse_signers(env, trust.issuer)
+    signers = dsse_first_signer(env, trust.issuer)
     signed = bool(signers) and p["issuer"]["keyid"] in signers
     add("authorization signature (issuer key)", signed)
     auth = dsse_payload(env)
@@ -1285,7 +1318,8 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
         and _at(q, ("request", "argsDigest")) == p["request"]["argsDigest"]
         and _at(q, ("agent", "id")) == p["agent"]["id"]
         and _at(q, ("principal", "id")) == p["principal"].get("id")
-        and _at(q, ("policy", "decision")) == "allow"
+        # an observe-mode deny is forwarded, so it is precommitted too
+        and (_at(q, ("policy", "decision")) == "allow" or (_at(q, ("policy", "decision")) == "deny" and _at(q, ("policy", "enforced")) is False))
     )
     add("authorization names this call", names)
     if not isinstance(q, dict):
@@ -1397,7 +1431,7 @@ def _operation_checks(p: dict, kind: Any, status: str, reconciliation: bool, add
 def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, add, prefix: str, log: Optional[list], log_id: Optional[str], require_strict: bool) -> None:
     r = p["reconciliation"]
     original = r["original"]
-    signers = dsse_signers(original.get("envelope"), trust.issuer)
+    signers = dsse_first_signer(original.get("envelope"), trust.issuer)
     original_statement = dsse_payload(original.get("envelope")) if signers else None
     q = original_statement.get("predicate") if isinstance(original_statement, dict) else None
     eligible = isinstance(q, dict) and "reconciliation" not in q
@@ -1441,7 +1475,7 @@ def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, 
         add("reconciliation lookup args match request", canonical_json(lookup.get("args")) == canonical_json(p["request"]["args"]))
     included = original.get("inclusion")
     before = _is_inclusion(included) and included["leafIndex"] < bundle["inclusion"]["leafIndex"] and included["treeSize"] <= bundle["inclusion"]["treeSize"]
-    heads = [dsse_payload(h) if dsse_signers(h, trust.log or trust.issuer) else None for h in (original.get("treeHead"), bundle["treeHead"])]
+    heads = [dsse_payload(h) if dsse_first_signer(h, trust.log or trust.issuer) else None for h in (original.get("treeHead"), bundle["treeHead"])]
     same_log = all(isinstance(h, dict) for h in heads) and heads[0].get("log") == heads[1].get("log")
     add("reconciliation logged after original", before and same_log)
     terminal = isinstance(op, dict) and op.get("status") in ("confirmed", "failed")
@@ -1480,7 +1514,7 @@ def _provider_status(p: dict, lookup: dict, terminal: bool) -> tuple[bool, str]:
 
 def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log: Optional[list], log_id: Optional[str], require_strict: bool) -> None:
     env = bundle.get("envelope")
-    signers = dsse_signers(env, trust.issuer)
+    signers = dsse_first_signer(env, trust.issuer)
     st = dsse_payload(env) if signers else None
     typed = isinstance(st, dict) and env["payloadType"] == IN_TOTO and st.get("predicateType") == AUTHORIZATION_PREDICATE
     if not report.add("authorization signature (issuer key)", typed):
@@ -1540,18 +1574,24 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
 # Auditing across receipts
 
 
-def audit_extends(older: Any, newer: Any, proof: Any, keys: list[PublicKey]) -> Report:
+def audit_extends(older: Any, newer: Any, proof: Any, keys: list[PublicKey], log_id: Optional[str] = None, witness_keys: Optional[list[PublicKey]] = None) -> Report:
     report = Report()
     trust = Trust(issuer=[], log=keys)
     old = _tree_head(older, trust, report, "older ")
     new = _tree_head(newer, trust, report, "newer ")
     if old is None or new is None:
         return report
+    if log_id is not None:
+        report.add("both tree heads name the expected log", old.get("log") == log_id and new.get("log") == log_id)
+    elif old.get("log") != new.get("log"):
+        report.add("both tree heads name the same log", False)
     if not report.add("older is not larger than newer", old["treeSize"] <= new["treeSize"], f"{old['treeSize']} <= {new['treeSize']}"):
         return report
     hashes = _hashes(proof)
     ok = hashes is not None and verify_consistency(old["treeSize"], new["treeSize"], bytes.fromhex(old["rootHash"]), bytes.fromhex(new["rootHash"]), hashes)
     report.add("newer log extends older log", ok)
+    if witness_keys:
+        report.add("newer tree head countersigned by a witness", bool(dsse_signers(newer, witness_keys)))
     return report
 
 

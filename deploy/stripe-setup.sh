@@ -2,7 +2,7 @@
 # One-time Stripe setup for the portal, run on the server from deploy/: creates the Team product and its $50/month
 # price and the webhook endpoint the portal listens on, and writes STRIPE_PRICE_TEAM and STRIPE_WEBHOOK_SECRET into
 # .env. Needs STRIPE_SECRET_KEY and PORTAL_HOST already in .env. Idempotent: an existing product, price, or endpoint
-# is reused. Prints ids only, never a secret. Then: docker compose --profile public up -d portal
+# is reused, and an existing endpoint gets the events that the portal reads. Prints ids only, never a secret. Then: docker compose --profile public up -d portal
 set -eu
 cd "$(dirname "$0")"
 [ -f .env ] || { echo "no .env here" >&2; exit 1; }
@@ -29,10 +29,10 @@ prices = [p for p in api("GET", "prices?product=%s&active=true&limit=100" % prod
 price = prices[0] if prices else api("POST", "prices", {"product": product["id"], "currency": "usd", "unit_amount": 5000, "recurring[interval]": "month", "nickname": "Team, monthly"})
 # webhook endpoint: the signing secret is only returned at creation
 url = "https://%s/stripe/webhook" % host
-events = ["checkout.session.completed", "customer.subscription.updated", "customer.subscription.deleted"]
+events = ["checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed", "customer.subscription.updated", "customer.subscription.deleted"]
 existing = [w for w in api("GET", "webhook_endpoints?limit=100")["data"] if w["url"] == url and w["status"] == "enabled"]
 if existing:
-    wh = existing[0]; secret = None
+    wh = api("POST", "webhook_endpoints/" + existing[0]["id"], {"enabled_events[]": events}); secret = None
 else:
     wh = api("POST", "webhook_endpoints", {"url": url, "enabled_events[]": events, "description": "agent-custody portal"}); secret = wh.get("secret")
 print("MODE=" + mode); print("PRODUCT=" + product["id"]); print("PRICE=" + price["id"]); print("WEBHOOK=" + wh["id"])

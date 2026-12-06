@@ -188,7 +188,7 @@ The input is the Cedar request with plain strings for the three identifiers:
 The policy declares `package agentcustody` and defines two rules:
 
 - **`allow`**, a boolean. **Default deny:** the call is permitted only when `allow` is exactly `true`.
-- **`deny`**, a set of strings. Any entry wins over `allow`, as a Cedar `forbid` wins over a `permit`. Its strings are the reasons in the receipt and in the message the agent gets.
+- **`deny`**, a set of strings. Any entry wins over `allow`, as a Cedar `forbid` wins over a `permit`. The receipt's `reasons` name the rule, `data.agentcustody.deny`, as Cedar's policy ids do. The strings are in the receipt's `errors` and in the message the agent gets. A string can quote the arguments or the facts, so a private [capture rule](usage.md) withholds `errors`; it never withholds `reasons`.
 - **Errors deny.** A policy that fails while it evaluates, or whose `allow` is not a boolean or whose `deny` is not a set of strings, denies the call. The receipt records the error.
 - **The scope check and the fact lookups run first**, exactly as for Cedar, and no policy can override them.
 

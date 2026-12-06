@@ -1,14 +1,21 @@
 // Where a log server keeps its logs. The file backend is the reference server as it was: one JSONL file per log,
-// read into memory. The Postgres backend is a log run for other people: leaves in one table keyed by tenant, one
-// writer per tenant enforced by an advisory lock so a second instance is safe, tenants and their tokens in tables of
-// their own, and rate limits per token. The subtree cache stays in memory on every instance and resyncs from the
-// table whenever the table has moved on without it.
+// read into memory. The Postgres backend is a log run for other people: leaves in one table keyed by tenant, the
+// hashes of their complete subtrees in another, one writer per tenant at a time by an advisory lock, tenants and
+// their tokens in tables of their own, and rate limits per token. No instance keeps a tenant's tree in memory: an
+// append is answered from what its own transaction read and wrote under the lock, and a root or a proof from the
+// rows it is made of, so a second instance, or a second process such as `log-admin import`, is safe.
 import { sha256Hex } from "./crypto.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { leafHash, MerkleLog, SubtreeCache, type InclusionProof } from "./log.ts";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { leafHash, logLocked, MerkleLog, SubtreeCache, type InclusionProof } from "./log.ts";
 
 export interface AppendResult extends InclusionProof {
+  rootHash: string;
+}
+
+/** A tree head as a log keeps it: the size and the root, with no signature. */
+export interface LogHead {
+  treeSize: number;
   rootHash: string;
 }
 
@@ -21,9 +28,39 @@ export interface LogBackend {
   consistencyProof(oldSize: number, newSize?: number): Promise<string[]>;
   /** leaf hashes from (inclusive) to (exclusive), hex */
   leafHashes(from: number, to: number): Promise<string[]>;
+  /**
+   * The largest head recorded as signed for this log, or null when none is. The record is kept with the log, so it
+   * outlives the process, and every process that serves the log reads the same one.
+   */
+  lastSigned(): Promise<LogHead | null>;
+  /**
+   * Records a head that is about to be signed. A head that is not larger than the recorded one changes nothing, and
+   * of two processes that record at once the larger head stays.
+   */
+  recordSigned(head: LogHead): Promise<void>;
 }
 
-/** The JSONL file log behind the asynchronous interface. */
+/** The record of the last signed head of the log in `file`, or null when there is no record. */
+function readSignedHead(file: string): LogHead | null {
+  const record = `${file}.signed-head`;
+  let text: string;
+  try {
+    text = readFileSync(record, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw e;
+  }
+  let head: Partial<LogHead> | null = null;
+  try {
+    head = JSON.parse(text) as Partial<LogHead> | null;
+  } catch {
+    // not JSON: the error below names the file
+  }
+  if (!head || typeof head.treeSize !== "number" || !Number.isSafeInteger(head.treeSize) || head.treeSize < 1 || typeof head.rootHash !== "string" || !/^[0-9a-f]{64}$/.test(head.rootHash)) throw new Error(`${record} does not hold a tree size and a root hash, so the last signed head of this log is not known`);
+  return { treeSize: head.treeSize, rootHash: head.rootHash };
+}
+
+/** The JSONL file log behind the asynchronous interface. The last signed head is in `<file>.signed-head`. */
 export function fileBackend(file: string): LogBackend {
   const log = new MerkleLog(file);
   return {
@@ -44,6 +81,20 @@ export function fileBackend(file: string): LogBackend {
     },
     async consistencyProof(oldSize, newSize) {
       return log.consistencyProof(oldSize, newSize);
+    },
+    async lastSigned() {
+      return readSignedHead(file);
+    },
+    async recordSigned(head) {
+      // under the log's lock, so that of two processes that record at once the larger head stays
+      logLocked(file, () => {
+        const last = readSignedHead(file);
+        if (last && last.treeSize >= head.treeSize) return;
+        // a whole file under the name, or the file that was there
+        const record = `${file}.signed-head`;
+        writeFileSync(`${record}.tmp`, JSON.stringify({ treeSize: head.treeSize, rootHash: head.rootHash }));
+        renameSync(`${record}.tmp`, record);
+      });
     },
   };
 }
@@ -110,69 +161,181 @@ async function singleConnectionTransaction<T>(client: PostgresLike, fn: (q: Post
   }
 }
 
-/** One tenant's log in Postgres. Leaves are hashes only; the table never holds a receipt. */
+type Query = PostgresLike["query"];
+type Range = [lo: number, hi: number];
+const keyOf = ([lo, hi]: Range) => `${lo}:${hi}`;
+const bytes = (v: Uint8Array | Buffer | string): Buffer => (typeof v === "string" ? Buffer.from(v.replace(/^\\x/, ""), "hex") : Buffer.from(v));
+const PLACEHOLDER = Buffer.alloc(32);
+/** How many leaves `fill` reads at a time. */
+const FILL_PAGE = 4096;
+
+/** The perfect subtrees a computation over the tree reads, without computing anything. */
+function plan(compute: (tree: SubtreeCache) => unknown): Range[] {
+  const asked = new Map<string, Range>();
+  compute(new SubtreeCache([], (lo, hi) => (asked.set(keyOf([lo, hi]), [lo, hi]), PLACEHOLDER)));
+  return [...asked.values()];
+}
+
+/** The subtrees of two or more leaves that the leaf at `index` completes, smallest first. */
+function completedBy(index: number): Range[] {
+  const out: Range[] = [];
+  for (let size = 2; (index + 1) % size === 0; size *= 2) out.push([index + 1 - size, index + 1]);
+  return out;
+}
+
+/**
+ * One tenant's log in Postgres. Leaves are hashes only; the table never holds a receipt. No process keeps the tree:
+ * the hash of every complete subtree is a row of the nodes table, written in the transaction that appends the leaf
+ * which completes it, and a root or a proof reads the few rows it is made of.
+ */
 export class PostgresLog implements LogBackend {
   readonly tenant: string;
   private readonly client: PostgresLike;
   private readonly leaves: string;
-  private hashes: Buffer[] = [];
-  private cache = new SubtreeCache(this.hashes);
+  private readonly nodes: string;
+  private readonly signed: string;
   private ready: Promise<void> | null = null;
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(client: PostgresLike, tenant: string, opts: PostgresLogOptions = {}) {
     this.client = client;
     this.tenant = tenant;
-    this.leaves = `${ident(opts.prefix ?? "log_", "prefix")}leaves`;
+    const prefix = ident(opts.prefix ?? "log_", "prefix");
+    this.leaves = `${prefix}leaves`;
+    this.nodes = `${prefix}nodes`;
+    this.signed = `${prefix}signed_heads`;
   }
 
   static async ensureSchema(client: PostgresLike, prefix = "log_"): Promise<void> {
     const p = ident(prefix, "prefix");
     await client.query(`CREATE TABLE IF NOT EXISTS ${p}leaves (tenant_id TEXT NOT NULL, seq BIGINT NOT NULL, leaf_hash BYTEA NOT NULL, appended_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, seq))`);
+    // node (level, idx) is the hash of the leaves from idx * 2^level up to (idx + 1) * 2^level; level 0 is the leaves table
+    await client.query(`CREATE TABLE IF NOT EXISTS ${p}nodes (tenant_id TEXT NOT NULL, level SMALLINT NOT NULL, idx BIGINT NOT NULL, hash BYTEA NOT NULL, PRIMARY KEY (tenant_id, level, idx))`);
+    // the largest head recorded as signed for each log: what the server proves a new head against before it signs
+    await client.query(`CREATE TABLE IF NOT EXISTS ${p}signed_heads (tenant_id TEXT PRIMARY KEY, tree_size BIGINT NOT NULL, root_hash BYTEA NOT NULL, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+  }
+
+  /** Statements outside a transaction. On a single connection they wait their turn, so none runs inside an append's transaction. */
+  private run<T>(fn: (q: Query) => Promise<T>): Promise<T> {
+    const direct = () => fn((t, v) => this.client.query(t, v));
+    return this.client.connect ? direct() : queued(this.client, direct);
   }
 
   private init(): Promise<void> {
-    if (!this.ready) this.ready = PostgresLog.ensureSchema(this.client, this.leaves.slice(0, -"leaves".length)).then(() => this.reload(this.client.query.bind(this.client)));
+    if (!this.ready) this.ready = this.run(() => PostgresLog.ensureSchema(this.client, this.leaves.slice(0, -"leaves".length)));
     return this.ready;
   }
 
-  /** Replaces the in-memory tree with what the table holds. Called when the table has moved on without this instance. */
-  private async reload(q: PostgresLike["query"]): Promise<void> {
-    const rows = (await q(`SELECT leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 ORDER BY seq`, [this.tenant])).rows as { leaf_hash: Uint8Array | Buffer | string }[];
-    this.hashes = rows.map((r) => (typeof r.leaf_hash === "string" ? Buffer.from(r.leaf_hash.replace(/^\\x/, ""), "hex") : Buffer.from(r.leaf_hash)));
-    this.cache = new SubtreeCache(this.hashes);
-  }
-
-  private async count(q: PostgresLike["query"]): Promise<number> {
+  private async count(q: Query): Promise<number> {
     return Number(((await q(`SELECT COALESCE(MAX(seq) + 1, 0) AS n FROM ${this.leaves} WHERE tenant_id = $1`, [this.tenant])).rows[0] as { n: string | number }).n);
   }
 
-  private async sync(): Promise<void> {
-    await this.init();
-    const n = await this.count(this.client.query.bind(this.client));
-    if (n !== this.hashes.length) await this.reload(this.client.query.bind(this.client));
+  /** The stored hashes of these perfect subtrees: a single leaf from the leaves table, anything larger from the nodes table. */
+  private async stored(q: Query, ranges: Range[]): Promise<Map<string, Buffer>> {
+    const out = new Map<string, Buffer>();
+    const leaves = ranges.filter(([lo, hi]) => hi - lo === 1).map(([lo]) => lo);
+    const nodes = ranges.filter(([lo, hi]) => hi - lo > 1).map(([lo, hi]) => [Math.log2(hi - lo), lo / (hi - lo)]);
+    if (leaves.length) {
+      const rows = (await q(`SELECT seq, leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 AND seq IN (SELECT value::bigint FROM jsonb_array_elements_text($2::jsonb))`, [this.tenant, JSON.stringify(leaves)])).rows as { seq: string | number; leaf_hash: Uint8Array | Buffer | string }[];
+      for (const r of rows) out.set(keyOf([Number(r.seq), Number(r.seq) + 1]), bytes(r.leaf_hash));
+    }
+    if (nodes.length) {
+      const rows = (await q(`SELECT level, idx, hash FROM ${this.nodes} WHERE tenant_id = $1 AND (level, idx) IN (SELECT (value->>0)::int, (value->>1)::bigint FROM jsonb_array_elements($2::jsonb))`, [this.tenant, JSON.stringify(nodes)])).rows as { level: string | number; idx: string | number; hash: Uint8Array | Buffer | string }[];
+      for (const r of rows) {
+        const size = 2 ** Number(r.level);
+        out.set(keyOf([Number(r.idx) * size, (Number(r.idx) + 1) * size]), bytes(r.hash));
+      }
+    }
+    return out;
+  }
+
+  private async storeNodes(q: Query, created: { range: Range; hash: Buffer }[]): Promise<void> {
+    if (!created.length) return;
+    const rows = created.map(({ range: [lo, hi], hash }) => [Math.log2(hi - lo), lo / (hi - lo), hash.toString("hex")]);
+    await q(`INSERT INTO ${this.nodes} (tenant_id, level, idx, hash) SELECT $1, (value->>0)::int, (value->>1)::bigint, decode(value->>2, 'hex') FROM jsonb_array_elements($2::jsonb) ON CONFLICT DO NOTHING`, [this.tenant, JSON.stringify(rows)]);
+  }
+
+  /**
+   * Stores the subtrees of leaves that have none: a log written by a release that kept the tree in memory, or leaves
+   * such a release appended beside this one. Each page of leaves is a transaction of its own under the tenant's lock,
+   * so a fill that stops keeps the pages it stored, and no transaction is as long as the log. True when it stored a page.
+   */
+  private async fill(): Promise<boolean> {
+    let stored = false;
+    for (;;) {
+      const more = await transaction(this.client, async (q) => {
+        await q("SELECT pg_advisory_xact_lock(hashtext($1))", [this.tenant]);
+        const size = await this.count(q);
+        // nodes are written in leaf order, so the pairs of leaves that have their node are the first ones
+        const pairs = Number(((await q(`SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM ${this.nodes} WHERE tenant_id = $1 AND level = 1`, [this.tenant])).rows[0] as { n: string | number }).n);
+        const at = 2 * pairs;
+        // a last leaf with no pair completes no subtree
+        if (at + 1 >= size) return false;
+        const want = Math.min(FILL_PAGE, size - at);
+        const rows = (await q(`SELECT leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq`, [this.tenant, at, at + want])).rows as { leaf_hash: Uint8Array | Buffer | string }[];
+        if (rows.length !== want) throw new Error(`log ${this.tenant}: no leaf at ${at + rows.length}, below the size ${size}`);
+        // what the page builds on: the subtrees along the right edge of the leaves before it
+        const have = await this.stored(q, plan((t) => t.mth(0, at)));
+        rows.forEach((r, i) => have.set(keyOf([at + i, at + i + 1]), bytes(r.leaf_hash)));
+        const tree = new SubtreeCache([], (lo, hi) => have.get(keyOf([lo, hi])));
+        const created: { range: Range; hash: Buffer }[] = [];
+        for (let i = at; i < at + rows.length; i++) for (const range of completedBy(i)) created.push({ range, hash: tree.mth(...range) });
+        await this.storeNodes(q, created);
+        return true;
+      });
+      if (!more) return stored;
+      stored = true;
+    }
+  }
+
+  /** Runs a computation over the tree from the stored subtrees it reads. */
+  private async read<T>(compute: (tree: SubtreeCache) => T): Promise<T> {
+    const ranges = plan(compute);
+    const missing = (have: Map<string, Buffer>) => ranges.find((r) => !have.has(keyOf(r)));
+    let have = await this.run((q) => this.stored(q, ranges));
+    if (missing(have)) {
+      await this.fill();
+      have = await this.run((q) => this.stored(q, ranges));
+    }
+    const absent = missing(have);
+    if (absent) throw new Error(`log ${this.tenant}: the subtree of leaves ${absent[0]} to ${absent[1]} is not stored`);
+    const known = have;
+    return compute(new SubtreeCache([], (lo, hi) => known.get(keyOf([lo, hi]))));
   }
 
   async size(): Promise<number> {
-    await this.sync();
-    return this.hashes.length;
+    await this.init();
+    return this.run((q) => this.count(q));
   }
 
   private commit(hash: Buffer): Promise<AppendResult> {
     const run = async (): Promise<AppendResult> => {
       await this.init();
-      // One writer per tenant: the advisory lock serialises appends across instances, and the count check inside the
-      // lock catches a tree that another instance has extended, so the in-memory cache is rebuilt before this leaf.
-      await transaction(this.client, async (q) => {
-        await q("SELECT pg_advisory_xact_lock(hashtext($1))", [this.tenant]);
-        const n = await this.count(q);
-        if (n !== this.hashes.length) await this.reload(q);
-        await q(`INSERT INTO ${this.leaves} (tenant_id, seq, leaf_hash) VALUES ($1, $2, $3)`, [this.tenant, this.hashes.length, hash]);
-      });
-      this.hashes.push(hash);
-      const treeSize = this.hashes.length;
-      return { leafIndex: treeSize - 1, treeSize, hashes: this.cache.path(treeSize - 1, 0, treeSize).map((b) => b.toString("hex")), rootHash: this.cache.mth(0, treeSize).toString("hex") };
+      // a fill that stored nothing is not why a second try would find the subtrees
+      let filled = true;
+      for (;;) {
+        // One writer per tenant: the advisory lock serialises appends across instances. Everything the answer is made of
+        // is read and written under the lock, so it describes the tree this transaction commits and no other.
+        const tried = await transaction(this.client, async (q): Promise<AppendResult | { absent: Range }> => {
+          await q("SELECT pg_advisory_xact_lock(hashtext($1))", [this.tenant]);
+          const n = await this.count(q);
+          const edge = plan((t) => t.mth(0, n));
+          const have = await this.stored(q, edge);
+          // leaves without their subtrees: `fill` stores them in transactions of its own, and then the append runs again
+          const absent = edge.find((r) => !have.has(keyOf(r)));
+          if (absent) return { absent };
+          await q(`INSERT INTO ${this.leaves} (tenant_id, seq, leaf_hash) VALUES ($1, $2, $3)`, [this.tenant, n, hash]);
+          have.set(keyOf([n, n + 1]), hash);
+          const tree = new SubtreeCache([], (lo, hi) => have.get(keyOf([lo, hi])));
+          await this.storeNodes(q, completedBy(n).map((range) => ({ range, hash: tree.mth(...range) })));
+          return { leafIndex: n, treeSize: n + 1, hashes: tree.path(n, 0, n + 1).map((b) => b.toString("hex")), rootHash: tree.mth(0, n + 1).toString("hex") };
+        });
+        if (!("absent" in tried)) return tried;
+        if (!filled) throw new Error(`log ${this.tenant}: the subtree of leaves ${tried.absent[0]} to ${tried.absent[1]} is not stored; the leaf was not appended`);
+        filled = await this.fill();
+      }
     };
+    // appends of one process take turns, so they wait in memory and not on connections of the pool
     const next = this.chain.then(run, run);
     this.chain = next.catch(() => {});
     return next;
@@ -188,23 +351,36 @@ export class PostgresLog implements LogBackend {
   }
 
   async leafHashes(from: number, to: number): Promise<string[]> {
-    const n = await this.size();
-    return this.hashes.slice(Math.max(0, from), Math.min(to, n)).map((h) => h.toString("hex"));
+    await this.init();
+    const rows = (await this.run((q) => q(`SELECT leaf_hash FROM ${this.leaves} WHERE tenant_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq`, [this.tenant, Math.max(0, from), Math.min(to, Number.MAX_SAFE_INTEGER)]))).rows as { leaf_hash: Uint8Array | Buffer | string }[];
+    return rows.map((r) => bytes(r.leaf_hash).toString("hex"));
   }
 
   async root(size?: number): Promise<string> {
-    await this.sync();
-    const n = size ?? this.hashes.length;
-    if (n < 0 || n > this.hashes.length) throw new Error("size out of range");
-    return this.cache.mth(0, n).toString("hex");
+    const current = await this.size();
+    const n = size ?? current;
+    if (!Number.isInteger(n) || n < 0 || n > current) throw new Error("size out of range");
+    return (await this.read((t) => t.mth(0, n))).toString("hex");
   }
 
   async consistencyProof(oldSize: number, newSize?: number): Promise<string[]> {
-    await this.sync();
-    const n = newSize ?? this.hashes.length;
-    if (oldSize < 0 || oldSize > n || n > this.hashes.length) throw new Error("sizes out of range");
+    const current = await this.size();
+    const n = newSize ?? current;
+    if (!Number.isInteger(oldSize) || !Number.isInteger(n) || oldSize < 0 || oldSize > n || n > current) throw new Error("sizes out of range");
     if (oldSize === 0 || oldSize === n) return [];
-    return this.cache.subproof(oldSize, 0, n, true).map((b) => b.toString("hex"));
+    return (await this.read((t) => t.subproof(oldSize, 0, n, true))).map((b) => b.toString("hex"));
+  }
+
+  async lastSigned(): Promise<LogHead | null> {
+    await this.init();
+    const row = (await this.run((q) => q(`SELECT tree_size, root_hash FROM ${this.signed} WHERE tenant_id = $1`, [this.tenant]))).rows[0] as { tree_size: string | number; root_hash: Uint8Array | Buffer | string } | undefined;
+    return row ? { treeSize: Number(row.tree_size), rootHash: bytes(row.root_hash).toString("hex") } : null;
+  }
+
+  async recordSigned(head: LogHead): Promise<void> {
+    await this.init();
+    // one statement, so two processes that record at once leave the larger head
+    await this.run((q) => q(`INSERT INTO ${this.signed} AS s (tenant_id, tree_size, root_hash) VALUES ($1, $2, decode($3, 'hex')) ON CONFLICT (tenant_id) DO UPDATE SET tree_size = EXCLUDED.tree_size, root_hash = EXCLUDED.root_hash, recorded_at = now() WHERE s.tree_size < EXCLUDED.tree_size`, [this.tenant, head.treeSize, head.rootHash]));
   }
 }
 
@@ -242,7 +418,7 @@ export interface TokenRecord {
 
 const sha256hex = (s: string) => createHash("sha256").update(s).digest("hex");
 
-export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "agent.register", "agent.update", "agent.revoke"] as const;
+export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.enable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "user.mfa-on", "user.mfa-off", "user.mfa-recovery", "member.invite", "member.uninvite", "member.join", "member.role", "member.remove", "agent.register", "agent.update", "agent.revoke", "operator.add", "operator.revoke", "admin.denied"] as const;
 
 /** One administrative action: who did what to which tenant, when. Written by every mutation and never deleted. */
 export interface AuditEntry {
@@ -254,8 +430,20 @@ export interface AuditEntry {
   detail: Record<string, unknown>;
 }
 
+/** An operator: a named person who runs the log, with a token of their own for the admin surface. */
+export interface OperatorRecord {
+  name: string;
+  /** hex sha256 of the token; the token itself is shown once, at creation */
+  tokenHash: string;
+  createdAt: string;
+  revokedAt: string | null;
+}
+
 /** A policy version a tenant published: a name for the digest that receipts carry. Never read by the gateway. */
 export interface PolicyRecord { id: string; tenantId: string; name: string; digest: string; bytes: number; createdAt: string; createdBy: string }
+
+/** A tenant that the database does not have. `disableTenant` and `enableTenant` throw it: they ask the database in the statement that changes the row, not the cache of `tenant`. */
+export class UnknownTenant extends Error {}
 
 /** Tenants and their tokens, in Postgres. Tokens are stored hashed; a lookup hashes what the caller presented. */
 export class PostgresTenancy {
@@ -285,6 +473,7 @@ export class PostgresTenancy {
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}tokens (token_hash TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES ${p}tenants(id), label TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), revoked_at TIMESTAMPTZ)`);
         await this.client.query(`ALTER TABLE ${p}tokens ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ`);
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}audit (id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ NOT NULL DEFAULT now(), actor TEXT NOT NULL, action TEXT NOT NULL, tenant_id TEXT, detail JSONB NOT NULL DEFAULT '{}')`);
+        await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}operators (name TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), revoked_at TIMESTAMPTZ)`);
         // named policy versions a tenant chose to publish, so a receipt's policy digest can be read as a name; enforcement never reads this table
         await this.client.query(`CREATE TABLE IF NOT EXISTS ${p}policies (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES ${p}tenants(id), name TEXT NOT NULL, digest TEXT NOT NULL, text TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), created_by TEXT NOT NULL, UNIQUE (tenant_id, digest))`);
       })();
@@ -319,6 +508,18 @@ export class PostgresTenancy {
     const tenant = rows[0] ? this.row(rows[0]) : null;
     this.tenantCache.set(id, { at: Date.now(), tenant });
     return tenant;
+  }
+
+  /**
+   * Whether the tenant exists and is not disabled, read from the database, not the cache. Through `q`, inside the
+   * caller's transaction, it locks the tenant's row until that transaction ends: a disable then waits for the
+   * transaction, or the transaction sees the disable. Without `q` it is a plain read, since a lock would end with it.
+   */
+  async enabled(id: string, q?: PostgresLike["query"]): Promise<boolean> {
+    await this.init();
+    const sql = `SELECT disabled_at FROM ${this.prefix}tenants WHERE id = $1${q ? " FOR SHARE" : ""}`;
+    const rows = (await (q ?? ((t, v) => this.client.query(t, v)))(sql, [id])).rows as Record<string, unknown>[];
+    return !!rows[0] && !rows[0].disabled_at;
   }
 
   /** Whether the presented token is a live token of this tenant. Positive answers are cached for thirty seconds. */
@@ -381,15 +582,27 @@ export class PostgresTenancy {
     return this.row(rows[0]!);
   }
 
-  /** Moves a tenant to a plan; the quota applies from the next append. */
-  async setPlan(id: string, plan: Plan, by?: string): Promise<Tenant> {
+  /**
+   * Moves a tenant to a plan; the quota applies from the next append. Sets the plan and writes its audit row, in one transaction that locks the tenant's row. `allow`, when given, gets
+   * the current plan and the actor of the last plan change under that lock, and can refuse the change: the tenant
+   * then comes back as it is.
+   */
+  async setPlan(id: string, plan: Plan, by?: string, allow?: (current: Plan, lastBy: string | null) => boolean): Promise<Tenant> {
     if (!PLANS.includes(plan)) throw new Error(`unknown plan ${plan}; one of ${PLANS.join(", ")}`);
     await this.init();
-    const rows = (await this.client.query(`UPDATE ${this.prefix}tenants SET plan = $2 WHERE id = $1 RETURNING id, log_id, plan, created_at, disabled_at`, [id, plan])).rows as Record<string, unknown>[];
-    if (!rows[0]) throw new Error(`unknown tenant ${id}`);
+    const row = await transaction(this.client, async (q) => {
+      const current = (await q(`SELECT id, log_id, plan, created_at, disabled_at FROM ${this.prefix}tenants WHERE id = $1 FOR UPDATE`, [id])).rows[0] as Record<string, unknown> | undefined;
+      if (!current) throw new Error(`unknown tenant ${id}`);
+      if (allow) {
+        const last = (await q(`SELECT actor FROM ${this.prefix}audit WHERE tenant_id = $1 AND action = 'tenant.plan' ORDER BY id DESC LIMIT 1`, [id])).rows[0] as { actor: string } | undefined;
+        if (!allow(current.plan as Plan, last?.actor ?? null)) return current;
+      }
+      const rows = (await q(`UPDATE ${this.prefix}tenants SET plan = $2 WHERE id = $1 RETURNING id, log_id, plan, created_at, disabled_at`, [id, plan])).rows as Record<string, unknown>[];
+      await this.record(by, "tenant.plan", id, { plan }, q);
+      return rows[0]!;
+    });
     this.tenantCache.delete(id);
-    await this.record(by, "tenant.plan", id, { plan });
-    return this.row(rows[0]);
+    return this.row(row);
   }
 
   /** The tenant's plan, appends this month, and the plan's quota. Cached ten seconds, so a burst may overshoot slightly. */
@@ -415,11 +628,68 @@ export class PostgresTenancy {
     if (c) c.used += 1;
   }
 
+  /** Refuses the tenant's appends from now on; its log stays readable. Throws `UnknownTenant` for a tenant that does not exist. */
   async disableTenant(id: string, by?: string): Promise<void> {
+    await this.setDisabled(id, true, by);
+  }
+
+  /** Lets a disabled tenant append again. Throws `UnknownTenant` for a tenant that does not exist. */
+  async enableTenant(id: string, by?: string): Promise<void> {
+    await this.setDisabled(id, false, by);
+  }
+
+  // The trail gets an entry when the state changed, and none for a tenant that was already there. One statement says
+  // whether the row changed and whether the tenant was there, both about one moment: a tenant that is made after it
+  // was not changed by this call, and the call does not end as if it had been.
+  private async setDisabled(id: string, disabled: boolean, by?: string): Promise<void> {
     await this.init();
-    await this.client.query(`UPDATE ${this.prefix}tenants SET disabled_at = now() WHERE id = $1 AND disabled_at IS NULL`, [id]);
+    const tenants = `${this.prefix}tenants`;
+    const [row] = (await this.client.query(
+      `WITH changed AS (UPDATE ${tenants} SET disabled_at = ${disabled ? "now()" : "NULL"} WHERE id = $1 AND disabled_at IS ${disabled ? "" : "NOT "}NULL RETURNING id)
+       SELECT EXISTS (SELECT 1 FROM changed) AS changed, EXISTS (SELECT 1 FROM ${tenants} WHERE id = $1) AS present`,
+      [id],
+    )).rows as { changed: boolean; present: boolean }[];
     this.tenantCache.delete(id);
-    await this.record(by, "tenant.disable", id, {});
+    if (row!.changed) return this.record(by, disabled ? "tenant.disable" : "tenant.enable", id, {});
+    if (!row!.present) throw new UnknownTenant(`unknown tenant ${id}`);
+  }
+
+  /**
+   * Creates an operator account, or gives a revoked one a new token. The token is returned once and stored only as its
+   * hash. An operator with a live token is refused: one person, one token, and a second one is a revocation first.
+   */
+  async addOperator(name: string, by?: string): Promise<{ token: string; tokenHash: string }> {
+    if (!/^[A-Za-z0-9_.@-]{1,64}$/.test(name)) throw new Error(`an operator name is 1 to 64 letters, digits, ".", "_", "@", or "-"; got "${name}"`);
+    await this.init();
+    const token = randomBytes(32).toString("hex");
+    const tokenHash = sha256hex(token);
+    const t = `${this.prefix}operators`;
+    const rows = (await this.client.query(`INSERT INTO ${t} (name, token_hash) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = now(), revoked_at = NULL WHERE ${t}.revoked_at IS NOT NULL RETURNING name`, [name, tokenHash])).rows;
+    if (rows.length === 0) throw new Error(`operator ${name} has a live token; revoke it first`);
+    await this.record(by, "operator.add", null, { name, tokenHash: tokenHash.slice(0, 12) });
+    return { token, tokenHash };
+  }
+
+  async listOperators(): Promise<OperatorRecord[]> {
+    await this.init();
+    const rows = (await this.client.query(`SELECT name, token_hash, created_at, revoked_at FROM ${this.prefix}operators ORDER BY created_at, name`)).rows as Record<string, unknown>[];
+    return rows.map((r) => ({ name: String(r.name), tokenHash: String(r.token_hash), createdAt: new Date(r.created_at as string).toISOString(), revokedAt: r.revoked_at ? new Date(r.revoked_at as string).toISOString() : null }));
+  }
+
+  /** Revokes an operator's token; false when the operator had no live one. */
+  async revokeOperator(name: string, by?: string): Promise<boolean> {
+    await this.init();
+    const revoked = (await this.client.query(`UPDATE ${this.prefix}operators SET revoked_at = now() WHERE name = $1 AND revoked_at IS NULL RETURNING name`, [name])).rows.length > 0;
+    if (revoked) await this.record(by, "operator.revoke", null, { name });
+    return revoked;
+  }
+
+  /** The operator whose live token this is, or null. Asked of the table every time, so a revocation holds at once. */
+  async operatorOf(token: string | null): Promise<string | null> {
+    if (!token || !/^[0-9a-f]{64}$/.test(token)) return null;
+    await this.init();
+    const rows = (await this.client.query(`SELECT name FROM ${this.prefix}operators WHERE token_hash = $1 AND revoked_at IS NULL`, [sha256hex(token)])).rows as { name: string }[];
+    return rows[0]?.name ?? null;
   }
 
   async listTenants(): Promise<Tenant[]> {
@@ -551,18 +821,30 @@ export class RateLimiter {
     this.perSecond = opts.perSecond ?? 50;
     this.burst = opts.burst ?? 100;
   }
-  /** Takes one unit for the key; false when the key must wait. */
+  private level(b: { tokens: number; at: number }, now: number): number {
+    return Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
+  }
+  /**
+   * Takes one unit for the key; false when the key must wait. A new key always gets its allowance. At most 10,000
+   * keys are kept: at the limit, the tenth of the keys whose allowance is nearest to full is forgotten, so a key that
+   * must wait goes only after the keys that are fuller.
+   */
   take(key: string, now = Date.now()): boolean {
-    const b = this.buckets.get(key) ?? { tokens: this.burst, at: now };
-    b.tokens = Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
-    b.at = now;
-    if (b.tokens < 1) {
+    let b = this.buckets.get(key);
+    if (!b) {
+      // ponytail: one sort of the kept keys per thousand new keys at the limit; a heap ordered by refill time if it shows in a profile
+      if (this.buckets.size >= RateLimiter.MAX_KEYS) {
+        const fullest = [...this.buckets].map(([k, v]) => [k, this.level(v, now)] as const).sort((x, y) => y[1] - x[1]);
+        for (const [k] of fullest.slice(0, RateLimiter.MAX_KEYS / 10)) this.buckets.delete(k);
+      }
+      b = { tokens: this.burst, at: now };
       this.buckets.set(key, b);
-      return false;
     }
+    b.tokens = this.level(b, now);
+    b.at = now;
+    if (b.tokens < 1) return false;
     b.tokens -= 1;
-    this.buckets.set(key, b);
-    if (this.buckets.size > 10_000) for (const [k, v] of this.buckets) if (now - v.at > 60_000) this.buckets.delete(k);
     return true;
   }
+  static readonly MAX_KEYS = 10_000;
 }

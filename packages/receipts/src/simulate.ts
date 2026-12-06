@@ -4,6 +4,7 @@ import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { isCommitment, pathText, restorePaths, under } from "./capture.ts";
 import { canonicalize, dsseVerify, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, DELEGATION_TYPE, delegationValidAt, grantChainAgents } from "./delegation.ts";
+import { ARRIVAL_FACT, type Arrival } from "./door-core.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
 import { chainDecision, evaluate, policyDigest, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego } from "./policy-rego.ts";
@@ -77,6 +78,8 @@ function gateProblem(p: ReceiptPredicate): string | null {
   }
   // The decision is the baseline. A grant revoked after Cedar ran can withhold execution, but does not invalidate
   // the recorded policy inputs or turn that allow into an early gate denial.
+  // A Rego deny rule puts its own strings in errors, and its reason names the rule: the policy ran, whatever the strings say.
+  if (p.policy?.reasons.some((r) => /^data\..+\.deny$/.test(r))) return null;
   const messages = Array.isArray(p.policy?.errors) ? p.policy.errors : [];
   const gate = messages.find((s) => /^delegation grant /s.test(s)
     || /^tool ".*" is not in the delegation scopes$/s.test(s)
@@ -100,6 +103,9 @@ export function verifyOrphanAuthorization(bundle: AuthorizationBundle, issuerKey
   if (!head.ok || bundle.treeHead.payloadType !== TREEHEAD_TYPE) throw new Error(`authorization tree head signature${head.ok ? "" : ` (${head.error})`}`);
   const tree = head.payload as TreeHead;
   if (tree.treeSize !== bundle.inclusion.treeSize || !verifyInclusion(leafHash(canonicalize(bundle.envelope)), bundle.inclusion, tree.rootHash)) throw new Error("authorization log inclusion proof");
+  // a signed and logged statement can still lack the fields a caller reads
+  const p = statement.predicate as Partial<AuthorizationStatement["predicate"]> | undefined;
+  if (typeof p?.receiptId !== "string" || typeof p.tool?.name !== "string" || typeof p.timestamp !== "string" || Number.isNaN(Date.parse(p.timestamp))) throw new Error("authorization predicate has no receipt id, tool name, or timestamp");
   return statement.predicate;
 }
 
@@ -187,8 +193,10 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       args: p.request.args,
       facts: Object.fromEntries(Object.entries(p.facts).map(([name, fact]) => [name, fact.value])),
     };
-    // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it
-    let agents = [p.agent.id];
+    // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it; without a grant,
+    // the door decides as "unknown" unless it verified the arrival's agent, so a claimed name never satisfies a permit
+    const arrival = p.issuer.kind === "door" ? p.facts[ARRIVAL_FACT]?.value as Partial<Arrival> | undefined : undefined;
+    let agents = [p.issuer.kind !== "door" || arrival?.class === "verified" ? p.agent.id : "unknown"];
     // a door receipt carries a grant only when the arrival presented one; the policy then saw context.grant, else not
     if (p.issuer.kind === "gateway" || (p.issuer.kind === "door" && p.delegation)) {
       const envelope = p.delegation?.envelope;

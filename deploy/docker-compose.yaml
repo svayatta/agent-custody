@@ -12,7 +12,8 @@ name: agent-custody
 
 services:
   signer:
-    # The one process that holds the log's key. Only the log joins its network, and it signs tree heads only.
+    # The one process that holds the log's key. Only the log joins its network, and it signs tree heads only. The log
+    # mounts the same volume, without the key's directory.
     build:
       context: .
       args:
@@ -61,8 +62,9 @@ services:
       AGENT_CUSTODY_CHECKPOINT_DIR: /checkpoints
       AGENT_CUSTODY_CHECKPOINT_EVERY: "${AGENT_CUSTODY_CHECKPOINT_EVERY:-300}"
       AGENT_CUSTODY_CHECKPOINT_HEARTBEAT: "${AGENT_CUSTODY_CHECKPOINT_HEARTBEAT:-21600}"
-      # the operator's page at /admin, behind this token; the hosts fill the welcome sheet in
-      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      # the operator's page, served for this host name only and to operators with a token of their own
+      # (log-admin operator add <name>); the hosts fill the welcome sheet in
+      ADMIN_HOST: "${ADMIN_HOST:-}"
       # Caddy is the only way in from outside, and it sets X-Forwarded-For; the log is on loopback otherwise
       TRUST_PROXY: "1"
       # a log run for other people accepts leaf hashes only; the file profile, for a machine of your own, does not set it
@@ -72,6 +74,11 @@ services:
     networks: [default, signer]
     volumes:
       - logdata:/data
+      # the signer's key is on logdata, in /data/keys: an empty read-only tmpfs covers that directory here, so the log
+      # can neither read the key nor replace it
+      - type: tmpfs
+        target: /data/keys
+        read_only: true
       - checkpoints:/checkpoints
     ports:
       # bound to loopback: the host may reach it, the internet may not; the public profile adds Caddy in front
@@ -141,6 +148,8 @@ services:
       # the retired docs host: Caddy answers it with a permanent redirect to the website
       DOCS_HOST: ${DOCS_HOST:-}
       ADMIN_HOST: ${ADMIN_HOST:-}
+      # who may reach the admin host: addresses or CIDR ranges, space separated; unset, nobody outside this machine
+      ADMIN_ALLOW: ${ADMIN_ALLOW:-127.0.0.1/32}
     ports:
       - "80:80"
       - "443:443"

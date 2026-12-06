@@ -1,32 +1,32 @@
 {
   "version": "0.2",
-  "note": "auditExtends(older, newer, proof, keys): both tree heads must verify against a listed key; the proof is the log's consistency proof between their sizes.",
+  "note": "auditExtends(older, newer, proof, keys, logId?, { witnessKeys? }): both tree heads must verify against a listed key and name one log, the expected one when `logId` is given; the proof is the log's consistency proof between their sizes; with `witnessKeys`, a witness key must have countersigned the newer head.",
   "cases": [
     {
       "name": "remote-log-extends",
       "description": "The tree head from the first remote receipt and the log's later head, with the proof the log served.",
       "older": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNjRmYjA2MGE5MGNhZjA3NjE4ZmEyMDY3YmYyOThmZmYzODlmZTg4YjE1Mzc3ZWM1YTMxYjA4ZDI5OWE1YjBkNSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjE1WiIsInRyZWVTaXplIjoxfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "+zlUHeCNn/2fD1HKLP9LfoPyhD5oOF1OPGp+eQHeOZmMX69dTYUKjJnxYY7dStHSOaWN/smsUqwgvMAbD+TEBg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
           }
         ]
       },
       "newer": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNGFlNDZkZDJlMDkxMzJiZWUyNzc3MjM3NTVhOGIyMmZkY2Y1ZmMyZjRlZmMwN2EyODMzZDIwOWI3NmViYWM5ZSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjkxWiIsInRyZWVTaXplIjoyfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "XNknLy1NGNrG/SP/wI/9InQzcKYkEakwPNnKn4WT/T20O6NgP80o236ZFoA+QL6AMNlvm3nLIfgSo0HjMjtaDg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
           }
         ]
       },
       "proof": [
-        "5898df102ed668f7f934dc66fc583ce5bf838d5008a9bfa2002eff8849466979"
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
       ],
       "keys": [
         "log"
@@ -41,26 +41,26 @@
       "description": "The same heads the wrong way round.",
       "older": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNGFlNDZkZDJlMDkxMzJiZWUyNzc3MjM3NTVhOGIyMmZkY2Y1ZmMyZjRlZmMwN2EyODMzZDIwOWI3NmViYWM5ZSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjkxWiIsInRyZWVTaXplIjoyfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "XNknLy1NGNrG/SP/wI/9InQzcKYkEakwPNnKn4WT/T20O6NgP80o236ZFoA+QL6AMNlvm3nLIfgSo0HjMjtaDg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
           }
         ]
       },
       "newer": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNjRmYjA2MGE5MGNhZjA3NjE4ZmEyMDY3YmYyOThmZmYzODlmZTg4YjE1Mzc3ZWM1YTMxYjA4ZDI5OWE1YjBkNSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjE1WiIsInRyZWVTaXplIjoxfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "+zlUHeCNn/2fD1HKLP9LfoPyhD5oOF1OPGp+eQHeOZmMX69dTYUKjJnxYY7dStHSOaWN/smsUqwgvMAbD+TEBg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
           }
         ]
       },
       "proof": [
-        "5898df102ed668f7f934dc66fc583ce5bf838d5008a9bfa2002eff8849466979"
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
       ],
       "keys": [
         "log"
@@ -77,26 +77,26 @@
       "description": "Tree heads checked against the app key, which did not sign them.",
       "older": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNjRmYjA2MGE5MGNhZjA3NjE4ZmEyMDY3YmYyOThmZmYzODlmZTg4YjE1Mzc3ZWM1YTMxYjA4ZDI5OWE1YjBkNSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjE1WiIsInRyZWVTaXplIjoxfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "+zlUHeCNn/2fD1HKLP9LfoPyhD5oOF1OPGp+eQHeOZmMX69dTYUKjJnxYY7dStHSOaWN/smsUqwgvMAbD+TEBg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
           }
         ]
       },
       "newer": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNGFlNDZkZDJlMDkxMzJiZWUyNzc3MjM3NTVhOGIyMmZkY2Y1ZmMyZjRlZmMwN2EyODMzZDIwOWI3NmViYWM5ZSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjkxWiIsInRyZWVTaXplIjoyfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "XNknLy1NGNrG/SP/wI/9InQzcKYkEakwPNnKn4WT/T20O6NgP80o236ZFoA+QL6AMNlvm3nLIfgSo0HjMjtaDg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
           }
         ]
       },
       "proof": [
-        "5898df102ed668f7f934dc66fc583ce5bf838d5008a9bfa2002eff8849466979"
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
       ],
       "keys": [
         "app"
@@ -114,21 +114,21 @@
       "description": "A proof with a hash removed.",
       "older": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNjRmYjA2MGE5MGNhZjA3NjE4ZmEyMDY3YmYyOThmZmYzODlmZTg4YjE1Mzc3ZWM1YTMxYjA4ZDI5OWE1YjBkNSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjE1WiIsInRyZWVTaXplIjoxfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "+zlUHeCNn/2fD1HKLP9LfoPyhD5oOF1OPGp+eQHeOZmMX69dTYUKjJnxYY7dStHSOaWN/smsUqwgvMAbD+TEBg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
           }
         ]
       },
       "newer": {
         "payloadType": "application/vnd.agent-custody.treehead+json",
-        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNGFlNDZkZDJlMDkxMzJiZWUyNzc3MjM3NTVhOGIyMmZkY2Y1ZmMyZjRlZmMwN2EyODMzZDIwOWI3NmViYWM5ZSIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDVUMDY6NDY6NDIuMjkxWiIsInRyZWVTaXplIjoyfQ==",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
         "signatures": [
           {
-            "keyid": "61e6789d4354c205776a4899481f7b39a334e4bb190197c4122157ec62941756",
-            "sig": "XNknLy1NGNrG/SP/wI/9InQzcKYkEakwPNnKn4WT/T20O6NgP80o236ZFoA+QL6AMNlvm3nLIfgSo0HjMjtaDg=="
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
           }
         ]
       },
@@ -140,6 +140,194 @@
         "ok": false,
         "failing": [
           "newer log extends older log"
+        ]
+      }
+    },
+    {
+      "name": "remote-log-other-log",
+      "description": "The newer head re-signed by the log key to name another log. Both heads must name one log.",
+      "older": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
+          }
+        ]
+      },
+      "newer": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJhbm90aGVyLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "dpYRXXLtx+OWXsktFXxJzyIeAwYG1cTkDA1Y/3Rp2uiaGRP7RR3IQTZrXWPvbWfN/JgCB2DblfESdg82eDAWCg=="
+          }
+        ]
+      },
+      "proof": [
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
+      ],
+      "keys": [
+        "log"
+      ],
+      "expected": {
+        "ok": false,
+        "failing": [
+          "both tree heads name the same log"
+        ]
+      }
+    },
+    {
+      "name": "remote-log-expected-id",
+      "description": "The heads checked with the log id they both name.",
+      "older": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
+          }
+        ]
+      },
+      "newer": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
+          }
+        ]
+      },
+      "proof": [
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
+      ],
+      "keys": [
+        "log"
+      ],
+      "logId": "vectors-log",
+      "expected": {
+        "ok": true,
+        "failing": []
+      }
+    },
+    {
+      "name": "remote-log-wrong-id",
+      "description": "The heads checked with another log id.",
+      "older": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
+          }
+        ]
+      },
+      "newer": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
+          }
+        ]
+      },
+      "proof": [
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
+      ],
+      "keys": [
+        "log"
+      ],
+      "logId": "another-log",
+      "expected": {
+        "ok": false,
+        "failing": [
+          "both tree heads name the expected log"
+        ]
+      }
+    },
+    {
+      "name": "remote-log-witnessed",
+      "description": "The newer head countersigned by the witness, and the witness required.",
+      "older": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
+          }
+        ]
+      },
+      "newer": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
+          },
+          {
+            "keyid": "bf1511719533f2f8184c169a8028c6df6f10b1f7019dd8b3e5246a1a123e372c",
+            "sig": "V3ab9//u5VePAh+xqNhueipzL9d66ebvjRQGX0p6bUkh+sU6kK3dTxpLPtNbnVIsvtxMST582Rj1LyEvhsDBDg=="
+          }
+        ]
+      },
+      "proof": [
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
+      ],
+      "keys": [
+        "log"
+      ],
+      "witnessKeys": [
+        "witness"
+      ],
+      "expected": {
+        "ok": true,
+        "failing": []
+      }
+    },
+    {
+      "name": "remote-log-not-witnessed",
+      "description": "The witness required, and the newer head carries no witness signature.",
+      "older": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiOWI4ODc0NDk5YWVjMTJlNzI2NDU1MGM3YmM4Yzc5NzRhMGM4ZjIwNTQ4ZWY4MWE4ZmY3OWE5OWEwYTU4NzgzNiIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzgxWiIsInRyZWVTaXplIjoxfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "mFX9Ka4Jqzqc07bEAXI772Cv5NJkNzKM+/QEnE4ME1e/iusMwKuQV93rK06cIdWN0TWlPxfuuW0jetmwcZyNCw=="
+          }
+        ]
+      },
+      "newer": {
+        "payloadType": "application/vnd.agent-custody.treehead+json",
+        "payload": "eyJsb2ciOiJ2ZWN0b3JzLWxvZyIsInJvb3RIYXNoIjoiNTg2ZjhmYWMwZWEyOTA1MGEzOGE2NmI0NjY1ZmQ2MmIyOTg2NDY0NzUxZTczZmQyOTdlOTE3YTEwNzkyZGYwYyIsInRpbWVzdGFtcCI6IjIwMjYtMTItMDZUMDY6NTU6MjkuNzkxWiIsInRyZWVTaXplIjoyfQ==",
+        "signatures": [
+          {
+            "keyid": "1a2823ea5252129ab237dd99352066ed6a6d64246610bc7cb5bee5ef996ded1c",
+            "sig": "1tkr01dY86k9LenFcW7ZND5vpO3jW668T+L9WbF6qMa/3xf6hoypORHyVJTn4b8lK10WtturyTKy8LfPNqmdBQ=="
+          }
+        ]
+      },
+      "proof": [
+        "9325ea006a3ec11823c1449a624bf783db512f744eb308b930ec50616070c959"
+      ],
+      "keys": [
+        "log"
+      ],
+      "witnessKeys": [
+        "witness"
+      ],
+      "expected": {
+        "ok": false,
+        "failing": [
+          "newer tree head countersigned by a witness"
         ]
       }
     }

@@ -49,6 +49,21 @@ describe("observe mode", () => {
     expect(f.checks.find((c) => c.name === "policy decision consistent with execution")?.ok).toBe(false);
   });
 
+  it("gateway: a consequential call that the policy denies is forwarded only after its precommit is in the log, and the verifier accepts that precommit", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "observe-precommit-")));
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    writeFileSync(fx.configFile, JSON.stringify({ ...cfg, mode: "observe", precommit: ["stripe.refund"] }));
+    const gw = await createGateway(loadConfig(fx.configFile));
+    const res = await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000000 } });
+    await gw.close();
+    const r = await verifyBundle(bundleOf(fx.receiptsDir, String(res._meta?.[RECEIPT_META_KEY])), { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
+    expect(r.ok, r.checks.filter((c) => !c.ok).map((c) => c.name).join(", ")).toBe(true);
+    expect(r.statement!.predicate.execution.status).toBe("executed");
+    const authorized = JSON.parse(Buffer.from(r.statement!.predicate.authorization!.envelope.payload, "base64").toString()).predicate;
+    expect(authorized.policy).toMatchObject({ decision: "deny", enforced: false });
+    expect(r.checks.find((c) => c.name === "authorization logged before execution")?.ok).toBe(true);
+  });
+
   it("SDK: wrap runs the function on a deny and records deny with enforced: false; the Claude hook returns no decision at PreToolUse and records at PostToolUse; the OpenClaw hook does not block; enforce mode still denies", async () => {
     const fx = buildSdkFixture(mkdtempSync(join(tmpdir(), "observe-sdk-")), undefined, "test");
     observe(fx.configFile);

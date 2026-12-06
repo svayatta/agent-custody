@@ -23,7 +23,8 @@ public class DoorExample {
             seen.put("ran", "yes");
             seen.put("receipt", ex.getRequestHeaders().getFirst(CustodyDoor.RECEIPT));
             seen.put("class", ex.getRequestHeaders().getFirst(CustodyDoor.CLASS));
-            seen.put("grant", ex.getRequestHeaders().getFirst("X-Agent-Custody-Grant"));
+            String grant = ex.getRequestHeaders().getFirst("X-Agent-Custody-Grant");
+            seen.put("grant", grant != null ? grant : ex.getRequestHeaders().getFirst("Authorization"));
             seen.put("body", new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             byte[] answer = "{\"shop\":\"answered\"}".getBytes(StandardCharsets.UTF_8);
             ex.getResponseHeaders().set("Content-Type", "application/json");
@@ -72,8 +73,8 @@ public class DoorExample {
         System.out.println("receipt denied " + denied);
 
         // 3. A verified agent's refund: allowed after the door committed it to the log; the handler gets the body, the
-        // receipt, and the class, and never the grant.
-        res = send(shop, "POST", "/refunds", "{\"amount\":1000}", "Content-Type", "application/json", "X-Agent-Custody-Grant", grant);
+        // receipt, and the class, and never the grant, in either header.
+        res = send(shop, "POST", "/refunds", "{\"amount\":1000}", "Content-Type", "application/json", "X-Agent-Custody-Grant", grant, "Authorization", "Bearer " + grant);
         receipt = seen.get("receipt");
         check(res.statusCode() == 200 && "verified".equals(seen.get("class")) && seen.get("grant") == null && "{\"amount\":1000}".equals(seen.get("body")) && receipt != null && receipt.equals(res.headers().firstValue(CustodyDoor.RECEIPT).orElse("")), "verified refund: " + res.statusCode() + " " + seen);
         System.out.println("java: POST /refunds with a passport allowed, class " + seen.get("class"));

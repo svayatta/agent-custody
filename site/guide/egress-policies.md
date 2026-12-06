@@ -78,12 +78,28 @@ permit(principal == Agent::"research-agent", action == Action::"10.20.0.5:8443",
 
 `0xa.20.0.5:8443` matches this rule too, because it names the same address.
 
-**An IP literal is never looked up, so the witness's internal-address filter never sees it.** For a host name, the witness drops loopback, private, link-local, and metadata addresses (`169.254.169.254`) from the DNS answer before it connects. An address the agent wrote is the Cedar action itself, and when a rule permits it, the witness dials it. The rule above reaches `10.20.0.5` because you named it. **Only the platform's own deny list refuses an internal address that a rule permits.** On Kubernetes, that list is `deploy/gateway/lockdown/k8s/egress-networkpolicy.yaml`. Docker compose has no such list: the witness can reach the host, the private ranges, and the metadata address, so on a cloud VM block the metadata address in the host firewall too. On any other platform, the deny list is the firewall you build, as [credential custody and lockdown](/guide/credential-custody) describes.
+**A rule is not enough for an internal address.** `10.20.0.5` is on the private network, which the witness can reach and the locked-down agent cannot. So are the witness's own loopback and the cloud metadata address, `169.254.169.254`. The witness dials an address in a loopback, private, link-local, or reserved range only when its config names that address as well, in `egress.json`:
 
-That makes a rule with no condition on the destination dangerous:
+```json
+{ "internalAddresses": ["10.20.0.5"] }
+```
+
+An entry is an IP address or a CIDR range, and the list is empty by default. Without the entry, the connection above is not made: the agent gets 502, and the receipt is an `error` that says why. This holds in observe mode too, where no rule is enforced. For a host name there is no such list. The witness drops internal addresses from the DNS answer before it connects, so a name never leads to one.
+
+The destination fact says which kind of address the agent wrote. `context.facts.destination.internal` is true for an IP literal in an internal range, and false for a public address and for every host name. So a rule can permit the public internet without the addresses that the config names for some other rule:
 
 ```cedar
-// Do not write this: it permits every destination, and 169.254.169.254:80 is a destination.
+// The research agent may reach any public destination on 443, and no internal address, whether the config names it or not.
+permit(principal == Agent::"research-agent", action, resource)
+when { !context.facts.destination.internal && context.facts.destination.port == 443 };
+```
+
+A receipt written before the witness recorded `internal` has no such field. When you replay older receipts with `policy simulate`, a rule that reads the field fails on them, and a rule that fails denies.
+
+A rule with no condition on the destination is still too broad:
+
+```cedar
+// Do not write this: it permits every destination, and with it every address that internalAddresses names.
 permit(principal == Agent::"research-agent", action, resource);
 ```
 
@@ -97,7 +113,7 @@ forbid(principal, action, resource)
 when { ip(context.facts.destination.host).isLoopback() };
 ```
 
-Name each destination, and leave internal ranges to the platform's deny list.
+Name each destination, or test `internal`. Keep the platform's own deny list as the second layer: it is the only one for an address that `internalAddresses` names. On Kubernetes, that list is `deploy/gateway/lockdown/k8s/egress-networkpolicy.yaml`. Docker compose has no such list: the witness can reach the host, the private ranges, and the metadata address, so on a cloud VM block the metadata address in the host firewall too. On any other platform, the deny list is the firewall you build, as [credential custody and lockdown](/guide/credential-custody) describes.
 
 ## Providers that need a credential belong in the gateway
 
@@ -135,7 +151,7 @@ when { ["api.stripe.com", "api.openai.com", "api.anthropic.com"].contains(contex
 
 A first policy is easier to write from what the agents actually do than from a guess.
 
-1. **Observe.** Set `"mode": "observe"` in `egress.json`, with any policy, even an empty one. The witness then relays every connection from a verified agent. It records the policy's decision with `enforced: false` and receipts the connection as usual. A connection without a valid credential is still refused with 407.
+1. **Observe.** Set `"mode": "observe"` in `egress.json`, with any policy, even an empty one. The witness then relays every connection from a verified agent, whatever the policy says. It records the policy's decision with `enforced: false` and receipts the connection as usual. Two things are still refused. A connection without a valid credential gets 407. A connection to an IP literal in an internal range that `internalAddresses` does not name gets 502, because observe mode switches the policy off and the policy is not what keeps an agent away from the witness's own network. If an agent needs such a service, its attempts show up as `error` receipts with `internal: true` in the destination fact: name the address in the config, then observe again. On a cloud VM, block the metadata address for the witness in the host firewall before you start, whatever the mode.
 2. **Draft.** After a representative window (a release cycle, or a week), draft a policy from the receipts:
 
    ```bash
@@ -143,7 +159,7 @@ A first policy is easier to write from what the agents actually do than from a g
    ```
 
    The command reads only regular files in the directory, never through a symlink. It verifies each receipt and skips any that does not verify, naming it on stderr. It keeps the connections that the witness relayed for a verified agent. It prints one `permit` per agent and scheme over the `host:port` destinations that agent used, sorted and with no duplicates. A plain request and a tunnel to the same `host:port` are the same action, so each permit names the scheme it saw: an observed plain GET never becomes a permitted CONNECT tunnel. Each permit and each destination has a comment with its count and the times it was first and last seen.
-3. **Review.** The draft starts with a warning, and the warning is meant literally: the draft permits whatever the agents did in the window, including any destination they should not have reached. Read each line. Delete each destination you do not recognise and each provider that belongs in the gateway. Merge hosts into a `like` rule where that is what you mean. A destination marked `INTERNAL ADDRESS` is an IP literal in a private or reserved range. The witness dials it if a rule permits it, as described [above](#ip-literals).
+3. **Review.** The draft starts with a warning, and the warning is meant literally: the draft permits whatever the agents did in the window, including any destination they should not have reached. Read each line. Delete each destination you do not recognise and each provider that belongs in the gateway. Merge hosts into a `like` rule where that is what you mean. A destination marked `INTERNAL ADDRESS` is an IP literal in a private or reserved range. The witness dials it only while `internalAddresses` names it, as described [above](#ip-literals). Keep the line, and the entry, only if the agent needs that service.
 4. **Replay.** Check the reviewed policy against the same receipts before you enforce it. `agent-custody policy simulate` lists every connection whose decision would change:
 
    ```bash
