@@ -4,7 +4,8 @@ import { createRequire } from "node:module";
 
 export interface OidcConfig { issuer: string; clientId: string; clientSecret: string }
 export interface SamlConfig { entryPoint: string; idpCert: string; idpIssuer?: string }
-export interface SsoIdentity { subject: string; email: string }
+/** `transient`: the IdP gives a new subject at each sign-in (a SAML transient NameID), so only the address names the person. */
+export interface SsoIdentity { subject: string; email: string; transient?: boolean }
 
 const SKEW_SECONDS = 60;
 const CACHE_MS = 3_600_000;
@@ -133,7 +134,8 @@ export async function samlAuthorizeUrl(c: SamlConfig, o: { spEntityId: string; a
 
 type Xml = any;
 
-export async function samlValidate(c: SamlConfig, o: { spEntityId: string; acsUrl: string; samlResponse: string; requestId: string }): Promise<SsoIdentity> {
+/** The identity, and the assertion's ID and the end of its validity (ms), so that the caller accepts the assertion once. */
+export async function samlValidate(c: SamlConfig, o: { spEntityId: string; acsUrl: string; samlResponse: string; requestId: string }): Promise<SsoIdentity & { assertionId: string; validUntil: number }> {
   const { profile } = await samlClient(c, o, o.requestId).validatePostResponseAsync({ SAMLResponse: o.samlResponse });
   if (!profile?.nameID) throw new Error("the SAML response has no NameID");
   // Only the assertion is signed: the Response's InResponseTo proves nothing.
@@ -144,10 +146,13 @@ export async function samlValidate(c: SamlConfig, o: { spEntityId: string; acsUr
     .flatMap((s: Xml) => s.SubjectConfirmationData ?? []);
   const bound = bearer.some((d: Xml) => d.$?.InResponseTo === o.requestId && d.$?.Recipient === o.acsUrl && Date.parse(d.$?.NotOnOrAfter) + SKEW_SECONDS * 1000 > Date.now());
   if (!bound) throw new Error("the SAML assertion is not an answer to this sign-in request");
-  if (!assertion.Conditions?.[0]?.$?.NotOnOrAfter) throw new Error("the SAML assertion has no validity period");
+  const validUntil = Date.parse(assertion.Conditions?.[0]?.$?.NotOnOrAfter) + SKEW_SECONDS * 1000;
+  if (!Number.isFinite(validUntil)) throw new Error("the SAML assertion has no validity period");
+  const assertionId = assertion.$?.ID;
+  if (typeof assertionId !== "string" || !assertionId) throw new Error("the SAML assertion has no ID");
 
   const attr = (name: string): string | undefined => [profile.attributes?.[name]].flat()[0] as string | undefined;
   const email = [attr("email"), attr(EMAIL_CLAIM), profile.nameIDFormat === EMAIL_FORMAT ? profile.nameID : undefined].find((e) => typeof e === "string" && e.includes("@"));
   if (!email) throw new Error("the SAML assertion has no email address");
-  return { subject: profile.nameID, email: email.toLowerCase() };
+  return { subject: profile.nameID, email: email.toLowerCase(), assertionId, validUntil, ...(profile.nameIDFormat === "urn:oasis:names:tc:SAML:2.0:nameid-format:transient" ? { transient: true } : {}) };
 }

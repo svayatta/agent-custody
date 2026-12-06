@@ -11,7 +11,7 @@ import type { GatewayHost } from "../src/gateway.ts";
 import { serveHttp } from "../src/gateway-http.ts";
 import { postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { PostgresTenancy, type LogBackend } from "../src/log-store.ts";
-import { PortalStore, readSession, servePortal, signSession, verifyStripeSignature, type RunningPortal } from "../src/portal.ts";
+import { PortalStore, readSession, servePortal, signSession, totp, verifyStripeSignature, type RunningPortal } from "../src/portal.ts";
 import { serveSigner } from "../src/signer.ts";
 import { standInIdp } from "../scripts/idp-standin.ts";
 
@@ -401,5 +401,125 @@ describe("a disabled tenant", () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe("a session ends on the server", () => {
+  const login = async (email: string) => sessionOf(await post("api/login", { email, password: PASSWORD }))!;
+  const b32decode = (t: string) => Buffer.from([...t].map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((b) => parseInt(b, 2)));
+
+  it("a sign-out ends the session that it signs out, and needs a JSON request like every other write", async () => {
+    await account("leave@example.com", { verified: true });
+    const session = await login("leave@example.com");
+    const other = await login("leave@example.com");
+    expect((await send(portal.url, "POST", "api/logout", { cookie: session })).status).toBe(415);
+    expect((await get("api/me", session)).status).toBe(200);
+    expect((await post("api/logout", {}, session)).status).toBe(200);
+    expect((await get("api/me", session)).status).toBe(401);
+    expect((await get("api/me", other)).status).toBe(200);
+  });
+
+  it("a change of two-step sign-in ends the other sessions of the account and goes in the audit; the session that made the change goes on", async () => {
+    const u = await account("twostep@example.com", { verified: true });
+    const other = await login("twostep@example.com");
+    const key = b32decode((await post("api/mfa/setup", {}, u.cookie)).json.secret);
+    // each code is one step after the last, so none is a used code
+    const code = (k: number) => totp(key, Math.floor(Date.now() / 30_000) + k);
+    const on = await post("api/mfa/enable", { code: code(-1) }, u.cookie);
+    expect(on.json.mfa).toBe(true);
+    expect((await get("api/me", other)).status).toBe(401);
+    expect((await get("api/me", u.cookie)).status).toBe(401);
+    const current = sessionOf(on)!;
+    expect((await get("api/me", current)).json).toMatchObject({ mfa: true });
+    expect((await post("api/mfa/recovery", { code: code(0) }, current)).json.recoveryCodes).toHaveLength(10);
+    const off = await post("api/mfa/disable", { code: code(1) }, current);
+    expect(off.json).toEqual({ mfa: false });
+    expect((await get("api/me", current)).status).toBe(401);
+    expect((await get("api/me", sessionOf(off)!)).json).toMatchObject({ mfa: false });
+    const audit = (await tenancy.audit({})).filter((e) => e.detail.email === "twostep@example.com").reverse();
+    expect(audit.map((e) => [e.action, e.actor])).toEqual([["user.mfa-on", "portal:twostep@example.com"], ["user.mfa-recovery", "portal:twostep@example.com"], ["user.mfa-off", "portal:twostep@example.com"]]);
+  });
+});
+
+describe("members", () => {
+  it("each change of a member or a role goes in the audit, with the actor, the member, and the change", async () => {
+    await tenancy.addTenant("audit-co", "audit-co", "test");
+    const owner = await account("owner@audit.example", { verified: true, tenant: "audit-co" });
+    expect((await post("api/members", { email: "pia@audit.example", role: "admin" }, owner.cookie)).status).toBe(200);
+    expect((await post("api/invites/remove", { email: "pia@audit.example" }, owner.cookie)).json).toEqual({ removed: true });
+    expect((await post("api/members", { email: "pia@audit.example", role: "reviewer" }, owner.cookie)).status).toBe(200);
+    const pia = await account("pia@audit.example", { verified: true });
+    expect((await post("api/invites/accept", { tenant: "audit-co" }, pia.cookie)).status).toBe(200);
+    expect((await post(`api/members/${pia.id}/role`, { role: "admin" }, owner.cookie)).status).toBe(200);
+    expect((await post(`api/members/${pia.id}/remove`, {}, owner.cookie)).status).toBe(200);
+    const by = "portal:owner@audit.example";
+    expect((await tenancy.audit({ tenant: "audit-co" })).reverse().slice(1).map((e) => [e.action, e.actor, e.detail])).toEqual([
+      ["member.invite", by, { email: "pia@audit.example", role: "admin" }],
+      ["member.uninvite", by, { email: "pia@audit.example" }],
+      ["member.invite", by, { email: "pia@audit.example", role: "reviewer" }],
+      ["member.join", "portal:pia@audit.example", { email: "pia@audit.example", role: "reviewer", by: "invite" }],
+      ["member.role", by, { member: pia.id, email: "pia@audit.example", from: "reviewer", to: "admin" }],
+      ["member.remove", by, { member: pia.id, email: "pia@audit.example", role: "admin" }],
+    ]);
+  });
+
+  it("invites and verification mails have a limit per address and per account", async () => {
+    await tenancy.addTenant("mail-co", "mail-co", "test");
+    const owner = await account("owner@mail.example", { verified: true, tenant: "mail-co" });
+    for (let i = 0; i < 20; i++) expect((await post("api/members", { email: `n${i}@mail.example`, role: "readonly" }, owner.cookie)).status).toBe(200);
+    expect((await post("api/members", { email: "n20@mail.example", role: "readonly" }, owner.cookie)).status).toBe(429);
+    const admin = await account("admin@mail.example", { verified: true, tenant: "mail-co" });
+    for (let i = 0; i < 3; i++) expect((await post("api/members", { email: "often@mail.example", role: "readonly" }, admin.cookie)).status).toBe(200);
+    expect((await post("api/members", { email: "often@mail.example", role: "readonly" }, admin.cookie)).status).toBe(429);
+    const unverified = await account("unsure@mail.example");
+    for (let i = 0; i < 3; i++) expect((await post("api/verify-email/resend", {}, unverified.cookie)).status).toBe(200);
+    expect((await post("api/verify-email/resend", {}, unverified.cookie)).status).toBe(429);
+  });
+});
+
+describe("a Stripe webhook changes a plan only as payment and the operator allow", () => {
+  const t0 = Math.floor(Date.now() / 1000);
+  let n = 0;
+  const hook = async (created: number, type: string, object: Record<string, unknown>) => {
+    const payload = JSON.stringify({ id: `evt_rule_${n++}`, created, type, data: { object } });
+    const t = Math.floor(Date.now() / 1000);
+    const signature = `t=${t},v1=${createHmac("sha256", WHSEC).update(`${t}.${payload}`).digest("hex")}`;
+    expect((await fetch(`${portal.url}stripe/webhook`, { method: "POST", headers: { "content-type": "application/json", "stripe-signature": signature }, body: payload })).status).toBe(200);
+  };
+  const checkout = (tenant: string, payment_status: string) => ({ id: `cs_${tenant}`, client_reference_id: tenant, customer: `cus_${tenant}`, subscription: `sub_${tenant}`, payment_status });
+  const state = async (tenant: string) => [(await tenancy.tenant(tenant))!.plan, (await store.billing(tenant))?.status];
+
+  it("a paid checkout raises the free plan only, and a subscription event leaves the plan that the operator set last", async () => {
+    await tenancy.addTenant("ent-co", "ent-co", "test");
+    await tenancy.setPlan("ent-co", "enterprise", "operator");
+    await hook(t0, "checkout.session.completed", checkout("ent-co", "paid"));
+    expect(await state("ent-co")).toEqual(["enterprise", "active"]);
+
+    await tenancy.addTenant("comp-co", "comp-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("comp-co", "paid"));
+    expect(await state("comp-co")).toEqual(["team", "active"]);
+    await tenancy.setPlan("comp-co", "team", "operator");
+    await hook(t0 + 1, "customer.subscription.deleted", { id: "sub_comp-co", status: "canceled" });
+    expect(await state("comp-co")).toEqual(["team", "canceled"]);
+  });
+
+  it("a checkout that is not paid yet changes no plan; the payment that follows decides", async () => {
+    await tenancy.addTenant("bank-co", "bank-co", "test");
+    await hook(t0, "checkout.session.completed", checkout("bank-co", "unpaid"));
+    expect(await state("bank-co")).toEqual(["free", "incomplete"]);
+    await hook(t0 + 1, "checkout.session.async_payment_failed", checkout("bank-co", "unpaid"));
+    expect(await state("bank-co")).toEqual(["free", "payment_failed"]);
+    await hook(t0 + 2, "checkout.session.async_payment_succeeded", checkout("bank-co", "paid"));
+    expect(await state("bank-co")).toEqual(["team", "active"]);
+  });
+
+  it("a cancellation that arrives before its checkout holds, also in the same second", async () => {
+    await tenancy.addTenant("quick-co", "quick-co", "test");
+    await hook(t0 + 5, "customer.subscription.deleted", { id: "sub_quick-co", status: "canceled", metadata: { tenant: "quick-co" } });
+    await hook(t0 + 5, "checkout.session.completed", checkout("quick-co", "paid"));
+    expect(await state("quick-co")).toEqual(["free", "canceled"]);
+    // once a subscription is on record, the metadata of another subscription does not replace it
+    await hook(t0 + 6, "customer.subscription.updated", { id: "sub_other", status: "active", metadata: { tenant: "quick-co" } });
+    expect([...(await state("quick-co")), (await store.billing("quick-co"))?.subscriptionId]).toEqual(["free", "canceled", "sub_quick-co"]);
   });
 });

@@ -184,12 +184,12 @@ describe("SAML", () => {
   });
 
   it("accepts a signed assertion and reads the identity", async () => {
-    await expect(validate(signed())).resolves.toEqual({ subject: "Alice@Acme.com", email: "alice@acme.com" });
+    await expect(validate(signed())).resolves.toMatchObject({ subject: "Alice@Acme.com", email: "alice@acme.com", assertionId: expect.stringMatching(/^_/) });
   });
 
   it("reads the email attribute when the NameID is not an email", async () => {
     const r = signed({ nameId: "opaque-7", nameFormat: "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent", email: "Bob@Acme.com" });
-    await expect(validate(r)).resolves.toEqual({ subject: "opaque-7", email: "bob@acme.com" });
+    await expect(validate(r)).resolves.toMatchObject({ subject: "opaque-7", email: "bob@acme.com" });
   });
 
   const good = signed();

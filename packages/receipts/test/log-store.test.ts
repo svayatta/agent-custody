@@ -335,6 +335,16 @@ describe("RateLimiter", () => {
     expect(r.take("k", 5000)).toBe(false);
     expect(r.take("other", 5000)).toBe(true);
   });
+
+  it("at the key limit forgets only keys whose allowance is full again, and refuses a new key while every key still waits", () => {
+    const r = new RateLimiter({ perSecond: 1 / 600, burst: 1 });
+    for (let i = 0; i < RateLimiter.MAX_KEYS; i++) r.take(`k${i}`, 0);
+    expect(r.take("new", 1000)).toBe(false);
+    expect(r.take("k0", 1000)).toBe(false);
+    // ten minutes on, every allowance is full again, so the old keys go and the new key gets its allowance
+    expect(r.take("new", 600_000)).toBe(true);
+    expect(r.take("new", 600_000)).toBe(false);
+  });
 });
 
 describe("PostgresLog over a pool", () => {

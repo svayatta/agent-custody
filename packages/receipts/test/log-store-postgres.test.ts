@@ -2,7 +2,8 @@
 // one database, as two instances of the hosted log would, each with its own pool. Clients append to both at once while
 // others poll GET /head. Afterwards every answer is measured against the table: an append's head is the table's root at
 // that size and its leaf is where the answer says, and every polled head is a root the table had. A head that fails
-// would be a log that signed two histories.
+// would be a log that signed two histories. The portal's member changes run here too, for the same reason: two
+// instances that change the owners of one tenant at once.
 // Postgres runs in Docker (the image the state package's pgvector test uses; any Postgres would do). Without a Docker
 // daemon the suite says so and skips, the way the language examples skip a missing toolchain; it never passes vacuously.
 import { execSync, spawnSync } from "node:child_process";
@@ -12,6 +13,7 @@ import { dsseVerify, generateKeyPair, type Envelope } from "../src/crypto.ts";
 import { leafHash, rootOf, verifyConsistency, verifyInclusion } from "../src/log.ts";
 import { postgresResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { PostgresLog, PostgresTenancy, type PostgresLike } from "../src/log-store.ts";
+import { PortalStore } from "../src/portal.ts";
 import type { TreeHead } from "../src/receipt.ts";
 
 const dockerUp = (() => {
@@ -121,4 +123,30 @@ describe.skipIf(!dockerUp)("the log on Postgres in Docker: two instances, concur
     expect(rootAt40).toBe(rootOf(leaves, 40));
     expect(verifyConsistency(40, rootAt40, 74, rootOf(leaves, 74), proof)).toBe(true);
   }, 120_000);
+
+  it("keeps an owner when two instances demote and remove the two owners of a tenant at once", async () => {
+    await new PostgresTenancy(pools[0]!).addTenant("two-owners", "two-owners.example.test");
+    const [one, two] = pools.map((p) => new PortalStore(p)) as [PortalStore, PortalStore];
+    const owners: string[] = [];
+    for (const email of ["a@two-owners.example", "b@two-owners.example"]) {
+      const u = await one.createUser(email, "a-long-enough-password");
+      await one.addMember(u.id, "two-owners", "owner");
+      owners.push(u.id);
+    }
+    expect(await two.members("two-owners")).toHaveLength(2);
+    // a third connection holds the table until both changes wait, so each starts before the other ends
+    const hold = await (pools[0] as Pool & { connect(): Promise<PostgresLike & { release(): void }> }).connect();
+    await hold.query("BEGIN");
+    await hold.query("LOCK TABLE portal_members IN SHARE MODE");
+    const changes = Promise.all([one.setRole("two-owners", owners[0]!, "admin"), two.removeMember("two-owners", owners[1]!)]);
+    for (let i = 0; i < 200; i++) {
+      const waiting = Number(((await pools[1]!.query("SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0] as { n: string }).n);
+      if (waiting >= 2) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await hold.query("COMMIT");
+    hold.release();
+    expect((await changes).sort()).toEqual([false, true]);
+    expect((await one.members("two-owners")).filter((m) => m.role === "owner")).toHaveLength(1);
+  }, 60_000);
 });

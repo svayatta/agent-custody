@@ -418,7 +418,7 @@ export interface TokenRecord {
 
 const sha256hex = (s: string) => createHash("sha256").update(s).digest("hex");
 
-export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.enable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "agent.register", "agent.update", "agent.revoke", "operator.add", "operator.revoke", "admin.denied"] as const;
+export const AUDIT_ACTIONS = ["tenant.add", "tenant.disable", "tenant.enable", "tenant.plan", "token.add", "token.revoke", "policy.add", "policy.remove", "sso.set", "sso.remove", "user.mfa-reset", "user.mfa-on", "user.mfa-off", "user.mfa-recovery", "member.invite", "member.uninvite", "member.join", "member.role", "member.remove", "agent.register", "agent.update", "agent.revoke", "operator.add", "operator.revoke", "admin.denied"] as const;
 
 /** One administrative action: who did what to which tenant, when. Written by every mutation and never deleted. */
 export interface AuditEntry {
@@ -487,11 +487,11 @@ export class PostgresTenancy {
     await q(`INSERT INTO ${this.prefix}audit (actor, action, tenant_id, detail) VALUES ($1, $2, $3, $4)`, [actor ?? "unattributed", action, tenantId, JSON.stringify(detail)]);
   }
 
-  /** Administrative actions, newest first; for one tenant when given, and only entries older than the id `before` when given. What the admin page shows and a tenant's export carries. */
-  async audit(opts: { tenant?: string; limit?: number; before?: number } = {}): Promise<AuditEntry[]> {
+  /** Administrative actions, newest first; for one tenant, one action, and only entries older than the id `before`, when given. What the admin page shows and a tenant's export carries. */
+  async audit(opts: { tenant?: string; limit?: number; before?: number; action?: AuditEntry["action"] } = {}): Promise<AuditEntry[]> {
     await this.init();
     const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? 200)), 1000);
-    const rows = (await this.client.query(`SELECT id, at, actor, action, tenant_id, detail FROM ${this.prefix}audit WHERE ($1::text IS NULL OR tenant_id = $1) AND ($2::bigint IS NULL OR id < $2) ORDER BY id DESC LIMIT ${limit}`, [opts.tenant ?? null, opts.before ?? null])).rows as Record<string, unknown>[];
+    const rows = (await this.client.query(`SELECT id, at, actor, action, tenant_id, detail FROM ${this.prefix}audit WHERE ($1::text IS NULL OR tenant_id = $1) AND ($2::bigint IS NULL OR id < $2) AND ($3::text IS NULL OR action = $3) ORDER BY id DESC LIMIT ${limit}`, [opts.tenant ?? null, opts.before ?? null, opts.action ?? null])).rows as Record<string, unknown>[];
     return rows.map((r) => ({ id: Number(r.id), at: new Date(r.at as string).toISOString(), actor: String(r.actor), action: r.action as AuditEntry["action"], tenantId: r.tenant_id === null || r.tenant_id === undefined ? null : String(r.tenant_id), detail: (typeof r.detail === "string" ? JSON.parse(r.detail) : r.detail) as Record<string, unknown> }));
   }
 
@@ -797,18 +797,28 @@ export class RateLimiter {
     this.perSecond = opts.perSecond ?? 50;
     this.burst = opts.burst ?? 100;
   }
-  /** Takes one unit for the key; false when the key must wait. */
+  private level(b: { tokens: number; at: number }, now: number): number {
+    return Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
+  }
+  /**
+   * Takes one unit for the key; false when the key must wait. At most 10,000 keys are kept. A key is forgotten only
+   * when its allowance is full again, so a key that must wait is never forgotten. While every kept key still has a
+   * spent allowance, a new key is refused.
+   */
   take(key: string, now = Date.now()): boolean {
-    const b = this.buckets.get(key) ?? { tokens: this.burst, at: now };
-    b.tokens = Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
-    b.at = now;
-    if (b.tokens < 1) {
+    let b = this.buckets.get(key);
+    if (!b) {
+      // ponytail: a full scan per new key at the limit; a queue ordered by refill time if the scan shows in a profile
+      if (this.buckets.size >= RateLimiter.MAX_KEYS) for (const [k, v] of this.buckets) if (this.level(v, now) >= this.burst) this.buckets.delete(k);
+      if (this.buckets.size >= RateLimiter.MAX_KEYS) return false;
+      b = { tokens: this.burst, at: now };
       this.buckets.set(key, b);
-      return false;
     }
+    b.tokens = this.level(b, now);
+    b.at = now;
+    if (b.tokens < 1) return false;
     b.tokens -= 1;
-    this.buckets.set(key, b);
-    if (this.buckets.size > 10_000) for (const [k, v] of this.buckets) if (now - v.at > 60_000) this.buckets.delete(k);
     return true;
   }
+  static readonly MAX_KEYS = 10_000;
 }
