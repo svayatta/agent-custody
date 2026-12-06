@@ -4,13 +4,13 @@
 // grant exactly as for a direct one, and the receipt names the sub-agent, the principal, and carries the chain.
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyToPem } from "../src/crypto.ts";
 import { createDelegation, delegateFrom, describeChain, verifyDelegation } from "../src/delegation.ts";
 import { didKeyOf } from "../src/did-key.ts";
-import { createGatewayHost, RECEIPT_META_KEY } from "../src/gateway.ts";
+import { AGENT_META_KEY, CHAIN_META_KEY, createGatewayHost, RECEIPT_META_KEY } from "../src/gateway.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { simulatePolicy } from "../src/simulate.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
@@ -94,6 +94,33 @@ describe("delegation chains", () => {
       expect(formatReport(report)).toContain("delegation chain to the principal");
       // a stranger's chain gets no session
       expect(() => host.open(createDelegation(generateKeyPair(), { version: "0.1", principal: "user_456", agent: "z", scopes: ["stripe.refund"], issuedAt: iso(now), expiresAt: iso(now + hour), parent }))).toThrow(/not signed by planner's key/);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("a gateway sends the upstream the agent ids of the verified chain, root first, and sends no chain that the caller supplied", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "chain-meta-")));
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    cfg.upstream = { command: process.execPath, args: ["--import", "tsx", resolve(import.meta.dirname, "..", "scripts", "fake-echo.ts")] };
+    delete cfg.facts;
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    writeFileSync(join(fx.dir, "policy.cedar"), `permit(principal, action == Action::"echo.say", resource);\n`);
+    const principalKey = loadPrivateKey(join(fx.dir, "keys", "principal.key"));
+    const planner = generateKeyPair();
+    const parent = createDelegation(principalKey, { version: "0.1", principal: "user_456", agent: "planner", scopes: ["echo.say"], issuedAt: iso(now - hour), expiresAt: iso(now + hour), agentKey: publicKeyToPem(planner.publicKey) });
+    const child = delegateFrom(parent, planner, { agent: "refunder", scopes: ["echo.say"] });
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    try {
+      const forged = { [AGENT_META_KEY]: "admin", [CHAIN_META_KEY]: ["admin"] };
+      const sent = async (session: ReturnType<typeof host.open>) => {
+        const r = await session.handleCall({ name: "echo.say", arguments: { text: "hi" }, _meta: forged });
+        expect(r.isError).toBeFalsy();
+        return JSON.parse((r.content[0] as { text: string }).text).meta;
+      };
+      expect(await sent(host.open(child))).toMatchObject({ [AGENT_META_KEY]: "refunder", [CHAIN_META_KEY]: ["planner", "refunder"] });
+      // a grant that the principal signed has a chain of one id
+      expect(await sent(host.open(parent))).toMatchObject({ [AGENT_META_KEY]: "planner", [CHAIN_META_KEY]: ["planner"] });
     } finally {
       await host.close();
     }
