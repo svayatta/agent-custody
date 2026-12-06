@@ -312,6 +312,7 @@ const INDEXES: [string, string][] = [
 
 /** SQLite's result code for a database that another connection has locked; the extended codes keep it in their low byte. */
 const SQLITE_BUSY = 5;
+const busy = (e: unknown): boolean => (((e as { errcode?: number }).errcode ?? 0) & 0xff) === SQLITE_BUSY;
 
 export class SqliteStore implements EventStore {
   readonly kind = "sqlite";
@@ -416,15 +417,21 @@ export class SqliteStore implements EventStore {
         this.db.exec("BEGIN IMMEDIATE");
         return;
       } catch (e) {
-        if ((((e as { errcode?: number }).errcode ?? 0) & 0xff) !== SQLITE_BUSY) throw e;
+        if (!busy(e)) throw e;
         if (Date.now() > deadline) throw new Error(`sqlite: another connection holds the write lock of ${this.location}, so the ledger is not written`);
       }
       await pause();
     }
   }
   async close(): Promise<void> {
-    this.db.exec("PRAGMA optimize");
-    this.db.close();
+    try {
+      // The refresh of the statistics takes the write lock. While another connection holds it, a later close refreshes them.
+      this.db.exec("PRAGMA optimize");
+    } catch (e) {
+      if (!busy(e)) throw e;
+    } finally {
+      this.db.close();
+    }
   }
 }
 

@@ -106,6 +106,27 @@ describe("storage backends", () => {
     }
   });
 
+  // A process closes its ledger when its writes have committed, and another process may be writing at that moment.
+  // The close refreshes the statistics, which takes the write lock. The refresh can wait for a later close, but the
+  // close must let go of the database and must not fail a caller whose writes are in.
+  it("sqlite: close lets go of the database, and does not fail, while another connection holds the write lock", async () => {
+    const f = join(dir(), "closing.sqlite");
+    const store = new SqliteStore(f);
+    await new Ledger(store).assert({ subject: "s", predicate: "p", value: 1, space: "org", actor: "x" });
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as { DatabaseSync: new (p: string) => { exec(sql: string): void; prepare(sql: string): { all(): unknown[] }; close(): void } };
+    const other = new DatabaseSync(f);
+    // The table has grown since its statistics were taken, so the close has statistics to refresh.
+    expect(other.prepare("PRAGMA optimize(-1)").all()).not.toEqual([]);
+    other.exec("BEGIN IMMEDIATE");
+    try {
+      await store.close();
+      await expect(store.count()).rejects.toThrow(/not open/);
+    } finally {
+      other.exec("ROLLBACK");
+      other.close();
+    }
+  });
+
   it("export writes the auditable JSONL from a SQLite ledger, and a JSONL ledger reads it back identically", async () => {
     const d = dir();
     const l = new Ledger(join(d, "ledger.sqlite"));
