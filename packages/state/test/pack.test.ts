@@ -1,11 +1,11 @@
 // The pack is the artefact counsel gets. It must verify as a whole, and fail as a whole when any receipt in it is
 // touched or any cited receipt is absent.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createDelegation, createGateway, generateKeyPair, loadPublicKey, RECEIPT_META_KEY, writeKeyPair, loadConfig } from "@agent-custody/receipts";
+import { createDelegation, createGateway, createIssuer, digestOf, generateKeyPair, loadPublicKey, RECEIPT_META_KEY, writeKeyPair, loadConfig, type ReceiptBundle, type ReceiptPredicate } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
 import { buildPack, signPack, verifyPack } from "../src/pack.ts";
 import { serveMemoryHttp } from "../src/http.ts";
@@ -44,7 +44,8 @@ describe("custody pack", () => {
     expect(Object.keys(pack.receipts).length).toBeGreaterThanOrEqual(5);
     // the fact itself is erased in the pack; the receipts inside still carry what was said at the time, as documented
     expect(pack.fact?.value).toBeNull();
-    expect(pack.fact?.forgotten?.digestKind).toBe("sha256");
+    // the server has no forget key, so the forget keeps no digest
+    expect(pack.fact?.forgotten?.digestKind).toBe("none");
 
     const keys = { issuerKeys: [loadPublicKey(join(dir, "keys", "gateway.pub"))], principalKeys: [loadPublicKey(join(dir, "keys", "principal.pub"))] };
     const env = signPack(pack, generateKeyPairFrom(packKey.keyFile));
@@ -104,7 +105,67 @@ describe("custody pack", () => {
       delete process.env.PACK_LAG_TOKEN;
     }
   });
+
+  it("certifies a forget that memory.sweep made, and never takes an <id>.authorization.json for the receipt", async () => {
+    const { gw, gatewayKp, receipts, ledgerFile, keys } = await memoryGateway(["memory.write", "memory.sweep"]);
+    const w = await gw.handleCall({ name: "memory.write", arguments: { subject: "person:3", predicate: "email", value: "kim@example.com", space: "team:support" } });
+    const factId = value(w).fact.factId;
+    const swept = await gw.handleCall({ name: "memory.sweep", arguments: { reason: "90-day retention", before: new Date(Date.now() + 1000).toISOString() } });
+    await gw.close();
+    expect(value(swept).forgotten.map((f: { factId: string }) => f.factId)).toEqual([factId]);
+    const pack = await buildPack(new Ledger(ledgerFile), receipts, factId);
+    expect(pack.forget).toMatchObject({ receiptId: String(swept._meta?.[RECEIPT_META_KEY]), verification: {}, removedFrom: [] });
+    const packKp = generateKeyPair();
+    expect(verifyPack(signPack(pack, packKp), [packKp], keys).checks.filter((c) => !c.ok)).toEqual([]);
+
+    // A gateway that stops after it forwards a call leaves <id>.authorization.json and no <id>.json. The receipt is missing, and the pack says so.
+    const writeId = String(w._meta?.[RECEIPT_META_KEY]);
+    const { execution: _execution, ...authorized } = predicateOf(join(receipts, `${writeId}.json`));
+    await createIssuer(gatewayKp, receipts, join(receipts, "..", "other-log.jsonl")).authorize(authorized);
+    rmSync(join(receipts, `${writeId}.json`));
+    const without = await buildPack(new Ledger(ledgerFile), receipts, factId);
+    expect(without.receipts[writeId]).toBeUndefined();
+    expect(without.missingReceipts).toContain(writeId);
+  });
+
+  it("does not take a forget as certified from another tool's receipt, whatever the shape of its result", async () => {
+    const { gw, gatewayKp, receipts, ledgerFile, keys } = await memoryGateway(["memory.write", "crm.note"]);
+    const w = await gw.handleCall({ name: "memory.write", arguments: { subject: "person:4", predicate: "email", value: "ash@example.com", space: "team:support" } });
+    await gw.close();
+    const factId = value(w).fact.factId;
+    // A signed receipt of another tool whose result has the shape of a forget's.
+    const p = predicateOf(join(receipts, `${String(w._meta?.[RECEIPT_META_KEY])}.json`));
+    const result = { content: [{ type: "text", text: JSON.stringify({ factId, erasedFromLedger: true }) }] };
+    p.receiptId = "00000000-0000-4000-8000-000000000001";
+    p.tool.name = "crm.note";
+    p.execution = { ...p.execution, result, resultDigest: digestOf(result) } as ReceiptPredicate["execution"];
+    await createIssuer(gatewayKp, receipts, join(receipts, "..", "other-log.jsonl")).issue(p);
+    const ledger = new Ledger(ledgerFile);
+    await ledger.forget({ factId, actor: "dpo", reason: "request", source: { receiptId: p.receiptId } });
+    const pack = await buildPack(ledger, receipts, factId);
+    const packKp = generateKeyPair();
+    const checks = verifyPack(signPack(pack, packKp), [packKp], keys).checks;
+    expect(checks.filter((c) => !c.ok)).toEqual([{ name: "forget receipt names this fact and records the erasure", ok: false, detail: "the receipt is not a memory.forget or memory.sweep result for this fact" }]);
+  });
 });
+
+/** A gateway in front of the memory server over stdio, with a grant for these tools. */
+async function memoryGateway(scopes: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "pack-gw-"));
+  const gatewayKp = generateKeyPair();
+  const principalKp = generateKeyPair();
+  writeKeyPair(gatewayKp, join(dir, "keys"), "gateway");
+  writeKeyPair(principalKp, join(dir, "keys"), "principal");
+  const now = Date.now();
+  writeFileSync(join(dir, "grant.json"), JSON.stringify(createDelegation(principalKp, { version: "0.1", principal: "user_456", agent: "support-agent", scopes, issuedAt: new Date(now - 1000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() })));
+  writeFileSync(join(dir, "policy.cedar"), `permit(principal, action, resource);\n`);
+  const ledgerFile = join(dir, "ledger.jsonl");
+  writeFileSync(join(dir, "gateway.json"), JSON.stringify({ identity: { keyFile: "keys/gateway.key" }, upstream: { command: process.execPath, args: [join(import.meta.dirname, "..", "src", "cli.ts"), "serve", "--ledger", ledgerFile] }, grantFile: "grant.json", trustedPrincipalKeys: ["keys/principal.pub"], policyFile: "policy.cedar", receiptsDir: "receipts", logFile: "log.jsonl" }));
+  const gw = await createGateway(loadConfig(join(dir, "gateway.json")));
+  return { gw, gatewayKp, ledgerFile, receipts: join(dir, "receipts"), keys: { issuerKeys: [gatewayKp], principalKeys: [principalKp] } };
+}
+
+const predicateOf = (file: string): ReceiptPredicate => JSON.parse(Buffer.from((JSON.parse(readFileSync(file, "utf8")) as ReceiptBundle).envelope.payload, "base64").toString()).predicate;
 
 import { loadPrivateKey } from "@agent-custody/receipts";
 function generateKeyPairFrom(keyFile: string) {

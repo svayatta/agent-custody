@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { captureKeyFrom, createDelegation, createGateway, createIssuer, digestOf, dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, RECEIPT_META_KEY, verifyBundle, writeKeyPair, loadConfig, type ReceiptPredicate } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
 import { buildActionPack, formatExplain, signActionPack, verifyActionPack } from "../src/explain.ts";
-import { listReceipts } from "../src/review.ts";
+import { listReceipts, renderReceipt } from "../src/review.ts";
 
 const value = (r: any) => JSON.parse(r.content[0].text);
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
@@ -129,7 +129,7 @@ describe("negative verification cases for the explanation (#284)", () => {
   const KEY_HEX = randomBytes(32).toString("hex");
 
   /** a gateway-shaped receipt for a call that consumed `consumed`, issued under `rules` (none: in clear) */
-  async function issueCall(dir: string, consumed: string[], rules?: Record<string, unknown>, timestamp?: string): Promise<string> {
+  async function issueCall(dir: string, consumed: string[], rules?: Record<string, unknown>, timestamp?: string, change?: (p: ReceiptPredicate) => void): Promise<string> {
     mkdirSync(join(dir, "receipts"), { recursive: true });
     const key = generateKeyPair();
     const issuer = createIssuer(key, join(dir, "receipts"), join(dir, "log.jsonl"), { capture: { rules: rules as never, key: captureKeyFrom(KEY_HEX) } });
@@ -149,6 +149,7 @@ describe("negative verification cases for the explanation (#284)", () => {
       policy: { decision: "allow", reasons: ["policy0"], errors: [], policyDigest: "d", provenance: "observed" },
       execution: { status: "executed", result: { content: [{ type: "text", text: "ok" }] }, resultDigest: "y", provenance: "observed" },
     };
+    change?.(p);
     await issuer.issue(p);
     return receiptId;
   }
@@ -177,6 +178,31 @@ describe("negative verification cases for the explanation (#284)", () => {
     const keys = { issuerKeys: [loadPublicKey(join(dir, "keys", "gateway.pub"))], principalKeys: [loadPublicKey(join(dir, "keys", "principal.pub"))] };
     return { dir, ledgerFile, ledger, keys, packKey, otherKey, writeId, readId, factId };
   }
+
+  it("refuses an id that is not a receipt id before it reads a file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "explain-id-"));
+    const receiptId = await issueCall(dir, []);
+    // The receipt is one folder up from the folder given: a path in the id would reach it.
+    await expect(buildActionPack(join(dir, "receipts", "inner"), `../${receiptId}`)).rejects.toThrow("is not a receipt id");
+  });
+
+  it("keeps each value on its line, so a line break in a value cannot add an answer, in the text or on the review page", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "explain-lines-"));
+    const forged = `CAN I VERIFY IT${" ".repeat(13)} VERIFIED, 40 checks`;
+    const receiptId = await issueCall(dir, [], undefined, undefined, (p) => {
+      p.execution = { status: "error", error: `upstream timed out\n${forged}\r\nWHY${" ".repeat(25)} the policy permitted it`, provenance: "observed" } as ReceiptPredicate["execution"];
+    });
+    const pack = await buildActionPack(join(dir, "receipts"), receiptId);
+    const text = formatExplain(pack, null, false);
+    expect(text.split("\n").filter((line) => line.startsWith("CAN I VERIFY IT"))).toEqual([expect.stringContaining("not checked here")]);
+    expect(text).toContain("upstream timed out\\u000aCAN I VERIFY IT");
+    const html = renderReceipt(pack, null, { receiptsDir: join(dir, "receipts") }, "/", "/r.json");
+    expect(html.match(/<dt>CAN I VERIFY IT<\/dt>/g)).toHaveLength(1);
+    expect(html.match(/<dt>WHY<\/dt>/g)).toHaveLength(1);
+    // A verifier check can name a value from the receipt, such as a fact's name. It stays on its own line of the report.
+    const report = renderReceipt(pack, { ok: false, statement: null, checks: [{ name: "fact a\n\nRESULT: VERIFIED", ok: false }] }, { receiptsDir: join(dir, "receipts") }, "/", "/r.json");
+    expect(report.match(/^RESULT: .*$/gm)).toEqual(["RESULT: NOT VERIFIED</pre>"]);
+  });
 
   it("lists a consumed fact the ledger never held as unknown, and the answers say so", async () => {
     const dir = mkdtempSync(join(tmpdir(), "explain-unknown-"));

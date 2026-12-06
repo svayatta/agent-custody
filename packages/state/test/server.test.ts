@@ -938,7 +938,7 @@ describe("repair: store entries whose ledger append failed", () => {
     const vec = memoryStore("vec");
     const client = await connect(ledger, [vec]);
     const fact = value((await client.callTool(write("acct:20"))) as CallToolResult).fact;
-    const forget = (factId: string) => client.callTool({ name: "memory.forget", arguments: { factId, reason: "request" } }) as Promise<CallToolResult>;
+    const forget = (factId: string) => client.callTool({ name: "memory.forget", arguments: { factId, reason: "request", keepDigest: true } }) as Promise<CallToolResult>;
     const first = await forget(fact.factId);
     expect(first.isError).toBe(true);
     expect((first.content[0] as { text: string }).text).toMatch(/the forget is recorded, but the value is still held by ledger: the checkpoint did not complete/);
@@ -967,7 +967,7 @@ describe("repair: store entries whose ledger append failed", () => {
     const vec = memoryStore("vec");
     const client = await connect(ledger, [vec]);
     const fact = value((await client.callTool(write("acct:22"))) as CallToolResult).fact;
-    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString() } }) as Promise<CallToolResult>;
+    const sweep = () => client.callTool({ name: "memory.sweep", arguments: { reason: "retention", before: new Date(Date.now() + 3600_000).toISOString(), keepDigest: true } }) as Promise<CallToolResult>;
     const first = await sweep();
     expect(first.isError).toBe(true);
     expect((first.content[0] as { text: string }).text).toMatch(/swept the ledger, but some values are still held: ledger: the checkpoint did not complete/);

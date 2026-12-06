@@ -167,7 +167,7 @@ describe("write-through stores", () => {
 
   it("forgetting erases the value from the ledger and removes it from both stores; the result is the certificate", async () => {
     const w = value((await client.callTool({ name: "memory.write", arguments: { subject: "person:9", predicate: "email", value: "dana@example.com", space: "team:support" } })) as CallToolResult);
-    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "deletion request" } })) as CallToolResult);
+    const r = value((await client.callTool({ name: "memory.forget", arguments: { factId: w.fact.factId, reason: "deletion request", keepDigest: true } })) as CallToolResult);
     expect(r).toMatchObject({ factId: w.fact.factId, erasedFromLedger: true, stillHeld: [] });
     expect(r.removedFrom.sort()).toEqual(["mem0", "zep"]);
     expect(r.valueDigest).toMatch(/^[0-9a-f]{64}$/);

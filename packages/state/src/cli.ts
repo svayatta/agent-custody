@@ -99,7 +99,7 @@ async function unvouched(ledger: Ledger) {
 const USAGE = `agent-custody-memory <command>
 
   serve --ledger <ledger.jsonl|ledger.sqlite|postgres://…> [--allow-direct] [--key <memory.key>] [--forget-key-env NAME] [--retention 'org=P365D,team:*=P90D']
-                                                   --forget-key-env names a secret kept outside the ledger; forgotten values then leave an HMAC, not a guessable hash.
+                                                   --forget-key-env names a secret kept outside the ledger; forgotten values then leave an HMAC. Without it, no digest.
                                                    the memory server over stdio; run it as the receipts gateway's upstream.
                                                    --key signs every result for its receipt, so executions verify as attested by this server.
                                                    By default it refuses calls that did not come through the gateway.
@@ -172,7 +172,7 @@ async function main(argv: string[]): Promise<number> {
       if (!values.ledger) throw new Error("serve needs --ledger");
       const ledger = new Ledger(values.ledger, forgetKeyFrom(values["forget-key-env"]));
       // Printed after the startup line, which supervisors and tests read first for the address.
-      const digestWarning = values["forget-key-env"] ? "" : "agent-custody-memory: no --forget-key-env; forgotten values leave a plain sha256, which is guessable for short values. Set a forget key, or forget with keepDigest false.";
+      const digestWarning = values["forget-key-env"] ? "" : "agent-custody-memory: no --forget-key-env; forgotten values leave no digest, unless a forget asks for a plain sha256 with keepDigest true, which is guessable for short values. Set a forget key to keep a keyed digest.";
       const identity = values.key ? loadPrivateKey(values.key) : undefined;
       const retention = values.retention ? parseRetention(values.retention) : undefined;
       const common = { requireGateway: !values["allow-direct"], ...(identity ? { identity } : {}), ...(retention ? { retention } : {}) };

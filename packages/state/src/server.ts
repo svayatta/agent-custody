@@ -71,7 +71,7 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "memory.forget",
-    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key; none when keepDigest is false), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value, or while the ledger's own store could not reclaim it (erasedFromLedger is then false); a second forget of that fact asks the stores again, runs the reclaim again, and adds no second event.",
+    description: "Erase a fact's value: from the ledger file, keeping only its digest (keyed when the server has a forget key; without a key, a plain digest only when keepDigest is true; none when keepDigest is false), and from every store behind the server. The fact stops being believed. The receipt for this call, with the result the gateway observed, is the certificate that the erasure happened. The result is an error while a store still holds the value, or while the ledger's own store could not reclaim it (erasedFromLedger is then false); a second forget of that fact asks the stores again, runs the reclaim again, and adds no second event.",
     inputSchema: { type: "object", properties: { factId: str, reason: str, keepDigest: { type: "boolean" } }, required: ["factId", "reason"] },
   },
   {
