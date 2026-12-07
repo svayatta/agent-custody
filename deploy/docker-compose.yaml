@@ -17,8 +17,8 @@ services:
     build:
       context: .
       args:
-        AGENT_CUSTODY_VERSION: ${AGENT_CUSTODY_VERSION:-0.18.0}
-    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.0}
+        AGENT_CUSTODY_VERSION: ${AGENT_CUSTODY_VERSION:-0.18.1}
+    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.1}
     restart: unless-stopped
     environment:
       ROLE: signer
@@ -43,8 +43,8 @@ services:
     build:
       context: .
       args:
-        AGENT_CUSTODY_VERSION: ${AGENT_CUSTODY_VERSION:-0.18.0}
-    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.0}
+        AGENT_CUSTODY_VERSION: ${AGENT_CUSTODY_VERSION:-0.18.1}
+    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.1}
     restart: unless-stopped
     # each service gets the variables listed here and no others: .env is not passed whole
     environment:
@@ -98,7 +98,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.0}
+    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.1}
     restart: unless-stopped
     # no SIGNER_TOKEN, and not on the signer's network
     environment:
@@ -181,7 +181,7 @@ services:
   log-file:
     # The file-backed reference server alone: one tenant, no Postgres. What deploy/ was before phase 2.
     profiles: ["file"]
-    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.0}
+    image: ghcr.io/svayatta/agent-custody-log:${AGENT_CUSTODY_VERSION:-0.18.1}
     restart: unless-stopped
     env_file:
       - path: .env
