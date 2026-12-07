@@ -205,8 +205,12 @@ describe("sqlite: a ledger written before the query columns existed", () => {
   const old = (): string => {
     const f = join(dir(), "old.sqlite");
     const db = new Sqlite(f);
+    // The file as 0.1.8 and 0.1.9 left it: in WAL mode, with two indexes. Otherwise a held write lock stops the open
+    // before the migration, or hides a migration that the open skipped.
+    db.exec("PRAGMA journal_mode = WAL");
     db.exec("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, tx_time TEXT NOT NULL, fact_id TEXT NOT NULL, json TEXT NOT NULL)");
-    const assert = { eventId: "e1", kind: "assert", txTime: "2026-09-01T00:00:00.000Z", fact: { factId: "f1", subject: "acct:1", predicate: "plan", value: "pro", space: "org", actor: "x", source: { receiptId: null }, provenance: "attested", validFrom: "2026-09-01T00:00:00.000Z", validTo: null, confidence: null }, supersedes: null };
+    db.exec("CREATE INDEX events_fact ON events(fact_id); CREATE INDEX events_tx ON events(tx_time)");
+    const assert ={ eventId: "e1", kind: "assert", txTime: "2026-09-01T00:00:00.000Z", fact: { factId: "f1", subject: "acct:1", predicate: "plan", value: "pro", space: "org", actor: "x", source: { receiptId: null }, provenance: "attested", validFrom: "2026-09-01T00:00:00.000Z", validTo: null, confidence: null }, supersedes: null };
     const replacement = { ...assert, eventId: "e2", txTime: "2026-09-02T00:00:00.000Z", fact: { ...assert.fact, factId: "f2", value: "enterprise", validFrom: "2026-09-02T00:00:00.000Z" }, supersedes: "f1" };
     for (const e of [assert, replacement]) db.prepare("INSERT INTO events (event_id, kind, tx_time, fact_id, json) VALUES (?, ?, ?, ?, ?)").run(e.eventId, e.kind, e.txTime, e.fact.factId, JSON.stringify(e));
     db.close();
