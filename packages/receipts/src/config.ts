@@ -253,6 +253,23 @@ export const GatewayConfigSchema = strict({
   /** the one grant a stdio gateway serves; over HTTP each connection presents its own, and this is not needed */
   grantFile: z.string().optional(),
   trustedPrincipalKeys: z.array(z.string()).min(1),
+  /**
+   * over HTTP, the origins of the browser pages the gateway serves, e.g. ["https://app.example.com"]. A request with any
+   * other Origin header gets 403, and with none listed so does every request that has one. A request without Origin is served
+   */
+  allowedOrigins: z.array(z.string().refine((o) => {
+    try {
+      const u = new URL(o);
+      return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && u.pathname === "/" && !u.search && !u.hash;
+    } catch {
+      return false;
+    }
+  }, { message: "an origin is http or https, a host, and a port if it is not the default, with no path, query, or credentials" }).transform((o) => new URL(o).origin)).optional(),
+  /**
+   * over HTTP, the Host values the gateway serves, each host or host:port (e.g. "gateway.example.com"), checked on any bind.
+   * Without it, the Host is checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the gateway's port are served
+   */
+  allowedHosts: z.array(z.string().refine((h) => /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) && URL.canParse(`http://${h}`), { message: "a Host is a name or an address, and a port if clients send one, with no scheme, path, wildcard, or spaces" }).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */

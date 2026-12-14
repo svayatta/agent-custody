@@ -455,6 +455,10 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     add("ok", "grant", "no grantFile: each connection over HTTP presents its own grant");
   }
 
+  // the HTTP front, against DNS rebinding
+  add("ok", "allowedOrigins", cfg.allowedOrigins?.length ? `over HTTP, a request with an Origin header is served only from ${cfg.allowedOrigins.join(", ")}` : "over HTTP, every request with an Origin header gets 403: allowedOrigins lists no origin. Browsers send Origin; an MCP client that is not a browser sends none and is served");
+  add("ok", "allowedHosts", cfg.allowedHosts ? `over HTTP, the Host must be ${cfg.allowedHosts.join(", ")} on any bind; on a loopback bind, 127.0.0.1, localhost, and [::1] at the gateway's port are served too` : "allowedHosts is not set: over HTTP on a loopback bind (--host 127.0.0.1, the default), the Host must be 127.0.0.1, localhost, or [::1] at the gateway's port; on any other bind, such as the image's 0.0.0.0, the Host check is off");
+
   // what a log outage costs
   if (cfg.strict) add("ok", "strict", "strict mode: every call is precommitted to a remote, hash-only log with pinned keys, and no receipt goes to the outbox");
   else {
