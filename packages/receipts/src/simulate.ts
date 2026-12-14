@@ -62,7 +62,7 @@ export interface SimulationOptions {
 
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-const windows = (v: unknown) => !!v && typeof v === "object" && Number.isSafeInteger((v as { burst?: unknown }).burst) && Number.isSafeInteger((v as { minute?: unknown }).minute);
+const windows = (v: unknown) => !!v && typeof v === "object" && ["burst", "minute", "day"].every((w) => Number.isSafeInteger((v as Record<string, unknown>)[w]));
 /** The gateway's counts, as it gave them to the policy as `context.rate`. */
 const rateCounts = (v: unknown) => !!v && typeof v === "object" && windows((v as { agent?: unknown }).agent) && windows((v as { tool?: unknown }).tool);
 

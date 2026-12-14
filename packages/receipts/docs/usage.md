@@ -228,11 +228,15 @@ An agent that calls a tool in a loop can use up an API's quota before anyone not
 
 ```json
 {
-  "rateLimits": { "agent": { "minute": 60 }, "tools": { "stripe.refund": { "burst": 2, "minute": 10 } } }
+  "rateLimits": { "agent": { "minute": 60 }, "tools": { "stripe.refund": { "burst": 2, "minute": 10, "day": 1000 } } }
 }
 ```
 
-Here each agent may make 60 calls a minute, and `stripe.refund` takes at most 2 calls in 10 seconds and 10 in a minute from all agents together. The call that would pass a limit is refused before the policy runs, in observe mode too, nothing goes upstream, and the receipt names the limit. The refused call is not counted, so the agent gets through again as its older calls leave the window, and its refusals do not use up the other agents' share of a tool.
+Here each agent may make 60 calls a minute, and `stripe.refund` takes at most 2 calls in 10 seconds, 10 in a minute, and 1,000 in 24 hours from all agents together. The call that would pass a limit is refused before the policy runs, in observe mode too, nothing goes upstream, and the receipt names the limit. The refused call is not counted, so the agent gets through again as its older calls leave the window, and its refusals do not use up the other agents' share of a tool.
+
+A call counts once it is past the limits, whatever happens to it next. That includes a call the policy denies, one the upstream fails, one the log withholds, and one that waits for a human approval: its retry, once approved, counts again. Set the limits with room for these.
+
+The agent count is kept by the agent id that the grant names, the first agent's for a delegated grant. Two principals that grant the same agent id share one count. A limit on a tool counts the calls of every agent to it, whatever their ids, so it is the backstop.
 
 The counts also go to the policy as `context.rate`, so a Cedar rule can decide by them, and observe mode can try such a rule before it becomes a limit. `{}` turns the counts on with no limit.
 

@@ -7,16 +7,16 @@ import type { AddressInfo } from "node:net";
 import { mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { isCommitment } from "../src/capture.ts";
 import { GatewayConfigSchema, loadConfig } from "../src/config.ts";
-import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope } from "../src/crypto.ts";
-import { createDelegation } from "../src/delegation.ts";
+import { generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyToPem, writeKeyPair, type Envelope } from "../src/crypto.ts";
+import { createDelegation, delegateFrom, grantDigest, type Delegation } from "../src/delegation.ts";
 import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "../src/door-core.ts";
-import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost } from "../src/gateway.ts";
+import { createGatewayHost, RECEIPT_META_KEY, revokeGrant, type Gateway, type GatewayHost, type GatewayOptions } from "../src/gateway.ts";
 import { grantHeader, serveHttp } from "../src/gateway-http.ts";
 import { policyDigest } from "../src/policy.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "../src/receipt.ts";
@@ -50,7 +50,7 @@ interface RateGateway {
 }
 
 /** The gateway fixture's keys, grant, policy, and refund fact, in front of the stand-in API as a REST upstream. */
-async function rateGateway(edit: (cfg: Record<string, any>) => void, policy = POLICY): Promise<RateGateway> {
+async function rateGateway(edit: (cfg: Record<string, any>) => void, policy = POLICY, options: GatewayOptions = {}): Promise<RateGateway> {
   const fx = buildFixture(mkdtempSync(join(tmpdir(), "rate-limits-")));
   writeKeyPair(generateKeyPair(), join(fx.dir, "keys"), "human");
   writeFileSync(join(fx.dir, "policy.cedar"), policy);
@@ -64,7 +64,7 @@ async function rateGateway(edit: (cfg: Record<string, any>) => void, policy = PO
   writeFileSync(fx.configFile, JSON.stringify(cfg));
   let host: GatewayHost;
   try {
-    host = await createGatewayHost(loadConfig(fx.configFile));
+    host = await createGatewayHost(loadConfig(fx.configFile), options);
   } catch (e) {
     api.server.close();
     throw e;
@@ -87,9 +87,9 @@ async function rateGateway(edit: (cfg: Record<string, any>) => void, policy = PO
 }
 
 /** A grant from the fixture's principal for another agent, with the same scopes. */
-const grantFor = (fx: Fixture, agent: string) => createDelegation(loadPrivateKey(join(fx.dir, "keys", "principal.key")), {
+const grantFor = (fx: Fixture, agent: string, more: Partial<Delegation> = {}) => createDelegation(loadPrivateKey(join(fx.dir, "keys", "principal.key")), {
   version: "0.1", principal: "user_456", agent, scopes: ["customer.lookup", "stripe.refund"],
-  issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 3600_000).toISOString(), ...more,
 });
 const lookup = { name: "customer.lookup", arguments: { customer_id: "cust_123" } };
 const refund = (amount: number) => ({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount } });
@@ -138,7 +138,7 @@ describe("gateway rate limits", () => {
       expect(refused.execution).toMatchObject({ status: "denied", reason: limit });
       expect(refused.facts).toEqual({});
       // the counts this call would have made: a refused call is not counted, so the next one is refused at 4 again
-      expect(refused.rate).toEqual({ agent: { burst: expect.any(Number), minute: 4 }, tool: { burst: expect.any(Number), minute: 4 }, provenance: "observed" });
+      expect(refused.rate).toEqual({ agent: { burst: expect.any(Number), minute: 4, day: 4 }, tool: { burst: expect.any(Number), minute: 4, day: 4 }, provenance: "observed" });
       expect(g.receipt(results[4]!).rate!.agent.minute).toBe(4);
 
       // a new session under the same grant is the same agent, with the same count
@@ -237,13 +237,96 @@ describe("gateway rate limits", () => {
     }
   });
 
+  it("a delegated grant counts as its first agent, the only one the principal's signature names", async () => {
+    const g = await rateGateway((cfg) => { cfg.rateLimits = { agent: { minute: 2 } }; });
+    const planner = generateKeyPair();
+    const root = grantFor(g.fx, "support-agent", { agentKey: publicKeyToPem(planner.publicKey) });
+    // the agent below names itself, so a new name for each call would otherwise be a new count
+    const sub = (agent: string) => g.host.open(delegateFrom(root, planner, { agent, scopes: ["customer.lookup"] }));
+    try {
+      const first = g.receipt(await sub("sub-agent-1").handleCall(lookup));
+      expect(first.agent.id).toBe("sub-agent-1");
+      expect(first.rate!.agent.minute).toBe(1);
+      expect(g.receipt(await g.host.open(root).handleCall(lookup)).rate!.agent.minute).toBe(2);
+      const refused = g.receipt(await sub("sub-agent-2").handleCall(lookup));
+      expect(refused.policy!.errors).toEqual(['rate limit rateLimits.agent.minute is 2: 2 calls by agent "support-agent" in the last 60 seconds']);
+      expect(g.api.hits).toHaveLength(2);
+    } finally {
+      await g.close();
+    }
+  });
+
+  it("a call outside the grant's scopes, or under a grant that has expired or was revoked, is not counted", async () => {
+    const g = await rateGateway((cfg) => {
+      cfg.rateLimits = {};
+      cfg.revokedGrants = "revoked.json";
+      cfg.upstream.rest.tools.push({ name: "stripe.payout", method: "POST", path: "/v1/payouts" });
+    }, POLICY, { now: () => 0 }); // the counts' clock stands still, so only a refusal could change them
+    const expiring = g.host.open(grantFor(g.fx, "support-agent", { expiresAt: new Date(Date.now() + 60_000).toISOString() }));
+    const revoked = grantFor(g.fx, "support-agent", { expiresAt: new Date(Date.now() + 1800_000).toISOString() });
+    const session = g.host.open(revoked);
+    try {
+      expect(g.receipt(await session.handleCall(lookup)).rate).toMatchObject({ agent: { minute: 1 }, tool: { minute: 1 } });
+      // an upstream offers it; the grant does not name it
+      const outside = g.receipt(await session.handleCall({ name: "stripe.payout", arguments: { amount: 100 } }));
+      expect(outside.policy!.errors).toEqual(['tool "stripe.payout" is not in the delegation scopes']);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.parse(expiring.delegation.expiresAt) + 1000);
+      const late = await expiring.handleCall(lookup);
+      vi.useRealTimers();
+      revokeGrant(join(g.fx.dir, "revoked.json"), grantDigest(revoked));
+      const after = await session.handleCall(lookup);
+      for (const [refused, why] of [[outside, "is not in the delegation scopes"], [g.receipt(late), "delegation grant has expired"], [g.receipt(after), "delegation grant has been revoked"]] as const) {
+        expect(JSON.stringify(refused.policy!.errors)).toContain(why);
+        expect(refused.rate).toBeUndefined();
+      }
+      // the three refusals left the counts where the first call put them
+      const next = g.receipt(await g.host.open(g.grant).handleCall(lookup));
+      expect(next.rate).toMatchObject({ agent: { burst: 2, minute: 2, day: 2 }, tool: { burst: 2, minute: 2, day: 2 } });
+    } finally {
+      vi.useRealTimers();
+      await g.close();
+    }
+  });
+
+  it("the counts leave each window as it slides: 10 seconds, 60 seconds, and a day counted by the minute", async () => {
+    // a monotonic clock in milliseconds that the test moves; the first calls fall 30 seconds into a minute
+    let t = 5 * RATE_MINUTE_MS + 30_000;
+    const g = await rateGateway((cfg) => { cfg.rateLimits = { agent: { burst: 2, minute: 3, day: 4 } }; }, POLICY, { now: () => t });
+    const session = g.host.open(g.grant);
+    const call = async () => g.receipt(await session.handleCall(lookup));
+    const limit = (w: string, most: number, last: string) => [`rate limit rateLimits.agent.${w} is ${most}: ${most} calls by agent "support-agent" in the last ${last}`];
+    try {
+      expect((await call()).rate!.agent).toEqual({ burst: 1, minute: 1, day: 1 });
+      expect((await call()).rate!.agent).toEqual({ burst: 2, minute: 2, day: 2 });
+      expect((await call()).policy!.errors).toEqual(limit("burst", 2, "10 seconds"));
+      t += RATE_BURST_MS;
+      expect((await call()).rate!.agent).toEqual({ burst: 1, minute: 3, day: 3 });
+      t += RATE_BURST_MS;
+      expect((await call()).policy!.errors).toEqual(limit("minute", 3, "60 seconds"));
+      t += RATE_MINUTE_MS;
+      expect((await call()).rate!.agent).toEqual({ burst: 1, minute: 1, day: 4 });
+      t += RATE_MINUTE_MS;
+      expect((await call()).policy!.errors).toEqual(limit("day", 4, "24 hours"));
+      // the three calls counted in minute 5 stay for a whole day after that minute ends, and not a millisecond longer
+      t = (5 + 1 + 24 * 60) * RATE_MINUTE_MS - 1;
+      expect((await call()).policy!.errors).toEqual(limit("day", 4, "24 hours"));
+      t += 1;
+      expect((await call()).rate!.agent).toEqual({ burst: 1, minute: 1, day: 2 });
+      expect(g.api.hits).toHaveLength(5);
+    } finally {
+      await g.close();
+    }
+  });
+
   it("a limit on a tool no upstream offers stops the gateway at start, and a limit names a window", async () => {
     await expect(rateGateway((cfg) => { cfg.rateLimits = { tools: { "customer.lookups": { minute: 5 } } }; })).rejects.toThrow('rateLimits.tools names "customer.lookups", which no upstream offers');
     const base = { identity: { keyFile: "k" }, upstream: { command: "x" }, trustedPrincipalKeys: ["p"], policyFile: "policy.cedar", receiptsDir: "r", logFile: "l" };
     const parse = (rateLimits: unknown) => GatewayConfigSchema.safeParse({ ...base, rateLimits });
     expect(parse({ agent: { minute: 60 }, tools: { "*": { burst: 10 } } }).success).toBe(true);
     expect(parse({}).success).toBe(true);
-    expect(parse({ agent: {} }).error?.issues[0]?.message).toBe("a rate limit names burst, minute, or both");
+    expect(parse({ agent: {} }).error?.issues[0]?.message).toBe("a rate limit names at least one of burst, minute, and day");
+    expect(parse({ tools: { "stripe.refund": { day: 1000 } } }).success).toBe(true);
     expect(parse({ agent: { minute: 0 } }).success).toBe(false);
     expect(parse({ agent: { hour: 5 } }).success).toBe(false);
   });
@@ -261,7 +344,7 @@ describe("gateway rate limits", () => {
       expect(report.changes.map((c) => c.receiptId).sort()).toEqual([receipts[1]!.receiptId, receipts[2]!.receiptId].sort());
       expect(report.skipped).toEqual([{ receiptId: receipts[3]!.receiptId, tool: "customer.lookup", reason: expect.stringMatching(/^non-policy gate: rate limit rateLimits\.agent\.minute is 3/) }]);
       // counts that are not whole numbers would make the rule fail, and the replay report a deny the gateway never made
-      const malformed = { ...receipts[1]!, rate: { ...receipts[1]!.rate!, agent: { burst: 2, minute: "2" } } } as unknown as ReceiptPredicate;
+      const malformed = { ...receipts[1]!, rate: { ...receipts[1]!.rate!, agent: { ...receipts[1]!.rate!.agent, minute: "2" } } } as unknown as ReceiptPredicate;
       expect(simulatePolicy(paced, [malformed]).skipped).toEqual([{ receiptId: malformed.receiptId, tool: "customer.lookup", reason: "malformed receipt: the recorded rate counts are malformed" }]);
     } finally {
       await g.close();

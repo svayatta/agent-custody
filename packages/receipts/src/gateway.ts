@@ -106,13 +106,61 @@ function providerField(result: CallToolResult, path: string): unknown {
   return path.split(".").reduce<unknown>((value, part) => value && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, part) ? (value as Record<string, unknown>)[part] : undefined, extractValue(result));
 }
 
+const RATE_WINDOWS = { burst: `${RATE_BURST_MS / 1000} seconds`, minute: `${RATE_MINUTE_MS / 1000} seconds`, day: "24 hours" } as const;
+
 /** Each window of `limit` that `counts`, the call itself included, would take past it, as the refusal names it. */
-function passedLimits(limit: RateLimitConfig | undefined, counts: { burst: number; minute: number }, path: string, calls: string): string[] {
-  return (["burst", "minute"] as const).flatMap((w) => {
+function passedLimits(limit: RateLimitConfig | undefined, counts: RateEvidence["agent"], path: string, calls: string): string[] {
+  return (Object.keys(RATE_WINDOWS) as (keyof typeof RATE_WINDOWS)[]).flatMap((w) => {
     const most = limit?.[w];
     const before = counts[w] - 1;
-    return most !== undefined && counts[w] > most ? [`rate limit ${path}.${w} is ${most}: ${before} call${before === 1 ? "" : "s"} ${calls} in the last ${(w === "burst" ? RATE_BURST_MS : RATE_MINUTE_MS) / 1000} seconds`] : [];
+    return most !== undefined && counts[w] > most ? [`rate limit ${path}.${w} is ${most}: ${before} call${before === 1 ? "" : "s"} ${calls} in the last ${RATE_WINDOWS[w]}`] : [];
   });
+}
+
+const DAY_MINUTES = 24 * 60;
+/**
+ * Calls by source over the last 24 hours, kept as one count for each minute, so a source holds at most 1441 counts
+ * however many calls it makes. A minute's count goes once the whole minute is more than 24 hours old: a call is counted
+ * for at least 24 hours and for less than 24 hours and a minute, never for less than a day.
+ */
+function createDayCounter(now: () => number): { count(source: string): number; hit(source: string): void } {
+  const seen = new Map<string, { minutes: number[]; counts: number[]; total: number }>();
+  let last = -Infinity;
+  let swept = -Infinity;
+  const minuteNow = () => Math.floor((last = Math.max(last, now())) / RATE_MINUTE_MS);
+  const advance = (s: { minutes: number[]; counts: number[]; total: number }, m: number) => {
+    while (s.minutes.length && s.minutes[0]! < m - DAY_MINUTES) {
+      s.minutes.shift();
+      s.total -= s.counts.shift()!;
+    }
+  };
+  return {
+    count(source) {
+      const s = seen.get(source);
+      if (!s) return 0;
+      advance(s, minuteNow());
+      return s.total;
+    },
+    hit(source) {
+      const m = minuteNow();
+      if (m !== swept) {
+        swept = m;
+        for (const [k, s] of seen) {
+          advance(s, m);
+          if (!s.total) seen.delete(k);
+        }
+      }
+      const s = seen.get(source) ?? { minutes: [], counts: [], total: 0 };
+      advance(s, m);
+      if (s.minutes.at(-1) === m) s.counts[s.counts.length - 1]! += 1;
+      else {
+        s.minutes.push(m);
+        s.counts.push(1);
+      }
+      s.total += 1;
+      seen.set(source, s);
+    },
+  };
 }
 
 /**
@@ -141,6 +189,8 @@ export interface GatewayOptions {
    * a host too, and must not append to the log or touch the outbox of a gateway that runs.
    */
   autoFlush?: boolean;
+  /** the clock that `rateLimits` counts by, in monotonic milliseconds; `performance.now` by default. For tests */
+  now?: () => number;
 }
 
 /**
@@ -460,9 +510,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     return { facts, templates, results };
   }
 
-  // Calls in the last 10 and 60 seconds, by agent and by tool, in this process's memory. A key is an agent a principal
-  // signed a grant for, or a tool in a grant's scopes, so the keys are bounded and none is forgotten while calls go on.
-  const rates = cfg.rateLimits ? createRateTracker(undefined, { maxSources: Infinity }) : undefined;
+  // Calls in the last 10 seconds, 60 seconds, and day, by agent and by tool, in this process's memory. A key is an agent
+  // a principal signed a grant for, or a tool in a grant's scopes, so the keys are bounded and none is forgotten while
+  // calls go on.
+  const rates = cfg.rateLimits ? createRateTracker(options.now, { maxSources: Infinity }) : undefined;
+  const days = cfg.rateLimits ? createDayCounter(options.now ?? (() => performance.now())) : undefined;
   /**
    * The counts a call makes, this call included, and the limits it would take a count past. A call that passes no limit
    * is counted. One that would pass a limit is not, so that an agent refused at its own limit takes no share of a tool's.
@@ -474,13 +526,15 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     const keys = { agent: `agent:${agent}`, tool: `tool:${tool}` };
     const next = (key: string) => {
       const c = rates!.count(key);
-      return { burst: c.burst + 1, minute: c.minute + 1 };
+      return { burst: c.burst + 1, minute: c.minute + 1, day: days!.count(key) + 1 };
     };
     const counts = { agent: next(keys.agent), tool: next(keys.tool) };
     const over = [...passedLimits(limits.agent, counts.agent, "rateLimits.agent", `by agent ${JSON.stringify(agent)}`), ...passedLimits(toolLimit, counts.tool, `rateLimits.tools[${JSON.stringify(named)}]`, `to tool ${JSON.stringify(tool)}`)];
     if (!over.length) {
-      rates!.hit(keys.agent);
-      rates!.hit(keys.tool);
+      for (const key of [keys.agent, keys.tool]) {
+        rates!.hit(key);
+        days!.hit(key);
+      }
     }
     return { counts, over };
   };

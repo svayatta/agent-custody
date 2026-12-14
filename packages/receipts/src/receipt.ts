@@ -61,14 +61,15 @@ export interface OperationEvidence {
 }
 
 /**
- * The calls a gateway with `rateLimits` let past its limits in the last 10 seconds (`burst`) and 60 seconds (`minute`),
- * this call included: by the agent the principal's grant names (for a delegated grant, the first agent of the chain),
- * and to this tool by every agent. Counted in the gateway process's memory. A refused call is not counted: its counts
- * are the ones it would have made.
+ * The calls a gateway with `rateLimits` let past its limits in the last 10 seconds (`burst`), 60 seconds (`minute`),
+ * and 24 hours (`day`, counted by the minute, so a call stays in it for at least 24 hours and less than 24 hours and a
+ * minute), this call included: by the agent the principal's grant names (for a delegated grant, the first agent of the
+ * chain), and to this tool by every agent. Counted in the gateway process's memory. A refused call is not counted: its
+ * counts are the ones it would have made.
  */
 export interface RateEvidence {
-  agent: { burst: number; minute: number };
-  tool: { burst: number; minute: number };
+  agent: { burst: number; minute: number; day: number };
+  tool: { burst: number; minute: number; day: number };
   provenance: "observed";
 }
 

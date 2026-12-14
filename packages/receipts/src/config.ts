@@ -227,9 +227,9 @@ const OperationsSchema = strict({
 });
 export type OperationsConfig = z.infer<typeof OperationsSchema>;
 export type OperationToolConfig = z.infer<typeof OperationToolSchema>;
-/** The most calls in the last 10 seconds (`burst`) and in the last 60 seconds (`minute`), the call itself included. */
-const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), minute: z.number().int().positive().optional() })
-  .refine((limit) => limit.burst !== undefined || limit.minute !== undefined, { message: "a rate limit names burst, minute, or both" });
+/** The most calls in the last 10 seconds (`burst`), 60 seconds (`minute`), and 24 hours (`day`), the call itself included. */
+const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), minute: z.number().int().positive().optional(), day: z.number().int().positive().optional() })
+  .refine((limit) => limit.burst !== undefined || limit.minute !== undefined || limit.day !== undefined, { message: "a rate limit names at least one of burst, minute, and day" });
 export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
 /** What strict mode refuses in a config, whether or not it is on: an empty list means the config can run strict. */
