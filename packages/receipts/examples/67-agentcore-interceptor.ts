@@ -13,7 +13,7 @@ import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { out, step } from "./_out.ts";
 
-const dir = out("66-agentcore-interceptor");
+const dir = out("67-agentcore-interceptor");
 step(1, "the function's environment, as Lambda gives it: the key in Secrets Manager, receipts to S3, the log over HTTP");
 const interceptor = generateKeyPair();
 const principal = generateKeyPair();

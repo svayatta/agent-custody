@@ -136,4 +136,4 @@ The key is in Secrets Manager, readable by the function's role. Anyone who can c
   - `tools/list` needs a grant that verifies; `initialize` and `ping` pass unchanged; a body that is not one request is refused; an incomplete configuration, a bucket name with a dot, or a prefix with a `.` or `..` segment refuses every call.
 - `test/aws.test.ts` checks the signer against the signatures AWS publishes for its S3 examples. It checks the S3 store and the secret read against a stand-in, which checks each request's signature by signing it again.
 - `test/s3-minio.test.ts` runs the S3 store against MinIO, which checks signatures itself, in the `minio` job of the test workflow. It uses keys with a space, unicode, `+`, `~`, and `%`, a conditional write that gets 412 the second time, a listing past one page, and deletes. It runs only there: the file skips without `TEST_S3_ENDPOINT`. Secrets Manager is checked against the stand-in only.
-- [66-agentcore-interceptor.ts](../examples/66-agentcore-interceptor.ts) is the same handler as a tutorial.
+- [67-agentcore-interceptor.ts](../examples/67-agentcore-interceptor.ts) is the same handler as a tutorial.
