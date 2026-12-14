@@ -849,7 +849,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         const denied = (e: unknown): PolicyDecision => ({ decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest });
         const decideOn = async (result: { isError: boolean; value: unknown }): Promise<PolicyDecision> => {
           try {
-            const context = { args, facts: Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, result };
+            // the call's context, the same counts included, so that a rule on the call reads the same on the result
+            const context = { args, facts: Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, ...(rate ? { rate: rate.counts } : {}), result };
             const decisions: PolicyDecision[] = [];
             for (const agentId of chainAgents) {
               const request = { agentId, tool, context };

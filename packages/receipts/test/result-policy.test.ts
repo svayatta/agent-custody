@@ -292,6 +292,42 @@ deny contains msg if {
   });
 });
 
+describe("the decision on the result beside rate limits", () => {
+  it("reads the call's rate counts on the result too, and a call a limit refuses never reaches the upstream, so has no decision on its result; a replay reads both receipts", async () => {
+    // a rule on the pace of calls, written without `context has rate`: the result is decided on the call's context, the
+    // counts included, so the rule reads the same there and does not make the decision on the result an error
+    const paced = `${FORBID_EMAIL}forbid(principal, action, resource) when { context.rate.agent.minute > 5 };\n`;
+    // the result under a key, so that the replay can read it back
+    const captureKey = randomBytes(32);
+    process.env.RESULT_RATE_TEST_KEY = captureKey.toString("hex");
+    const { fx, gw } = await gatewayWith({ redact: ["email"] }, paced, (cfg) => {
+      cfg.rateLimits = { agent: { minute: 2 } };
+      cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" } } };
+      cfg.captureKeyEnv = "RESULT_RATE_TEST_KEY";
+    });
+    const results = [];
+    try {
+      for (let i = 0; i < 3; i++) results.push(await gw.handleCall(lookup));
+    } finally {
+      await gw.close();
+      delete process.env.RESULT_RATE_TEST_KEY;
+    }
+    const bundles = results.map((r) => bundleOf(fx, r));
+    const predicates = bundles.map(predicateOf);
+    expect(predicates.map((p) => `${p.execution.status}/${p.resultPolicy?.outcome}`)).toEqual(["executed/redacted", "executed/redacted", "denied/undefined"]);
+    expect(JSON.parse(text(results[0]!))).toEqual({ id: "cust_123", verified: true });
+    expect(text(results[2]!)).toMatch(/^Denied by policy: rate limit rateLimits\.agent\.minute is 2: /);
+    for (const bundle of bundles) {
+      const v = verifyBundle(bundle, keysOf(fx));
+      expect(v.ok, formatReport(v)).toBe(true);
+    }
+    // the replay gives the decision on the result the same counts, and skips the refused call as a gate before the policy
+    const report = simulatePolicy(paced, predicates, { captureKey });
+    expect(report).toMatchObject({ evaluated: 2, unchanged: 2, changes: [], complete: false });
+    expect(report.skipped).toEqual([{ receiptId: predicates[2]!.receiptId, tool: "customer.lookup", reason: expect.stringMatching(/^non-policy gate: rate limit rateLimits\.agent\.minute is 2/) }]);
+  });
+});
+
 describe("a replay of the decision on the result, with the key that opens the receipts", () => {
   it("prints, in --json and in --out, the policy ids, what the agent got, and the names of removed fields, never a value the agent did not get", async () => {
     const captureKey = randomBytes(32).toString("hex");

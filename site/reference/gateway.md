@@ -192,7 +192,7 @@ A withheld value holds a commitment, `{ "$custody": "withheld", "sha256": "<sha2
 }
 ```
 
-A decision before the call cannot know what the upstream will answer. For each tool named here, the policy decides a second time, after the upstream answers and before the agent gets the answer, with the same request and the answer added as `context.result`:
+A decision before the call cannot know what the upstream will answer. For each tool named here, the policy decides a second time, after the upstream answers and before the agent gets the answer, with the same request, the call's [`rate`](#rate-limits) counts included, and the answer added as `context.result`:
 
 ```json
 { "isError": false, "value": { "id": "cust_123", "email": "alex@example.com", "verified": true } }
