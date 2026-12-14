@@ -23,7 +23,7 @@ import { stripeSignature } from "../src/upstream.ts";
 import { buildFixture, buildSdkFixture } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
-import { generateKeyPairSync, randomUUID, sign as rawSign, type KeyObject } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID, sign as rawSign, type KeyObject } from "node:crypto";
 import { createServer } from "node:http";
 import { createDoorHost, RECEIPT_HEADER, serveDoor } from "../src/door.ts";
 import { grantHeader } from "../src/gateway-http.ts";
@@ -49,8 +49,8 @@ interface Case {
   logKeys: string[];
   upstreamKeys?: string[];
   approvalKeys?: string[];
-  /** the IdP keys (see `idpKeys`) for an approval that the IdP attested */
-  idpKeys?: string[];
+  /** the IdP trusted to attest approvals: its issuer, its keys (see `idpKeys`), and the gateway's client id there, pinned */
+  idp?: { issuer: string; keys: string[]; clientId?: string };
   /** shared secrets for provider-native deliveries; test values, published on purpose */
   providerSecrets?: { stripe?: string; github?: string };
   /** the log id the verifier is told to expect on the tree head */
@@ -99,7 +99,7 @@ function addCase(c: Omit<Case, "expected">, opts?: Partial<VerifyOptions>) {
     logKeys: c.logKeys.map((k) => keyFrom(k)),
     ...(c.upstreamKeys ? { upstreamKeys: c.upstreamKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.approvalKeys ? { approvalKeys: c.approvalKeys.map((k) => keyFrom(k)) } : {}),
-    ...(c.idpKeys ? { idpKeys: c.idpKeys.map((k) => idpKeys[k]!) } : {}),
+    ...(c.idp ? { idp: { ...c.idp, keys: c.idp.keys.map((k) => idpKeys[k]!) } } : {}),
     ...(c.providerSecrets ? { providerSecrets: c.providerSecrets } : {}),
     ...(c.logId ? { logId: c.logId } : {}),
     ...(c.requireStrict ? { requireStrict: true } : {}),
@@ -366,11 +366,21 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   idpKeys.idp = { ...(idpPair.publicKey.export({ format: "jwk" }) as Record<string, string>), kid: "vector-idp-1", use: "sig", alg: "RS256" };
   const issuer = "https://idp.vectors.invalid";
   const clientId = "vector-gateway";
-  const mint = (claims: Record<string, unknown>, k: KeyObject = idpPair.privateKey) => {
-    const h = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "vector-idp-1" })).toString("base64url");
-    const b = Buffer.from(JSON.stringify(claims)).toString("base64url");
-    return `${h}.${b}.${rawSign("sha256", Buffer.from(`${h}.${b}`), k).toString("base64url")}`;
+  const part = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const jws = (header: Record<string, unknown>, claims: Record<string, unknown>, signer: (input: Buffer) => Buffer) => {
+    const input = `${part(header)}.${part(claims)}`;
+    return `${input}.${signer(Buffer.from(input)).toString("base64url")}`;
   };
+  const rs256 = (k: KeyObject) => (input: Buffer) => rawSign("sha256", input, k);
+  const mint = (claims: Record<string, unknown>, k: KeyObject = idpPair.privateKey) => jws({ alg: "RS256", typ: "JWT", kid: "vector-idp-1" }, claims, rs256(k));
+  // keys an IdP's key set might list that no verifier may use for RS256: a small exponent, a short modulus, a P-256 key
+  const e3Pair = generateKeyPairSync("rsa", { modulusLength: 2048, publicExponent: 3 });
+  const shortPair = generateKeyPairSync("rsa", { modulusLength: 1024 });
+  const ecPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwkOf = (k: KeyObject, kid: string, alg: string) => ({ ...(k.export({ format: "jwk" }) as Record<string, string>), kid, use: "sig", alg });
+  idpKeys["idp-e3"] = jwkOf(e3Pair.publicKey, "vector-idp-e3", "RS256");
+  idpKeys["idp-1024"] = jwkOf(shortPair.publicKey, "vector-idp-1024", "RS256");
+  idpKeys["idp-ec"] = jwkOf(ecPair.publicKey, "vector-idp-ec", "ES256");
   const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as Record<string, unknown>;
   // a fixture CIBA server on loopback: it approves, or refuses, at the first poll, and puts the requested
   // authorization_details into the ID token
@@ -404,7 +414,7 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
     key(`idp-${name}-gateway`, fx.gatewayPub);
     key(`idp-${name}-principal`, fx.principalPub);
     const cfg = loadConfig(fx.configFile);
-    cfg.approvals = { trustedKeys: [], usedDir: join(fx.dir, "used-approvals"), idp: { issuer, backchannelEndpoint: `${base}/bc-authorize`, tokenEndpoint: `${base}/token`, jwksUri: `${base}/jwks`, clientId, clientSecretEnv: "AGENT_CUSTODY_VECTORS_CIBA_SECRET", binding }, tools: [{ tool: "stripe.refund", minApprovers: 1, idp: { approver: "alice@example.com" } }] };
+    cfg.approvals = { trustedKeys: [], usedDir: join(fx.dir, "used-approvals"), idp: { issuer, backchannelEndpoint: `${base}/bc-authorize`, tokenEndpoint: `${base}/token`, jwksUri: `${base}/jwks`, clientId, clientSecretEnv: "AGENT_CUSTODY_VECTORS_CIBA_SECRET", binding }, tools: [{ tool: "stripe.refund", minApprovers: 1, idp: { approver: "alice@example.com", ...(binding === "authorization_details" ? { subject: "approver-7" } : {}) } }] };
     cfg.precommit = ["stripe.refund"];
     const g = await createGateway(cfg);
     refuse = false;
@@ -418,11 +428,15 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   const rar = await run("rar", "authorization_details");
   const message = await run("message", "binding_message");
   idp.close();
-  const I = { ...rar.ids, idpKeys: ["idp"] };
-  addCase({ name: "gateway-idp-approved", description: "The gateway held a refund, asked the configured approver through the IdP by OpenID CIBA with the action digest in authorization_details, and forwarded the call once the IdP's signed ID token approved it. The token carries the action digest. With the IdP's keys, `approval signature (IdP key)` passes: the approval is attested by the IdP's key, not by the approver's own.", bundle: rar.approved, ...I });
-  addCase({ name: "gateway-idp-approved-without-idp-keys", description: "The same receipt with no IdP keys given. Neither the gateway's key nor any human key substitutes for the IdP's: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids });
-  addCase({ name: "gateway-idp-approved-binding-message", description: "The digest went in binding_message, and the IdP's token does not carry it. The approval verifies under the IdP's keys, and `approval payload binding` passes with a detail saying that the token cannot prove what was approved.", bundle: message.approved, ...message.ids, idpKeys: ["idp"] });
-  addCase({ name: "gateway-idp-refused", description: "The approver refused at the IdP (access_denied). The call is denied, the receipt records the refusal and no token, and it verifies without the IdP's keys.", bundle: rar.refused, ...rar.ids });
+  // the trusted IdP: its issuer and key set, and the gateway's client id there, pinned
+  const trusted = { issuer, keys: ["idp"], clientId };
+  const I = { ...rar.ids, idp: trusted };
+  addCase({ name: "gateway-idp-approved", description: "The gateway held a refund, asked the configured approver through the IdP by OpenID CIBA with the action digest in authorization_details, and forwarded the call once the IdP's signed ID token approved it. The token carries the action digest, and its subject is the one the rule requires. With the IdP trusted by its issuer and key set, and the gateway's client pinned, `approval signature (IdP key)` passes: the approval is attested by the IdP's key, not by the approver's own.", bundle: rar.approved, ...I });
+  addCase({ name: "gateway-idp-approved-without-idp-keys", description: "The same receipt with no IdP trusted. Neither the gateway's key nor any human key substitutes for the IdP's: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids });
+  addCase({ name: "gateway-idp-approved-another-issuer", description: "The same receipt, with the same keys trusted for another issuer, as with an IdP whose keys are shared across tenants. The token and the receipt name an issuer that is not the trusted one: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids, idp: { ...trusted, issuer: `${issuer}/another-tenant` } });
+  addCase({ name: "gateway-idp-approved-another-client", description: "The same receipt, with another client id pinned. The receipt names a client that is not the pinned one: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids, idp: { ...trusted, clientId: "another-gateway" } });
+  addCase({ name: "gateway-idp-approved-binding-message", description: "The gateway sent a short summary and a digest prefix in binding_message, and the IdP's token does not carry the digest. The approval verifies under the IdP's keys, with no client pinned. The token cannot prove what was approved, so `approval payload binding not checked` passes in place of `approval payload binding`, and says so.", bundle: message.approved, ...message.ids, idp: { issuer, keys: ["idp"] } });
+  addCase({ name: "gateway-idp-refused", description: "The approver refused at the IdP (access_denied). The call is denied, the receipt records the refusal and no token, and it verifies with no IdP trusted.", bundle: rar.refused, ...rar.ids });
   // a re-signed receipt whose approval, in the receipt and in its precommit, is changed by `edit`
   const both = (edit: (idp: NonNullable<NonNullable<ReceiptStatement["predicate"]["approval"]>["idp"]>, a: NonNullable<ReceiptStatement["predicate"]["approval"]>) => void) => resigned(rar.approved, rar.gatewayKey, (st) => {
     const authorization = st.predicate.authorization!;
@@ -430,17 +444,36 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
     for (const a of [st.predicate.approval!, original.predicate.approval!]) edit(a.idp!, a);
     authorization.envelope = dsseSign(RECEIPT_TYPE, original, rar.gatewayKey);
   });
+  const withToken = (token: string) => both((i) => { i.token = token; });
   const claims = claimsOf(decode(rar.approved).predicate.approval!.idp!.token!);
   const strangerToken = mint(claims, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey);
   const otherActionToken = mint({ ...claims, authorization_details: [{ type: "agent_custody_action", actionDigest: "0".repeat(64) }] });
   const callerToken = mint({ ...claims, sub: "user_456" });
   const noDigestToken = mint({ ...claims, authorization_details: undefined });
-  addCase({ name: "resigned-idp-token-another-key", description: "The token, in the receipt and in its precommit, is replaced by one with the same claims signed by a key the IdP does not list: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.token = strangerToken; }), ...I });
-  addCase({ name: "resigned-idp-token-another-action", description: "The token is replaced by one the IdP signed for another action: its authorization_details carry another digest. `approval payload binding` fails.", bundle: both((i) => { i.token = otherActionToken; }), ...I });
-  addCase({ name: "resigned-idp-approver-is-caller", description: "The token is replaced by one the IdP signed for the principal of the call. The approver is never the caller: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.token = callerToken; }), ...I });
+  const iat = claims.iat as number;
+  addCase({ name: "resigned-idp-token-another-key", description: "The token, in the receipt and in its precommit, is replaced by one with the same claims signed by a key the IdP does not list: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: withToken(strangerToken), ...I });
+  addCase({ name: "resigned-idp-token-another-action", description: "The token is replaced by one the IdP signed for another action: its authorization_details carry another digest. `approval payload binding` fails.", bundle: withToken(otherActionToken), ...I });
+  addCase({ name: "resigned-idp-token-without-digest", description: "The token is replaced by one the IdP signed without authorization_details. The gateway asked in authorization_details, so the token must carry the digest in its signed claims: `approval payload binding` fails.", bundle: withToken(noDigestToken), ...I });
+  addCase({ name: "resigned-idp-approver-is-caller", description: "The token is replaced by one the IdP signed for the principal of the call. The approver is never the caller: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: withToken(callerToken), ...I });
+  addCase({ name: "resigned-idp-subject-another", description: "The record requires another subject than the token's. Only the subject the rule names approves: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.subject = "approver-8"; }), ...I });
   addCase({ name: "resigned-idp-record-another-action", description: "The record's action digest is changed beside a token that carries no digest. The record no longer names this call: `approval payload binding` fails.", bundle: both((i) => { i.actionDigest = "1".repeat(64); i.token = noDigestToken; }), ...I });
   addCase({ name: "resigned-idp-envelope-beside-token", description: "The approval carries a human approval envelope beside the IdP's record. An approval is one or the other: `structural parts in clear` fails.", bundle: both((_i, a) => { a.envelope = { payloadType: APPROVAL_TYPE, payload: "e30=", signatures: [] }; }), ...I });
   addCase({ name: "resigned-idp-key-ids-named", description: "The receipt's approval names an approver key id. No approver key signed an approval the IdP attested: `approval consistent with execution` fails.", bundle: resigned(rar.approved, rar.gatewayKey, (st) => { st.predicate.approval!.approverKeyids = ["0".repeat(64)]; }), ...I });
+  // Tokens every verifier refuses. Each is re-signed into the receipt and its precommit, so the log inclusion checks fail
+  // too; what matters is that `approval signature (IdP key)`, or the token's window, fails in all three verifiers alike.
+  const withKeys = (...names: string[]) => ({ ...rar.ids, idp: { ...trusted, keys: ["idp", ...names] } });
+  const header = { alg: "RS256", typ: "JWT", kid: "vector-idp-1" };
+  addCase({ name: "resigned-idp-token-es256", description: "The token is replaced by one with the same claims signed with ES256 by a P-256 key the IdP lists. It verifies: only the log inclusion checks fail.", bundle: withToken(jws({ alg: "ES256", typ: "JWT", kid: "vector-idp-ec" }, claims, (input) => rawSign("sha256", input, { key: ecPair.privateKey, dsaEncoding: "ieee-p1363" }))), ...withKeys("idp-ec") });
+  addCase({ name: "resigned-idp-token-alg-none", description: "The token is unsigned, with alg none: it is refused.", bundle: withToken(jws({ ...header, alg: "none" }, claims, () => Buffer.alloc(0))), ...I });
+  addCase({ name: "resigned-idp-token-hs256", description: "The token is signed with HS256, keyed with the IdP's public key: an IdP token is RS256 or ES256 only, and it is refused.", bundle: withToken(jws({ ...header, alg: "HS256" }, claims, (input) => createHmac("sha256", idpPair.publicKey.export({ format: "pem", type: "spki" })).update(input).digest())), ...I });
+  addCase({ name: "resigned-idp-token-crit", description: "The token, signed by the IdP's key, names a critical header parameter: it is refused.", bundle: withToken(jws({ ...header, crit: ["exp"] }, claims, rs256(idpPair.privateKey))), ...I });
+  addCase({ name: "resigned-idp-token-expired", description: "The token, signed by the IdP's key, expired before the approval was checked: `approval valid at forward time` and `authorization approval was valid` fail.", bundle: withToken(mint({ ...claims, iat: iat - 30, exp: iat - 1 })), ...I });
+  addCase({ name: "resigned-idp-token-another-audience", description: "The token, signed by the IdP's key, is for another client: it is refused.", bundle: withToken(mint({ ...claims, aud: "another-gateway" })), ...I });
+  addCase({ name: "resigned-idp-token-another-issuer", description: "The token, signed by the IdP's key, names another issuer, as a token of another tenant of the same IdP does: it is refused.", bundle: withToken(mint({ ...claims, iss: `${issuer}/another-tenant` })), ...I });
+  addCase({ name: "resigned-idp-token-small-exponent", description: "The token is signed by an RSA key with exponent 3 that the key set lists: no verifier uses such a key, and the token is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-e3" }, claims, rs256(e3Pair.privateKey))), ...withKeys("idp-e3") });
+  addCase({ name: "resigned-idp-token-short-modulus", description: "The token is signed by a 1024-bit RSA key that the key set lists: no verifier uses a modulus under 2048 bits, and the token is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-1024" }, claims, rs256(shortPair.privateKey))), ...withKeys("idp-1024") });
+  addCase({ name: "resigned-idp-token-ec-key-rs256-header", description: "The token's header says RS256 and names a P-256 key of the key set: a key is used only for its own algorithm, and the token is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-ec" }, claims, (input) => rawSign("sha256", input, { key: ecPair.privateKey, dsaEncoding: "ieee-p1363" }))), ...withKeys("idp-ec") });
+  addCase({ name: "resigned-idp-token-kid-mismatch", description: "The token is signed by the IdP's key but names a kid the key set does not list: a token is checked only under the key it names, and it is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-2" }, claims, rs256(idpPair.privateKey))), ...I });
 }
 
 // ---- arguments with special keys: an own property named __proto__ is in the digest, as it was in the call ----
@@ -1083,7 +1116,7 @@ try {
 const witness = generateKeyPair();
 keys.witness = { publicKeyPem: publicKeyToPem(witness.publicKey), keyid: witness.keyid };
 pems.witness = keys.witness.publicKeyPem;
-writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`, and `idpKeys` for an IdP's JWKs) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, idpKeys, cases }, null, 2) + "\n");
+writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`; a case's `idp` names the trusted IdP's issuer, its keys in `idpKeys`, which are JWKs, and a pinned client id) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, idpKeys, cases }, null, 2) + "\n");
 
 // ---- audit: consistency between two signed tree heads ----
 const otherLogHead = dsseSign(TREEHEAD_TYPE, { ...(JSON.parse(Buffer.from(remoteHeadLater.treeHead.payload, "base64").toString()) as object), log: "another-log" }, logKp);

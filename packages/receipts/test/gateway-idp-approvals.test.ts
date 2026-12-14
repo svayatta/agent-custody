@@ -1,17 +1,19 @@
 // Approvals through the enterprise IdP by OpenID CIBA, against a fixture CIBA server on loopback: the gateway holds the
 // call, asks the configured approver, takes the IdP's signed ID token as the approval, and uses it once.
+import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { APPROVAL_META_KEY, approvalActionDigest, createApproval } from "../src/approval.ts";
 import { checkConfig } from "../src/check.ts";
-import { verifyIdpToken, type IdpKey } from "../src/approval-idp.ts";
+import { bindingMessage, verifyIdpToken, type IdpKey } from "../src/approval-idp.ts";
 import { GatewayConfigSchema, loadConfig, type GatewayConfig } from "../src/config.ts";
-import { generateKeyPair, loadPublicKey, writeKeyPair, type Envelope } from "../src/crypto.ts";
+import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope } from "../src/crypto.ts";
 import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost } from "../src/gateway.ts";
+import { fileLog, type LogSink } from "../src/log-sink.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
@@ -32,22 +34,27 @@ function mint(claims: Record<string, unknown>, key: KeyObject = idpKeyPair.priva
   return `${h}.${p}.${sign("sha256", Buffer.from(`${h}.${p}`), key).toString("base64url")}`;
 }
 
+/** An answer the fixture IdP sends as it is, or never. */
+type Raw = { status: number; body: string } | "hang";
 /** What the fixture IdP does: how the approver answers, and what goes into the ID token. */
 interface Behaviour {
-  answer: "approve" | "deny" | "expire" | "pending";
+  answer: "approve" | "deny" | "expire" | "pending" | "slow_down";
   /** copy the requested authorization_details into the ID token, as an IdP that supports them in ID tokens does */
   echoDetails: boolean;
-  /** change the claims, or the key, of the token it mints */
-  claims?: (claims: Record<string, unknown>) => Record<string, unknown>;
+  /** change the claims, or the key, of the token it mints for the request `authReqId` */
+  claims?: (claims: Record<string, unknown>, authReqId: string) => Record<string, unknown>;
   key?: KeyObject;
   /** answer with this token instead of minting one */
   token?: string;
-  /** answer with these authorization_details instead of the ones asked for */
-  responseDetails?: unknown;
+  /** answer the backchannel request, the token request, or the key set request with this */
+  backchannel?: Raw;
+  tokenAnswer?: Raw;
+  jwks?: Raw;
 }
 let behaviour: Behaviour;
 let asked: URLSearchParams[] = [];
 let tokens: string[] = [];
+let polls = 0;
 let idpServer: Server;
 let idpUrl: string;
 
@@ -65,26 +72,37 @@ beforeAll(async () => {
     req.on("data", (chunk) => body += chunk);
     req.on("end", () => {
       const json = (status: number, value: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
-      if (req.method === "GET" && req.url === "/jwks") return json(200, { keys: [jwk] });
+      const raw = (answer: Raw | undefined) => {
+        if (answer && answer !== "hang") { res.writeHead(answer.status, { "content-type": "application/json" }); res.end(answer.body); }
+        return answer !== undefined;
+      };
+      if (req.method === "GET" && req.url === "/jwks") {
+        if (!raw(behaviour.jwks)) json(200, { keys: [jwk] });
+        return;
+      }
       if (req.headers.authorization !== basic) return json(401, { error: "invalid_client" });
       const form = new URLSearchParams(body);
       if (req.url === "/bc-authorize") {
         asked.push(form);
+        if (raw(behaviour.backchannel)) return;
         const id = `req-${asked.length}`;
         requests.set(id, form);
         return json(200, { auth_req_id: id, expires_in: 60, interval: 1 });
       }
       if (req.url === "/token" && form.get("grant_type") === "urn:openid:params:grant-type:ciba") {
-        const request = requests.get(form.get("auth_req_id") ?? "");
+        polls++;
+        if (raw(behaviour.tokenAnswer)) return;
+        const id = form.get("auth_req_id") ?? "";
+        const request = requests.get(id);
         if (!request) return json(400, { error: "invalid_grant" });
-        if (behaviour.answer !== "approve") return json(400, { error: { deny: "access_denied", expire: "expired_token", pending: "authorization_pending" }[behaviour.answer] });
+        if (behaviour.answer !== "approve") return json(400, { error: { deny: "access_denied", expire: "expired_token", pending: "authorization_pending", slow_down: "slow_down" }[behaviour.answer] });
         const details = request.has("authorization_details") ? JSON.parse(request.get("authorization_details")!) : undefined;
         const now = Math.floor(Date.now() / 1000);
         const claims = { iss: idpUrl, sub: "approver-sub-1", aud: CLIENT_ID, iat: now, exp: now + 300, ...(behaviour.echoDetails && details ? { authorization_details: details } : {}) };
-        const token = behaviour.token ?? mint(behaviour.claims ? behaviour.claims(claims) : claims, behaviour.key);
+        const token = behaviour.token ?? mint(behaviour.claims ? behaviour.claims(claims, id) : claims, behaviour.key);
         tokens.push(token);
-        const granted = behaviour.responseDetails ?? details;
-        return json(200, { access_token: "fixture-access-token", token_type: "Bearer", expires_in: 300, id_token: token, ...(granted ? { authorization_details: granted } : {}) });
+        // the granted details also come back beside the token, unsigned
+        return json(200, { access_token: "fixture-access-token", token_type: "Bearer", expires_in: 300, id_token: token, ...(details ? { authorization_details: details } : {}) });
       }
       json(400, { error: "invalid_request" });
     });
@@ -105,26 +123,31 @@ afterEach(async () => {
   for (const host of hosts.splice(0)) await host.close();
   asked = [];
   tokens = [];
+  polls = 0;
   refunds = 0;
 });
 afterAll(async () => {
   delete process.env[SECRET_ENV];
-  for (const s of [idpServer, upstream]) await new Promise<void>((resolve) => s.close(() => resolve()));
+  for (const s of [idpServer, upstream]) {
+    s.closeAllConnections();
+    await new Promise<void>((resolve) => s.close(() => resolve()));
+  }
 });
 
 const idpSettings = (binding: "authorization_details" | "binding_message" = "authorization_details") => ({ issuer: idpUrl, backchannelEndpoint: `${idpUrl}/bc-authorize`, tokenEndpoint: `${idpUrl}/token`, jwksUri: `${idpUrl}/jwks`, clientId: CLIENT_ID, clientSecretEnv: SECRET_ENV, binding, holdSeconds: 10 });
 
-async function fixture(o: { binding?: "authorization_details" | "binding_message"; approver?: string; precommit?: boolean; change?: (raw: Record<string, any>, dir: string) => void } = {}) {
+async function fixture(o: { binding?: "authorization_details" | "binding_message"; approver?: string; subject?: string; precommit?: boolean; policy?: string; wrapLog?: (inner: LogSink) => LogSink; change?: (raw: Record<string, any>, dir: string) => void } = {}) {
   const fx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-idp-approval-")));
   const raw = JSON.parse(readFileSync(fx.configFile, "utf8"));
   raw.upstream = { rest: { baseUrl: upstreamUrl, tools: [{ name: "customer.lookup", path: "/customer/{customer_id}" }, { name: "stripe.refund", method: "POST", path: "/refund" }] } };
-  raw.approvals = { usedDir: "used-approvals", idp: idpSettings(o.binding), tools: [{ tool: "stripe.refund", idp: { approver: o.approver ?? APPROVER } }] };
+  raw.approvals = { usedDir: "used-approvals", idp: idpSettings(o.binding), tools: [{ tool: "stripe.refund", idp: { approver: o.approver ?? APPROVER, ...(o.subject ? { subject: o.subject } : {}) } }] };
   if (o.precommit) raw.precommit = ["stripe.refund"];
   o.change?.(raw, fx.dir);
   writeFileSync(fx.configFile, JSON.stringify(raw));
-  writeFileSync(join(fx.dir, "policy.cedar"), "permit(principal, action, resource);");
+  writeFileSync(join(fx.dir, "policy.cedar"), o.policy ?? "permit(principal, action, resource);");
   const cfg: GatewayConfig = loadConfig(fx.configFile);
-  const host = await createGatewayHost(cfg);
+  const log = o.wrapLog?.(fileLog(fx.logFile, loadPrivateKey(join(fx.dir, "keys", "gateway.key"))));
+  const host = await createGatewayHost(cfg, log ? { log } : {});
   hosts.push(host);
   const gw = host.open(JSON.parse(readFileSync(cfg.grantFile!, "utf8")) as Envelope);
   return { fx, gw };
@@ -132,7 +155,12 @@ async function fixture(o: { binding?: "authorization_details" | "binding_message
 
 const bundleOf = (fx: Fixture, result: Awaited<ReturnType<Gateway["handleCall"]>>) => JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta?.[RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
 const predicateOf = (b: ReceiptBundle) => (JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement).predicate;
-const keysOf = (fx: Fixture, idpKeys?: IdpKey[]): VerifyOptions => ({ issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], ...(idpKeys ? { idpKeys } : {}) });
+const keysOf = (fx: Fixture, idp?: VerifyOptions["idp"]): VerifyOptions => ({ issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], ...(idp ? { idp } : {}) });
+/** The fixture IdP, trusted by its issuer and key set, with the gateway's client pinned. */
+const trusted = (keys: IdpKey[] = [jwk]) => ({ issuer: idpUrl, keys, clientId: CLIENT_ID });
+async function until(done: () => boolean) {
+  for (let i = 0; i < 250 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+}
 const text = (result: Awaited<ReturnType<Gateway["handleCall"]>>) => (result.content as { text: string }[])[0]?.text ?? "";
 const refund = (gw: Gateway, a: Record<string, unknown> = args()) => gw.handleCall({ name: "stripe.refund", arguments: a });
 
@@ -160,7 +188,7 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(readFileSync(fx.logFile, "utf8")).not.toContain("fixture-access-token");
 
     // a verifier with the IdP's keys accepts the approval and labels it as attested by the IdP's key
-    const r = verifyBundle(bundle, keysOf(fx, [jwk]));
+    const r = verifyBundle(bundle, keysOf(fx, trusted()));
     expect(r.checks.filter((c) => !c.ok)).toEqual([]);
     expect(r.checks.find((c) => c.name === "approval signature (IdP key)")?.detail).toMatch(/^attested by the IdP's key fixture-1 at .*, not by the approver's own key; approver-sub-1 approved$/);
     expect(r.checks.find((c) => c.name === "approval payload binding")?.detail).toMatch(/^the IdP's token carries the action digest/);
@@ -168,16 +196,25 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(formatReport(r)).toMatch(/approval +observed +approved; through the IdP .*, attested by the IdP's key, not the approver's own; alice@example.com was asked; the IdP's token carries the action digest/);
   });
 
-  it("without the IdP's keys, the approval of a forwarded call does not verify", async () => {
+  it("does not verify the approval of a forwarded call without the trusted IdP's keys, or with its keys trusted for another issuer or client", async () => {
     behaviour = { answer: "approve", echoDetails: true };
     const { fx, gw } = await fixture({ precommit: true });
     const bundle = bundleOf(fx, await refund(gw));
     const r = verifyBundle(bundle, keysOf(fx));
     expect(r.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["approval signature (IdP key)", "authorization approval was valid"]);
-    expect(r.checks.find((c) => c.name === "approval signature (IdP key)")?.detail).toMatch(/give the IdP's public keys \(--idp-keys\)/);
+    expect(r.checks.find((c) => c.name === "approval signature (IdP key)")?.detail).toMatch(/give its issuer and public keys \(--idp-issuer, --idp-keys\)/);
     // nor with another IdP's keys
     const other = { ...(generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ format: "jwk" }) as Record<string, string>), kid: "fixture-1" } as IdpKey;
-    expect(verifyBundle(bundle, keysOf(fx, [other])).checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["approval signature (IdP key)", "authorization approval was valid"]);
+    expect(verifyBundle(bundle, keysOf(fx, trusted([other]))).checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["approval signature (IdP key)", "authorization approval was valid"]);
+    // An IdP that shares its keys across tenants signs every tenant's tokens with them: the keys are trusted for one
+    // issuer only, and the receipt's client must be the pinned one.
+    for (const [pin, detail] of [[{ issuer: `${idpUrl}/another-tenant` }, "the approval names another IdP than the trusted one"], [{ clientId: "another-client" }, "the approval names another client than the trusted one"]] as const) {
+      const pinned = verifyBundle(bundle, keysOf(fx, { ...trusted(), ...pin }));
+      expect(pinned.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(["approval signature (IdP key)", "authorization approval was valid"]);
+      expect(pinned.checks.find((c) => c.name === "approval signature (IdP key)")?.detail).toBe(detail);
+    }
+    // without a client pinned, the receipt's client is the token's audience
+    expect(verifyBundle(bundle, keysOf(fx, { issuer: idpUrl, keys: [jwk] })).ok).toBe(true);
   });
 
   it("uses the IdP's token once: a token answered again for a second call is refused before it is forwarded", async () => {
@@ -224,17 +261,35 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(refunds).toBe(0);
   });
 
-  it("with binding_message, the digest goes in the message, and the verifier says that a token without it cannot prove what was approved", async () => {
+  it("with binding_message, the approver reads a short summary and a digest prefix, and no verifier counts the unprovable binding as checked", async () => {
     behaviour = { answer: "approve", echoDetails: false };
     const { fx, gw } = await fixture({ binding: "binding_message" });
     const result = await refund(gw);
     expect(result.isError, text(result)).toBeFalsy();
-    expect(asked[0]!.get("binding_message")).toBe(action());
+    expect(asked[0]!.get("binding_message")).toBe(`stripe.refund 25.00 GBP to cust_123 #${action().slice(0, 8)}`);
     expect(asked[0]!.has("authorization_details")).toBe(false);
-    const r = verifyBundle(bundleOf(fx, result), keysOf(fx, [jwk]));
+    // the receipt keeps the full digest
+    expect(predicateOf(bundleOf(fx, result)).approval!.idp).toMatchObject({ binding: "binding_message", actionDigest: action() });
+    const r = verifyBundle(bundleOf(fx, result), keysOf(fx, trusted()));
     expect(r.ok).toBe(true);
-    expect(r.checks.find((c) => c.name === "approval payload binding")?.detail).toBe("the IdP's token does not carry the action digest, so it cannot prove what was approved; only the gateway's record ties it to this call");
+    expect(r.checks.find((c) => c.name === "approval payload binding")).toBeUndefined();
+    expect(r.checks.find((c) => c.name === "approval payload binding not checked")?.detail).toBe("under binding_message the IdP's token does not carry the action digest, so it cannot prove what was approved; only the gateway's record names this call's action");
     expect(formatReport(r)).toContain("cannot prove what was approved");
+  });
+
+  it("keeps binding_message within 64 characters of letters, digits, spaces, and +-_.,: with the digest prefix last", () => {
+    const binding = (a: Record<string, unknown>) => ({ principal: "user_456", agent: "support-agent", tool: "stripe.refund", args: a });
+    const prefix = (a: Record<string, unknown>) => approvalActionDigest(binding(a)).slice(0, 8);
+    expect(bindingMessage(binding({ amount: 1500, currency: "JPY" }))).toBe(`stripe.refund 1500 JPY #${prefix({ amount: 1500, currency: "JPY" })}`);
+    expect(bindingMessage(binding({ amount: 1500, currency: "KWD" }))).toMatch(/^stripe\.refund 1\.500 KWD #/);
+    expect(bindingMessage(binding({ amount: 5, currency: "GBP" }))).toMatch(/^stripe\.refund 0\.05 GBP #/);
+    expect(bindingMessage(binding({ customer_id: "c" }))).toMatch(/^stripe\.refund #[0-9a-f]{8}$/);
+    // a beneficiary cannot forge the prefix, break out of the character set, or push the prefix out
+    const odd = { amount: 2500, currency: "GBP", beneficiary: `Zoë <b> #00000000\n${"x".repeat(80)}` };
+    const message = bindingMessage(binding(odd));
+    expect(message.length).toBe(64);
+    expect(message).toMatch(/^stripe\.refund 25\.00 GBP to Zo_ _b_ _00000000_x+ #[0-9a-f]{8}$/);
+    expect(message.endsWith(` #${prefix(odd)}`)).toBe(true);
   });
 
   it("refuses an IdP answer whose token names another action, is signed by another key, or names another audience", async () => {
@@ -254,11 +309,11 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(refunds).toBe(0);
   });
 
-  it("refuses an IdP answer whose granted authorization_details are not the ones it asked for", async () => {
-    behaviour = { answer: "approve", echoDetails: false, responseDetails: [{ type: "agent_custody_action", actionDigest: action({ ...args(), amount: 9900 }) }] };
+  it("under authorization_details, refuses a token whose signed claims do not carry the digest, whatever the unsigned answer beside it says", async () => {
+    behaviour = { answer: "approve", echoDetails: false };
     const { fx, gw } = await fixture();
     const result = await refund(gw);
-    expect(text(result)).toContain("approval rejected: the IdP's answer does not carry the action digest it was asked about");
+    expect(text(result)).toContain("approval rejected: the IdP's token does not carry the action digest in its signed claims; for an IdP that does not sign authorization_details, use binding_message");
     expect(predicateOf(bundleOf(fx, result)).execution.status).toBe("denied");
     expect(refunds).toBe(0);
   });
@@ -291,6 +346,168 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(verifyBundle(bundle, keysOf(fx)).ok).toBe(true);
   });
 
+  it("agent-custody verify trusts the IdP's keys for the issuer it is given, and needs that issuer", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { fx, gw } = await fixture();
+    const result = await refund(gw);
+    writeFileSync(join(fx.dir, "jwks.json"), JSON.stringify({ keys: [jwk] }));
+    const verify = (...flags: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "../src/cli.ts"), "verify", join(fx.receiptsDir, `${String(result._meta?.[RECEIPT_META_KEY])}.json`), "--issuer-key", fx.gatewayPub, "--principal-key", fx.principalPub, "--idp-keys", join(fx.dir, "jwks.json"), ...flags], { encoding: "utf8", timeout: 30_000 });
+    const trustedRun = verify("--idp-issuer", idpUrl, "--idp-client", CLIENT_ID);
+    expect(trustedRun.status, trustedRun.stderr).toBe(0);
+    expect(trustedRun.stdout).toMatch(/PASS +approval signature \(IdP key\)/);
+    const otherTenant = verify("--idp-issuer", `${idpUrl}/another-tenant`);
+    expect(otherTenant.status).toBe(1);
+    expect(otherTenant.stdout).toContain("the approval names another IdP than the trusted one");
+    const noIssuer = verify();
+    expect(noIssuer.status).not.toBe(0);
+    expect(noIssuer.stderr).toContain("verify --idp-keys needs --idp-issuer");
+  }, 60_000);
+
+  it("asks nobody about a call the policy denies", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { fx, gw } = await fixture({ policy: "forbid(principal, action, resource);" });
+    const result = await refund(gw);
+    expect(result.isError).toBe(true);
+    expect(asked).toHaveLength(0);
+    const bundle = bundleOf(fx, result);
+    expect(predicateOf(bundle).policy?.decision).toBe("deny");
+    expect(predicateOf(bundle).approval).toMatchObject({ status: "denied", reason: "the approver was not asked: the call is denied" });
+    expect(verifyBundle(bundle, keysOf(fx)).ok).toBe(true);
+  });
+
+  it("holds at most maxPending calls at once: past it, a call is refused at once, and the IdP is not asked", async () => {
+    behaviour = { answer: "pending", echoDetails: true };
+    const { gw } = await fixture({ change: (raw) => { raw.approvals.idp.holdSeconds = 2; raw.approvals.idp.maxPending = 2; } });
+    const results = await Promise.all([refund(gw), refund(gw), refund(gw)]);
+    const capped = results.filter((r) => text(r).includes("calls are already held"));
+    expect(capped).toHaveLength(1);
+    expect(text(capped[0]!)).toContain("approval rejected: the IdP was not asked: 2 calls are already held for its answer, as many as approvals.idp.maxPending allows");
+    expect(asked).toHaveLength(2);
+    // a held call that ends frees its place
+    expect(text(await refund(gw))).toContain("approval rejected: the approver did not answer within 2 seconds");
+    expect(asked).toHaveLength(3);
+    expect(refunds).toBe(0);
+  });
+
+  it("with a subject in the rule, only a token for that subject approves, and the receipt names it", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { fx, gw } = await fixture({ subject: "approver-sub-1" });
+    const result = await refund(gw);
+    expect(result.isError, text(result)).toBeFalsy();
+    const bundle = bundleOf(fx, result);
+    expect(predicateOf(bundle).approval!.idp!.subject).toBe("approver-sub-1");
+    expect(verifyBundle(bundle, keysOf(fx, trusted())).ok).toBe(true);
+    const other = await fixture({ subject: "approver-sub-2" });
+    expect(text(await refund(other.gw))).toContain("approval rejected: the IdP's token names another subject than the rule's");
+    expect(refunds).toBe(1);
+  });
+
+  it("takes a token only for this request: its auth_req_id claim, when it has one, is this request's, and it was issued after the request", async () => {
+    const claim = "urn:openid:params:jwt:claim:auth_req_id";
+    behaviour = { answer: "approve", echoDetails: true, claims: (c, id) => ({ ...c, [claim]: id }) };
+    expect((await refund((await fixture()).gw)).isError).toBeFalsy();
+    const cases: [Behaviour["claims"], string][] = [
+      [(c) => ({ ...c, [claim]: "req-999" }), "the IdP's token answers another request"],
+      [(c) => ({ ...c, iat: (c.iat as number) - 120 }), "the IdP's token was issued before the approver was asked"],
+    ];
+    for (const [claims, reason] of cases) {
+      behaviour = { answer: "approve", echoDetails: true, claims };
+      expect(text(await refund((await fixture()).gw)), reason).toContain(`approval rejected: ${reason}`);
+    }
+    expect(refunds).toBe(1);
+  });
+
+  it("refuses a token that has expired, or is not yet valid, when the approver answers", async () => {
+    const cases: [Behaviour["claims"], string][] = [
+      [(c) => ({ ...c, iat: (c.iat as number) - 30, exp: (c.iat as number) - 1 }), "approval has expired"],
+      [(c) => ({ ...c, iat: (c.iat as number) + 120, exp: (c.iat as number) + 300 }), "approval is not yet valid"],
+    ];
+    for (const [claims, reason] of cases) {
+      behaviour = { answer: "approve", echoDetails: true, claims };
+      const { fx, gw } = await fixture();
+      const result = await refund(gw);
+      expect(text(result), reason).toContain(`approval rejected: ${reason}`);
+      expect(predicateOf(bundleOf(fx, result)).execution.status).toBe("denied");
+    }
+    expect(refunds).toBe(0);
+  });
+
+  it("withholds a call whose token expires between the answer and the forward", async () => {
+    let exp = 0;
+    behaviour = { answer: "approve", echoDetails: true, claims: (c) => ({ ...c, exp: exp = (c.iat as number) + 120 }) };
+    let moved = false;
+    const { fx, gw } = await fixture({ precommit: true, wrapLog: (inner) => ({ ...inner, async append(leaf) {
+      const result = await inner.append(leaf);
+      // the clock passes the token's expiry while the log takes the authorization; the test does not wait for it
+      if (!moved) { moved = true; vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(exp * 1000 + 1000); }
+      return result;
+    } }) });
+    try {
+      const result = await refund(gw);
+      expect(text(result)).toContain("approval rejected before the call was forwarded: approval has expired");
+      expect(refunds).toBe(0);
+      expect(predicateOf(bundleOf(fx, result)).execution.status).toBe("withheld");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends a held call when the gateway closes, without forwarding it", async () => {
+    behaviour = { answer: "pending", echoDetails: true };
+    const { gw } = await fixture({ change: (raw) => { raw.approvals.idp.holdSeconds = 30; } });
+    const held = refund(gw).then((r) => text(r), (e: unknown) => String(e));
+    await until(() => asked.length === 1);
+    const started = Date.now();
+    await hosts.pop()!.close();
+    expect(await held).toContain("the gateway is closing");
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(refunds).toBe(0);
+  });
+
+  it("waits five seconds longer after slow_down", async () => {
+    behaviour = { answer: "slow_down", echoDetails: true };
+    const { gw } = await fixture({ change: (raw) => { raw.approvals.idp.holdSeconds = 5; } });
+    expect(text(await refund(gw))).toContain("approval rejected: the approver did not answer within 5 seconds");
+    // one poll after a second, then the next would come six seconds later, past the hold
+    expect(polls).toBe(1);
+  });
+
+  it("refuses in the gateway's own words when the IdP cannot be reached, answers HTTP 500, or sends a body that is not JSON or is too large", async () => {
+    const gone = createServer();
+    await new Promise<void>((resolve) => gone.listen(0, "127.0.0.1", resolve));
+    const port = (gone.address() as { port: number }).port;
+    await new Promise<void>((resolve) => gone.close(() => resolve()));
+    const cases: [Partial<Behaviour>, ((raw: Record<string, any>) => void) | undefined, string][] = [
+      [{}, (raw) => { raw.approvals.idp.backchannelEndpoint = `http://127.0.0.1:${port}/bc-authorize`; }, "the IdP could not be reached"],
+      [{ backchannel: { status: 500, body: "oops" } }, undefined, "the IdP refused the request: HTTP 500"],
+      [{ tokenAnswer: { status: 500, body: "oops" } }, undefined, "the IdP answered HTTP 500"],
+      [{ tokenAnswer: { status: 400, body: JSON.stringify({ error: "oops <b>", error_description: "oops" }) } }, undefined, "the IdP answered HTTP 400"],
+      [{ tokenAnswer: { status: 200, body: "oops" } }, undefined, "the IdP's answer is not a JSON object"],
+      [{ jwks: { status: 200, body: "oops" } }, undefined, "the IdP's key set is not a JWKS"],
+      [{ tokenAnswer: { status: 200, body: JSON.stringify({ id_token: "oops".repeat(70_000) }) } }, undefined, "the IdP's answer is larger than 256 KiB"],
+    ];
+    for (const [change, config, reason] of cases) {
+      behaviour = { answer: "approve", echoDetails: true, ...change };
+      const { fx, gw } = await fixture({ change: config });
+      const result = await refund(gw);
+      expect(text(result), reason).toContain(`approval rejected: ${reason}`);
+      // no text the IdP sent reaches the receipt
+      expect(readFileSync(join(fx.receiptsDir, `${String(result._meta?.[RECEIPT_META_KEY])}.json`), "utf8"), reason).not.toContain("oops");
+    }
+    expect(refunds).toBe(0);
+  });
+
+  it("ends every request to the IdP within holdSeconds, the key set's included", async () => {
+    for (const change of [{ backchannel: "hang" }, { jwks: "hang" }] as Partial<Behaviour>[]) {
+      behaviour = { answer: "approve", echoDetails: true, ...change };
+      const { gw } = await fixture({ change: (raw) => { raw.approvals.idp.holdSeconds = 2; } });
+      const started = Date.now();
+      const result = await refund(gw);
+      expect(text(result)).toContain("approval rejected: the IdP did not answer in time");
+      expect(Date.now() - started).toBeLessThan(8000);
+    }
+  }, 30_000);
+
   it("does not start without the client secret in its environment variable", async () => {
     await expect(fixture({ change: (raw) => { raw.approvals.idp.clientSecretEnv = "AGENT_CUSTODY_TEST_CIBA_UNSET"; } })).rejects.toThrow("approvals.idp: environment variable AGENT_CUSTODY_TEST_CIBA_UNSET is not set");
   });
@@ -309,6 +526,15 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(verifyIdpToken(mint(claims), [{ ...jwk, alg: "PS256" }], expect_).ok).toBe(false);
     const small = { ...(generateKeyPairSync("rsa", { modulusLength: 1024 }).publicKey.export({ format: "jwk" }) as Record<string, string>), kid: "fixture-1" } as IdpKey;
     expect(verifyIdpToken(mint(claims), [small], expect_).ok).toBe(false);
+    // the modulus is measured in bits: 256 bytes can hold a modulus of fewer than 2048 bits
+    const k2047 = generateKeyPairSync("rsa", { modulusLength: 2047 });
+    const jwk2047 = { ...(k2047.publicKey.export({ format: "jwk" }) as Record<string, string>), kid: "fixture-1" } as IdpKey;
+    expect(Buffer.from(jwk2047.n as string, "base64url")).toHaveLength(256);
+    expect(verifyIdpToken(mint(claims, k2047.privateKey), [jwk2047], expect_).ok).toBe(false);
+    // a key whose key_ops do not allow verify is never used
+    expect(verifyIdpToken(mint(claims), [{ ...jwk, key_ops: ["encrypt"] }], expect_).ok).toBe(false);
+    expect(verifyIdpToken(mint(claims), [{ ...jwk, key_ops: "verify" }], expect_).ok).toBe(false);
+    expect(verifyIdpToken(mint(claims), [{ ...jwk, key_ops: ["verify"] }], expect_).ok).toBe(true);
     // "none", HS256, and a header with crit are refused
     const [, p, s] = mint(claims).split(".");
     for (const header of [{ alg: "none" }, { alg: "HS256", kid: "fixture-1" }, { alg: "RS256", kid: "fixture-1", crit: ["exp"] }]) {

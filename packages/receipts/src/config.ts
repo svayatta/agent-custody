@@ -189,6 +189,8 @@ const ApprovalIdpSchema = strict({
   authorizationDetailsType: z.string().min(1).optional(),
   /** how long a call is held for the approver's answer; default 50 */
   holdSeconds: z.number().int().positive().max(600).optional(),
+  /** how many calls may be held for the IdP's answer at once; a call past it is refused without asking; default 5 */
+  maxPending: z.number().int().positive().max(100).optional(),
 });
 
 /** Signed human approvals are independent of Cedar: an approving artifact binds the whole call and is used once. */
@@ -210,8 +212,11 @@ const ApprovalsSchema = strict({
     minApprovers: z.union([z.literal(1), z.literal(2)]).default(1),
     /** Argument names carrying these values; omitted names default to amount, currency, and beneficiary. */
     fields: strict({ amount: z.string().min(1).optional(), currency: z.string().min(1).optional(), beneficiary: z.string().min(1).optional() }).optional(),
-    /** Hold the call and ask this approver (the IdP's `login_hint`) through `approvals.idp`, in place of a signed approval. */
-    idp: strict({ approver: z.string().min(1) }).optional(),
+    /**
+     * Hold the call and ask this approver (the IdP's `login_hint`) through `approvals.idp`, in place of a signed approval.
+     * With `subject`, only a token whose `sub` is this subject approves.
+     */
+    idp: strict({ approver: z.string().min(1), subject: z.string().min(1).optional() }).optional(),
   })).min(1).refine((tools) => new Set(tools.map((t) => t.tool)).size === tools.length, { message: "approval tool names must be unique" }),
 }).refine((a) => a.tools.every((t) => t.idp) || a.trustedKeys.length > 0, { message: "trustedKeys needs a key for a tool rule that takes signed approvals", path: ["trustedKeys"] })
   .refine((a) => !a.tools.some((t) => t.idp) || !!a.idp, { message: "a tool rule with idp needs approvals.idp", path: ["idp"] })

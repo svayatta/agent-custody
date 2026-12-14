@@ -307,7 +307,7 @@ const ISSUER_NOTE: Record<string, string> = {
 const issuerNote = (issuer: { kind: string; framework?: string }) => (issuer.kind === "door" && issuer.framework === "authz" ? ISSUER_NOTE["door/authz"]! : ISSUER_NOTE[issuer.kind] ?? "unknown issuer kind");
 const short = (s: string) => s.slice(0, 12);
 
-export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; idpKeys?: IdpKey[]; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
+export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; idp?: { issuer: string; keys: IdpKey[]; clientId?: string }; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
 
 /** Mirrors headKeys in src/verify.ts: a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree head only when no log key is given. */
 const headKeys = (opts: Options) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
@@ -507,8 +507,8 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
     if (p.approval.idp) {
       const { token } = await idpApprovalToken(p.approval, p, [p.approval.checkedAt], opts);
       if (token.ok) {
-        const binding = missingArgs ? { ok: false, detail: "the arguments are withheld, so the action digest cannot be recomputed" } : await idpBinding(p.approval, token.claims, p);
-        add("approval payload binding", binding.ok, binding.detail);
+        const binding = missingArgs ? { name: "approval payload binding", ok: false, detail: "the arguments are withheld, so the action digest cannot be recomputed" } : await idpBinding(p.approval, token.claims, p);
+        add(binding.name, binding.ok, binding.detail);
       }
     } else if (signed?.ok) {
       if (missingArgs) {
@@ -602,7 +602,7 @@ export function structuralProblem(p: unknown): string | null {
     if (a.idp !== undefined) {
       const i = a.idp;
       const nonempty = (v: unknown) => typeof v === "string" && v.length > 0;
-      if (!isObj(i) || i.attestedBy !== "idp-key" || !nonempty(i.issuer) || !nonempty(i.clientId) || !nonempty(i.approver) || (i.binding !== "authorization_details" && i.binding !== "binding_message") || !hex64(i.actionDigest) || (i.token !== undefined && typeof i.token !== "string")) return "approval idp is not an IdP approval record";
+      if (!isObj(i) || i.attestedBy !== "idp-key" || !nonempty(i.issuer) || !nonempty(i.clientId) || !nonempty(i.approver) || (i.subject !== undefined && !nonempty(i.subject)) || (i.binding !== "authorization_details" && i.binding !== "binding_message") || !hex64(i.actionDigest) || (i.token !== undefined && typeof i.token !== "string")) return "approval idp is not an IdP approval record";
       if (a.envelope !== undefined) return "an approval the IdP attested carries no approval envelope";
     }
   }
@@ -644,7 +644,7 @@ async function verifyApprovalStatement(env: any, trusted: PublicKey[], minimum: 
 }
 
 /** A public key of the IdP, as its JWKS lists it. */
-export interface IdpKey { kty?: unknown; kid?: unknown; use?: unknown; alg?: unknown; n?: unknown; e?: unknown; crv?: unknown; x?: unknown; y?: unknown }
+export interface IdpKey { kty?: unknown; kid?: unknown; use?: unknown; key_ops?: unknown; alg?: unknown; n?: unknown; e?: unknown; crv?: unknown; x?: unknown; y?: unknown }
 const IDP_ACTION_TYPE = "application/vnd.agent-custody.approval-action+json";
 const LAST_TIME = 253_402_300_799;
 const jwsSegment = (s: unknown): s is string => typeof s === "string" && /^[A-Za-z0-9_-]+$/.test(s) && s.length % 4 !== 1;
@@ -653,12 +653,13 @@ const b64url = (s: string): Bytes => b64.decode(s.replace(/-/g, "+").replace(/_/
 /** Mirrors `usable` in src/approval-idp.ts: a key with a small RSA exponent or modulus, or off the P-256 curve, would let a forger sign. */
 function idpKeyUsable(k: IdpKey, alg: "RS256" | "ES256", kid: string | undefined): boolean {
   if (!isObj(k) || (k.use !== undefined && k.use !== "sig") || (k.alg !== undefined && k.alg !== alg)) return false;
+  if (k.key_ops !== undefined && !(Array.isArray(k.key_ops) && k.key_ops.includes("verify"))) return false;
   if (kid !== undefined && k.kid !== kid) return false;
   if (alg === "RS256") {
     if (k.kty !== "RSA" || k.e !== "AQAB" || !jwsSegment(k.n)) return false;
     const n = b64url(k.n);
     const first = n.findIndex((b) => b !== 0);
-    return first >= 0 && n.length - first >= 256;
+    return first >= 0 && (n.length - first - 1) * 8 + 32 - Math.clz32(n[first]!) >= 2048;
   }
   return k.kty === "EC" && k.crv === "P-256" && jwsSegment(k.x) && jwsSegment(k.y) && b64url(k.x).length === 32 && b64url(k.y).length === 32;
 }
@@ -707,17 +708,23 @@ async function verifyIdpToken(token: unknown, keys: IdpKey[], expect: { issuer: 
 
 /** Mirrors `idpApprovalToken` in src/verify.ts. */
 async function idpApprovalToken(a: any, p: any, times: string[], opts: Options) {
-  const t = await verifyIdpToken(a.idp.token, opts.idpKeys ?? [], a.idp);
+  const pin = opts.idp;
+  const t = !pin ? { ok: false as const, error: "no IdP is trusted; give its issuer and public keys (--idp-issuer, --idp-keys) to check it" }
+    : a.idp.issuer !== pin.issuer ? { ok: false as const, error: "the approval names another IdP than the trusted one" }
+    : pin.clientId !== undefined && a.idp.clientId !== pin.clientId ? { ok: false as const, error: "the approval names another client than the trusted one" }
+    : await verifyIdpToken(a.idp.token, pin.keys, { issuer: pin.issuer, clientId: pin.clientId ?? a.idp.clientId });
   const names = [p.principal.id ?? "", p.agent.id].map((x: string) => x.toLowerCase());
   const isCaller = t.ok && [a.idp.approver, t.claims.sub].some((x) => typeof x === "string" && names.includes(x.toLowerCase()));
+  const otherSubject = t.ok && a.idp.subject !== undefined && t.claims.sub !== a.idp.subject;
   const inWindow = t.ok && times.every((time) => Date.parse(time) >= Date.parse(t.issuedAt) && Date.parse(time) < Date.parse(t.expiresAt));
-  const detail = !t.ok ? (opts.idpKeys?.length ? t.error : `${t.error}; give the IdP's public keys (--idp-keys) to check it`)
-    : isCaller ? "the approver is the caller" : `attested by the IdP's key${t.kid ? ` ${t.kid}` : ""} at ${a.idp.issuer}, not by the approver's own key; ${String(t.claims.sub)} approved`;
-  return { token: t, signed: t.ok && !isCaller, inWindow, detail };
+  const detail = !t.ok ? t.error : isCaller ? "the approver is the caller" : otherSubject ? "the IdP's token names another subject than the rule's"
+    : `attested by the IdP's key${t.kid ? ` ${t.kid}` : ""} at ${a.idp.issuer}, not by the approver's own key; ${String(t.claims.sub)} approved`;
+  return { token: t, signed: t.ok && !isCaller && !otherSubject, inWindow, detail };
 }
 
 /** Mirrors `idpBinding` in src/verify.ts, with the action digest of `approvalActionDigest` in src/approval.ts. */
-async function idpBinding(a: any, claims: any, p: any): Promise<{ ok: boolean; detail: string }> {
+async function idpBinding(a: any, claims: any, p: any): Promise<{ name: string; ok: boolean; detail: string }> {
+  const name = "approval payload binding";
   const nonempty = (v: unknown) => typeof v === "string" && v.length > 0;
   const args = p.request.args;
   let digest: string | undefined;
@@ -733,13 +740,14 @@ async function idpBinding(a: any, claims: any, p: any): Promise<{ ok: boolean; d
     }
     if (valid) digest = await digestOf(action);
   }
-  if (digest === undefined || digest !== a.idp.actionDigest) return { ok: false, detail: "the IdP approval is for another action" };
+  if (digest === undefined || digest !== a.idp.actionDigest) return { name, ok: false, detail: "the IdP approval is for another action" };
   if (Object.hasOwn(claims, "authorization_details")) {
     const carried = Array.isArray(claims.authorization_details) && claims.authorization_details.some((d: unknown) => isObj(d) && d.actionDigest === digest);
-    if (!carried) return { ok: false, detail: "the IdP's token names another action" };
-    return { ok: true, detail: "the IdP's token carries the action digest: principal, agent, tool, full arguments, amount, currency, and beneficiary match" };
+    if (!carried) return { name, ok: false, detail: "the IdP's token names another action" };
+    return { name, ok: true, detail: "the IdP's token carries the action digest: principal, agent, tool, full arguments, amount, currency, and beneficiary match" };
   }
-  return { ok: true, detail: "the IdP's token does not carry the action digest, so it cannot prove what was approved; only the gateway's record ties it to this call" };
+  if (a.idp.binding === "authorization_details") return { name, ok: false, detail: "the IdP's token does not carry the action digest that the gateway asked about in authorization_details" };
+  return { name: `${name} not checked`, ok: true, detail: "under binding_message the IdP's token does not carry the action digest, so it cannot prove what was approved; only the gateway's record names this call's action" };
 }
 
 /** The same checks, in the same order, with the same names, as the reference verifyBundle. */
@@ -879,7 +887,7 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
         else if (args.paths.length) add("approval payload binding", false, "the arguments are withheld, so the action digest cannot be recomputed");
         else {
           const binding = await idpBinding(a, token.claims, p);
-          add("approval payload binding", binding.ok, binding.detail);
+          add(binding.name, binding.ok, binding.detail);
         }
       }
     } else if (forwarded && a.status === "approved") {
@@ -1159,7 +1167,7 @@ export function formatReport(r: Result): string {
   if (p.consumed) row("consumed", p.consumed.provenance, !Array.isArray(p.consumed.factIds) ? "(withheld under the capture rule)" : p.consumed.factIds.length === 0 ? "(no facts shown before this call)" : p.consumed.factIds);
   if (p.approval) {
     const a = p.approval;
-    const shown = a.idp ? r.checks.find((c) => c.name === "approval payload binding")?.detail : undefined;
+    const shown = a.idp ? r.checks.find((c) => c.name.startsWith("approval payload binding"))?.detail : undefined;
     const who = a.idp ? `through the IdP ${a.idp.issuer}, attested by the IdP's key, not the approver's own; ${a.idp.approver} was asked${shown ? `; ${shown}` : ""}` : `${a.requiredApprovers} approver(s) required`;
     row("approval", a.provenance, `${a.status}; ${who}${a.consumedAt ? `; consumed ${a.consumedAt}` : ""}${typeof a.reason === "string" ? `; ${a.reason}` : ""}`);
   }

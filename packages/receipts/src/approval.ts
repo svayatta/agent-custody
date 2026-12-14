@@ -58,6 +58,8 @@ export interface IdpApprovalRecord {
   clientId: string;
   /** whom the gateway asked (`login_hint`): the config's approver, never one the call names */
   approver: string;
+  /** the token's `sub` that the config requires, when it names one */
+  subject?: string;
   /** where the request carried the action digest */
   binding: "authorization_details" | "binding_message";
   /** `approvalActionDigest` of the call */

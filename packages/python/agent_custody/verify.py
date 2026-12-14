@@ -562,8 +562,8 @@ class Trust:
     upstream: list[PublicKey] = field(default_factory=list)
     log: list[PublicKey] = field(default_factory=list)
     provider_secrets: dict = field(default_factory=dict)
-    # the IdP's public keys, as its JWKS lists them, for an approval the IdP attested
-    idp: list[dict] = field(default_factory=list)
+    # the IdP trusted to attest approvals: {"issuer": ..., "keys": [the JWKs of its JWKS], "clientId": ... (optional, a pin)}
+    idp: Optional[dict] = None
 
 
 # Structure
@@ -664,6 +664,7 @@ def _approval_record_fault(a: Any) -> str:
             isinstance(i, dict)
             and i.get("attestedBy") == "idp-key"
             and all(_is_str(i.get(k)) and i[k] for k in ("issuer", "clientId", "approver"))
+            and ("subject" not in i or (_is_str(i["subject"]) and i["subject"]))
             and i.get("binding") in ("authorization_details", "binding_message")
             and _is_str(i.get("actionDigest"))
             and HEX64.fullmatch(i["actionDigest"])
@@ -1119,10 +1120,12 @@ def _idp_key_usable(k: Any, alg: str, kid: Optional[str]) -> bool:
     """A key with a small RSA exponent or modulus, or off the P-256 curve, would let a forger sign."""
     if not isinstance(k, dict) or ("use" in k and k["use"] != "sig") or ("alg" in k and k["alg"] != alg):
         return False
+    if "key_ops" in k and not (isinstance(k["key_ops"], list) and "verify" in k["key_ops"]):
+        return False
     if kid is not None and k.get("kid", _MISSING) != kid:
         return False
     if alg == "RS256":
-        return k.get("kty") == "RSA" and k.get("e") == "AQAB" and _segment(k.get("n")) and len(_b64url(k["n"]).lstrip(b"\0")) >= 256
+        return k.get("kty") == "RSA" and k.get("e") == "AQAB" and _segment(k.get("n")) and int.from_bytes(_b64url(k["n"]), "big").bit_length() >= 2048
     return k.get("kty") == "EC" and k.get("crv") == "P-256" and _segment(k.get("x")) and _segment(k.get("y")) and len(_b64url(k["x"])) == 32 and len(_b64url(k["y"])) == 32
 
 
@@ -1141,8 +1144,15 @@ def _idp_verifies(k: dict, alg: str, data: bytes, sig: bytes) -> bool:
         return False
 
 
-def _idp_token(record: dict, keys: list) -> tuple[Optional[dict], str, Optional[str], float, float]:
-    """The token's claims when it verifies under one of the IdP's keys, else None and the fault; its kid; its window."""
+def _idp_token(record: dict, pin: Optional[dict]) -> tuple[Optional[dict], str, Optional[str], float, float]:
+    """The token's claims when it verifies under the trusted IdP's keys, for its issuer and the pinned client or the record's, else None and the fault; its kid; its window."""
+    if not isinstance(pin, dict):
+        return None, "no IdP is trusted; give its issuer and public keys (--idp-issuer, --idp-keys) to check it", None, 0, 0
+    if record.get("issuer") != pin.get("issuer"):
+        return None, "the approval names another IdP than the trusted one", None, 0, 0
+    if "clientId" in pin and record.get("clientId") != pin["clientId"]:
+        return None, "the approval names another client than the trusted one", None, 0, 0
+    issuer, client, keys = pin["issuer"], pin.get("clientId", record.get("clientId")), pin.get("keys") or []
     token = record.get("token")
     try:
         if not isinstance(token, str):
@@ -1150,7 +1160,7 @@ def _idp_token(record: dict, keys: list) -> tuple[Optional[dict], str, Optional[
         parts = token.split(".")
         if len(parts) != 3 or not all(_segment(x) for x in parts):
             return None, "the IdP token is not a compact JWS", None, 0, 0
-        header = json.loads(_b64url(parts[0]).decode("utf-8"))
+        header = parse_json(_b64url(parts[0]).decode("utf-8"))
         if not isinstance(header, dict) or header.get("alg") not in ("RS256", "ES256"):
             return None, "the IdP token is not signed with RS256 or ES256", None, 0, 0
         if "crit" in header:
@@ -1160,16 +1170,16 @@ def _idp_token(record: dict, keys: list) -> tuple[Optional[dict], str, Optional[
         alg, kid = header["alg"], header.get("kid")
         data, sig = f"{parts[0]}.{parts[1]}".encode("ascii"), _b64url(parts[2])
         if not any(_idp_key_usable(k, alg, kid) and _idp_verifies(k, alg, data, sig) for k in keys):
-            return None, "no key of the IdP verifies the token" if keys else "no key of the IdP was given; give its JWKS (--idp-keys)", kid, 0, 0
-        claims = json.loads(_b64url(parts[1]).decode("utf-8"))
+            return None, "no key of the IdP verifies the token" if keys else "no key of the IdP was given", kid, 0, 0
+        claims = parse_json(_b64url(parts[1]).decode("utf-8"))
         if not isinstance(claims, dict):
             return None, "the IdP token's claims are not an object", kid, 0, 0
-        if claims.get("iss") != record["issuer"]:
+        if claims.get("iss") != issuer:
             return None, "the IdP token names another issuer", kid, 0, 0
         aud = [claims["aud"]] if _is_str(claims.get("aud")) else claims.get("aud")
-        if not isinstance(aud, list) or record["clientId"] not in aud:
+        if not isinstance(aud, list) or client not in aud:
             return None, "the IdP token's audience is not the gateway's client", kid, 0, 0
-        if len(aud) > 1 and claims.get("azp") != record["clientId"]:
+        if len(aud) > 1 and claims.get("azp") != client:
             return None, "the IdP token has several audiences, and its azp is not the gateway's client", kid, 0, 0
         if not (_is_str(claims.get("sub")) and claims["sub"]):
             return None, "the IdP token has no subject", kid, 0, 0
@@ -1187,8 +1197,13 @@ def _approver_is_caller(record: dict, claims: dict, p: dict) -> bool:
     return any(_is_str(x) and x.lower() in names for x in (record.get("approver"), claims.get("sub")))
 
 
-def _idp_binds(a: dict, claims: dict, p: dict) -> tuple[bool, str]:
-    """The record names the action of this call, as approvalActionDigest computes it, and the token names no other."""
+def _other_subject(record: dict, claims: dict) -> bool:
+    return "subject" in record and claims.get("sub") != record["subject"]
+
+
+def _idp_binds(a: dict, claims: dict, p: dict) -> tuple[str, bool, str]:
+    """The record names the action of this call, as approvalActionDigest computes it, and the token carries it, or under binding_message names no other."""
+    check = "approval payload binding"
     args, fields = p["request"]["args"], a.get("fields", {})
     action = None
     principal, agent, tool = p["principal"].get("id"), p["agent"]["id"], p["tool"]["name"]
@@ -1207,12 +1222,14 @@ def _idp_binds(a: dict, claims: dict, p: dict) -> tuple[bool, str]:
                 break
             action[name] = value
     if action is None or digest(action) != a["idp"]["actionDigest"]:
-        return False, "the IdP approval is for another action"
+        return check, False, "the IdP approval is for another action"
     if "authorization_details" not in claims:
-        return True, "the IdP's token does not carry the action digest, so it cannot prove what was approved"
+        if a["idp"]["binding"] == "authorization_details":
+            return check, False, "the IdP's token does not carry the action digest that the gateway asked about in authorization_details"
+        return f"{check} not checked", True, "under binding_message the IdP's token does not carry the action digest, so it cannot prove what was approved"
     details = claims["authorization_details"]
     carried = isinstance(details, list) and any(isinstance(d, dict) and d.get("actionDigest") == a["idp"]["actionDigest"] for d in details)
-    return carried, "the IdP's token carries the action digest" if carried else "the IdP's token names another action"
+    return check, carried, "the IdP's token carries the action digest" if carried else "the IdP's token names another action"
 
 
 def _idp_approval_checks(p: dict, trust: Trust, add, args_withheld: bool) -> None:
@@ -1223,15 +1240,16 @@ def _idp_approval_checks(p: dict, trust: Trust, add, args_withheld: bool) -> Non
     if a["status"] == "approved":
         claims, fault, kid, issued, expires = _idp_token(record, trust.idp)
         caller = claims is not None and _approver_is_caller(record, claims, p)
-        detail = fault or ("the approver is the caller" if caller else f"attested by the IdP's key {kid or ''} at {record['issuer']}, not by the approver's own key; {claims['sub']} approved")
-        add("approval signature (IdP key)", claims is not None and not caller, detail)
+        other = claims is not None and _other_subject(record, claims)
+        detail = fault or ("the approver is the caller" if caller else "the IdP's token names another subject than the rule's" if other else f"attested by the IdP's key {kid or ''} at {record['issuer']}, not by the approver's own key; {claims['sub']} approved")
+        add("approval signature (IdP key)", claims is not None and not caller and not other, detail)
         if claims is not None:
             times = [t for t in (checked, consumed) if t is not None]
             add("approval valid at forward time", all(issued <= t < expires for t in times))
             if args_withheld:
                 add("approval payload binding", False, "the arguments are withheld, so the action digest cannot be recomputed")
             else:
-                add("approval payload binding", *_idp_binds(a, claims, p))
+                add(*_idp_binds(a, claims, p))
     consistent = (
         a["status"] == "approved"
         and consumed is not None
@@ -1529,6 +1547,7 @@ def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float
         return (
             claims is not None
             and not _approver_is_caller(pre["idp"], claims, p)
+            and not _other_subject(pre["idp"], claims)
             and issued <= checked < expires
             and receipt_time is not None
             and receipt_time <= checked <= parse_instant(final["checkedAt"])
@@ -1735,7 +1754,8 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
         report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld, p))
         claims = _idp_token(pre["idp"], trust.idp)[0] if "idp" in pre and not _approval_record_fault(pre) else None
         if claims is not None:
-            report.add("approval payload binding", not args_withheld and _idp_binds(pre, claims, p)[0])
+            name, ok, _ = ("approval payload binding", False, "") if args_withheld else _idp_binds(pre, claims, p)
+            report.add(name, ok)
         payload = None if envelope_withheld or _approval_record_fault(pre) else _signed_approval(pre, trust)
         if payload is not None:
             # with the arguments withheld, the principal, agent, tool, and check time still bind; the arguments stay committed
@@ -1798,7 +1818,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--issuer-key", action="append", required=True, help="PEM public key of a trusted issuer; repeatable")
     parser.add_argument("--principal-key", action="append", help="PEM public key of a trusted principal; repeatable")
     parser.add_argument("--approval-key", action="append", help="PEM public key of a trusted human approver; repeatable")
-    parser.add_argument("--idp-keys", action="append", default=[], help="JWKS file of the IdP that attests approvals (its jwks_uri document); repeatable")
+    parser.add_argument("--idp-keys", action="append", default=[], help="JWKS file of the IdP that attests approvals (its jwks_uri document); repeatable; needs --idp-issuer")
+    parser.add_argument("--idp-issuer", help="the issuer of the IdP whose keys --idp-keys gives; a token and a receipt must name it")
+    parser.add_argument("--idp-client", help="the gateway's client id at the IdP, pinned; without it, the receipt's is used")
     parser.add_argument("--upstream-key", action="append", help="PEM public key of a trusted upstream; repeatable")
     parser.add_argument("--log-key", action="append", help="PEM public key of a trusted remote log; repeatable")
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
@@ -1807,6 +1829,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--require-strict", action="store_true", help="require a strict gateway, a tree head that a --log-key signed, and a precommit on every forwarded call")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
+    if bool(args.idp_keys) != bool(args.idp_issuer) or (args.idp_client and not args.idp_issuer):
+        parser.error("--idp-keys needs --idp-issuer, the IdP the keys belong to, and --idp-issuer and --idp-client need --idp-keys")
 
     secrets = {}
     for item in args.provider_secret_env:
@@ -1821,7 +1845,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         upstream=_keys(args.upstream_key),
         log=_keys(args.log_key),
         provider_secrets=secrets,
-        idp=[k for path in args.idp_keys for k in _jwks(path)],
+        idp={"issuer": args.idp_issuer, "keys": [k for path in args.idp_keys for k in _jwks(path)], **({"clientId": args.idp_client} if args.idp_client else {})} if args.idp_issuer else None,
     )
     with open(args.bundle, encoding="utf-8") as f:
         bundle = parse_json(f.read())
@@ -1840,7 +1864,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 def _jwks(path: str) -> list:
     with open(path, encoding="utf-8") as f:
-        keys = json.load(f).get("keys")
+        try:
+            doc = parse_json(f.read())
+        except ValueError:
+            raise SystemExit(f"{path} is not a JWKS: it is not JSON") from None
+    keys = doc.get("keys") if isinstance(doc, dict) else None
     if not isinstance(keys, list):
         raise SystemExit(f"{path} is not a JWKS: it has no keys array")
     return keys

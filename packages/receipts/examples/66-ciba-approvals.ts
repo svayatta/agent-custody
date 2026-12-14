@@ -4,8 +4,8 @@
 // A refund needs a person's approval, and the person answers through the company's identity provider, not with a key
 // of their own. The gateway holds the call and asks the IdP to authenticate the approver named in the config, with the
 // digest of the exact refund. The IdP's signed ID token is the approval: the gateway checks it against the IdP's keys
-// and forwards the call once. A verifier with the IdP's key set accepts the approval and labels it as attested by the
-// IdP's key. A refusal at the IdP is a denial receipt. The IdP here is a fixture on loopback that approves the first
+// and forwards the call once. A verifier that trusts the IdP, by its issuer and key set, accepts the approval and labels
+// it as attested by the IdP's key. A refusal at the IdP is a denial receipt. The IdP here is a fixture on loopback that approves the first
 // request and refuses the second.
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -74,16 +74,19 @@ try {
   assert.equal(approved.isError, undefined);
   console.log(`   forwarded: ${JSON.stringify(approved.content)}`);
 
-  step(3, "a verifier with the IdP's key set accepts the approval, attested by the IdP's key");
-  const report = verifyBundle(bundleOf(approved), { ...keys, idpKeys: [jwk] });
+  step(3, "a verifier that trusts the IdP, by its issuer and key set, accepts the approval, attested by the IdP's key");
+  const trusted = { issuer: "https://login.example.com", keys: [jwk], clientId: "gateway" };
+  const report = verifyBundle(bundleOf(approved), { ...keys, idp: trusted });
   assert.equal(report.ok, true);
   const signature = report.checks.find((c) => c.name === "approval signature (IdP key)")!;
   console.log(`   ${signature.name}: ${signature.detail}`);
   assert.match(signature.detail!, /attested by the IdP's key example-1 .*not by the approver's own key/);
   assert.match(formatReport(report), /through the IdP https:\/\/login\.example\.com, attested by the IdP's key/);
   assert.doesNotMatch(JSON.stringify(bundleOf(approved)), /never-kept/);
-  // without the IdP's keys, nothing stands in for them
+  // without the IdP's keys, nothing stands in for them; and the same keys trusted for another issuer, as with an IdP that
+  // shares its keys across tenants, do not approve
   assert.equal(verifyBundle(bundleOf(approved), keys).ok, false);
+  assert.equal(verifyBundle(bundleOf(approved), { ...keys, idp: { ...trusted, issuer: "https://login.example.com/another-tenant" } }).ok, false);
 
   step(4, "the same refund again: the approver refuses at the IdP, and the call is denied");
   const refused = await refund();
