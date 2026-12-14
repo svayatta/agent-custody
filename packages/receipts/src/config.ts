@@ -252,8 +252,10 @@ const OAuthSchema = strict({
   clockSkewSeconds: z.number().int().nonnegative().max(300).default(60),
   /** one metadata or key set fetch's budget. Default 3000 */
   timeoutMs: z.number().int().positive().default(3_000),
-  /** how long the metadata and key set are kept; a failed fetch is retried after 30 s. Default 300 */
-  cacheSeconds: z.number().int().positive().default(300),
+  /** how long the metadata and key set are kept; a failed fetch is retried after 30 s. Default 300, at most 3600 */
+  cacheSeconds: z.number().int().positive().max(3_600).default(300),
+  /** what a scope that names a tool (or, at the door, a route) starts with, such as "tools:"; other scopes name nothing. Default empty: every scope names one */
+  scopePrefix: z.string().default(""),
 });
 export type OAuthConfig = z.infer<typeof OAuthSchema>;
 

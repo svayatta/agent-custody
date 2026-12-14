@@ -30,7 +30,21 @@ export interface AccessTokenOptions {
   clockSkewSeconds: number;
   timeoutMs: number;
   cacheSeconds: number;
+  /** what a scope that names a tool or a route starts with, such as `tools:`; empty, every scope names one */
+  scopePrefix: string;
 }
+
+/**
+ * Token identities are kept apart from grant identities: the agent of a token is `oauth:<client_id>` and its principal
+ * `oauth:<sub>`, and a grant that names an id in this namespace is refused. So a token whose client has the name of a
+ * grant's agent gets none of that agent's permits, approvals, lists, budgets, or rate counts.
+ */
+export const OAUTH_ID_PREFIX = "oauth:";
+
+/** The scope that names `tool` (a tool at the gateway, a route at the door) under `prefix`. */
+export const scopeOf = (tool: string, prefix: string): string => `${prefix}${tool}`;
+/** The tool or route a scope names under `prefix`, or null when it names none. */
+export const toolOf = (scope: string, prefix: string): string | null => (scope.length > prefix.length && scope.startsWith(prefix) ? scope.slice(prefix.length) : null);
 
 /** What a receipt records of a checked access token. Never the token itself. */
 export interface AccessTokenRecord {
@@ -40,7 +54,7 @@ export interface AccessTokenRecord {
   subject: string;
   /** the token's `client_id`: the OAuth client that holds it, the receipt's agent */
   clientId: string;
-  /** the token's `scope`, split on spaces */
+  /** the token's `scope`, split on spaces, as the token has them */
   scopes: string[];
   /** the resource the token is for: the configured audience, which its `aud` names */
   audience: string;
@@ -48,23 +62,33 @@ export interface AccessTokenRecord {
   expiresAt: string;
   /** the token's `nbf`, when it has one */
   notBefore?: string;
+  /** the token's `iat` */
+  issuedAt: string;
+  /** the token's `jti`, when it has one: what ties the receipt to the authorisation server's own records */
+  jti?: string;
+  /** the configured `scopePrefix`, when it is not empty: a scope names the tool or route after it */
+  scopePrefix?: string;
   /** the allowance for clock skew the issuer applied to `expiresAt` and `notBefore` */
   clockSkewSeconds: number;
   /** sha256 of the SPKI DER of the authorisation server's key that signed the token */
   keyid: string;
 }
 
-export type AccessTokenCheck = { ok: true; token: AccessTokenRecord } | { ok: false; outcome: "invalid" | "unavailable"; error: string };
+/** `error` is fit for an answer to the caller; `detail`, when present, is why the authorisation server could not be used, for the operator's log. */
+export type AccessTokenCheck = { ok: true; token: AccessTokenRecord } | { ok: false; outcome: "invalid" | "unavailable"; error: string; detail?: string };
 
 export interface AccessTokenVerifier {
   /** Checks a token. A token that cannot be checked, because the authorisation server's metadata or keys cannot be read, is `unavailable`: never accepted. */
   verify(token: string): Promise<AccessTokenCheck>;
+  /** The authorisation server's metadata document, as last read with its keys; read now when nothing is kept. A copy. `error` is for the operator's log. */
+  metadata(): Promise<{ ok: true; doc: Record<string, unknown> } | { ok: false; error: string }>;
 }
 
 const MAX_TOKEN_CHARS = 16 * 1024;
 const MAX_DOCUMENT_BYTES = 256 * 1024;
 const RETRY_MS = 30_000;
 const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/i;
+const MIN_RSA_EXPONENT = 65537n;
 const B64URL = /^[A-Za-z0-9_-]+$/;
 
 /** Why an authorisation server's URL cannot be fetched, or null: https anywhere, http only to a loopback address. */
@@ -89,6 +113,18 @@ export function bearerAccessToken(authorization: string | undefined): string | n
   return value && value.includes(".") ? value : null;
 }
 
+/** The `iss` a JWT claims, unchecked, or null. Only says whose token it says it is, so the door leaves another issuer's tokens to the origin. */
+export function accessTokenIssuer(token: string): string | null {
+  const claims = token.length <= MAX_TOKEN_CHARS ? token.split(".")[1] : undefined;
+  if (!claims || !B64URL.test(claims)) return null;
+  try {
+    const iss = (JSON.parse(Buffer.from(claims, "base64url").toString("utf8")) as { iss?: unknown } | null)?.iss;
+    return typeof iss === "string" ? iss : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Why a checked token is not in force at `at`, or null. The same rule at the gateway, the door, and each verifier. */
 export function accessTokenProblem(t: Pick<AccessTokenRecord, "expiresAt" | "notBefore" | "clockSkewSeconds">, at: string): "is not yet valid" | "has expired" | null {
   const ms = Date.parse(at);
@@ -107,7 +143,7 @@ interface Key {
   key: KeyObject;
 }
 
-type KeySet = { ok: true; keys: Key[] } | { ok: false; error: string };
+type KeySet = { ok: true; doc: Record<string, unknown>; keys: Key[] } | { ok: false; error: string };
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -115,7 +151,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const numericDate = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= 8.64e12 ? v : null);
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
 
-/** The keys of a JWKS that can check a signature: RSA of 2048 bits or more, EC on P-256, P-384, or P-521, and Ed25519. */
+/** The keys of a JWKS that can check a signature: RSA of 2048 bits or more with an exponent of at least 65537, EC on P-256, P-384, or P-521, and Ed25519. */
 function usableKeys(doc: unknown): Key[] {
   if (!isObject(doc) || !Array.isArray(doc.keys)) throw new Error("it is not a JWKS: no keys array");
   const keys: Key[] = [];
@@ -128,7 +164,7 @@ function usableKeys(doc: unknown): Key[] {
     } catch {
       continue;
     }
-    if (k.kty === "RSA" && (key.asymmetricKeyDetails?.modulusLength ?? 0) < 2048) continue;
+    if (k.kty === "RSA" && ((key.asymmetricKeyDetails?.modulusLength ?? 0) < 2048 || (key.asymmetricKeyDetails?.publicExponent ?? 0n) < MIN_RSA_EXPONENT)) continue;
     keys.push({ kid: typeof k.kid === "string" ? k.kid : undefined, kty: k.kty, crv: typeof k.crv === "string" ? k.crv : undefined, alg: typeof k.alg === "string" ? k.alg : undefined, key });
   }
   if (!keys.length) throw new Error("it has no key that can check a signature");
@@ -137,10 +173,10 @@ function usableKeys(doc: unknown): Key[] {
 
 /**
  * Checks JWT access tokens (RFC 9068) from one authorisation server. Its metadata is read from the RFC 8414 address, or
- * else the OpenID Connect one, and must name the configured issuer; the key set is read from its `jwks_uri`. Each fetch
- * is https (or http to a loopback address), follows no redirect, is cut off after `timeoutMs` and 256 KiB, and is kept
- * for `cacheSeconds`; a failure is kept for 30 seconds. A token whose key is not in the set has the set read again, at
- * most once in 30 seconds. `now` is for tests.
+ * else the OpenID Connect one, and must name the configured issuer; the key set is read from its `jwks_uri`, which is
+ * https unless the issuer is itself on a loopback address. Each fetch follows no redirect, is cut off after `timeoutMs`
+ * and 256 KiB, and is kept for `cacheSeconds`; a failure is kept for 30 seconds. A token whose key is not in the set has
+ * the set read again, at most once in 30 seconds, and a read that fails leaves the set in force. `now` is for tests.
  */
 export function createAccessTokenVerifier(opts: AccessTokenOptions, f: typeof fetch, now: () => number = () => Date.now()): AccessTokenVerifier {
   let cached: { at: number; set: KeySet } | undefined;
@@ -164,21 +200,23 @@ export function createAccessTokenVerifier(opts: AccessTokenOptions, f: typeof fe
     }
   };
 
+  const issuerOnLoopback = LOOPBACK.test(new URL(opts.issuer).hostname);
   const load = async (): Promise<KeySet> => {
     const errors: string[] = [];
     for (const url of metadataUrls(opts.issuer)) {
-      let jwksUri: unknown;
+      let doc: unknown;
       try {
-        const doc = await fetchJson(url, "the metadata");
+        doc = await fetchJson(url, "the metadata");
         if (!isObject(doc) || doc.issuer !== opts.issuer) throw new Error(`the metadata at ${url} does not name the issuer ${opts.issuer}`);
-        jwksUri = doc.jwks_uri;
       } catch (e) {
         errors.push(message(e));
         continue;
       }
       try {
+        const jwksUri = doc.jwks_uri;
         if (typeof jwksUri !== "string") throw new Error(`the metadata at ${url} has no jwks_uri`);
-        return { ok: true, keys: usableKeys(await fetchJson(jwksUri, "the key set")) };
+        if (!issuerOnLoopback && !(URL.canParse(jwksUri) && new URL(jwksUri).protocol === "https:")) throw new Error(`the metadata at ${url} names a jwks_uri that is not https`);
+        return { ok: true, doc, keys: usableKeys(await fetchJson(jwksUri, "the key set")) };
       } catch (e) {
         return { ok: false, error: message(e) };
       }
@@ -205,6 +243,10 @@ export function createAccessTokenVerifier(opts: AccessTokenOptions, f: typeof fe
   };
 
   return {
+    async metadata() {
+      const set = await keySet(false);
+      return set.ok ? { ok: true, doc: structuredClone(set.doc) } : { ok: false, error: set.error };
+    },
     async verify(token) {
       const invalid = (error: string): AccessTokenCheck => ({ ok: false, outcome: "invalid", error });
       if (token.length > MAX_TOKEN_CHARS) return invalid(`the access token is longer than ${MAX_TOKEN_CHARS} characters`);
@@ -232,7 +274,7 @@ export function createAccessTokenVerifier(opts: AccessTokenOptions, f: typeof fe
       const fits = (k: Key) => k.kty === spec.kty && (spec.crv === undefined || k.crv === spec.crv) && (k.alg === undefined || k.alg === alg) && (header.kid === undefined || k.kid === header.kid);
       let set = await keySet(false);
       if (set.ok && !set.keys.some(fits)) set = await keySet(true);
-      if (!set.ok) return { ok: false, outcome: "unavailable", error: `the authorisation server ${opts.issuer} cannot be used: ${set.error}` };
+      if (!set.ok) return { ok: false, outcome: "unavailable", error: `the authorisation server ${opts.issuer} cannot be used`, detail: set.error };
       const data = Buffer.from(`${h}.${p}`);
       const signature = Buffer.from(s, "base64url");
       const signer = set.keys.filter(fits).find((k) => {
@@ -257,6 +299,7 @@ export function createAccessTokenVerifier(opts: AccessTokenOptions, f: typeof fe
       if (typeof claims.sub !== "string" || !claims.sub) return invalid("the access token has no sub");
       if (typeof claims.client_id !== "string" || !claims.client_id) return invalid("the access token has no client_id");
       if (claims.scope !== undefined && typeof claims.scope !== "string") return invalid("the access token's scope is not a string");
+      if (claims.jti !== undefined && (typeof claims.jti !== "string" || !claims.jti)) return invalid("the access token's jti is not a string");
       const record: AccessTokenRecord = {
         issuer: opts.issuer,
         subject: claims.sub,
@@ -265,6 +308,9 @@ export function createAccessTokenVerifier(opts: AccessTokenOptions, f: typeof fe
         audience: opts.audience,
         expiresAt: iso(exp),
         ...(nbf !== undefined ? { notBefore: iso(nbf) } : {}),
+        issuedAt: iso(iat),
+        ...(claims.jti !== undefined ? { jti: claims.jti } : {}),
+        ...(opts.scopePrefix ? { scopePrefix: opts.scopePrefix } : {}),
         clockSkewSeconds: opts.clockSkewSeconds,
         keyid: keyidOf(signer.key),
       };

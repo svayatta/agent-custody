@@ -3,10 +3,10 @@
 //
 // A stand-in authorisation server on a loopback port publishes its metadata (RFC 8414) and its keys, and mints JWT
 // access tokens (RFC 9068) for the user user_456 and the client support-agent. The gateway and the door name it in
-// `oauth`. The gateway admits a token for the tools its scopes name and refuses the rest; the door verifies an arrival
-// whose token's scopes name the route. Each receipt names the token's subject, client, and scopes as observed, since
-// a reader cannot repeat the server's signature check, and none holds the token. They verify with the issuers' keys and
-// no principal key.
+// `oauth`, with the scope prefix `tools:`, so a scope such as `openid` names no tool. The gateway admits a token for the
+// tools its scopes name and refuses the rest; the door verifies an arrival whose token's scopes name the route. Each
+// receipt names the principal `oauth:user_456` and the agent `oauth:support-agent` as observed, since a reader cannot
+// repeat the server's signature check, and none holds the token. They verify with the issuers' keys and no principal key.
 import { readFileSync, writeFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -31,13 +31,14 @@ const predicate = (b: ReceiptBundle) => (JSON.parse(Buffer.from(b.envelope.paylo
 
 step(1, "the gateway names the authorisation server and the audience its tokens must carry");
 const fx = buildFixture(`${dir}/gateway`);
-writeFileSync(fx.configFile, JSON.stringify({ ...JSON.parse(readFileSync(fx.configFile, "utf8")), oauth: { issuer: as.issuer, audience: AUDIENCE } }, null, 2));
+const oauth = { issuer: as.issuer, audience: AUDIENCE, scopePrefix: "tools:" };
+writeFileSync(fx.configFile, JSON.stringify({ ...JSON.parse(readFileSync(fx.configFile, "utf8")), oauth }, null, 2));
 const host = await createGatewayHost(loadConfig(fx.configFile));
 const gateway = await serveHttp(host, { port: 0, idleMs: 60_000, log: () => {} });
-console.log(`   oauth: { issuer: "${as.issuer}", audience: "${AUDIENCE}" }`);
+console.log(`   oauth: ${JSON.stringify(oauth)}`);
 
-step(2, "an agent connects with a token whose scope is customer.lookup, and sees only that tool");
-const token = as.mint({ scope: "customer.lookup" });
+step(2, "an agent connects with a token whose scopes are openid and tools:customer.lookup, and sees only customer.lookup");
+const token = as.mint({ scope: "openid tools:customer.lookup" });
 const client = new Client({ name: "support-agent", version: "1" });
 await client.connect(new StreamableHTTPClientTransport(new URL(gateway.url), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
 const tools = (await client.listTools()).tools.map((t) => t.name);
@@ -61,13 +62,13 @@ await client.close();
 await gateway.close();
 await host.close();
 
-step(4, "at the door: a token whose scopes name the refund route is verified; an expired one is a claim");
+step(4, "at the door: a token whose scope tools:refund names the refund route is verified; an expired one is a claim");
 const origin = await startOrigin();
-const dfx = buildDoorFixture(`${dir}/door`, origin.url, { oauth: { issuer: as.issuer, audience: AUDIENCE } });
+const dfx = buildDoorFixture(`${dir}/door`, origin.url, { oauth });
 const doorHost = await createDoorHost(loadDoorConfig(dfx.configFile));
 const door = await serveDoor(doorHost, { port: 0, log: () => {} });
 const arrivals: { status: number; arrival: Arrival; verified: boolean }[] = [];
-for (const token of [as.mint({ scope: "refund" }), as.mint({ scope: "refund", claims: { exp: Math.floor(Date.now() / 1000) - 3600 } })]) {
+for (const token of [as.mint({ scope: "tools:refund" }), as.mint({ scope: "tools:refund", claims: { exp: Math.floor(Date.now() / 1000) - 3600 } })]) {
   const res = await fetch(`${door.url}/refunds`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ order: "o_1", amount: 1000 }) });
   await res.arrayBuffer();
   const bundle = read(dfx.receiptsDir, res.headers.get(RECEIPT_HEADER)!);
@@ -84,7 +85,7 @@ await origin.close();
 await as.close();
 
 if (tools.join() !== "customer.lookup" || calls[0]!.status !== "executed" || calls[1]!.status !== "denied" || !calls.every((c) => c.verified) ||
-  first.principal.provenance !== "observed" || first.token?.subject !== "user_456" || JSON.stringify(calls).includes(token) ||
+  first.principal.id !== "oauth:user_456" || first.agent.id !== "oauth:support-agent" || first.principal.provenance !== "observed" || first.token?.subject !== "user_456" || JSON.stringify(calls).includes(token) ||
   arrivals[0]!.status !== 200 || arrivals[0]!.arrival.token !== "verified" || arrivals[1]!.status !== 403 || arrivals[1]!.arrival.token !== "invalid" || !arrivals.every((a) => a.verified) || relayed !== 0) {
   throw new Error("the access token did not behave as described");
 }

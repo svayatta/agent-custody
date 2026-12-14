@@ -2,7 +2,9 @@
 // Behind the gateway every write and read is policy-checked and receipted, and the gateway tells this server, in the
 // call's _meta, which receipt it is and who the attested grant says is calling. Those become the fact's source and
 // actor; a caller cannot supply them. Run it directly and the source is null and the actor is whatever the caller
-// claims, which is recorded as such.
+// claims, which is recorded as such. A gateway session opened with an OAuth access token says so in
+// `agent-custody/authority`: no principal key signed for it, so its calls have a direct caller's reach and are recorded
+// as claimed, with the gateway's actor (`oauth:<client_id>`) and receipt.
 //
 // The principal signs only the first grant of a delegation chain. For a delegated grant the actor is therefore the
 // first agent of the chain, and the source holds the whole chain, root first. The agent that made the call is the
@@ -26,6 +28,8 @@ export const CHAIN_META_KEY = "agent-custody/chain";
 export const FACTS_META_KEY = "agent-custody/facts";
 /** Set by the gateway on the forwarded call: the values it fetched itself for this call, by fact name. */
 export const OBSERVED_META_KEY = "agent-custody/observed";
+/** Set by the gateway on a call of a session opened with an OAuth access token: "token". No principal key signed for such a call. */
+export const AUTHORITY_META_KEY = "agent-custody/authority";
 
 const Chain = z.array(z.string().min(1)).min(1).max(MAX_DELEGATION_DEPTH);
 const iso = z.string().datetime({ offset: true });
@@ -405,6 +409,11 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     if (stillHeld.length > 0 || unrecorded.length > 0) return { isError: true, content: [{ type: "text", text: `repair incomplete: ${[...stillHeld, ...unrecorded.map((u) => `${u.store} ${u.externalId}: not removed, because the ledger did not record the repair: ${u.error}`)].join("; ")}` }, { type: "text", text: JSON.stringify(out) }] };
     return json(out);
   }
+  /** Whether a gateway under a grant stands behind the fact: it was written attested or verified, or confirmed since. */
+  async function standsAttested(factId: string): Promise<boolean> {
+    const fact = await ledger.get(factId);
+    return !!fact && (fact.provenance !== "claimed" || (await ledger.history(factId)).some((e) => e.kind === "confirm" && e.factId === factId));
+  }
   async function handle(name: string, args: Record<string, unknown>, meta: Record<string, unknown>, receiptId: string | null): Promise<CallToolResult> {
     const gatewayAgent = typeof meta[AGENT_META_KEY] === "string" ? (meta[AGENT_META_KEY] as string) : null;
     if (opts.requireGateway && !receiptId) return fail("memory server accepts calls only through the receipts gateway; no receipt id on this call");
@@ -421,9 +430,13 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
     const gatewayActor = chain ? chain[0]! : gatewayAgent;
     const actorFor = (claimed: string | undefined) => gatewayActor ?? claimed ?? "anonymous";
     const source: Source = { receiptId, ...(chain && chain.length > 1 ? { actorChain: chain } : {}) };
-    // A write is attested when it came through the gateway: the actor is from a signed grant and the receipt exists.
-    const provenance: "attested" | "claimed" = receiptId && gatewayAgent ? "attested" : "claimed";
-    if (provenance !== "attested" && MIN_CALLER.get(name) !== "direct") return fail(`${name} is accepted only through the receipts gateway: a direct caller can write claimed facts, read, and retract a fact that is still claimed`);
+    // A write is attested when it came through the gateway under a grant: the actor is from a signed grant and the
+    // receipt exists. Under an access token the gateway checked the token, and no principal key signed anything, so the
+    // session has a direct caller's reach, with its actor and its receipt recorded.
+    const viaToken = !!receiptId && !!gatewayAgent && meta[AUTHORITY_META_KEY] === "token";
+    const provenance: "attested" | "claimed" = receiptId && gatewayAgent && !viaToken ? "attested" : "claimed";
+    const tokenRefusal = (what: string) => fail(`${what} is not accepted from a gateway session opened with an OAuth access token: no principal key signed for it. Such a session can write claimed facts, read, and retract a fact that is still claimed`);
+    if (provenance !== "attested" && MIN_CALLER.get(name) !== "direct") return viaToken ? tokenRefusal(name) : fail(`${name} is accepted only through the receipts gateway: a direct caller can write claimed facts, read, and retract a fact that is still claimed`);
     const seen = meta[OBSERVED_META_KEY];
     const observed = (seen && typeof seen === "object" ? seen : {}) as Record<string, unknown>;
     // Who this call is, carried as a value through the awaits below; never shared between concurrent calls.
@@ -435,6 +448,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           let writeProvenance: "claimed" | "attested" | "verified" = provenance;
           if (a.evidence) {
             // Value-level quarantine: the agent may say where the value came from, and the gateway's own observation decides.
+            if (viaToken) return tokenRefusal("a write with evidence");
             if (provenance !== "attested") return fail("evidence needs the gateway: only a fact the gateway fetched itself can verify a value");
             // Own properties only, and of an array only its items: an inherited member or a length is not a value that the gateway observed.
             if (!Object.hasOwn(observed, a.evidence.fact)) return fail(`no fact named "${a.evidence.fact}" was fetched by the gateway for this call; configure a fact lookup for memory.write`);
@@ -442,6 +456,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
             if (canonicalize(expected) !== canonicalize(a.value ?? null)) return fail(`value differs from what the gateway observed in "${a.evidence.fact}${a.evidence.path ? "." + a.evidence.path : ""}"; write refused`);
             writeProvenance = "verified";
           }
+          if (viaToken && a.supersedes && await standsAttested(a.supersedes)) return tokenRefusal("a write that supersedes an attested or verified fact");
           const input = { subject: a.subject, predicate: a.predicate, value: a.value ?? null, space: a.space, actor: actorFor(a.actor), source, provenance: writeProvenance, ...(a.validFrom ? { validFrom: a.validFrom } : {}), ...(a.confidence !== undefined ? { confidence: a.confidence } : {}), ...(a.supersedes ? { supersedes: a.supersedes } : {}) } as const;
           // The stores are written first, so their ids can be recorded on the fact; the ledger's checks run beforehand
           // so a write the ledger would refuse never reaches a store. The fact id is chosen here, before the stores
@@ -473,7 +488,7 @@ export function createMemoryServer(ledger: Ledger, opts: MemoryServerOptions = {
           const a = Retract.parse(args);
           const fact = await ledger.get(a.factId);
           // A direct caller's reach ends at quarantine: once a gateway stands behind a fact, undoing it needs one too.
-          if (provenance !== "attested" && fact && (fact.provenance !== "claimed" || (await ledger.history(a.factId)).some((e) => e.kind === "confirm" && e.factId === a.factId))) return fail(`memory.retract of an attested or verified fact is accepted only through the receipts gateway`);
+          if (provenance !== "attested" && fact && await standsAttested(a.factId)) return viaToken ? tokenRefusal("memory.retract of an attested or verified fact") : fail(`memory.retract of an attested or verified fact is accepted only through the receipts gateway`);
           // A retract can leave the value in a store. A second retract of that fact asks the stores again, and the ledger keeps its one event.
           const prior = inStores(fact) ? (await ledger.history(a.factId)).find((e): e is RetractEvent => e.kind === "retract" && e.factId === a.factId) : undefined;
           // A confirmation can be recorded after the check above, so for a direct caller the ledger checks again as it appends.

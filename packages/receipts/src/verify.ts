@@ -4,7 +4,7 @@ import { canonicalize, digestOf, dsseVerifiers, dsseVerify, type Envelope, type 
 import { isApprovalTime, verifyApproval, verifyApprovalStatement } from "./approval.ts";
 import { digestSaltFor, getAt, isCommitment, pathKey, pathText, restorePaths, under, type How, type Restoration } from "./capture.ts";
 import { delegationHasParent, delegationValidAt, describeChain, verifyDelegation } from "./delegation.ts";
-import { accessTokenProblem, type AccessTokenRecord } from "./access-token.ts";
+import { accessTokenProblem, OAUTH_ID_PREFIX, scopeOf, type AccessTokenRecord } from "./access-token.ts";
 import { leafHash, MerkleLog, verifyConsistency, verifyInclusion } from "./log.ts";
 import { checkProvider, checkUpstream, contentDigest, isProviderAttestation, type ProviderSecrets } from "./upstream.ts";
 import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationPredicate, type AuthorizationStatement, type ApprovalRecord, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement, type TreeHead } from "./receipt.ts";
@@ -64,10 +64,13 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 const isTokenRecord = (t: unknown): t is AccessTokenRecord & { provenance: "observed" } =>
   isObject(t) && typeof t.issuer === "string" && typeof t.subject === "string" && typeof t.clientId === "string" && typeof t.audience === "string" && typeof t.keyid === "string" &&
   Array.isArray(t.scopes) && t.scopes.every((x) => typeof x === "string") && isApprovalTime(t.expiresAt) && (t.notBefore === undefined || isApprovalTime(t.notBefore)) &&
+  isApprovalTime(t.issuedAt) && (t.jti === undefined || typeof t.jti === "string") && (t.scopePrefix === undefined || typeof t.scopePrefix === "string") &&
   Number.isSafeInteger(t.clockSkewSeconds) && (t.clockSkewSeconds as number) >= 0 && t.provenance === "observed";
-/** The principal and the agent are the token's subject and client, observed, on the receipt of an issuer that checks tokens: a gateway or a door. */
+/** The principal and the agent are `oauth:` and the token's subject and client, observed, on the receipt of an issuer that checks tokens: a gateway or a door. */
 const tokenBinds = (p: Pick<ReceiptPredicate, "issuer" | "principal" | "agent" | "token">): boolean =>
-  !!p.token && (p.issuer.kind === "gateway" || p.issuer.kind === "door") && p.principal.provenance === "observed" && p.principal.id === p.token.subject && p.agent.provenance === "observed" && p.agent.id === p.token.clientId;
+  !!p.token && (p.issuer.kind === "gateway" || p.issuer.kind === "door") && p.principal.provenance === "observed" && p.principal.id === `${OAUTH_ID_PREFIX}${p.token.subject}` && p.agent.provenance === "observed" && p.agent.id === `${OAUTH_ID_PREFIX}${p.token.clientId}`;
+/** Whether the token's scopes name the tool, or at the door the route. */
+const tokenCovers = (t: AccessTokenRecord, tool: string) => t.scopes.includes(scopeOf(tool, t.scopePrefix ?? ""));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const hex64 = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 function operationProblem(o: unknown): string | null {
@@ -164,7 +167,7 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
   if (p.token) {
     add("access token binds principal and agent", tokenBinds(p));
     add("access token valid at receipt time", accessTokenProblem(p.token, p.timestamp) === null);
-    add("executed tool within token scope", p.token.scopes.includes(p.tool.name));
+    add("executed tool within token scope", tokenCovers(p.token, p.tool.name));
   } else {
     const del = p.delegation && verifyDelegation(p.delegation.envelope, opts.principalKeys);
     add("delegation signature (principal key)", !!del?.ok);
@@ -387,14 +390,14 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   } else if (p.token) {
     const t = p.token;
     const binds = tokenBinds(p);
-    add("access token binds principal and agent", binds, binds ? `subject ${t.subject}, client ${t.clientId}, from ${t.issuer}: the ${p.issuer.kind} checked the authorisation server's signature (key ${short(t.keyid)}), and the receipt does not hold the token, so the check cannot be repeated` : "on a gateway or door receipt, the principal and the agent must be the token's subject and client, observed");
+    add("access token binds principal and agent", binds, binds ? `subject ${t.subject}, client ${t.clientId}, from ${t.issuer}: the ${p.issuer.kind} checked the authorisation server's signature (key ${short(t.keyid)}), and the receipt does not hold the token, so the check cannot be repeated` : "on a gateway or door receipt, the principal and the agent must be oauth: and the token's subject and client, observed");
     const executed = p.execution.status === "executed" || p.execution.status === "failed";
     const forwarded = executed || p.execution.status === "error";
     const valid = accessTokenProblem(t, p.timestamp) === null;
     const window = `${t.notBefore ?? "issued"} .. ${t.expiresAt}, ${t.clockSkewSeconds} s allowed for clock skew`;
     add("access token valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? window : p.reconciliation ? "operator reconciliation; the original authorization's token window is checked separately" : `${window}; the call was ${p.execution.status}, so the token ${forwarded ? "had to be" : "need not have been"} in force`);
-    const inScope = t.scopes.includes(p.tool.name);
-    add("executed tool within token scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${t.scopes.join(", ")}]`);
+    const inScope = tokenCovers(t, p.tool.name);
+    add("executed tool within token scope", !executed || inScope, inScope ? scopeOf(p.tool.name, t.scopePrefix ?? "") : `${scopeOf(p.tool.name, t.scopePrefix ?? "")} not in [${t.scopes.join(", ")}]`);
   } else {
     add("principal is claimed, not attested", p.principal.provenance === "claimed", "no signed delegation in this receipt");
   }

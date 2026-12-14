@@ -483,7 +483,7 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
   if (p.token) {
     add("access token binds principal and agent", tokenBinds(p));
     add("access token valid at receipt time", tokenValidAt(p.token, p.timestamp));
-    add("executed tool within token scope", p.token.scopes.includes(p.tool.name));
+    add("executed tool within token scope", p.token.scopes.includes(tokenScopeOf(p.token, p.tool.name)));
   } else {
     const del = p.delegation && await verifyDelegationChain(p.delegation.envelope, opts.principalKeys);
     add("delegation signature (principal key)", !!del?.ok);
@@ -550,9 +550,12 @@ const iso = (v: unknown) => {
 const isTokenRecord = (t: unknown) =>
   isObj(t) && typeof t.issuer === "string" && typeof t.subject === "string" && typeof t.clientId === "string" && typeof t.audience === "string" && typeof t.keyid === "string" &&
   Array.isArray(t.scopes) && t.scopes.every((x: unknown) => typeof x === "string") && iso(t.expiresAt) && (t.notBefore === undefined || iso(t.notBefore)) &&
+  iso(t.issuedAt) && (t.jti === undefined || typeof t.jti === "string") && (t.scopePrefix === undefined || typeof t.scopePrefix === "string") &&
   Number.isSafeInteger(t.clockSkewSeconds) && t.clockSkewSeconds >= 0 && t.provenance === "observed";
-/** mirrors tokenBinds in src/verify.ts: the principal and the agent are the token's subject and client, observed, on a gateway or door receipt */
-const tokenBinds = (p: any): boolean => !!p.token && (p.issuer.kind === "gateway" || p.issuer.kind === "door") && p.principal.provenance === "observed" && p.principal.id === p.token.subject && p.agent.provenance === "observed" && p.agent.id === p.token.clientId;
+/** mirrors tokenBinds in src/verify.ts: the principal and the agent are oauth: and the token's subject and client, observed, on a gateway or door receipt */
+const tokenBinds = (p: any): boolean => !!p.token && (p.issuer.kind === "gateway" || p.issuer.kind === "door") && p.principal.provenance === "observed" && p.principal.id === `oauth:${p.token.subject}` && p.agent.provenance === "observed" && p.agent.id === `oauth:${p.token.clientId}`;
+/** mirrors scopeOf in src/access-token.ts: the scope that names a tool, or at the door a route */
+const tokenScopeOf = (t: any, tool: string): string => `${t.scopePrefix ?? ""}${tool}`;
 /** mirrors accessTokenProblem in src/access-token.ts: inside [notBefore, expiresAt), widened by the clock skew the issuer allowed */
 const tokenValidAt = (t: any, at: string): boolean => {
   const ms = Date.parse(at);
@@ -740,14 +743,15 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
     // mirrors src/verify.ts: the gateway or the door checked the authorisation server's signature, which the receipt cannot repeat
     const t = p.token;
     const binds = tokenBinds(p);
-    add("access token binds principal and agent", binds, binds ? `subject ${t.subject}, client ${t.clientId}, from ${t.issuer}: the ${p.issuer.kind} checked the authorisation server's signature (key ${short(t.keyid)}), and the receipt does not hold the token, so the check cannot be repeated` : "on a gateway or door receipt, the principal and the agent must be the token's subject and client, observed");
+    add("access token binds principal and agent", binds, binds ? `subject ${t.subject}, client ${t.clientId}, from ${t.issuer}: the ${p.issuer.kind} checked the authorisation server's signature (key ${short(t.keyid)}), and the receipt does not hold the token, so the check cannot be repeated` : "on a gateway or door receipt, the principal and the agent must be oauth: and the token's subject and client, observed");
     const executed = p.execution.status === "executed" || p.execution.status === "failed";
     const forwarded = executed || p.execution.status === "error";
     const valid = tokenValidAt(t, p.timestamp);
     const window = `${t.notBefore ?? "issued"} .. ${t.expiresAt}, ${t.clockSkewSeconds} s allowed for clock skew`;
     add("access token valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? window : p.reconciliation ? "operator reconciliation; the original authorization's token window is checked separately" : `${window}; the call was ${p.execution.status}, so the token ${forwarded ? "had to be" : "need not have been"} in force`);
-    const inScope = t.scopes.includes(p.tool.name);
-    add("executed tool within token scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${t.scopes.join(", ")}]`);
+    const scope = tokenScopeOf(t, p.tool.name);
+    const inScope = t.scopes.includes(scope);
+    add("executed tool within token scope", !executed || inScope, inScope ? scope : `${scope} not in [${t.scopes.join(", ")}]`);
   } else {
     add("principal is claimed, not attested", p.principal.provenance === "claimed", "no signed delegation in this receipt");
   }

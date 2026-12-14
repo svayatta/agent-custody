@@ -652,6 +652,9 @@ def _is_token_record(t: Any) -> bool:
         and all(_is_str(x) for x in t["scopes"])
         and parse_instant(t.get("expiresAt")) is not None
         and ("notBefore" not in t or parse_instant(t["notBefore"]) is not None)
+        and parse_instant(t.get("issuedAt")) is not None
+        and ("jti" not in t or isinstance(t["jti"], str))
+        and ("scopePrefix" not in t or isinstance(t["scopePrefix"], str))
         and _is_size(t.get("clockSkewSeconds"))
         and t.get("provenance") == "observed"
     )
@@ -992,15 +995,20 @@ def _log_leaf(line: Any) -> Optional[bytes]:
 
 
 def _token_binds(p: dict) -> bool:
-    """The principal and the agent are the token's subject and client, observed, on a gateway or door receipt."""
+    """The principal and the agent are oauth: and the token's subject and client, observed, on a gateway or door receipt."""
     t = p["token"]
     return (
         p["issuer"].get("kind") in ("gateway", "door")
         and p["principal"]["provenance"] == "observed"
-        and p["principal"]["id"] == t["subject"]
+        and p["principal"]["id"] == "oauth:" + t["subject"]
         and p["agent"].get("provenance") == "observed"
-        and p["agent"]["id"] == t["clientId"]
+        and p["agent"]["id"] == "oauth:" + t["clientId"]
     )
+
+
+def _token_scope(t: dict, tool: str) -> str:
+    """The scope that names a tool, or at the door a route (scopeOf in src/access-token.ts)."""
+    return t.get("scopePrefix", "") + tool
 
 
 def _token_valid_at(t: dict, at: Optional[float]) -> bool:
@@ -1022,7 +1030,7 @@ def _token_checks(p: dict, add, must_be_in_window: bool) -> None:
     else:
         add("access token valid at receipt time", False, "a forwarded call outside the token's window")
     if p["execution"]["status"] in ("executed", "failed"):
-        add("executed tool within token scope", p["tool"]["name"] in t["scopes"], p["tool"]["name"])
+        add("executed tool within token scope", _token_scope(t, p["tool"]["name"]) in t["scopes"], _token_scope(t, p["tool"]["name"]))
 
 
 def _delegation_checks(p: dict, trust: Trust, add, must_be_in_window: bool) -> None:
@@ -1600,7 +1608,7 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
     if "token" in p:
         report.add("access token binds principal and agent", _token_binds(p))
         report.add("access token valid at receipt time", _token_valid_at(p["token"], parse_instant(p.get("timestamp"))))
-        report.add("executed tool within token scope", p["tool"]["name"] in p["token"]["scopes"])
+        report.add("executed tool within token scope", _token_scope(p["token"], p["tool"]["name"]) in p["token"]["scopes"])
     else:
         links, fault, root_signers = _delegation_chain(_at(p, ("delegation", "envelope")), trust.principal) if "delegation" in p else (None, "no delegation", [])
         report.add("delegation signature (principal key)", links is not None, fault)

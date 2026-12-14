@@ -16,7 +16,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
-import { bearerAccessToken } from "./access-token.ts";
+import { bearerAccessToken, OAUTH_ID_PREFIX } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 
@@ -47,7 +47,7 @@ interface Session {
 }
 
 /** whom a session acts for, and the tools it may call: from its grant, or from its access token */
-const authority = (g: Gateway | TokenGateway) => ("token" in g ? { principal: g.token.subject, scopes: g.token.scopes } : { principal: g.delegation.principal, scopes: g.delegation.scopes });
+const authority = (g: Gateway | TokenGateway) => (g.kind === "token" ? { principal: `${OAUTH_ID_PREFIX}${g.token.subject}`, scopes: g.token.scopes } : { principal: g.delegation.principal, scopes: g.delegation.scopes });
 
 /** Serves a gateway host as an MCP server over Streamable HTTP, a session per grant or access token. */
 export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Promise<RunningHttpGateway> {
@@ -89,6 +89,8 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     try {
       gateway = envelope ? host.open(envelope) : await host.openToken(token!);
     } catch (e) {
+      // the answer says what was refused; why an authorisation server could not be used goes to the operator's log only
+      if (e instanceof Error && typeof e.cause === "string") log(`agent-custody gateway: ${e.message}: ${e.cause}`);
       return rpcError(res, 403, e instanceof Error ? e.message : String(e));
     }
     const transport = new StreamableHTTPServerTransport({
@@ -96,7 +98,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       onsessioninitialized: (id) => {
         sessions.set(id, { gateway, transport, server, since: new Date().toISOString(), lastSeen: Date.now() });
         const { principal, scopes } = authority(gateway);
-        log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${principal} scopes=[${scopes.join(", ")}]${"token" in gateway ? ` by an access token from ${gateway.token.issuer}` : ""}`);
+        log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${principal} scopes=[${scopes.join(", ")}]${gateway.kind === "token" ? ` by an access token from ${gateway.token.issuer}` : ""}`);
       },
       onsessionclosed: (id) => void closeSession(id, "closed by the client"),
     });
@@ -117,10 +119,10 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       const existing = typeof sid === "string" ? sessions.get(sid) : undefined;
       if (existing) {
         // the grant is checked again on every request of a session; an expired or revoked one ends the session here
-        const problem = existing.gateway.grantProblem();
+        const problem = existing.gateway.problem();
         if (problem) {
           await closeSession(sid as string, `grant ${problem}`);
-          return rpcError(res, 403, "token" in existing.gateway ? `the access token for this session ${problem}; initialize again with a current token` : `the grant for this session ${problem}; initialize again with a current grant`);
+          return rpcError(res, 403, existing.gateway.kind === "token" ? `the access token for this session ${problem}; initialize again with a current token` : `the grant for this session ${problem}; initialize again with a current grant`);
         }
         existing.lastSeen = Date.now();
         const body = req.method === "POST" ? await readBody(req) : undefined;
@@ -150,7 +152,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     for (const [id, s] of sessions) {
       if (s.lastSeen < cutoff) void closeSession(id, "idle");
       else {
-        const problem = s.gateway.grantProblem();
+        const problem = s.gateway.problem();
         if (problem) void closeSession(id, `grant ${problem}`);
       }
     }

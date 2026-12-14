@@ -4,7 +4,7 @@ import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { isCommitment, pathText, restorePaths, under } from "./capture.ts";
 import { canonicalize, dsseVerify, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, DELEGATION_TYPE, delegationValidAt, grantChainAgents } from "./delegation.ts";
-import { accessTokenProblem } from "./access-token.ts";
+import { accessTokenProblem, OAUTH_ID_PREFIX, scopeOf } from "./access-token.ts";
 import { ARRIVAL_FACT, type Arrival } from "./door-core.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
 import { chainDecision, evaluate, policyDigest, type PolicyDecision } from "./policy.ts";
@@ -201,8 +201,8 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     // a receipt carries an access token, or at the door a grant, only when the call presented one; the policy then saw
     // context.token or context.grant, else neither
     if (p.token) {
-      if (p.token.subject !== p.principal.id || p.token.clientId !== p.agent.id) { skip("the recorded access token does not name this agent and principal"); continue; }
-      if (!p.token.scopes.includes(tool)) { skip("the tool is outside the recorded access token's scopes"); continue; }
+      if (`${OAUTH_ID_PREFIX}${p.token.subject}` !== p.principal.id || `${OAUTH_ID_PREFIX}${p.token.clientId}` !== p.agent.id) { skip("the recorded access token does not name this agent and principal"); continue; }
+      if (!p.token.scopes.includes(scopeOf(tool, p.token.scopePrefix ?? ""))) { skip("the tool is outside the recorded access token's scopes"); continue; }
       if (accessTokenProblem(p.token, p.timestamp)) { skip("the recorded access token was outside its validity window at receipt time"); continue; }
       context.token = { issuer: p.token.issuer, subject: p.token.subject, clientId: p.token.clientId, scopes: p.token.scopes };
     } else if (p.issuer.kind === "gateway" || (p.issuer.kind === "door" && p.delegation)) {

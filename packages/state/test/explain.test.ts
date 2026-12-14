@@ -300,8 +300,8 @@ describe("negative verification cases for the explanation (#284)", () => {
     const dir = mkdtempSync(join(tmpdir(), "explain-token-"));
     writeFileSync(join(dir, `${id}.json`), JSON.stringify(bundle));
     const text = formatExplain(await buildActionPack(dir, id), null, false);
-    expect(text).toMatch(/^WHO\s+support-agent \(observed, the client of an access token from http:\/\/127\.0\.0\.1:\d+\)$/m);
-    expect(text).toMatch(/WHO AUTHORIZED IT\s+user_456, the subject of an access token from http:\/\/127\.0\.0\.1:\d+, valid to \S+ \(observed: the gateway checked the token's signature; no principal key signed anything\)/);
-    expect(text).toMatch(/WHAT WAS ALLOWED\s+tools customer\.lookup, the access token's scopes/);
+    expect(text).toMatch(/^WHO\s+oauth:support-agent \(observed, the client of an access token from http:\/\/127\.0\.0\.1:\d+\)$/m);
+    expect(text).toMatch(/WHO AUTHORIZED IT\s+oauth:user_456, the subject of an access token from http:\/\/127\.0\.0\.1:\d+ \(jti at-vector-1\), valid to \S+ \(observed: the gateway checked the token's signature; no principal key signed anything\)/);
+    expect(text).toMatch(/WHAT WAS ALLOWED\s+the access token's scopes openid, tools:customer\.lookup; a tool is named by a scope that starts with tools:/);
   });
 });

@@ -292,6 +292,9 @@ describe("offline policy simulation", () => {
     // the policy saw context.token, and no grant: a rule on the token keeps the allow, a rule on a grant loses it
     expect(simulatePolicy('permit(principal, action, resource) when { context has token && context.token.subject == "user_456" && context.token.clientId == "support-agent" };', [executed])).toMatchObject({ evaluated: 1, unchanged: 1, complete: true });
     expect(simulatePolicy("permit(principal, action, resource) when { context has grant };", [executed])).toMatchObject({ evaluated: 1, changes: [{ receiptId: executed.receiptId, proposed: { decision: "deny" } }] });
+    // the token's client is the agent oauth:support-agent, never the grant agent support-agent
+    expect(simulatePolicy('permit(principal == Agent::"oauth:support-agent", action, resource);', [executed])).toMatchObject({ evaluated: 1, unchanged: 1 });
+    expect(simulatePolicy('permit(principal == Agent::"support-agent", action, resource);', [executed])).toMatchObject({ evaluated: 1, changes: [{ receiptId: executed.receiptId, proposed: { decision: "deny" } }] });
     // the token's scopes refused the refund before any policy ran: no policy text can change that
     expect(simulatePolicy(ALLOW, [outside])).toMatchObject({ evaluated: 0, changes: [], skipped: [{ receiptId: outside.receiptId, reason: 'non-policy gate: tool "stripe.refund" is not in the access token\'s scopes' }] });
   });

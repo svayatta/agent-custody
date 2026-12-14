@@ -72,7 +72,7 @@ export interface ReceiptPredicate {
   timestamp: string;
   /** `strict` is the gateway's own statement that it ran in strict mode: every call precommitted to a remote, hash-only log, and no outbox */
   issuer: { kind: IssuerKind; keyid: string; version: string; framework?: string; strict?: boolean };
-  /** `observed` only beside `token`: the token's subject, whom the authorisation server's signature vouched for */
+  /** `observed` only beside `token`: `oauth:` and the token's subject, whom the authorisation server's signature vouched for */
   principal: { id: string; keyid: string; provenance: "attested" } | { id: string; provenance: "observed" } | { id: string | null; provenance: "claimed" };
   agent: { id: string; provenance: Provenance };
   /** Present on gateway receipts of a grant. Absent when the issuer had no signed grant to check against. */

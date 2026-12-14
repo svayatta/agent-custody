@@ -10,7 +10,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { strictRefusals, type FactConfig, type GatewayConfig, type OAuthConfig, type UpstreamConfig } from "./config.ts";
-import { accessTokenProblem, createAccessTokenVerifier, type AccessTokenRecord } from "./access-token.ts";
+import { accessTokenProblem, createAccessTokenVerifier, OAUTH_ID_PREFIX, toolOf, type AccessTokenRecord, type AccessTokenVerifier } from "./access-token.ts";
 import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, type Envelope } from "./crypto.ts";
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
@@ -39,9 +39,16 @@ export const MODEL_META_KEY = "agent-custody/model";
 export const LOG_PENDING_META_KEY = "agent-custody/log-pending";
 /** Set by the gateway on the answer to a retry of a financial operation: the receipt of the retry itself. `agent-custody/receipt` stays the receipt that holds the operation's outcome. */
 export const RETRY_RECEIPT_META_KEY = "agent-custody/retry-receipt";
-/** Set by the gateway on the call it forwards upstream: the receipt id, and the agent and principal from the attested grant. */
+/**
+ * Set by the gateway on the call it forwards upstream: the receipt id, and the session's agent and principal. Under a
+ * grant they are the attested agent and principal. Under an access token they are `oauth:<client_id>` and `oauth:<sub>`,
+ * which the gateway checked against the authorisation server's key and no principal key signed, and
+ * `agent-custody/authority` is "token".
+ */
 export const AGENT_META_KEY = "agent-custody/agent";
 export const PRINCIPAL_META_KEY = "agent-custody/principal";
+/** Set by the gateway on a call it forwards for a session opened with an access token: "token". Absent under a grant. */
+export const AUTHORITY_META_KEY = "agent-custody/authority";
 /**
  * Set by the gateway on the call it forwards upstream: the agent ids of the verified delegation chain, root first, leaf
  * last. A grant that the principal signed has one id. The principal's signature attests only the first id; each later
@@ -59,35 +66,42 @@ export interface CallParams {
   _meta?: Record<string, unknown>;
 }
 
+/** A session opened with a grant. */
 export interface Gateway {
+  kind: "grant";
   agentId: string;
   delegation: Delegation;
   /** sha256 over the grant's signed payload (`grantDigest` in delegation.ts): what `revoke` names */
   grantDigest: string;
-  /** null while the grant, or a session's access token, is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
+  /** null while the session's grant or access token is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
+  problem(at?: string): string | null;
+  /** the same as `problem` */
   grantProblem(at?: string): string | null;
-  /** the tools in the grant's scopes; throws, as a call refuses, when the grant is not in force (`grantProblem`) */
+  /** the tools in the session's scopes; throws, as a call refuses, when its grant or token is not in force (`problem`) */
   listTools(): Promise<Tool[]>;
   handleCall(params: CallParams): Promise<CallToolResult>;
   close(): Promise<void>;
 }
 
-/** A session opened with an OAuth access token in place of a grant: its agent is the token's client, its principal the token's subject. */
-export interface TokenGateway extends Omit<Gateway, "delegation" | "grantDigest"> {
+/** A session opened with an OAuth access token in place of a grant: its agent is `oauth:<client_id>`, its principal `oauth:<sub>`. */
+export interface TokenGateway extends Omit<Gateway, "kind" | "delegation" | "grantDigest"> {
+  kind: "token";
   /** what the gateway checked of the token, as each receipt of the session records it */
   token: AccessTokenRecord;
-  /** the token as presented, held in memory for this session's calls; never written to a receipt or a log */
-  accessToken: string;
+  /** the token as presented, for this session's calls; held in a closure, never in a field, and gone after `close()`, when this throws. Never written to a receipt or a log */
+  accessToken(): string;
 }
 
 /** Who a session acts for and what it may call: a grant, or an access token. */
 interface Authority {
+  kind: "grant" | "token";
   /** how refusals name it: "delegation grant" or "access token" */
   name: string;
   /** where a tool outside `scopes` is said not to be */
   scopesName: string;
   principal: string;
   agent: string;
+  /** the tools the session may call */
   scopes: string[];
   /** the agents the policy decides for, root first: one, unless a grant was delegated */
   chain: string[];
@@ -161,6 +175,8 @@ export interface GatewayOptions {
    * a host too, and must not append to the log or touch the outbox of a gateway that runs.
    */
   autoFlush?: boolean;
+  /** what reads the authorisation server's metadata and keys for `oauth`; default the global fetch */
+  fetch?: typeof fetch;
 }
 
 /**
@@ -173,6 +189,8 @@ export interface GatewayHost {
   open(grantEnvelope: Envelope): Gateway;
   /** the authorisation server whose access tokens `openToken` accepts, from the config's `oauth`; absent when it accepts none */
   oauth: OAuthConfig | undefined;
+  /** the check `openToken` runs, with the authorisation server's metadata it keeps (`metadata()`); absent without `oauth` */
+  accessTokens: AccessTokenVerifier | undefined;
   /** a session for this JWT access token, checked against `oauth` first; rejects, never with the token in its message, when the token is refused or cannot be checked */
   openToken(accessToken: string): Promise<TokenGateway>;
   /** revokes a grant by its digest: every session under it refuses its next call, and no new session opens for it. Written to the config's revokedGrants file when there is one. */
@@ -490,6 +508,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     const delegation = grant.delegation;
     // The principal's signature attests only the first agent of a chain. Each agent below is named by the agent above it.
     const chainAgents = grant.chain.map((d) => d.agent);
+    if ([delegation.principal, ...chainAgents].some((id) => id.startsWith(OAUTH_ID_PREFIX))) throw new Error(`delegation grant rejected: it names an id that starts with ${OAUTH_ID_PREFIX}, which is kept for the clients and subjects of access tokens`);
     const delegated = chainAgents.length > 1;
     // A did:key names a key. Over this transport no caller shows that it holds one, and for a delegated grant no principal says so.
     if (delegated && delegation.agent.startsWith(DID_KEY_PREFIX)) throw new Error("delegation grant rejected: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key");
@@ -512,6 +531,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     };
     return {
       ...session({
+        kind: "grant",
         name: "delegation grant",
         scopesName: "delegation scopes",
         principal: delegation.principal,
@@ -528,44 +548,58 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         },
         context: { grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } },
       }),
+      kind: "grant",
       delegation,
       grantDigest,
     };
   }
 
-  const tokens = cfg.oauth ? createAccessTokenVerifier(cfg.oauth, fetch) : undefined;
-  async function openToken(accessToken: string): Promise<TokenGateway> {
+  const tokens = cfg.oauth ? createAccessTokenVerifier(cfg.oauth, options.fetch ?? fetch) : undefined;
+  async function openToken(presented: string): Promise<TokenGateway> {
     if (!tokens) throw new Error("access token rejected: this gateway's config has no oauth, so it accepts no access tokens");
-    const checked = await tokens.verify(accessToken);
-    if (!checked.ok) throw new Error(`access token rejected: ${checked.error}`);
+    const checked = await tokens.verify(presented);
+    // why the authorisation server could not be used is the operator's to read, not the caller's
+    if (!checked.ok) throw new Error(`access token rejected: ${checked.error}`, checked.detail ? { cause: checked.detail } : undefined);
     const token = checked.token;
+    const agent = `${OAUTH_ID_PREFIX}${token.clientId}`;
     const problem = (at: string = new Date().toISOString()) => accessTokenProblem(token, at);
+    const s = session({
+      kind: "token",
+      name: "access token",
+      scopesName: "access token's scopes",
+      principal: `${OAUTH_ID_PREFIX}${token.subject}`,
+      agent,
+      scopes: token.scopes.map((scope) => toolOf(scope, cfg.oauth!.scopePrefix)).filter((t): t is string => t !== null),
+      chain: [agent],
+      delegated: false,
+      problem,
+      validAt: (at) => problem(at) === null,
+      // the authorisation server's signature vouched for the subject and the client; the receipt cannot repeat that check
+      head: {
+        principal: { id: `${OAUTH_ID_PREFIX}${token.subject}`, provenance: "observed" },
+        agent: { id: agent, provenance: "observed" },
+        token: { ...token, provenance: "observed" },
+      },
+      context: { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } },
+    });
+    let held: string | undefined = presented;
     return {
-      ...session({
-        name: "access token",
-        scopesName: "access token's scopes",
-        principal: token.subject,
-        agent: token.clientId,
-        scopes: token.scopes,
-        chain: [token.clientId],
-        delegated: false,
-        problem,
-        validAt: (at) => problem(at) === null,
-        // the authorisation server's signature vouched for the subject and the client; the receipt cannot repeat that check
-        head: {
-          principal: { id: token.subject, provenance: "observed" },
-          agent: { id: token.clientId, provenance: "observed" },
-          token: { ...token, provenance: "observed" },
-        },
-        context: { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } },
-      }),
+      ...s,
+      kind: "token",
       token,
-      accessToken,
+      accessToken() {
+        if (held === undefined) throw new Error("the session is closed, and its access token is gone");
+        return held;
+      },
+      async close() {
+        held = undefined;
+        await s.close();
+      },
     };
   }
 
   /** The calls of one session, under one grant or one access token. */
-  function session(a: Authority): Omit<Gateway, "delegation" | "grantDigest"> {
+  function session(a: Authority): Omit<Gateway, "kind" | "delegation" | "grantDigest"> {
     const { chain: chainAgents, delegated, problem: grantProblem } = a;
     /** Every fact id an upstream has declared it served to this session, in order of first sight. A session is one agent under one grant. */
     const consumed: string[] = [];
@@ -591,7 +625,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const modelClaim = params._meta?.[MODEL_META_KEY];
       // What the agent had been shown before this call; recorded before this call's own result is seen.
       const consumedNow = [...consumed];
-      const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: a.agent, [PRINCIPAL_META_KEY]: a.principal, [CHAIN_META_KEY]: chainAgents };
+      const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: a.agent, [PRINCIPAL_META_KEY]: a.principal, [CHAIN_META_KEY]: chainAgents, ...(a.kind === "token" ? { [AUTHORITY_META_KEY]: "token" } : {}) };
 
       let facts: Record<string, FactRecord> = {};
       let factTemplates: Record<string, Record<string, string>> = {};
@@ -884,6 +918,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
 
     return {
       agentId: a.agent,
+      problem: grantProblem,
       grantProblem,
       async listTools() {
         const problem = grantProblem();
@@ -916,6 +951,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     keyid: issuer.keyid,
     open,
     oauth: cfg.oauth,
+    accessTokens: tokens,
     openToken,
     revoke,
     policyDigest: () => currentPolicy().digest,
