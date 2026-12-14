@@ -343,8 +343,10 @@ deny contains msg if {
 });
 
 describe("a result whose JSON reads one way to the policy and another to the agent", () => {
-  // JSON.parse keeps the last of two equal keys, and rounds a number: the policy would read one value while the agent,
-  // which gets the text, reads another. The gateway counts such text as unreadable, and so as a deny.
+  // JSON.parse keeps the last of two equal keys, and rounds a number past what a double holds: the policy would read one
+  // value while the agent, which gets the text, reads another. The gateway counts such text as unreadable, and so as a
+  // deny. A number written another way with the same value is not such a difference: the aim is the same value, not
+  // the same text.
   const ambiguous: [string, string][] = [
     // the policy would read the email as "redacted", and the agent would get both
     ["a key twice", '{"id":"cust_1","email":"alex@example.com","email":"redacted"}'],
@@ -352,14 +354,19 @@ describe("a result whose JSON reads one way to the policy and another to the age
     ["an integer above 2^53", '{"id":9007199254740993,"email":"alex@example.com"}'],
   ];
 
-  it("is unreadable, in any object of the result, nested or in a list, and only when JSON.parse would change it", () => {
+  it("is unreadable, in any object of the result, nested or in a list, and only when JSON.parse would change a value", () => {
     for (const [what, body] of ambiguous) expect(resultInput({ content: [{ type: "text", text: body }] }), what).toHaveProperty("error");
-    expect(resultInput({ content: [{ type: "text", text: '{"limit":1e400}' }] })).toMatchObject({ error: expect.stringMatching(/number 1e400/) });
+    // a number that is not finite once read, or above 2^53 - 1 in magnitude, integer or not, whose integer part may be rounded
+    expect(resultInput({ content: [{ type: "text", text: '{"limit":1e400}' }] })).toMatchObject({ error: expect.stringMatching(/number 1e400, which is not finite/) });
+    expect(resultInput({ content: [{ type: "text", text: '{"id":9007199254740993}' }] })).toMatchObject({ error: expect.stringMatching(/number 9007199254740993, which is above 2\^53 - 1/) });
+    for (const n of ["9007199254740992", "-9007199254740992", "9.5e15", "9007199254740991.5", "1e21", "-1e400"]) expect(resultInput({ content: [{ type: "text", text: `[${n}]` }] }), n).toHaveProperty("error");
     expect(resultInput({ content: [{ type: "text", text: '{"a":{"b":1,"b":2}}' }] })).toHaveProperty("error");
     expect(resultInput({ content: [{ type: "text", text: '{"a":[{"b":1},{"b":1,"b":2}]}' }] })).toHaveProperty("error");
-    expect(resultInput({ content: [{ type: "text", text: '[1.0]' }] })).toMatchObject({ error: expect.stringMatching(/number 1\.0/) });
-    // equal keys in different objects, a key that is also a value, and numbers that read back as written are fine
-    expect(resultInput({ content: [{ type: "text", text: '{"a":{"b":1},"c":{"b":"b"},"b":[-0.5,1e+21,12,"1.0"]}' }] })).toEqual({ isError: false, value: { a: { b: 1 }, c: { b: "b" }, b: [-0.5, 1e21, 12, "1.0"] } });
+    // the same value written another way reads the same to the policy and the agent
+    expect(resultInput({ content: [{ type: "text", text: '{"price":12.50,"n":[1.0,1e2,-0,1E+2,0.5e1]}' }] })).toEqual({ isError: false, value: { price: 12.5, n: [1, 100, -0, 100, 5] } });
+    expect(resultInput({ content: [{ type: "text", text: '[9007199254740991,-9007199254740991]' }] })).toEqual({ isError: false, value: [Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER] });
+    // equal keys in different objects, and a key that is also a value, are fine
+    expect(resultInput({ content: [{ type: "text", text: '{"a":{"b":1},"c":{"b":"b"},"b":[-0.5,1e+15,12,"1.0"]}' }] })).toEqual({ isError: false, value: { a: { b: 1 }, c: { b: "b" }, b: [-0.5, 1e15, 12, "1.0"] } });
     expect(resultInput({ content: [{ type: "text", text: ' { "a\\"b" : "x\\\\" , "a\\u0022b2" : 2 } ' }] })).toHaveProperty("value");
     // escapes are compared as JSON.parse reads them: "\u0061" is "a"
     expect(resultInput({ content: [{ type: "text", text: '{"a":1,"\\u0061":2}' }] })).toHaveProperty("error");
@@ -399,6 +406,33 @@ describe("a result whose JSON reads one way to the policy and another to the age
       }
     });
   }
+
+  it("delivers a result with a float Cedar cannot read once redact removes it: 12.50 is readable, Cedar denies the float, and the redact path runs", async () => {
+    const api = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" }).end('{"id":"cust_1","price":12.50,"verified":true}'));
+    await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
+    try {
+      const { fx, gw } = await gatewayWith({ redact: ["price"] }, POLICY, (cfg) => {
+        cfg.upstream = { rest: { baseUrl: `http://127.0.0.1:${(api.address() as { port: number }).port}`, tools: [{ name: "customer.lookup", method: "GET", path: "/customers/{customer_id}", inputSchema: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] } }] } };
+      });
+      try {
+        const result = await gw.handleCall(lookup);
+        expect(result.isError).toBeFalsy();
+        expect(JSON.parse(text(result))).toEqual({ id: "cust_1", verified: true });
+        const bundle = bundleOf(fx, result);
+        const p = predicateOf(bundle);
+        // the first decision denied: the float is an error under Cedar, which is a deny, and the error is committed
+        expect(p.resultPolicy).toMatchObject({ decision: "deny", outcome: "redacted", redaction: { decision: "allow" } });
+        expect(isCommitment(p.resultPolicy!.errors)).toBe(true);
+        expect(Object.keys(p.resultPolicy!.redaction!.fields)).toEqual(["price"]);
+        const v = verifyBundle(bundle, keysOf(fx));
+        expect(v.ok, formatReport(v)).toBe(true);
+      } finally {
+        await gw.close();
+      }
+    } finally {
+      api.close();
+    }
+  });
 });
 
 describe("what the policy reads of a result", () => {

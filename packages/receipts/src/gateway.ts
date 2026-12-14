@@ -785,7 +785,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
               if (again?.decision === "allow") {
                 outcome = "redacted";
                 redaction = { fields: cut.removed, decision: "allow", reasons: again.reasons, policyDigest: again.policyDigest };
-                // the text read back as written (resultInput), so writing it again changes no value
+                // no number in the text was rounded (resultInput), so writing it again changes no value, only how one is written
                 answer = rebuilt(cut.value, text === undefined ? undefined : JSON.stringify(cut.value));
               }
             }
