@@ -265,7 +265,7 @@ export const GatewayConfigSchema = strict({
    * over HTTP, the Host values the gateway serves, each host or host:port (e.g. "gateway.example.com"), checked on any bind.
    * Without it, the Host is checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the gateway's port are served
    */
-  allowedHosts: z.array(z.string().min(1).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
+  allowedHosts: z.array(z.string().refine((h) => /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) && URL.canParse(`http://${h}`), { message: "a Host is a name or an address, and a port if clients send one, with no scheme, path, wildcard, or spaces" }).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */

@@ -301,17 +301,17 @@ describe("the HTTP gateway's Origin and Host checks", () => {
       spy.mockRestore();
     }
   };
-  /** One POST to the MCP endpoint, with any Origin and Host; fetch cannot set the Host. */
-  const send = (url: string, headers: Record<string, string>, body: unknown) =>
+  /** One request with any Origin and Host, a POST of `body` or a GET without one; fetch cannot set the Host. */
+  const send = (url: string, headers: Record<string, string>, body?: unknown) =>
     new Promise<{ status: number; text: string; session: string | undefined }>((resolve, reject) => {
       const u = new URL(url);
-      const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, (res) => {
+      const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, method: body === undefined ? "GET" : "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, (res) => {
         let text = "";
         res.on("data", (chunk) => (text += chunk));
         res.on("end", () => resolve({ status: res.statusCode!, text, session: res.headers["mcp-session-id"] as string | undefined }));
       });
       req.on("error", reject);
-      req.end(JSON.stringify(body));
+      req.end(body === undefined ? undefined : JSON.stringify(body));
     });
   const connectAt = async (url: string, headers: Record<string, string>) => {
     const client = new Client({ name: "browser-like", version: "0" });
@@ -334,7 +334,7 @@ describe("the HTTP gateway's Origin and Host checks", () => {
     await expect(connectAt(gw.url, { origin: new URL(gw.url).origin })).rejects.toThrow(/may not use this gateway/);
   });
 
-  it("an Origin in allowedOrigins is served, compared as a URL origin, and the same host under another scheme or port is refused", async () => {
+  it("an Origin in allowedOrigins is served in any case, and refused under another scheme or port, or with what a browser never sends: a path, a query, a fragment, or the default port", async () => {
     const gw = await serve({ allowedOrigins: ["https://App.Example.com:443/"] });
     const { client } = await connectAt(gw.url, { origin: "https://app.example.com" });
     try {
@@ -344,10 +344,20 @@ describe("the HTTP gateway's Origin and Host checks", () => {
     } finally {
       await client.close();
     }
-    for (const other of ["http://app.example.com", "https://app.example.com:8443", "https://app.example.com.evil.example", "null"]) {
+    expect((await send(gw.url, { ...bearer(), origin: "HTTPS://App.Example.COM" }, initialize)).status).toBe(200);
+    for (const other of ["http://app.example.com", "https://app.example.com:8443", "https://app.example.com.evil.example", "null", "https://app.example.com/", "https://app.example.com/mcp", "https://app.example.com?x=1", "https://app.example.com#x", "https://app.example.com:443"]) {
       const r = await send(gw.url, { ...bearer(), origin: other }, initialize);
       expect(r.status, other).toBe(403);
     }
+  });
+
+  it("/health answers a request with a bad Origin and a bad Host, as health probes need, while the MCP endpoint refuses each", async () => {
+    const gw = await serve({ allowedOrigins: ["https://app.example.com"] });
+    const health = await send(new URL("/health", gw.url).href, { origin: "https://evil.example", host: "evil.example" });
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.text)).toMatchObject({ ok: true });
+    expect((await send(gw.url, { ...bearer(), origin: "https://evil.example" }, initialize)).status).toBe(403);
+    expect((await send(gw.url, { ...bearer(), host: "evil.example" }, initialize)).status).toBe(403);
   });
 
   it("any other Origin gets 403 with a JSON-RPC body before the grant is read, no session opens, and the upstream sees no call", async () => {

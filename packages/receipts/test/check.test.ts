@@ -339,13 +339,19 @@ describe("agent-custody check", () => {
     expect(set).toContainEqual(finding("ok", "allowedHosts", "the Host must be gateway.example.com, gateway:8790 on any bind"));
   });
 
-  it("allowedOrigins takes only http and https origins, and allowedHosts at least one name: anything else is a config error", async () => {
+  it("allowedOrigins takes only http and https origins, and allowedHosts at least one name or address, each with a port or none: anything else is a config error", async () => {
     const fx = fresh();
     for (const bad of ["https://app.example.com/mcp", "app.example.com", "null", "chrome-extension://abcdefgh", "https://user:pw@app.example.com", "https://app.example.com/?x=1"]) {
       edit(fx.configFile, (c) => { c.allowedOrigins = [bad]; });
       expect(errors(await checkConfig(fx.configFile)), bad).toEqual([finding("error", "config", "allowedOrigins.0: an origin is http or https")]);
     }
-    edit(fx.configFile, (c) => { delete c.allowedOrigins; c.allowedHosts = []; });
+    for (const bad of ["https://gateway.example.com", "gateway.example.com/mcp", "*.example.com", "gateway example.com", " gateway.example.com", "user@gateway.example.com", "gateway:99999", "::1"]) {
+      edit(fx.configFile, (c) => { delete c.allowedOrigins; c.allowedHosts = [bad]; });
+      expect(errors(await checkConfig(fx.configFile)), bad).toEqual([finding("error", "config", "allowedHosts.0: a Host is a name or an address")]);
+    }
+    edit(fx.configFile, (c) => { c.allowedHosts = ["gateway.example.com", "gateway:8790", "my_gateway:8790", "127.0.0.1:8790", "[::1]:8790"]; });
+    expect(errors(await checkConfig(fx.configFile))).toEqual([]);
+    edit(fx.configFile, (c) => { c.allowedHosts = []; });
     expect(errors(await checkConfig(fx.configFile))).toEqual([finding("error", "config", "allowedHosts: list at least one Host")]);
   });
 

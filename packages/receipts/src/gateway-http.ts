@@ -70,8 +70,9 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   let hosts: Set<string> | undefined;
 
   const originAllowed = (origin: string) => {
-    const u = URL.canParse(origin) ? new URL(origin) : undefined;
-    return (u?.protocol === "http:" || u?.protocol === "https:") && origins.has(u.origin);
+    const o = origin.toLowerCase();
+    // only a serialised origin, as browsers send it: no path, query, fragment, or default port
+    return URL.canParse(o) && new URL(o).origin === o && origins.has(o);
   };
 
   const json = (res: ServerResponse, status: number, body: unknown) => {
