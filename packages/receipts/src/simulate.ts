@@ -16,9 +16,15 @@ export interface SimulationChange {
   tool: string;
   /** Absent for the decision on the call. "result": the decision on the result; "redacted result": on what a redaction left of it. */
   phase?: "result" | "redacted result";
-  /** The recorded Cedar decision, including observe-mode and provenance information. */
+  /**
+   * The recorded Cedar decision, including observe-mode and provenance information. For a phase on the result, as
+   * `proposed` is: the policy ids, and in place of any error text, which can quote the result, the text the agent got.
+   */
   previous: NonNullable<ReceiptPredicate["policy"]>;
   proposed: PolicyDecision;
+  /** For a phase on the result: what the agent got, and the names of the fields a redaction removed, never their values. */
+  outcome?: "delivered" | "withheld" | "redacted";
+  redacted?: string[];
 }
 
 export interface SimulationSkip {
@@ -239,10 +245,14 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       } else {
         const read = resultInput((p.execution as { result?: { content?: unknown } }).result ?? {});
         const onResult = "error" in read ? { decision: "deny" as const, reasons: [], errors: [read.error], policyDigest: report.policyDigest } : decide({ ...context, result: read });
-        if (onResult.decision !== decided.decision) changes.push({ receiptId, tool, phase: "result", previous: decided, proposed: onResult });
-        else if (decided.redaction && !("error" in read)) {
+        const recorded = { outcome: decided.outcome, ...(decided.redaction ? { redacted: Object.keys(decided.redaction.fields) } : {}) };
+        if (onResult.decision !== decided.decision) {
+          const hadErrors = isCommitment(decided.errors) || (Array.isArray(decided.errors) && decided.errors.length > 0);
+          const previous = { decision: decided.decision, reasons: decided.reasons, errors: decided.reasons.length || !hadErrors ? [] : [UNDECIDED], policyDigest: decided.policyDigest, ...(decided.enforced === false ? { enforced: false } : {}), provenance: "observed" as const };
+          changes.push({ receiptId, tool, phase: "result", previous, proposed: asTheAgentHearsIt(onResult), ...recorded });
+        } else if (decided.redaction && !("error" in read)) {
           const rest = decide({ ...context, result: { isError: read.isError, value: redactFields(read.value, Object.keys(decided.redaction.fields)).value } });
-          if (rest.decision !== "allow") changes.push({ receiptId, tool, phase: "redacted result", previous: { decision: "allow", reasons: decided.redaction.reasons, errors: [], policyDigest: decided.redaction.policyDigest, provenance: "observed" }, proposed: rest });
+          if (rest.decision !== "allow") changes.push({ receiptId, tool, phase: "redacted result", previous: { decision: "allow", reasons: decided.redaction.reasons, errors: [], policyDigest: decided.redaction.policyDigest, provenance: "observed" }, proposed: asTheAgentHearsIt(rest), ...recorded });
         }
       }
     }
@@ -267,6 +277,12 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
   report.groups = [...groups.values()].sort((a, b) => order(a.tool, b.tool) || order(a.phase ?? "", b.phase ?? "") || order(a.reason, b.reason));
   for (const group of report.groups) group.receiptIds.sort(order);
   return report;
+}
+
+const UNDECIDED = "the policy could not decide on the result";
+/** A decision on the result with its policy ids and no error text, which can quote the result: as the gateway tells the agent. */
+function asTheAgentHearsIt(d: PolicyDecision): PolicyDecision {
+  return { ...d, errors: d.reasons.length || !d.errors.length ? [] : [UNDECIDED] };
 }
 
 export function formatSimulation(report: SimulationReport): string {

@@ -297,6 +297,8 @@ describe("the canary", () => {
       cfg.upstream.args[2] = resolve(import.meta.dirname, "..", "scripts", "fake-canary.ts");
       cfg.precommit = ["stripe.refund"];
       cfg.capture = { "*": { args: { mode: "digest" }, result: { mode: "clear" } } };
+      // a tool a fact looks up cannot have a decision on its result
+      cfg.facts = [];
       if (resultPolicy) cfg.resultPolicy = resultPolicy;
       writeFileSync(fx.configFile, JSON.stringify(cfg));
       writeFileSync(join(fx.dir, "policy.cedar"), 'permit(principal, action, resource);\nforbid(principal, action, resource) when { context has result && context.result.value has said };\n');
@@ -319,16 +321,20 @@ describe("the canary", () => {
     expect(onDisk(control.fx.receiptsDir, control.fx.logFile), "the control finds the canary: the results are in clear").toContain(CANARY);
     const { fx, calls, exports } = await run({ "customer.lookup": { redact: ["said", "id", "email"] }, "stripe.refund": {} });
     const outcomes: string[] = [];
+    const consumed: unknown[] = [];
     for (const result of calls) {
       const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
       const p = decode(bundle).predicate;
       outcomes.push(`${p.execution.status}/${p.resultPolicy?.outcome}`);
+      consumed.push(p.consumed?.factIds);
       expect(bundleText(bundle), `${p.tool.name}: the receipt carries the canary`).not.toContain(CANARY);
       const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
       expect(v.ok, formatReport(v)).toBe(true);
       expect(formatReport(v)).not.toContain(CANARY);
     }
     expect(outcomes).toEqual(["executed/redacted", "executed/withheld", "failed/withheld"]);
+    // the upstream says each answer served a fact; the agent got none of the facts whole, so none counts as consumed
+    expect(consumed).toEqual([[], [], []]);
     expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
     expect(decodeAll(exports.seen.join("\n")), "an export carries the canary").not.toContain(CANARY);
     expect(exports.seen).toHaveLength(calls.length * 3);

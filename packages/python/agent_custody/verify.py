@@ -954,6 +954,31 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         else:
             consistent = decided["decision"] == "deny" and enforced is not False and ("redaction" not in decided if outcome == "withheld" else removed > 0)
         add("result decision consistent with outcome", status in ("executed", "failed") and consistent, f"{decided['decision']} -> {outcome}, {status}")
+        # What the agent did not get is a commitment the note names, never in clear: the result but for its error flag, what
+        # the upstream wrote beside it but for the provider's name, the decision's error text, and each removed field.
+        if outcome in ("withheld", "redacted"):
+
+            def committed(path: list) -> bool:
+                value: Any = p
+                for key in path:
+                    value = value.get(key) if isinstance(value, dict) else None
+                return path in paths and is_commitment(value)
+
+            res = p["execution"].get("result")
+            upstream = p["execution"].get("upstream")
+            in_clear: list = []
+            if not committed(["execution", "result"]):
+                if isinstance(res, dict):
+                    in_clear += [f"execution.result.{k}" for k, v in res.items() if (not isinstance(v, bool) if k == "isError" else not committed(["execution", "result", k]))]
+                else:
+                    in_clear.append("execution.result")
+            if isinstance(upstream, dict):
+                in_clear += [f"execution.upstream.{k}" for k in upstream if k != "provider" and not committed(["execution", "upstream", k])]
+            if not (decided.get("errors") == [] or committed(["resultPolicy", "errors"])):
+                in_clear.append("resultPolicy.errors")
+            if "redaction" in decided:
+                in_clear += [f"resultPolicy.redaction.fields.{f}" for f in decided["redaction"]["fields"] if not committed(["resultPolicy", "redaction", "fields", f])]
+            add("result kept from the agent is withheld", not in_clear, f"in clear: {', '.join(in_clear)}" if in_clear else f"the result{f' and {removed} removed field(s)' if removed else ''} committed")
 
     if "operation" in p:
         _operation_checks(p, kind, status, reconciliation, add)

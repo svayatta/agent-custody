@@ -527,6 +527,22 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
     const removed = r.redaction ? Object.keys(r.redaction.fields).length : 0;
     const consistent = executedOrFailed && (r.outcome === "delivered" ? !r.redaction && (r.decision === "allow" ? !errors : r.enforced === false) : r.decision === "deny" && r.enforced !== false && (r.outcome === "withheld" ? !r.redaction : removed > 0));
     add("result decision consistent with outcome", consistent, `${r.decision}${r.enforced === false ? " (observe mode, not enforced)" : ""} -> ${r.outcome}${removed ? ` without ${removed} field(s)` : ""}, ${p.execution.status}`);
+
+    // What the agent did not get is a commitment the note names, never in clear: the result but for its error flag, what
+    // the upstream wrote beside it but for the provider's name, the decision's error text, and each removed field.
+    if (r.outcome === "withheld" || r.outcome === "redacted") {
+      const named = new Set((note?.withheld ?? []).map(pathKey));
+      const committed = (path: string[]) => named.has(pathKey(path)) && isCommitment(getAt(p, path));
+      const res = (p.execution as { result?: unknown }).result;
+      const upstream = (p.execution as { upstream?: unknown }).upstream;
+      const inClear = [
+        ...(committed(["execution", "result"]) ? [] : isObject(res) ? Object.entries(res).filter(([k, v]) => (k === "isError" ? typeof v !== "boolean" : !committed(["execution", "result", k]))).map(([k]) => `execution.result.${k}`) : ["execution.result"]),
+        ...(isObject(upstream) ? Object.keys(upstream).filter((k) => k !== "provider" && !committed(["execution", "upstream", k])).map((k) => `execution.upstream.${k}`) : []),
+        ...(Array.isArray(r.errors) && r.errors.length === 0 || committed(["resultPolicy", "errors"]) ? [] : ["resultPolicy.errors"]),
+        ...(r.redaction ? Object.keys(r.redaction.fields).filter((f) => !committed(["resultPolicy", "redaction", "fields", f])).map((f) => `resultPolicy.redaction.fields.${f}`) : []),
+      ];
+      add("result kept from the agent is withheld", inClear.length === 0, inClear.length ? `in clear: ${inClear.join(", ")}` : `the result${removed ? ` and ${removed} removed field(s)` : ""} committed`);
+    }
   }
 
   if (p.reconciliation) {

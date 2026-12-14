@@ -400,6 +400,13 @@ describe("agent-custody check", () => {
     });
     expect(await checkConfig(fx.configFile, { connect: true })).toContainEqual(finding("error", "upstreams", "reconciliation must name an advertised read tool"));
   });
+
+  // So does a resultPolicy tool: a typo would leave the tool meant answering with no decision on its result.
+  it("--connect reports a resultPolicy tool that no upstream offers as a gateway that would not start", async () => {
+    const fx = fresh();
+    edit(fx.configFile, (c) => { c.resultPolicy = { "lookup.missing": {} }; });
+    expect(await checkConfig(fx.configFile, { connect: true })).toContainEqual(finding("error", "upstreams", 'resultPolicy names "lookup.missing", which no upstream offers'));
+  });
 });
 
 describe("agent-custody check on a door config", () => {

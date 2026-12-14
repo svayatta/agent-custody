@@ -325,6 +325,8 @@ export interface CaptureContext {
   factResults?: Record<string, unknown>;
   /** the tool name is not one any upstream offers, so it is text the agent chose: under a private rule the view shows "(unknown tool)" in its place, the rule having been selected by the real name */
   unknownTool?: boolean;
+  /** the agent got no upstream error text, because a decision on the result covers the tool: the error is withheld whatever the rule */
+  errorKept?: boolean;
 }
 
 /** The view the issuer signs, and the salts behind its commitments by `pathKey`, which the issuer keeps and never signs. */
@@ -340,8 +342,9 @@ const APPROVAL_ENVELOPE = ["approval", "envelope"];
 /**
  * The statement a receipt carries under a tool's rule: the predicate with every non-structural value withheld as the
  * rule says, the three digests salted from the field salts, and the note of what is withheld at `capture`. Under a
- * clear rule, the predicate itself and no salts, unless the policy kept the result from the agent: then the result,
- * its upstream evidence, and the values the decision on it carries are withheld, in mode digest. Applied by the issuer
+ * clear rule, the predicate itself and no salts, unless the policy kept the result from the agent, or the agent got no
+ * upstream error text in its place: then the result or the error, its upstream evidence, and the values the decision on
+ * the result carries are withheld, in mode digest. Applied by the issuer
  * to every statement it signs, the authorization included; given the authorization's view as `prior`, the receipt's
  * view carries the same request, facts, and policy, so that the receipt still names the authorization and nothing is
  * withheld twice.
@@ -350,7 +353,7 @@ export function privateView<P extends AuthorizationPredicate>(predicate: P, rule
   const mode = ruleMode(rule);
   // what the agent did not get is not in clear in the receipt either, whatever the rule
   const decided = (predicate as { resultPolicy?: unknown }).resultPolicy;
-  const kept = isObject(decided) && (decided.outcome === "withheld" || decided.outcome === "redacted");
+  const kept = (isObject(decided) && (decided.outcome === "withheld" || decided.outcome === "redacted")) || ctx.errorKept === true;
   if (mode === "clear" && !kept) return { predicate, salts: {} };
   if (mode === "encrypted" && !key) throw new Error("capture mode encrypted needs captureKeyEnv");
   /** every value outside the three sides is withheld in the rule's mode: encrypted when any side is */

@@ -5,6 +5,8 @@
 // shown a value can check it, and nobody can read it off the receipt, the log, or the salts.
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -29,6 +31,8 @@ const lookup = { name: "customer.lookup", arguments: { customer_id: "cust_123" }
 async function gatewayWith(rule: Record<string, unknown>, policy = FORBID_EMAIL, edit: (cfg: Record<string, any>) => void = () => {}): Promise<{ fx: Fixture; gw: Gateway }> {
   const fx = buildFixture(mkdtempSync(join(tmpdir(), "result-policy-")));
   const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+  // a tool a fact looks up cannot have a decision on its result
+  cfg.facts = [];
   cfg.resultPolicy = { "customer.lookup": rule };
   edit(cfg);
   writeFileSync(fx.configFile, JSON.stringify(cfg));
@@ -223,7 +227,7 @@ deny contains msg if {
     // a typo would leave the tool meant answering with no decision on its result
     writeFileSync(fx.configFile, JSON.stringify({ ...cfg, resultPolicy: { "customer.lookp": {} } }));
     await expect(createGateway(loadConfig(fx.configFile))).rejects.toThrow(/resultPolicy names "customer\.lookp", which no upstream offers/);
-    const parses = (resultPolicy: unknown, extra: Record<string, unknown> = {}) => GatewayConfigSchema.safeParse({ ...cfg, ...extra, resultPolicy }).success;
+    const parses = (resultPolicy: unknown, extra: Record<string, unknown> = {}) => GatewayConfigSchema.safeParse({ ...cfg, facts: [], ...extra, resultPolicy }).success;
     expect(parses({ "customer.lookup": {} })).toBe(true);
     expect(parses({ "customer.lookup": { redact: ["email", "address.line1"] } })).toBe(true);
     for (const redact of [[], [""], ["address..line1"], [".email"]]) expect(parses({ "customer.lookup": { redact } }), JSON.stringify(redact)).toBe(false);
@@ -233,6 +237,168 @@ deny contains msg if {
     expect(parses({ "customer.lookup": {} }, { operations })).toBe(true);
     expect(parses({ "stripe.refund": {} }, { operations })).toBe(false);
   });
+
+  it("refuses a tool a fact looks up, naming the fact: the fact's answers reach another call's receipt, where no decision on the result sees them", async () => {
+    // the fixture's fact "customer" looks up customer.lookup for each refund, and goes into the refund's receipt as a
+    // fact: withholding customer.lookup's own result would leave the customer's email in clear there
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "result-policy-fact-")));
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    writeFileSync(fx.configFile, JSON.stringify({ ...cfg, resultPolicy: { "customer.lookup": { redact: ["email"] } } }));
+    expect(() => loadConfig(fx.configFile)).toThrow(/resultPolicy\.customer\.lookup.*fact "customer" looks up customer\.lookup.*capture rule/s);
+    // the same tool, with no fact looking it up, is accepted
+    writeFileSync(fx.configFile, JSON.stringify({ ...cfg, facts: [], resultPolicy: { "customer.lookup": { redact: ["email"] } } }));
+    expect(() => loadConfig(fx.configFile)).not.toThrow();
+  });
+
+  it("an upstream error in place of the result reaches the agent as fixed text, since it can quote what the policy would withhold, and the receipt commits it", async () => {
+    const { fx, gw } = await gatewayWith({ redact: ["email"] });
+    try {
+      // the stand-in upstream throws with the customer id in the message
+      const result = await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_throw_alex" } });
+      expect(result.isError).toBe(true);
+      expect(text(result)).toMatch(/^Upstream error: see the receipt \(receipt [0-9a-f-]+\)$/);
+      const bundle = bundleOf(fx, result);
+      const p = predicateOf(bundle);
+      expect(p.execution.status).toBe("error");
+      expect(p.resultPolicy).toBeUndefined();
+      // the error text is a commitment, though no capture rule names the tool; the arguments stay in clear
+      expect(isCommitment((p.execution as { error?: unknown }).error)).toBe(true);
+      expect(p.capture?.withheld.map(pathKey)).toContain(pathKey(["execution", "error"]));
+      expect(onDisk(fx)).not.toContain("no customer");
+      const v = verifyBundle(bundle, keysOf(fx));
+      expect(v.ok, formatReport(v)).toBe(true);
+    } finally {
+      await gw.close();
+    }
+    // observe mode keeps nothing from the agent, and so leaves the error as it was
+    const watched = await gatewayWith({ redact: ["email"] }, FORBID_EMAIL, (cfg) => { cfg.mode = "observe"; });
+    try {
+      const result = await watched.gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_throw_alex" } });
+      expect(text(result)).toMatch(/^Upstream error: .*no customer cust_throw_alex/);
+    } finally {
+      await watched.gw.close();
+    }
+  });
+
+  it("tells the agent the call ran when its receipt cannot be issued after the result was decided on, so that it does not send the call again", async () => {
+    const { fx, gw } = await gatewayWith({ redact: ["email"] });
+    try {
+      // a file where the salts directory goes: the withheld values cannot be stored, so no receipt is written
+      writeFileSync(join(fx.receiptsDir, "salts"), "");
+      await expect(gw.handleCall(lookup)).rejects.toThrow(/^the call ran, and its receipt could not be issued: /);
+    } finally {
+      await gw.close();
+    }
+  });
+});
+
+describe("a replay of the decision on the result, with the key that opens the receipts", () => {
+  it("prints, in --json and in --out, the policy ids, what the agent got, and the names of removed fields, never a value the agent did not get", async () => {
+    const captureKey = randomBytes(32).toString("hex");
+    const before = process.env.RESULT_SIMULATE_KEY;
+    process.env.RESULT_SIMULATE_KEY = captureKey;
+    try {
+      const { fx, gw } = await gatewayWith({ redact: ["email"] }, FORBID_EMAIL, (cfg) => {
+        cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" } } };
+        cfg.captureKeyEnv = "RESULT_SIMULATE_KEY";
+      });
+      try {
+        expect(predicateOf(bundleOf(fx, await gw.handleCall(lookup))).resultPolicy?.outcome).toBe("redacted");
+      } finally {
+        await gw.close();
+      }
+      const cli = join(import.meta.dirname, "..", "src", "cli.ts");
+      const replay = (policy: string, file: string) => {
+        writeFileSync(join(fx.dir, file), policy);
+        const out = join(fx.dir, `${file}.out.json`);
+        const run = spawnSync(process.execPath, [cli, "policy", "simulate", "--policy", join(fx.dir, file), "--receipts", fx.receiptsDir, "--issuer-key", fx.gatewayPub, "--principal-key", fx.principalPub, "--capture-key-env", "RESULT_SIMULATE_KEY", "--json", "--out", out], { encoding: "utf8" });
+        expect(run.status, run.stderr).toBe(0);
+        return { stdout: run.stdout, file: readFileSync(out, "utf8"), report: JSON.parse(run.stdout) as ReturnType<typeof simulatePolicy> };
+      };
+      // the policy that allows the whole result: the recorded decision carries the removed email, which the key opens
+      const allows = replay(POLICY, "allows.cedar");
+      expect(allows.report.changes).toMatchObject([{ phase: "result", previous: { decision: "deny" }, proposed: { decision: "allow" }, outcome: "redacted", redacted: ["email"] }]);
+      // a Rego policy whose deny message quotes the result: the agent is told it could not be decided, and so is the reader
+      const quotes = replay(`package agentcustody
+
+allow if input.action == "customer.lookup"
+
+deny contains msg if {
+  input.action == "customer.lookup"
+  msg := sprintf("the result says %v", [input.context.result.value])
+}
+`, "quotes.rego");
+      expect(quotes.report.changes).toMatchObject([{ phase: "redacted result", previous: { decision: "allow" }, proposed: { decision: "deny" } }]);
+      for (const { stdout, file } of [allows, quotes]) {
+        for (const text of [stdout, file]) {
+          expect(text).not.toContain(EMAIL);
+          expect(text).not.toContain("the result says");
+        }
+      }
+    } finally {
+      if (before === undefined) delete process.env.RESULT_SIMULATE_KEY;
+      else process.env.RESULT_SIMULATE_KEY = before;
+    }
+  });
+});
+
+describe("a result whose JSON reads one way to the policy and another to the agent", () => {
+  // JSON.parse keeps the last of two equal keys, and rounds a number: the policy would read one value while the agent,
+  // which gets the text, reads another. The gateway counts such text as unreadable, and so as a deny.
+  const ambiguous: [string, string][] = [
+    // the policy would read the email as "redacted", and the agent would get both
+    ["a key twice", '{"id":"cust_1","email":"alex@example.com","email":"redacted"}'],
+    // the policy would read the id as 9007199254740992, and a redaction would hand the agent that id
+    ["an integer above 2^53", '{"id":9007199254740993,"email":"alex@example.com"}'],
+  ];
+
+  it("is unreadable, in any object of the result, nested or in a list, and only when JSON.parse would change it", () => {
+    for (const [what, body] of ambiguous) expect(resultInput({ content: [{ type: "text", text: body }] }), what).toHaveProperty("error");
+    expect(resultInput({ content: [{ type: "text", text: '{"limit":1e400}' }] })).toMatchObject({ error: expect.stringMatching(/number 1e400/) });
+    expect(resultInput({ content: [{ type: "text", text: '{"a":{"b":1,"b":2}}' }] })).toHaveProperty("error");
+    expect(resultInput({ content: [{ type: "text", text: '{"a":[{"b":1},{"b":1,"b":2}]}' }] })).toHaveProperty("error");
+    expect(resultInput({ content: [{ type: "text", text: '[1.0]' }] })).toMatchObject({ error: expect.stringMatching(/number 1\.0/) });
+    // equal keys in different objects, a key that is also a value, and numbers that read back as written are fine
+    expect(resultInput({ content: [{ type: "text", text: '{"a":{"b":1},"c":{"b":"b"},"b":[-0.5,1e+21,12,"1.0"]}' }] })).toEqual({ isError: false, value: { a: { b: 1 }, c: { b: "b" }, b: [-0.5, 1e21, 12, "1.0"] } });
+    expect(resultInput({ content: [{ type: "text", text: ' { "a\\"b" : "x\\\\" , "a\\u0022b2" : 2 } ' }] })).toHaveProperty("value");
+    // escapes are compared as JSON.parse reads them: "\u0061" is "a"
+    expect(resultInput({ content: [{ type: "text", text: '{"a":1,"\\u0061":2}' }] })).toHaveProperty("error");
+    // text that is not JSON is read as text, as before
+    expect(resultInput({ content: [{ type: "text", text: '{"a":1,"a":2' }] })).toEqual({ isError: false, value: '{"a":1,"a":2' });
+  });
+
+  for (const [what, body] of ambiguous) {
+    it(`withholds it, with ${what}, both where the policy would allow the result and where it would redact it`, async () => {
+      // a REST upstream hands on the API's text as it is
+      const api = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(body));
+      await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
+      try {
+        const outcomes: string[] = [];
+        for (const [rule, policy] of [[{}, POLICY], [{ redact: ["email"] }, FORBID_EMAIL]] as const) {
+          const { fx, gw } = await gatewayWith(rule, policy, (cfg) => {
+            cfg.upstream = { rest: { baseUrl: `http://127.0.0.1:${(api.address() as { port: number }).port}`, tools: [{ name: "customer.lookup", method: "GET", path: "/customers/{customer_id}", inputSchema: { type: "object", properties: { customer_id: { type: "string" } }, required: ["customer_id"] } }] } };
+          });
+          try {
+            const result = await gw.handleCall(lookup);
+            expect(result.isError).toBe(true);
+            expect(text(result)).toMatch(/^Denied by policy: the call ran, and its result is withheld: the policy could not decide on the result \(receipt /);
+            const bundle = bundleOf(fx, result);
+            const p = predicateOf(bundle);
+            outcomes.push(`${p.resultPolicy?.decision}/${p.resultPolicy?.outcome}`);
+            expect(isCommitment(p.resultPolicy?.errors)).toBe(true);
+            expect(onDisk(fx)).not.toContain(EMAIL);
+            const v = verifyBundle(bundle, keysOf(fx));
+            expect(v.ok, formatReport(v)).toBe(true);
+          } finally {
+            await gw.close();
+          }
+        }
+        expect(outcomes).toEqual(["deny/withheld", "deny/withheld"]);
+      } finally {
+        api.close();
+      }
+    });
+  }
 });
 
 describe("what the policy reads of a result", () => {

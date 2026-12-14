@@ -154,10 +154,47 @@ export function cedarFactValue(value: unknown, path = "facts"): { value: unknown
 }
 
 /**
+ * Why a JSON text reads differently to the policy than to the agent, which gets the text: a key twice in one object,
+ * where JSON.parse keeps the last, or a number that JavaScript does not write back as it is written, such as an integer
+ * above 2^53, 1e400, or 1.0. Undefined when there is no such difference. The text must parse.
+ */
+function ambiguousJson(text: string): string | undefined {
+  const frames: { keys?: Set<string>; atKey: boolean }[] = [];
+  const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  for (let i = 0; i < text.length; ) {
+    const c = text[i]!;
+    const top = frames[frames.length - 1];
+    if (c === '"') {
+      let end = i + 1;
+      while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      if (top?.keys && top.atKey) {
+        const key = JSON.parse(text.slice(i, end + 1)) as string;
+        if (top.keys.has(key)) return `the result's JSON has the key ${JSON.stringify(key)} twice in one object`;
+        top.keys.add(key);
+        top.atKey = false;
+      }
+      i = end + 1;
+    } else if (c === "-" || (c >= "0" && c <= "9")) {
+      number.lastIndex = i;
+      const token = number.exec(text)![0];
+      if (JSON.stringify(JSON.parse(token)) !== token) return `the result's JSON has the number ${token.length > 40 ? `${token.slice(0, 40)}…` : token}, which does not read back as written`;
+      i += token.length;
+    } else {
+      if (c === "{") frames.push({ keys: new Set(), atKey: true });
+      else if (c === "[") frames.push({ atKey: false });
+      else if (c === "}" || c === "]") frames.pop();
+      else if (c === "," && top?.keys) top.atKey = true;
+      i++;
+    }
+  }
+  return undefined;
+}
+
+/**
  * What the policy reads of a tool result, as `context.result`: the error flag, and the value of its one text item,
- * JSON when it parses, or of its structured content. A result the policy could read only in part is an error, since the
- * agent would get the rest unread: more than one content item, an item that is not text, or structured content that
- * differs from the text.
+ * JSON when it parses, or of its structured content. A result the policy could read only in part, or otherwise than
+ * the agent, is an error: more than one content item, an item that is not text, structured content that differs from
+ * the text, or JSON with a key twice in one object or a number that does not read back as written.
  */
 export function resultInput(result: { content?: unknown; structuredContent?: unknown; isError?: unknown }): { isError: boolean; value: unknown } | { error: string } {
   const content = Array.isArray(result.content) ? result.content : [];
@@ -166,11 +203,15 @@ export function resultInput(result: { content?: unknown; structuredContent?: unk
   if (item && (item.type !== "text" || typeof item.text !== "string")) return { error: `the result's content is ${JSON.stringify(item.type)}, and the policy reads text` };
   let value: unknown = null;
   if (item) {
+    let parsed = true;
     try {
       value = JSON.parse(item.text as string);
     } catch {
+      parsed = false;
       value = item.text;
     }
+    const ambiguous = parsed ? ambiguousJson(item.text as string) : undefined;
+    if (ambiguous) return { error: ambiguous };
   }
   if (result.structuredContent !== undefined) {
     if (item && canonicalize(value) !== canonicalize(result.structuredContent)) return { error: "the result's structured content differs from its text, and the policy reads one value" };

@@ -19,7 +19,7 @@ import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptB
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { auditExtends, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { stripeSignature } from "../src/upstream.ts";
-import { buildFixture, buildSdkFixture, POLICY } from "./fixture.ts";
+import { buildFixture, buildSdkFixture } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
 import { randomUUID, sign as rawSign } from "node:crypto";
@@ -585,8 +585,10 @@ addCase({ name: "resigned-precommit-deny-enforced", description: "The same recei
 const resFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-result-policy-")));
 {
   const cfg = JSON.parse(readFileSync(resFx.configFile, "utf8"));
-  writeFileSync(resFx.configFile, JSON.stringify({ ...cfg, resultPolicy: { "customer.lookup": { redact: ["email"] }, "stripe.refund": {} } }));
-  writeFileSync(join(resFx.dir, cfg.policyFile), `${POLICY}
+  // no fact lookups: a tool that a fact looks up cannot have a decision on its result
+  writeFileSync(resFx.configFile, JSON.stringify({ ...cfg, facts: [], resultPolicy: { "customer.lookup": { redact: ["email"] }, "stripe.refund": {} } }));
+  writeFileSync(join(resFx.dir, cfg.policyFile), `permit(principal, action == Action::"customer.lookup", resource);
+permit(principal, action == Action::"stripe.refund", resource) when { context.args.amount <= 5000 };
 forbid(principal, action == Action::"customer.lookup", resource) when { context has result && context.result.value has email };
 forbid(principal, action == Action::"customer.lookup", resource) when { context has result && context.result.value has verified && context.result.value.verified == false };
 `);
@@ -611,6 +613,8 @@ addCase({ name: "resigned-result-delivered-beside-deny", description: "The deliv
 addCase({ name: "resigned-result-withheld-beside-allow", description: "The withheld receipt with the decision on the result changed to allow and re-signed. An allowed result that the agent did not get: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resWithheld!, resKey, (st) => { st.predicate.resultPolicy!.decision = "allow"; }), ...RES });
 addCase({ name: "resigned-result-redaction-empty", description: "The redacted receipt with the redaction's fields emptied, and the note no longer naming the removed one, re-signed. A redaction that removed nothing: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields = {}; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
 addCase({ name: "resigned-result-decision-withheld", description: "The withheld receipt with the decision on the result replaced by a commitment that the note names, re-signed. The decision is a structural part: `structural parts in clear` fails in every verifier.", bundle: resigned(resWithheld!, resKey, (st) => { (st.predicate.resultPolicy as { decision: unknown }).decision = withhold("deny").commitment; st.predicate.capture!.withheld.push(["resultPolicy", "decision"]); }), ...RES });
+addCase({ name: "resigned-result-withheld-in-clear", description: "The withheld receipt with a result in clear in place of its commitment, the digest recomputed over it, and the note no longer naming it, re-signed. A result kept from the agent must be a commitment: `result kept from the agent is withheld` fails, as does the log inclusion proof. Verified without the upstream key, so that no signature check fails beside it.", bundle: resigned(resWithheld!, resKey, (st) => { const result = { content: [{ type: "text", text: "{\"id\":\"cust_999\",\"verified\":false}" }] }; Object.assign(st.predicate.execution, { result, resultDigest: digestOf(result) }); st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => !(w[0] === "execution" && w[1] === "result")); }), ...RES, upstreamKeys: undefined });
+addCase({ name: "resigned-result-redacted-field-in-clear", description: "The redacted receipt with the removed email in clear in place of its commitment, and the note no longer naming it, re-signed. `result kept from the agent is withheld` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields.email = "alex@example.com"; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
 addCase({ name: "resigned-result-redaction-denied", description: "The redacted receipt with the decision on the redacted result changed to deny and re-signed. A redaction is recorded only when the policy allowed what was left: `structural parts in clear` fails in every verifier.", bundle: resigned(resRedacted!, resKey, (st) => { (st.predicate.resultPolicy!.redaction as { decision: string }).decision = "deny"; }), ...RES });
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----

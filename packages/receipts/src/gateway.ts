@@ -750,6 +750,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const onResult = resultRule(tool);
       if (onResult && forwarded) {
         const upstreamAnswer = forwarded;
+        const denied = (e: unknown): PolicyDecision => ({ decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest });
         const decideOn = async (result: { isError: boolean; value: unknown }): Promise<PolicyDecision> => {
           try {
             const context = { args, facts: Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, result };
@@ -760,37 +761,55 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             }
             return chainDecision(chainAgents, decisions);
           } catch (e) {
-            return { decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest };
+            return denied(e);
           }
         };
-        const read = resultInput(upstreamAnswer);
-        let decision: PolicyDecision = "error" in read ? { decision: "deny", reasons: [], errors: [read.error], policyDigest: pDigest } : await decideOn(read);
-        if (cfg.mode === "observe") decision = { ...decision, enforced: false };
-        // what the policy read and nothing else: the text, the structured content, and the error flag, never the upstream's _meta
-        const first = Array.isArray(upstreamAnswer.content) ? upstreamAnswer.content[0] : undefined;
-        const text = first?.type === "text" ? first.text : undefined;
-        const rebuilt = (value: unknown, body: string | undefined): CallToolResult => ({ content: body === undefined ? [] : [{ type: "text", text: body }], ...(upstreamAnswer.structuredContent !== undefined ? { structuredContent: value as Record<string, unknown> } : {}), ...(upstreamAnswer.isError ? { isError: true } : {}) });
+        let decision: PolicyDecision;
         let outcome: "delivered" | "withheld" | "redacted" = "withheld";
         let redaction: NonNullable<ReceiptPredicate["resultPolicy"]>["redaction"];
-        if (decision.enforced === false) outcome = "delivered";
-        else if (!("error" in read) && decision.decision === "allow") {
-          outcome = "delivered";
-          answer = rebuilt(read.value, text);
-        } else if (!("error" in read) && onResult.redact) {
-          const cut = redactFields(read.value, onResult.redact);
-          const again = Object.keys(cut.removed).length ? await decideOn({ isError: read.isError, value: cut.value }) : undefined;
-          if (again?.decision === "allow") {
-            outcome = "redacted";
-            redaction = { fields: cut.removed, decision: "allow", reasons: again.reasons, policyDigest: again.policyDigest };
-            answer = rebuilt(cut.value, text === undefined ? undefined : JSON.stringify(cut.value));
+        // an answer the policy cannot read, or a step that throws, is a deny
+        try {
+          const read = resultInput(upstreamAnswer);
+          decision = "error" in read ? denied(read.error) : await decideOn(read);
+          if (!("error" in read) && cfg.mode !== "observe") {
+            // what the policy read and nothing else: the text, the structured content, and the error flag, never the upstream's _meta
+            const first = Array.isArray(upstreamAnswer.content) ? upstreamAnswer.content[0] : undefined;
+            const text = first?.type === "text" ? first.text : undefined;
+            const rebuilt = (value: unknown, body: string | undefined): CallToolResult => ({ content: body === undefined ? [] : [{ type: "text", text: body }], ...(upstreamAnswer.structuredContent !== undefined ? { structuredContent: value as Record<string, unknown> } : {}), ...(upstreamAnswer.isError ? { isError: true } : {}) });
+            if (decision.decision === "allow") {
+              outcome = "delivered";
+              answer = rebuilt(read.value, text);
+            } else if (onResult.redact) {
+              const cut = redactFields(read.value, onResult.redact);
+              const again = Object.keys(cut.removed).length ? await decideOn({ isError: read.isError, value: cut.value }) : undefined;
+              if (again?.decision === "allow") {
+                outcome = "redacted";
+                redaction = { fields: cut.removed, decision: "allow", reasons: again.reasons, policyDigest: again.policyDigest };
+                // the text read back as written (resultInput), so writing it again changes no value
+                answer = rebuilt(cut.value, text === undefined ? undefined : JSON.stringify(cut.value));
+              }
+            }
           }
+        } catch (e) {
+          decision = denied(e);
+          outcome = "withheld";
+          answer = undefined;
+          redaction = undefined;
+        }
+        if (cfg.mode === "observe") {
+          decision = { ...decision, enforced: false };
+          outcome = "delivered";
         }
         // the policy ids only: an error message can quote the result the agent does not get
         if (outcome === "withheld") withheldBecause = decision.reasons.join("; ") || (decision.errors.length ? "the policy could not decide on the result" : "no permit policy matched");
         resultPolicy = { ...decision, provenance: "observed", outcome, ...(redaction ? { redaction } : {}) };
       }
-      // the facts an upstream says it served reach the agent with the result; a withheld result served it none
-      if (forwarded && withheldBecause === undefined) noteServedFacts(forwarded);
+      // the facts an upstream says it served reach the agent with the result: none with a withheld result, and none with
+      // a redacted one, since the gateway cannot tell which of them the redaction removed
+      if (forwarded && (!resultPolicy || resultPolicy.outcome === "delivered")) noteServedFacts(forwarded);
+      // an upstream error stands in for the result, and can carry what a decision on the result would keep from the agent
+      const errorKept = execution.status === "error" && !!onResult && cfg.mode !== "observe";
+      const receiptCtx = errorKept ? { ...captureCtx, errorKept: true } : captureCtx;
 
       // Only a call known never to have been forwarded may release a reservation without a provider record, and only
       // after its receipt is in the log. That receipt is kept as the operation's closing intent first, so that
@@ -818,15 +837,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           // so that `reconcile` appends exactly this receipt when the append below fails.
           const earlier = (operations!.get(unsent.id)!.reconciliation as OperationClosing | undefined)?.bundle;
           try {
-            issued = earlier ?? await issuer.issue(predicate, captureCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
+            issued = earlier ?? await issuer.issue(predicate, receiptCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
             finishOperation(unsent.id, issued);
           } catch (e) {
             if (!(e instanceof OperationClosed)) throw e;
             issued = e.bundle as ReceiptBundle;
           }
-        } else issued = await issuer.issue(predicate, captureCtx, undefined, { deferLog: !operation && !cfg.strict });
+        } else issued = await issuer.issue(predicate, receiptCtx, undefined, { deferLog: !operation && !cfg.strict });
       } catch (e) {
-        if (!(e instanceof ReceiptPending)) throw e;
+        if (!(e instanceof ReceiptPending)) {
+          // an agent told only that the gateway failed would send again a call that went upstream
+          const sent = execution.status === "executed" || execution.status === "failed" ? "the call ran" : execution.status === "error" ? "the call was sent upstream" : undefined;
+          if (sent) throw new Error(`${sent}, and its receipt could not be issued: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+          throw e;
+        }
         console.error(`agent-custody gateway: ${e.message}`);
         logPending = true;
       }
@@ -835,10 +859,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const meta = { [RECEIPT_META_KEY]: receiptId, ...(head.operation ? { [OPERATION_META_KEY]: head.operation } : {}), ...(logPending ? { [LOG_PENDING_META_KEY]: true } : {}), ...(requested ? { [APPROVAL_REQUEST_META_KEY]: { requestId: requested.requestId, status: requested.status } } : {}) };
       const refuse = (text: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: `${text} (receipt ${receiptId})` }], _meta: meta });
       switch (execution.status) {
-        // the agent gets the real result, the real reason, and the real error: what is withheld is withheld from the receipt
+        // the agent gets the real result, the real reason, and the real error, but for what a decision on the result keeps
+        // from it: what a capture rule withholds is withheld from the receipt only
         case "denied":
           return refuse(`Denied by policy: ${execution.reason as string}`);
         case "error":
+          if (errorKept) return refuse("Upstream error: see the receipt");
           return refuse(`Upstream error: ${execution.error as string}`);
         case "withheld":
           if (cached) return { ...cached, _meta: { ...cached._meta, [OPERATION_META_KEY]: head.operation, [RETRY_RECEIPT_META_KEY]: receiptId } };

@@ -312,7 +312,11 @@ export const GatewayConfigSchema = strict({
   .refine((c) => !c.requirePrecommit || !c.log || c.precommit.length > 0 || !!c.strict, { message: "requirePrecommit is set and precommit is empty: name the consequential tools in precommit, or [\"*\"]" })
   .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" })
   // a retry of a financial operation answers with the stored result, which no decision on the result would see
-  .refine((c) => !c.operations || !c.operations.tools.some((tool) => c.resultPolicy && Object.hasOwn(c.resultPolicy, tool.tool)), { message: "resultPolicy cannot name a financial operation tool: a retry answers with the stored result" });
+  .refine((c) => !c.operations || !c.operations.tools.some((tool) => c.resultPolicy && Object.hasOwn(c.resultPolicy, tool.tool)), { message: "resultPolicy cannot name a financial operation tool: a retry answers with the stored result" })
+  // a fact lookup's answer goes into the policy's context and the receipt's facts, where no decision on the result sees it
+  .superRefine((c, ctx) => {
+    for (const fact of c.facts) if (c.resultPolicy && Object.hasOwn(c.resultPolicy, fact.tool)) ctx.addIssue({ code: "custom", path: ["resultPolicy", fact.tool], message: `fact "${fact.name}" looks up ${fact.tool}: its answers reach receipts as a fact, which no decision on the result sees; use a capture rule to keep them out of receipts` });
+  });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 export type FactConfig = z.infer<typeof FactSchema>;
 

@@ -469,6 +469,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     ...cfg.facts.flatMap((f): [string, string][] => [["facts", f.tool], ...f.forTools.map((t): [string, string] => ["facts.forTools", t])]),
     ...(cfg.approvals?.tools ?? []).map((t): [string, string] => ["approvals", t.tool]),
     ...(cfg.operations?.tools ?? []).flatMap((t): [string, string][] => [["operations", t.tool], ["operations.reconcile", t.reconcile.tool]]),
+    ...Object.keys(cfg.resultPolicy ?? {}).map((t): [string, string] => ["resultPolicy", t]),
     ...scopes.map((t): [string, string] => ["grant scope", t]),
   ];
 
