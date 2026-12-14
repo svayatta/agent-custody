@@ -64,6 +64,19 @@ describe("observe mode", () => {
     expect(r.checks.find((c) => c.name === "authorization logged before execution")?.ok).toBe(true);
   });
 
+  it("gateway: the tool listing keeps every tool in the grant's scopes, also one that the policy denies for every call, since such a call is forwarded", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "observe-list-")));
+    observe(fx.configFile);
+    writeFileSync(join(fx.dir, "policy.cedar"), `permit(principal == Agent::"billing-agent", action == Action::"customer.lookup", resource);\n`);
+    const gw = await createGateway(loadConfig(fx.configFile));
+    try {
+      expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+      expect((await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } })).isError).toBeFalsy();
+    } finally {
+      await gw.close();
+    }
+  });
+
   it("SDK: wrap runs the function on a deny and records deny with enforced: false; the Claude hook returns no decision at PreToolUse and records at PostToolUse; the OpenClaw hook does not block; enforce mode still denies", async () => {
     const fx = buildSdkFixture(mkdtempSync(join(tmpdir(), "observe-sdk-")), undefined, "test");
     observe(fx.configFile);

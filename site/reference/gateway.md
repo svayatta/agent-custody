@@ -237,7 +237,7 @@ const running = await serveHttp(host, { port: 8790 });               // { url, s
 new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: `Bearer ${grantHeader(grantEnvelope)}` } } });
 ```
 
-`host.open(grantEnvelope): Gateway` opens a session by hand; `createGateway(cfg): Promise<Gateway>` is the single-grant form. A `Gateway` has `agentId`, `delegation`, `listTools(): Promise<Tool[]>` (the tools in the grant's scopes; it throws `delegation grant <problem>` when the grant is revoked, expired, not yet valid, or cannot be checked against the revocation file, as a call is refused), `handleCall({ name, arguments, _meta? }): Promise<CallToolResult>`, and `close()`.
+`host.open(grantEnvelope): Gateway` opens a session by hand; `createGateway(cfg): Promise<Gateway>` is the single-grant form. A `Gateway` has `agentId`, `delegation`, `listTools(): Promise<Tool[]>` (the tools in the grant's scopes, less those that a Cedar policy denies for every call, as [what the agent sees](#what-the-agent-sees) says; it throws `delegation grant <problem>` when the grant is revoked, expired, not yet valid, or cannot be checked against the revocation file, as a call is refused), `handleCall({ name, arguments, _meta? }): Promise<CallToolResult>`, and `close()`.
 
 **As an A2A agent.** The gateway speaks A2A itself in front of the config's one `a2a` upstream (exactly one is required, or the command refuses to start). An A2A client, Google ADK's `RemoteA2aAgent` for one, is given the gateway's card URL instead of the remote agent's.
 
@@ -277,7 +277,11 @@ An allowed `GetExtendedAgentCard` answers the extended card with the gateway's a
 
 ## What the agent sees
 
-`tools/list` returns the upstreams' tools filtered to the grant's scopes, unchanged. `tools/call` returns the upstream's result with one addition, `_meta["agent-custody/receipt"]`, the receipt id:
+`tools/list` returns the upstreams' tools in the grant's scopes, unchanged, less each tool that a Cedar policy denies for every call. For each tool the gateway evaluates the policy in force by Cedar's partial evaluation, with the call's `args` and `facts` unknown. The principal, the action, the resource, and `grant` are those that a call would have, and for a [delegated grant](#delegation-chains) each agent in the chain is asked, as for a call. A tool is hidden only when no call to it can be allowed: no `permit` can apply, a `forbid` always applies, or a rule always fails to evaluate, which denies the call. A tool with a `permit` that some arguments meet stays, and each call to it is still decided in full. `couldAllow(policyText, { agentId, tool, context })` from `src/policy.ts` is the check for one agent and one tool; it sets `context.args` and `context.facts` unknown.
+
+In observe mode the list keeps every tool in scope, because a call that the policy denies is forwarded. So does a Rego file or an OPA server. The OPA WebAssembly SDK, which runs a Rego file, evaluates only a whole input. An OPA server evaluates partially only through its Compile API, whose answer is the Rego that is left, and the gateway would have to read that Rego itself. A listing is not a decision on a call, so it gets no receipt. The gateway sends no `notifications/tools/list_changed`, so a client sees a changed policy when it next lists the tools.
+
+`tools/call` returns the upstream's result with one addition, `_meta["agent-custody/receipt"]`, the receipt id:
 
 ```json
 { "content": [{ "type": "text", "text": "{\"refund_id\":\"re_cf4d8b16\",\"status\":\"succeeded\"}" }], "_meta": { "agent-custody/receipt": "36c85dc9-43c1-46a9-9be7-9210210a7aa1" } }

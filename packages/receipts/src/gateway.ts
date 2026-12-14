@@ -23,7 +23,7 @@ import { upstreamEvidenceOf } from "./upstream.ts";
 import { RestRequestRefused, restUpstream, type UpstreamClient } from "./rest.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
-import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
+import { chainDecision, couldAllow, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
@@ -65,7 +65,7 @@ export interface Gateway {
   grantDigest: string;
   /** null while the grant is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
   grantProblem(at?: string): string | null;
-  /** the tools in the grant's scopes; throws, as a call refuses, when the grant is not in force (`grantProblem`) */
+  /** the tools in the grant's scopes, less those that a Cedar policy in enforce mode denies for every call (`couldAllow`); throws, as a call refuses, when the grant is not in force (`grantProblem`) */
   listTools(): Promise<Tool[]>;
   handleCall(params: CallParams): Promise<CallToolResult>;
   close(): Promise<void>;
@@ -457,6 +457,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     // The principal's signature attests only the first agent of a chain. Each agent below is named by the agent above it.
     const chainAgents = grant.chain.map((d) => d.agent);
     const delegated = chainAgents.length > 1;
+    const grantContext = { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents };
     // A did:key names a key. Over this transport no caller shows that it holds one, and for a delegated grant no principal says so.
     if (delegated && delegation.agent.startsWith(DID_KEY_PREFIX)) throw new Error("delegation grant rejected: the grant is delegated and names its agent by a did:key, and the gateway cannot check that the caller holds that key");
     const principalKeyid = grant.keyid;
@@ -571,7 +572,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         try {
           ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
-          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } };
+          const context = { args, facts: factValues, grant: grantContext };
           const decisions: PolicyDecision[] = [];
           for (const agentId of chainAgents) {
             const request = { agentId, tool, context };
@@ -802,7 +803,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       async listTools() {
         const problem = grantProblem();
         if (problem) throw new Error(`delegation grant ${problem}`);
-        return advertised.filter((t) => delegation.scopes.includes(t.name));
+        const inScope = advertised.filter((t) => delegation.scopes.includes(t.name));
+        // Rego and an OPA server cannot be evaluated with the arguments unknown here, and observe mode forwards what the policy denies.
+        if (rego || opaServer || cfg.mode === "observe") return inScope;
+        const { text } = currentPolicy();
+        return inScope.filter((t) => chainAgents.every((agentId) => couldAllow(text, { agentId, tool: t.name, context: { grant: grantContext } })));
       },
       handleCall,
       async close() {

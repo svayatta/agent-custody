@@ -233,3 +233,22 @@ export function evaluate(policyText: string, req: PolicyRequest): PolicyDecision
     policyDigest: digest,
   };
 }
+
+/**
+ * Whether some call of `req.tool` by `req.agentId` could be allowed. Cedar evaluates the policy partially, with
+ * `context.args` and `context.facts` unknown and the rest of `req.context` as given. The answer is false only when no
+ * arguments and no facts could allow the call: no permit can apply, a forbid always applies, or a rule always fails to
+ * evaluate, which denies every call as in `evaluate`. A policy that does not parse allows nothing.
+ */
+export function couldAllow(policyText: string, req: PolicyRequest): boolean {
+  const unknown = (name: string) => ({ __extn: { fn: "unknown", arg: name } });
+  const answer = cedar.isAuthorizedPartial({
+    principal: { type: "Agent", id: req.agentId },
+    action: { type: "Action", id: req.tool },
+    resource: { type: "Tool", id: req.tool },
+    context: { ...req.context, args: unknown("args"), facts: unknown("facts") } as cedar.Context,
+    policies: { staticPolicies: policyText },
+    entities: [],
+  });
+  return answer.type === "residuals" && answer.response.decision !== "deny" && answer.response.errored.length === 0;
+}

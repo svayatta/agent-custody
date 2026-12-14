@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -71,6 +71,26 @@ describe("gateway", () => {
 
   it("only advertises tools inside the delegated scope", async () => {
     expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+  });
+
+  it("lists only the tools that the policy could allow: a tool whose only permit names another agent is hidden, and a tool with a permit that some arguments meet stays", async () => {
+    const f = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-listing-")));
+    writeFileSync(join(f.dir, "policy.cedar"), `permit(principal == Agent::"billing-agent", action == Action::"customer.lookup", resource);
+permit(principal, action == Action::"stripe.refund", resource) when { context.grant.principal == "user_456" && context.args.amount <= 100000 && context.facts has customer && context.facts.customer.verified == true };
+`);
+    const g = await createGateway(loadConfig(f.configFile));
+    try {
+      expect((await g.listTools()).map((t) => t.name)).toEqual(["stripe.refund"]);
+      // a listing is not a decision on a call, so it gets no receipt
+      expect(readdirSync(f.receiptsDir)).toEqual([]);
+      expect(existsSync(f.logFile)).toBe(false);
+      // the hidden tool is one that every call is denied, and the listed one has calls that are allowed
+      const lookup = await g.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
+      expect((lookup.content[0] as { text: string }).text).toMatch(/^Denied by policy/);
+      expect((await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } })).isError).toBeFalsy();
+    } finally {
+      await g.close();
+    }
   });
 
   it("executes an in-policy refund and produces a fully verifiable receipt", async () => {

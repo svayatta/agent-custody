@@ -136,6 +136,17 @@ describe("a gateway with a Rego policy file", () => {
     }
   });
 
+  it("lists every tool in the grant's scopes, as before, also one that the policy refuses for every call: Rego is not evaluated with the arguments unknown", async () => {
+    const fx = fixture({ rego: `package agentcustody\n\nallow if {\n  input.action == "customer.lookup"\n  input.principal == "billing-agent"\n}\n` });
+    const gw = await createGateway(loadConfig(fx.configFile));
+    try {
+      expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+      expect((await quietly(() => gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } }))).isError).toBe(true);
+    } finally {
+      await gw.close();
+    }
+  });
+
   it("a deny rule overrides allow, as a Cedar forbid overrides a permit: the receipt names the rule, and the agent gets its message", async () => {
     const fx = fixture({ rego: `${REGO}\ndeny contains "refunds over £500 need a human" if {\n  input.action == "stripe.refund"\n  input.context.args.amount > 50000\n}\n` });
     const gw = await createGateway(loadConfig(fx.configFile));
@@ -298,6 +309,19 @@ describe("a gateway asking an OPA server", () => {
       expect(opa.requests.slice(asked).map((r) => [r.input?.principal, (r.input?.context as { grant: { chain: string[] } }).grant.chain])).toEqual([["intern-agent", ["intern-agent", "finance-agent"]], ["finance-agent", ["intern-agent", "finance-agent"]]]);
     } finally {
       await host.close();
+    }
+  });
+
+  it("lists every tool in the grant's scopes without asking the server, as for a Rego file", async () => {
+    const opa = await fakeOpa(() => ({ body: { result: { allow: false } } }));
+    const fx = fixture({ opa: { url: opa.url } });
+    const gw = await quietly(() => createGateway(loadConfig(fx.configFile)));
+    try {
+      const asked = opa.requests.length;
+      expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+      expect(opa.requests.length).toBe(asked);
+    } finally {
+      await gw.close();
     }
   });
 

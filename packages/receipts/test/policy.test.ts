@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { cedarFactValue, chainDecision, evaluate, policyDigest, type PolicyDecision, type PolicyRequest } from "../src/policy.ts";
+import { cedarFactValue, chainDecision, couldAllow, evaluate, policyDigest, type PolicyDecision, type PolicyRequest } from "../src/policy.ts";
 import { POLICY } from "../scripts/fixture.ts";
 
 const req = (tool: string, args: Record<string, unknown>, facts: Record<string, unknown> = {}) => ({
@@ -135,5 +135,45 @@ describe("the decision for a delegation chain", () => {
     expect(chainDecision(["a"], [{ ...allow("policy0"), errors: ["an error"] }]).decision).toBe("deny");
     expect(chainDecision(["a", "b"], [allow("policy0")]).decision).toBe("deny");
     expect(chainDecision([], []).decision).toBe("deny");
+  });
+});
+
+// The tool listing hides a tool when the answer is false, so a false must mean that every call is denied, never that some
+// call would have been allowed.
+describe("whether some call could be allowed, with the arguments and facts unknown", () => {
+  const grant = { principal: "user_456", scopes: ["customer.lookup", "stripe.refund"], chain: ["support-agent"] };
+  const could = (policy: string, tool: string, agentId = "support-agent") => couldAllow(policy, { agentId, tool, context: { grant } });
+  const call = (policy: string, tool: string, args: Record<string, unknown>, facts: Record<string, unknown> = {}) => evaluate(policy, { agentId: "support-agent", tool, context: { args, facts, grant } });
+
+  it("a tool whose only permit names another agent could not be; a permit that some arguments and facts meet could", () => {
+    const policy = `permit(principal == Agent::"billing-agent", action == Action::"customer.lookup", resource);
+permit(principal, action == Action::"stripe.refund", resource) when { context.args.amount <= 100000 && context.facts has customer && context.facts.customer.verified == true };`;
+    expect(could(policy, "customer.lookup")).toBe(false);
+    expect(call(policy, "customer.lookup", { customer_id: "cust_123" }).decision).toBe("deny");
+    expect(could(policy, "customer.lookup", "billing-agent")).toBe(true);
+    expect(could(policy, "stripe.refund")).toBe(true);
+    expect(call(policy, "stripe.refund", { amount: 5000 }, { customer: { verified: true } }).decision).toBe("allow");
+  });
+
+  it("reads the grant as a call does: only the arguments and the facts are unknown", () => {
+    const policy = `permit(principal, action == Action::"stripe.refund", resource) when { context.grant.principal == "user_456" && context.args.amount <= 100000 };
+permit(principal, action == Action::"customer.lookup", resource) when { context.grant.chain.contains("billing-agent") };`;
+    expect(could(policy, "stripe.refund")).toBe(true);
+    expect(could(policy, "customer.lookup")).toBe(false);
+  });
+
+  it("could not be when every call is denied: a forbid that always applies, or a rule that always fails to evaluate, since an error denies the call", () => {
+    const permit = `permit(principal, action == Action::"stripe.refund", resource);\n`;
+    expect(could(`${permit}forbid(principal, action == Action::"stripe.refund", resource);`, "stripe.refund")).toBe(false);
+    const failing = `${permit}forbid(principal, action == Action::"stripe.refund", resource) when { context.grant.limit > 0 };`;
+    expect(could(failing, "stripe.refund")).toBe(false);
+    expect(call(failing, "stripe.refund", { amount: 5000 })).toMatchObject({ decision: "deny", errors: [expect.stringMatching(/limit/)] });
+    // a forbid that some arguments meet leaves the calls it does not cover
+    expect(could(`${permit}forbid(principal, action == Action::"stripe.refund", resource) when { context.args.amount > 100000 };`, "stripe.refund")).toBe(true);
+  });
+
+  it("allows nothing under a policy that does not parse, or has no permit, as every call is then denied", () => {
+    expect(could(`permit(principal, action == Action::"stripe.refund" resource);`, "stripe.refund")).toBe(false);
+    expect(could("", "stripe.refund")).toBe(false);
   });
 });

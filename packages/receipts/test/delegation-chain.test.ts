@@ -99,6 +99,25 @@ describe("delegation chains", () => {
     }
   });
 
+  it("a gateway lists a tool for a chained grant only when the policy could allow every agent of the chain", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "chain-list-")));
+    writeFileSync(join(fx.dir, "policy.cedar"), `permit(principal, action == Action::"customer.lookup", resource);
+permit(principal == Agent::"refunder", action == Action::"stripe.refund", resource) when { context.args.amount <= 100000 };
+`);
+    const planner = generateKeyPair();
+    const parent = createDelegation(loadPrivateKey(join(fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "planner", scopes: ["stripe.refund", "customer.lookup"], issuedAt: iso(now - hour), expiresAt: iso(now + 2 * hour), agentKey: publicKeyToPem(planner.publicKey) });
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    try {
+      const session = host.open(delegateFrom(parent, planner, { agent: "refunder", scopes: ["stripe.refund", "customer.lookup"] }));
+      // the policy could allow the refunder's refunds, but never the planner's, and a call needs both
+      expect((await session.listTools()).map((t) => t.name)).toEqual(["customer.lookup"]);
+      const refund = await session.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } });
+      expect((refund.content[0] as { text: string }).text).toMatch(/does not allow agent "planner"/);
+    } finally {
+      await host.close();
+    }
+  });
+
   it("a gateway sends the upstream the agent ids of the verified chain, root first, and sends no chain that the caller supplied", async () => {
     const fx = buildFixture(mkdtempSync(join(tmpdir(), "chain-meta-")));
     const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));

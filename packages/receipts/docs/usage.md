@@ -345,7 +345,7 @@ await agent.connect(new StdioClientTransport({
   args: ["/abs/path/agent-custody/packages/receipts/src/cli.ts", "gateway", "--config", "/abs/path/gateway.json"],
 }));
 
-const { tools } = await agent.listTools();               // only tools in the grant's scopes
+const { tools } = await agent.listTools();               // tools in the grant's scopes that the policy could allow
 
 const result = await agent.callTool({
   name: "stripe.refund",
