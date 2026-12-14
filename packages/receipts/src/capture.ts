@@ -306,6 +306,10 @@ const CLEAR_IN = {
   /** the host's correlation ids are supplied by the agent's process or its call: values, withheld; the provenance stays */
   session: new Set(["provenance"]),
   model: new Set(["provenance"]),
+  /** the decision on the result, as on the call, and what the agent got */
+  resultPolicy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"]),
+  /** the decision on the result without the removed fields; the fields' names are the config's, their values are withheld */
+  redaction: new Set(["decision", "reasons", "policyDigest"]),
 };
 /** The result's error flag is its status, so it stays in clear when it is the boolean flag and nothing else; its metadata carries whatever an upstream put there, so it never does. */
 const RESULT_ALWAYS_CLEAR = new Set(["isError"]);
@@ -336,13 +340,18 @@ const APPROVAL_ENVELOPE = ["approval", "envelope"];
 /**
  * The statement a receipt carries under a tool's rule: the predicate with every non-structural value withheld as the
  * rule says, the three digests salted from the field salts, and the note of what is withheld at `capture`. Under a
- * clear rule, the predicate itself and no salts. Applied by the issuer to every statement it signs, the authorization
- * included; given the authorization's view as `prior`, the receipt's view carries the same request, facts, and policy,
- * so that the receipt still names the authorization and nothing is withheld twice.
+ * clear rule, the predicate itself and no salts, unless the policy kept the result from the agent: then the result,
+ * its upstream evidence, and the values the decision on it carries are withheld, in mode digest. Applied by the issuer
+ * to every statement it signs, the authorization included; given the authorization's view as `prior`, the receipt's
+ * view carries the same request, facts, and policy, so that the receipt still names the authorization and nothing is
+ * withheld twice.
  */
 export function privateView<P extends AuthorizationPredicate>(predicate: P, rule: CaptureRule | undefined, key?: Buffer, ctx: CaptureContext = {}, prior?: PrivateView<AuthorizationPredicate>): PrivateView<P> {
   const mode = ruleMode(rule);
-  if (mode === "clear") return { predicate, salts: {} };
+  // what the agent did not get is not in clear in the receipt either, whatever the rule
+  const decided = (predicate as { resultPolicy?: unknown }).resultPolicy;
+  const kept = isObject(decided) && (decided.outcome === "withheld" || decided.outcome === "redacted");
+  if (mode === "clear" && !kept) return { predicate, salts: {} };
   if (mode === "encrypted" && !key) throw new Error("capture mode encrypted needs captureKeyEnv");
   /** every value outside the three sides is withheld in the rule's mode: encrypted when any side is */
   const k = mode === "encrypted" ? key : undefined;
@@ -404,11 +413,15 @@ export function privateView<P extends AuthorizationPredicate>(predicate: P, rule
     for (const [f, v] of Object.entries(value)) if (!side.clear.has(f)) hide([...path, f], v, side.key);
   };
   const argsSide = sideOf(rule, "args", key);
-  const resultSide = sideOf(rule, "result", key);
+  const ownResultSide = sideOf(rule, "result", key);
+  // a result kept from the agent is withheld whole but for its error flag, in the side's own mode, else the rule's
+  const resultSide = kept ? { clear: new Set<string>(), key: ownResultSide ? ownResultSide.key : k } : ownResultSide;
   const factsSide = sideOf(rule, "facts", key);
   for (const [key_, value] of Object.entries(predicate as unknown as Record<string, unknown>)) {
     // the approval record is handled after the loop: whether its envelope may stay depends on what the arguments withheld
     if (CLEAR_TOP.has(key_) || key_ === "approval") continue;
+    // under a clear rule, only the result's own parts are withheld
+    if (mode === "clear" && key_ !== "execution" && key_ !== "resultPolicy") continue;
     if (prior && SHARED_WITH_AUTHORIZATION.includes(key_)) continue;
     // no policy was evaluated: structural, not a value
     if (key_ === "policy" && value === null) continue;
@@ -481,6 +494,18 @@ export function privateView<P extends AuthorizationPredicate>(predicate: P, rule
         } else if (!CLEAR_IN.execution.has(f)) hide(["execution", f], v, k);
       }
       if (own(value, "result")) out = setAt(out, ["execution", "resultDigest"], digest(value.result, ["execution", "result"]));
+    } else if (key_ === "resultPolicy" && isObject(value)) {
+      for (const [f, v] of Object.entries(value)) {
+        // an empty error list is structural; the messages can quote the result
+        if (f === "errors" && Array.isArray(v) && v.length === 0) continue;
+        if (f === "redaction" && isObject(v)) {
+          for (const [rf, rv] of Object.entries(v)) {
+            // the values the agent did not get, each its own commitment, so that one can be disclosed without the others
+            if (rf === "fields" && isObject(rv)) for (const [name, fv] of Object.entries(rv)) hide(["resultPolicy", "redaction", "fields", name], fv, resultSide ? resultSide.key : k);
+            else if (!CLEAR_IN.redaction.has(rf)) hide(["resultPolicy", "redaction", rf], rv, k);
+          }
+        } else if (!CLEAR_IN.resultPolicy.has(f)) hide(["resultPolicy", f], v, k);
+      }
     } else if ((key_ === "session" || key_ === "model") && isObject(value)) {
       // correlation ids the host or the agent supplied: a value when there is one; none is structural
       for (const [f, v] of Object.entries(value)) {
@@ -507,7 +532,7 @@ export function privateView<P extends AuthorizationPredicate>(predicate: P, rule
     } else hide([key_], value, k);
   }
   const approval = (predicate as { approval?: unknown }).approval;
-  if (isObject(approval)) {
+  if (mode !== "clear" && isObject(approval)) {
     // Beside arguments of which nothing is withheld, an approved envelope adds nothing: its payload equals the public
     // call, and the gateway checked that. It stays, so a verifier can run the binding check on it (the analogue of
     // isPlainAttestation). A denied envelope may carry another call's fields, so it is withheld, unless the
@@ -523,7 +548,7 @@ export function privateView<P extends AuthorizationPredicate>(predicate: P, rule
       else hide(path, v, f === "envelope" && argsSide ? argsSide.key : k);
     }
   }
-  if (withheld.length) out.capture = { mode, withheld } satisfies CaptureNote;
+  if (withheld.length) out.capture = { mode: mode === "clear" ? "digest" : mode, withheld } satisfies CaptureNote;
   return { predicate: out as unknown as P, salts };
 }
 

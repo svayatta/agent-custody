@@ -230,6 +230,8 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `strict mode needs log.hashOnly` | `"strict": true` with a log that would receive whole receipts | add `"hashOnly": true` to `log` |
 | `strict mode needs log.keys` | `"strict": true` with the log's key not pinned | add the log's public key file to `log.keys` |
 | `fact "f" uses tool t, which precommit names as consequential` | a fact lookup must be a read | use a read tool for the fact |
+| `resultPolicy names "t", which no upstream offers` | a tool in `resultPolicy` that no upstream offers; the tool meant would answer with no decision on its result | correct the name |
+| `resultPolicy cannot name a financial operation tool` | a tool in both `resultPolicy` and `operations`: a retry answers with the stored result, which no decision on the result would see | take the tool out of one of them |
 | `ENOENT … gateway.key` | the key file does not exist | `agent-custody keygen`, or let the container create it |
 | `EROFS` or a permission error on `receipts` | a writable path points into the read-only `/config` | use an absolute path under `/data` |
 | `403 delegation grant rejected: …` (an agent's connection) | the grant is expired, revoked, not signed by a trusted principal, or missing | issue a new grant, and check `trustedPrincipalKeys` |

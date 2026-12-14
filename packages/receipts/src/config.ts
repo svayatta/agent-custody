@@ -285,6 +285,13 @@ export const GatewayConfigSchema = strict({
   /** the environment variable holding the 32-byte key (hex or base64) that encrypts withheld fields in mode encrypted; read at startup, never in the file */
   captureKeyEnv: z.string().min(1).optional(),
   /**
+   * Per tool: the policy decides a second time, on the upstream's result, before the agent gets it. On a deny the agent
+   * gets an error, or with `redact` the result without the fields at those dot paths, when the policy allows what is left.
+   */
+  resultPolicy: z.record(z.string().min(1), strict({
+    redact: z.array(z.string().min(1).max(512).refine((path) => path.split(".").every((part) => part.length > 0), { message: "a redact path must have nonempty dot-separated parts" })).min(1).optional(),
+  })).optional(),
+  /**
    * "enforce" (the default when absent) denies what the policy denies. "observe" forwards every call the grant and required human approval allow and records the
    * decision the policy would have made, with `enforced: false` on the receipt: the way to run a new policy against
    * real traffic before turning it on. A log that refuses a consequential call's authorization does not withhold the
@@ -303,7 +310,9 @@ export const GatewayConfigSchema = strict({
   .refine((c) => !c.log || (!c.precommit.length && !c.operations) || !!c.log.keys?.length, { message: "precommit with a remote log needs log.keys: the log's public key files, pinned, to check its answer before a consequential call is forwarded" })
   .superRefine((c, ctx) => { if (c.strict) for (const message of strictRefusals(c)) ctx.addIssue({ code: "custom", path: ["strict"], message }); })
   .refine((c) => !c.requirePrecommit || !c.log || c.precommit.length > 0 || !!c.strict, { message: "requirePrecommit is set and precommit is empty: name the consequential tools in precommit, or [\"*\"]" })
-  .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" });
+  .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" })
+  // a retry of a financial operation answers with the stored result, which no decision on the result would see
+  .refine((c) => !c.operations || !c.operations.tools.some((tool) => c.resultPolicy && Object.hasOwn(c.resultPolicy, tool.tool)), { message: "resultPolicy cannot name a financial operation tool: a retry answers with the stored result" });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 export type FactConfig = z.infer<typeof FactSchema>;
 

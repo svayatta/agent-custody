@@ -118,8 +118,21 @@ export interface ReceiptPredicate {
     /** the policy allowed the call but the gateway did not forward it, because the log would not commit the authorization first */
     | { status: "withheld"; reason: string | Commitment; provenance: Provenance };
   /**
-   * Private evidence: present when a capture rule withheld anything. Names every path in this predicate that holds a
-   * commitment in place of its value, and the mode. A verifier trusts this note, not the shape of the data.
+   * The policy's second decision, on the result, for a tool the gateway config names in `resultPolicy`; beside an
+   * executed or failed call only. `outcome` is what the agent got: the result, an error in its place, or the result
+   * without the fields in `redaction`, after the policy allowed what was left. Every value the agent did not get is a
+   * commitment in the receipt: the result, the removed fields, and the decision's errors.
+   */
+  resultPolicy?: Omit<PolicyDecision, "errors"> & {
+    errors: string[] | Commitment;
+    provenance: "observed";
+    outcome: "delivered" | "withheld" | "redacted";
+    redaction?: { fields: Record<string, unknown>; decision: "allow"; reasons: string[]; policyDigest: string };
+  };
+  /**
+   * Private evidence: present when a capture rule, or the decision on the result, withheld anything. Names every path
+   * in this predicate that holds a commitment in place of its value, and the mode. A verifier trusts this note, not the
+   * shape of the data.
    */
   capture?: CaptureNote;
 }

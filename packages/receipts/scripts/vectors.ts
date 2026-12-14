@@ -19,7 +19,7 @@ import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptB
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { auditExtends, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { stripeSignature } from "../src/upstream.ts";
-import { buildFixture, buildSdkFixture } from "./fixture.ts";
+import { buildFixture, buildSdkFixture, POLICY } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
 import { randomUUID, sign as rawSign } from "node:crypto";
@@ -580,6 +580,38 @@ const observedPrecommitBundle = bundleFile(opFx.receiptsDir, String(observedPrec
 const OP = { issuerKeys: ["gateway-observe-precommit"], principalKeys: ["principal-observe-precommit"], logKeys: [] as string[], log: logLines(opFx.logFile) };
 addCase({ name: "gateway-observe-denied-precommitted", description: "The over-limit refund through a gateway in observe mode, where the refund tool is consequential. The policy says deny and the gateway forwarded the call, so it committed the authorization to the log first, with `decision: \"deny\"` and `enforced: false`. Every verifier accepts that authorization as one that names this call.", bundle: observedPrecommitBundle, ...OP });
 addCase({ name: "resigned-precommit-deny-enforced", description: "The same receipt, with `enforced: false` removed from its authorization and both statements re-signed with the gateway key. An enforced deny never authorizes a forwarded call, so `authorization names this call` fails in all three verifiers.", bundle: resignedPrecommit(observedPrecommitBundle, loadPrivateKey(join(opFx.dir, "keys", "gateway.key")), (ap) => { delete ap.policy!.enforced; }), ...OP });
+
+// ---- a decision on the result: the policy decides again on what the upstream answered, before the agent gets it ----
+const resFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-result-policy-")));
+{
+  const cfg = JSON.parse(readFileSync(resFx.configFile, "utf8"));
+  writeFileSync(resFx.configFile, JSON.stringify({ ...cfg, resultPolicy: { "customer.lookup": { redact: ["email"] }, "stripe.refund": {} } }));
+  writeFileSync(join(resFx.dir, cfg.policyFile), `${POLICY}
+forbid(principal, action == Action::"customer.lookup", resource) when { context has result && context.result.value has email };
+forbid(principal, action == Action::"customer.lookup", resource) when { context has result && context.result.value has verified && context.result.value.verified == false };
+`);
+}
+key("result-gateway", resFx.gatewayPub);
+key("result-principal", resFx.principalPub);
+key("result-upstream", resFx.upstreamPub);
+const resKey = loadPrivateKey(join(resFx.dir, "keys", "gateway.key"));
+const resGw = await createGateway(loadConfig(resFx.configFile));
+const resCalls = [
+  await resGw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } }),
+  await resGw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } }),
+  await resGw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_999" } }),
+];
+await resGw.close();
+const [resDelivered, resRedacted, resWithheld] = resCalls.map((r) => bundleFile(resFx.receiptsDir, String(r._meta?.[RECEIPT_META_KEY])));
+const RES = { issuerKeys: ["result-gateway"], principalKeys: ["result-principal"], logKeys: [] as string[], upstreamKeys: ["result-upstream"], log: logLines(resFx.logFile) };
+addCase({ name: "gateway-result-delivered", description: "A refund whose tool has a decision on the result. The policy allows the call and the result, and the agent got the result. The receipt carries `resultPolicy` with outcome `delivered`, and the result stays in clear. Every check passes, `result decision consistent with outcome` among them, and the upstream's signature over the result is checked.", bundle: resDelivered!, ...RES });
+addCase({ name: "gateway-result-redacted", description: "A customer lookup whose result carries an email the policy forbids. The tool's rule redacts `email`, and the policy allows what is left, so the agent got the result without it. The receipt records the deny on the result, the outcome `redacted`, and the allow on the redacted result. The removed value is a commitment at `resultPolicy.redaction.fields.email`, and the whole result is committed, so no verifier checks the upstream's signature without a disclosure. Every check passes.", bundle: resRedacted!, ...RES });
+addCase({ name: "gateway-result-withheld", description: "A lookup of an unverified customer. The policy still denies the result once the email is redacted, so the agent got an error, and the receipt says `withheld`. The result and the upstream's envelope are commitments, with no capture rule configured. Every check passes.", bundle: resWithheld!, ...RES });
+addCase({ name: "resigned-result-delivered-beside-deny", description: "The delivered receipt with the decision on the result changed to an enforced deny and re-signed with the gateway key. An enforced deny beside a result the agent got is not borne out: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resDelivered!, resKey, (st) => { st.predicate.resultPolicy!.decision = "deny"; st.predicate.resultPolicy!.reasons = []; }), ...RES });
+addCase({ name: "resigned-result-withheld-beside-allow", description: "The withheld receipt with the decision on the result changed to allow and re-signed. An allowed result that the agent did not get: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resWithheld!, resKey, (st) => { st.predicate.resultPolicy!.decision = "allow"; }), ...RES });
+addCase({ name: "resigned-result-redaction-empty", description: "The redacted receipt with the redaction's fields emptied, and the note no longer naming the removed one, re-signed. A redaction that removed nothing: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields = {}; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
+addCase({ name: "resigned-result-decision-withheld", description: "The withheld receipt with the decision on the result replaced by a commitment that the note names, re-signed. The decision is a structural part: `structural parts in clear` fails in every verifier.", bundle: resigned(resWithheld!, resKey, (st) => { (st.predicate.resultPolicy as { decision: unknown }).decision = withhold("deny").commitment; st.predicate.capture!.withheld.push(["resultPolicy", "decision"]); }), ...RES });
+addCase({ name: "resigned-result-redaction-denied", description: "The redacted receipt with the decision on the redacted result changed to deny and re-signed. A redaction is recorded only when the policy allowed what was left: `structural parts in clear` fails in every verifier.", bundle: resigned(resRedacted!, resKey, (st) => { (st.predicate.resultPolicy!.redaction as { decision: string }).decision = "deny"; }), ...RES });
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----
 const cfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-precommit-")));

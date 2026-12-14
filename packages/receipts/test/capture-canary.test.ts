@@ -289,6 +289,55 @@ describe("the canary", () => {
     }
   });
 
+  it("a result the policy keeps from the agent, whole or in part, reaches nothing in clear where the rule leaves results in clear: statement, authorization, files, log, exporters", async () => {
+    // the arguments are withheld and the results are not: only the decision on the result keeps the canary out
+    const run = async (resultPolicy?: Record<string, unknown>) => {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-result-policy-")));
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.upstream.args[2] = resolve(import.meta.dirname, "..", "scripts", "fake-canary.ts");
+      cfg.precommit = ["stripe.refund"];
+      cfg.capture = { "*": { args: { mode: "digest" }, result: { mode: "clear" } } };
+      if (resultPolicy) cfg.resultPolicy = resultPolicy;
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      writeFileSync(join(fx.dir, "policy.cedar"), 'permit(principal, action, resource);\nforbid(principal, action, resource) when { context has result && context.result.value has said };\n');
+      const exports = keepExports();
+      const gw = await createGateway(loadConfig(fx.configFile), { exporter: exports.exporter });
+      try {
+        const calls = [
+          // redacted: what is left reaches the agent; the canary that is left is in a field's name
+          await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: CANARY } }),
+          // withheld, executed and failed, after a precommit
+          await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, amount: 2500 } }),
+          await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, amount: 2500, reason: "error" } }),
+        ];
+        return { fx, calls, exports };
+      } finally {
+        await gw.close();
+      }
+    };
+    const control = await run();
+    expect(onDisk(control.fx.receiptsDir, control.fx.logFile), "the control finds the canary: the results are in clear").toContain(CANARY);
+    const { fx, calls, exports } = await run({ "customer.lookup": { redact: ["said", "id", "email"] }, "stripe.refund": {} });
+    const outcomes: string[] = [];
+    for (const result of calls) {
+      const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+      const p = decode(bundle).predicate;
+      outcomes.push(`${p.execution.status}/${p.resultPolicy?.outcome}`);
+      expect(bundleText(bundle), `${p.tool.name}: the receipt carries the canary`).not.toContain(CANARY);
+      const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
+      expect(v.ok, formatReport(v)).toBe(true);
+      expect(formatReport(v)).not.toContain(CANARY);
+    }
+    expect(outcomes).toEqual(["executed/redacted", "executed/withheld", "failed/withheld"]);
+    expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
+    expect(decodeAll(exports.seen.join("\n")), "an export carries the canary").not.toContain(CANARY);
+    expect(exports.seen).toHaveLength(calls.length * 3);
+    // the agent got the redacted answer, with no upstream metadata, and two refusals that name no value
+    expect(JSON.stringify(calls[0]!.content)).not.toContain('\\"said\\"');
+    expect(Object.keys(calls[0]!._meta!)).toEqual([RECEIPT_META_KEY]);
+    for (const refusal of calls.slice(1)) expect(JSON.stringify(refusal)).not.toContain(CANARY);
+  });
+
   it("beside a result the rule leaves in clear, an upstream envelope that copies a withheld argument into any field of its own is withheld, in either mode; the plain one stays and verifies", async () => {
     const captureKey = randomBytes(32);
     const before = process.env.TEST_CAPTURE_KEY;

@@ -45,6 +45,7 @@ A separate process between the agent and its tools. The agent connects to it as 
 | `revokedGrants` | path, *optional* | a JSON array of grant digests (sha256 over the grant's signed payload), re-read whenever the file changes and checked on every call against every link of the grant's chain; `agent-custody revoke` appends to it. A file that cannot be read denies every call |
 | `capture` | map of tool name or `"*"` to `{ args?, result?, facts? }`, *optional* | private evidence: what the receipt file carries of each tool's arguments, result, and facts. Each side is `{ "mode": "clear" \| "digest" \| "encrypted", "clear"?: [fields] }`: `clear` records the value (the default); `digest` withholds every top-level field not listed in `clear` and leaves a salted sha256 commitment in its place; `encrypted` does the same and carries the value encrypted under the capture key. Digests and signatures are always over the whole call, and the policy decides on the real values. [Below](#private-evidence) |
 | `captureKeyEnv` | environment variable name, *optional* | the 32-byte key (64 hex characters or base64) that encrypts withheld fields in mode `encrypted`, read at startup and never from the file; a rule in mode `encrypted` without it fails at startup |
+| `resultPolicy` | map of tool name to `{ redact?: string[] }`, *optional* | a decision on the result: for each tool named, the policy decides again on the upstream's answer before the agent gets it. On a deny the agent gets an error; with `redact`, the agent gets the result without the fields at those dot paths, when the policy allows what is left. A name no upstream offers stops the gateway at start, there is no `"*"`, and a [financial operation](#financial-operations) tool is refused. [Below](#a-decision-on-the-result) |
 | `mode` | `"enforce"` (default) or `"observe"` | observe records Cedar decisions with `enforced: false` and forwards calls despite Cedar denial; authorization log failure is printed instead of withholding. Grants and configured human approvals remain enforced, including fresh checks before forwarding. The way to run a new policy against real traffic before turning it on |
 | `receiptsDir` | path | one `<receiptId>.json` per receipt, and `<receiptId>.authorization.json` for pre-committed calls |
 | `logFile` | path | a local Merkle log, one leaf per line. Exactly one of `logFile` or `log` |
@@ -165,6 +166,36 @@ A rule names a tool, or `"*"` for every tool without a rule of its own. Each sid
 
 A withheld value holds a commitment, `{ "$custody": "withheld", "sha256": "<sha256 over a random 16-byte salt and the canonical value>" }`, or in mode `encrypted` `{ "$custody": "encrypted", "alg": "A256GCM", "keyid": "<sha256 of the key>", "iv", "ciphertext", "tag", "sha256" }` with the value and its salt under AES-256-GCM. A commitment has exactly these fields. The `iv` is canonical base64 of exactly 12 bytes, the `tag` of exactly 16 bytes, and the `ciphertext` is non-empty canonical base64; a verifier does not accept any other form as a commitment. The salt is never in the receipt: the issuer keeps it in `receipts/salts/<id>.json` (mode 0600, in a 0700 directory), which stays with the operator, is backed up with the receipts, and in mode `digest` is the only copy. The statement carries one note, `capture: { "mode", "withheld": [["request", "args", "$rest"], …] }`, naming every path that holds a commitment; `request.argsDigest` and `execution.resultDigest` are then salted from the salts of the values withheld under them, and each fact's `resultDigest` is a commitment to the lookup's full result. The fields are optional; the format stays v0.2. A verifier recomputes the digests when given the key or a disclosure and passes them as committed otherwise; `agent-custody reveal` writes the disclosure from the key. Both are on the [verify](./verify#reveal) page.
 
+### A decision on the result
+
+```json
+"resultPolicy": {
+  "customer.lookup": { "redact": ["email", "address.line1"] },
+  "crm.export": {}
+}
+```
+
+A decision before the call cannot know what the upstream will answer. For each tool named here, the policy decides a second time, after the upstream answers and before the agent gets the answer, with the same request and the answer added as `context.result`:
+
+```json
+{ "isError": false, "value": { "id": "cust_123", "email": "alex@example.com", "verified": true } }
+```
+
+`value` is the answer's one text item, parsed as JSON when it parses and the text otherwise, or `structuredContent` when the upstream sends it; `null` when there is no item. **Provenance: observed.** An answer the policy would read only in part is denied: more than one content item, an item that is not text, or `structuredContent` that differs from the text. Cedar reads the result as it reads a fact, and a float or a reserved form such as `__entity` in it denies. A rule on the result tests `context has result` first, since the call itself is decided without one ([Policies](/receipts/policies#deciding-on-the-result)). Every agent of a delegation chain is decided on, as for the call.
+
+| decision on the result | `redact` | what the agent gets | `resultPolicy.outcome` |
+| --- | --- | --- | --- |
+| allow | | the answer as the policy read it | `delivered` |
+| deny | none, or none of its fields present | `Denied by policy: the call ran, and its result is withheld: <reasons> (receipt <id>)` | `withheld` |
+| deny | fields removed, and the policy allows what is left | the answer without those fields | `redacted` |
+| deny | fields removed, and the policy still denies | the error above | `withheld` |
+
+An error in the decision, a policy that cannot be read, or an answer it cannot read, is a deny. The call has run, so the error says so, and the agent should not send it again. The reasons name the policy ids, never an error message, which can quote the result. A delivered or redacted result is rebuilt from what the policy read: one text item, `structuredContent` when the upstream sent it, `isError`, and the receipt id. The upstream's `_meta` and any other field are not passed on. In observe mode the decision is recorded with `enforced: false` and the agent gets the upstream's answer unchanged.
+
+The receipt records both decisions: `policy` on the call and `resultPolicy` on the result ([below](#the-receipt-bundle)). When the outcome is `withheld` or `redacted`, what the agent did not get stays out of the receipt in clear, under any capture rule or none: the result and the upstream's signed envelope are commitments, and so are the decision's errors and each removed field, at `resultPolicy.redaction.fields.<path>`. They are withheld in the capture rule's mode, `digest` when it has none, and the salts are kept as for [private evidence](#private-evidence). In mode `digest` the gateway keeps the salt and not the value; to keep what the agent did not get for a later review, give the tool a capture rule whose `result` side is in mode `encrypted`, and `reveal` and `policy simulate` read it back with the key. A fact an upstream declares it served with a withheld result is not counted as shown to the agent.
+
+A tool under `operations` cannot have a decision on the result: a retry answers with the stored result, which no decision would see.
+
 ## Grants
 
 A grant is a DSSE envelope over this payload, signed by a principal's key:
@@ -277,7 +308,7 @@ An allowed `GetExtendedAgentCard` answers the extended card with the gateway's a
 
 ## What the agent sees
 
-`tools/list` returns the upstreams' tools filtered to the grant's scopes, unchanged. `tools/call` returns the upstream's result with one addition, `_meta["agent-custody/receipt"]`, the receipt id:
+`tools/list` returns the upstreams' tools filtered to the grant's scopes, unchanged. `tools/call` returns the upstream's result with one addition, `_meta["agent-custody/receipt"]`, the receipt id. For a tool with a [decision on the result](#a-decision-on-the-result), the result is rebuilt from what the policy read, or withheld:
 
 ```json
 { "content": [{ "type": "text", "text": "{\"refund_id\":\"re_cf4d8b16\",\"status\":\"succeeded\"}" }], "_meta": { "agent-custody/receipt": "36c85dc9-43c1-46a9-9be7-9210210a7aa1" } }
@@ -292,6 +323,7 @@ A refused call is a tool error, never an exception, so the agent can carry on:
 | `error` | `Upstream error: <message> (receipt <id>)` | the upstream threw or could not be reached |
 | `failed` | the upstream's own error result | the upstream answered `isError: true` |
 | `executed` | the upstream's result | forwarded and answered |
+| `executed` or `failed` | `Denied by policy: the call ran, and its result is withheld: <reasons> (receipt <id>)` | forwarded and answered; the policy refused the result |
 
 When the log did not take the receipt, the result also carries `_meta["agent-custody/log-pending"]: true` (the exported constant `LOG_PENDING_META_KEY`). The outcome is real; the receipt waits in `receipts/outbox/` and its bundle appears when the log takes it. A financial operation never gets this mark: its receipt append still fails the call, and `reconcile` finishes it.
 
@@ -305,7 +337,7 @@ Each call becomes a Cedar request: principal `Agent::"<agent>"`, action and reso
 { "args": { "customer_id": "cust_123", "amount": 50000 }, "facts": { "customer": { "id": "cust_123", "verified": true } }, "grant": { "principal": "user_456", "scopes": ["customer.lookup", "stripe.refund"], "chain": ["support-agent"] } }
 ```
 
-`args` is what the agent sent (`claimed`); `facts` is what the gateway fetched itself (`observed`); `grant` is the signed delegation (`attested`), and `grant.chain` holds the agent id of each grant in the chain, root first. For a [delegated grant](#delegation-chains) the policy decides one time for each agent in the chain, and every decision must be an allow. No match is a deny; a `forbid` beats every `permit`; an evaluation error is a deny recorded in the receipt. The decision object in the receipt:
+`args` is what the agent sent (`claimed`); `facts` is what the gateway fetched itself (`observed`); `grant` is the signed delegation (`attested`), and `grant.chain` holds the agent id of each grant in the chain, root first. For a [delegated grant](#delegation-chains) the policy decides one time for each agent in the chain, and every decision must be an allow. No match is a deny; a `forbid` beats every `permit`; an evaluation error is a deny recorded in the receipt. For a tool with a [decision on the result](#a-decision-on-the-result), a second request adds `result` to the context once the upstream has answered. The decision object in the receipt:
 
 ```json
 { "decision": "allow", "reasons": ["policy1"], "errors": [], "policyDigest": "ba4e4461…", "provenance": "observed" }
@@ -350,7 +382,13 @@ The statement inside `envelope.payload` is an in-toto Statement whose predicate 
 }
 ```
 
-`execution` is one of `{ status: "executed" | "failed", result, resultDigest, upstream? }`, `{ status: "denied", reason }`, `{ status: "withheld", reason }`, or `{ status: "error", error }`. `tool.upstream` appears when several upstreams are configured. Under a [capture rule](#private-evidence), withheld values hold commitments and the statement's `capture` note names their paths.
+`execution` is one of `{ status: "executed" | "failed", result, resultDigest, upstream? }`, `{ status: "denied", reason }`, `{ status: "withheld", reason }`, or `{ status: "error", error }`. `tool.upstream` appears when several upstreams are configured. For a tool with a [decision on the result](#a-decision-on-the-result), an executed or failed call adds `resultPolicy`: the decision object above with `outcome` (`delivered`, `withheld`, or `redacted`), and for `redacted`, `redaction: { fields, decision: "allow", reasons, policyDigest }`, the removed fields as commitments beside the policy's allow on what was left:
+
+```json
+"resultPolicy": { "decision": "deny", "reasons": ["policy2"], "errors": [], "policyDigest": "ba4e…", "provenance": "observed", "outcome": "redacted",
+  "redaction": { "fields": { "email": { "$custody": "withheld", "sha256": "9cae…" } }, "decision": "allow", "reasons": ["policy0"], "policyDigest": "ba4e…" } }
+```
+ Under a [capture rule](#private-evidence), withheld values hold commitments and the statement's `capture` note names their paths.
 
 ## Exporters
 

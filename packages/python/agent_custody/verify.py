@@ -480,6 +480,7 @@ STRUCTURAL_IN = {
     "model": {"provenance"},
     "operation": {"idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"},
     "reconciliation": {"original", "lookup"},
+    "resultPolicy": {"decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"},
 }
 
 
@@ -491,6 +492,8 @@ def _structural_path(path: list[str]) -> bool:
         or (head == "facts" and (len(path) <= 2 or path[2] in ("tool", "provenance")))
         or (head == "execution" and len(path) >= 2 and path[1] == "upstream" and (len(path) == 2 or path[2] == "provider"))
         or (head == "execution" and len(path) >= 3 and path[1] == "result" and path[2] == "isError")
+        # inside a redaction, only the removed values may be withheld
+        or (head == "resultPolicy" and len(path) >= 2 and path[1] == "redaction" and not (len(path) >= 4 and path[2] == "fields"))
     )
 
 
@@ -634,6 +637,15 @@ def _structural(statement: Any) -> str:
         r = p["reconciliation"]
         if not (isinstance(r, dict) and isinstance(r.get("original"), dict) and isinstance(r.get("lookup"), dict)):
             return "reconciliation has no original and lookup"
+    if "resultPolicy" in p:
+        r = p["resultPolicy"]
+        if not isinstance(r, dict) or r.get("decision") not in ("allow", "deny") or not isinstance(r.get("reasons"), list) or not _is_str(r.get("policyDigest")):
+            return "resultPolicy is not a decision on the result"
+        if ("enforced" in r and not isinstance(r["enforced"], bool)) or r.get("provenance") != "observed" or r.get("outcome") not in ("delivered", "withheld", "redacted"):
+            return "resultPolicy is not a decision on the result"
+        x = r.get("redaction")
+        if "redaction" in r and not (isinstance(x, dict) and isinstance(x.get("fields"), dict) and x.get("decision") == "allow" and isinstance(x.get("reasons"), list) and _is_str(x.get("policyDigest"))):
+            return "resultPolicy.redaction is not a redaction"
     return ""
 
 
@@ -929,6 +941,19 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
             consistent, detail = status != "denied", "observe mode, not enforced"
         add("policy decision consistent with execution", consistent, f"{detail}, {status}")
         add("no policy errors on an allow", decision != "allow" or not policy.get("errors"))
+
+    decided = p.get("resultPolicy")
+    if isinstance(decided, dict):
+        # A result is decided on only once the call ran. The agent got the result on an allow, or on a deny that observe
+        # mode did not enforce; an enforced deny withheld it, or removed at least one field before the policy allowed the rest.
+        outcome, enforced = decided["outcome"], decided.get("enforced", True)
+        removed = len(decided["redaction"]["fields"]) if "redaction" in decided else 0
+        errors = is_commitment(decided.get("errors")) or (isinstance(decided.get("errors"), list) and len(decided["errors"]) > 0)
+        if outcome == "delivered":
+            consistent = "redaction" not in decided and (not errors if decided["decision"] == "allow" else enforced is False)
+        else:
+            consistent = decided["decision"] == "deny" and enforced is not False and ("redaction" not in decided if outcome == "withheld" else removed > 0)
+        add("result decision consistent with outcome", status in ("executed", "failed") and consistent, f"{decided['decision']} -> {outcome}, {status}")
 
     if "operation" in p:
         _operation_checks(p, kind, status, reconciliation, add)
@@ -1675,6 +1700,8 @@ def _fields(bundle: Any) -> list[tuple[str, str, str]]:
         rows.append(("policy", str(p["policy"].get("provenance")), str(p["policy"].get("decision"))))
     if isinstance(p.get("execution"), dict):
         rows.append(("execution", str(p["execution"].get("provenance")), str(p["execution"].get("status"))))
+    if isinstance(p.get("resultPolicy"), dict):
+        rows.append(("result policy", str(p["resultPolicy"].get("provenance")), f"{p['resultPolicy'].get('decision')} -> {p['resultPolicy'].get('outcome')}"))
     return rows
 
 
