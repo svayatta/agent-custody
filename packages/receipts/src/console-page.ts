@@ -243,6 +243,7 @@ const SCRIPT = String.raw`
             if (r.ok) {
               out.appendChild(h('p', { class: 'ok', text: 'The policy parses.' }));
               r.issues.forEach(function (m) { out.appendChild(h('p', { class: 'warn', text: m })); });
+              out.appendChild(h('div', { class: 'card' }, h('h3', { text: 'Checked against the configured tools' }), findings(r.check)));
             } else r.errors.forEach(function (m) { out.appendChild(h('p', { class: 'bad', text: m })); });
             return r;
           });
@@ -268,10 +269,12 @@ const SCRIPT = String.raw`
         function save() {
           return validate().then(function (v) {
             if (!v.ok) return;
-            var body = ['A running gateway applies it from its next call.'].concat(v.issues);
-            return ask('Save the policy ' + p.path + '?', body, v.issues.length ? 'Save anyway' : 'Save').then(function (yes) {
+            var flagged = v.check.filter(function (f) { return f.level !== 'ok'; }).map(function (f) { return (f.level === 'error' ? 'Error, ' : 'Warning, ') + f.check + ': ' + f.message; });
+            var issues = v.issues.concat(flagged);
+            var body = ['A running gateway applies it from its next call.'].concat(issues);
+            return ask('Save the policy ' + p.path + '?', body, issues.length ? 'Save anyway' : 'Save').then(function (yes) {
               if (!yes) return;
-              return api('PUT', '/api/policy', { text: area.value, expectDigest: policyDigest, confirm: v.issues.length > 0 }).then(function (r) {
+              return api('PUT', '/api/policy', { text: area.value, expectDigest: policyDigest, confirm: issues.length > 0 }).then(function (r) {
                 policyDigest = r.digest;
                 dirty = false;
                 inline(result, 'Saved (' + short(r.digest) + '). A running gateway applies it from its next call.');

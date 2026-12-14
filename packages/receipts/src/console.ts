@@ -17,6 +17,7 @@ import { loadPrivateKey, loadPublicKey, type Envelope, type PublicKeyRef } from 
 import { decodeDelegation, delegationValidAt, grantDigest, verifyDelegation } from "./delegation.ts";
 import { CONSOLE_CSP, CONSOLE_HTML } from "./console-page.ts";
 import { hasPermitRule, policyDigest } from "./policy.ts";
+import { checkPolicy } from "./policy-check.ts";
 import { isRegoFile } from "./policy-rego.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { revokeGrant } from "./revocation.ts";
@@ -318,7 +319,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const text = String(object(await readBody(req)).text ?? "");
       const r = cedar.checkParsePolicySet({ staticPolicies: text });
       const errors = r.type === "success" ? [] : r.errors.map((e) => e.message);
-      return { ok: r.type === "success", errors, digest: policyDigest(text), issues: r.type === "success" ? policyIssues(text) : [] };
+      return { ok: r.type === "success", errors, digest: policyDigest(text), issues: r.type === "success" ? policyIssues(text) : [], check: r.type === "success" ? checkPolicy(text, loadConfig(options.configFile)) : [] };
     },
 
     "POST /api/policy/simulate": async (req) => {
@@ -366,7 +367,8 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const text = String(body.text ?? "");
       const parsed = cedar.checkParsePolicySet({ staticPolicies: text });
       if (parsed.type !== "success") throw new HttpError(400, `the policy does not parse: ${parsed.errors.map((e) => e.message).join("; ")}`);
-      const issues = policyIssues(text);
+      const flagged = checkPolicy(text, loadConfig(options.configFile)).filter((f) => f.level !== "ok").map((f) => `${f.check}: ${f.message}`);
+      const issues = [...policyIssues(text), ...flagged];
       if (issues.length && body.confirm !== true) throw new HttpError(400, `confirm before saving: ${issues.join(" ")}`);
       // from reading the digest to the rename, nothing else may save: two tabs that loaded the same digest would otherwise both pass the
       // check, the later rename would win, and the history of the lost edit would not even be the version it replaced

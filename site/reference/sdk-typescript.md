@@ -113,6 +113,19 @@ console.log(formatSimulation(report));
 
 `formatSimulation(report): string` prints the digests, grouped receipt ids and decision changes, counts, and any incomplete calls. `options` takes `captureKey` (a 32-byte `Buffer`) to decrypt withheld inputs, `disclosures` (a `Map` from receipt id to a disclosure file's contents), and `unreplayable` (`SimulationSkip[]`: calls that have no receipt; each counts in `total` and `skipped`). The function reads `receipts` once, so a generator that verifies one bundle at a time keeps memory flat. Types: `SimulationReport`, `SimulationOptions`, `SimulationChange`, `SimulationSkip`, `SimulationGroup`. Withheld arguments or fact values are reported as incomplete; withheld results do not affect replay. Grant restrictions cannot be widened by Cedar. See the [policy guide](https://agent-custody.dev/receipts/policies#simulating-a-policy-against-recorded-history) and [tutorial 28](https://github.com/svayatta/agent-custody/blob/main/packages/receipts/examples/28-policy-simulation.ts).
 
+## Checking a policy against the configured tools
+
+Exported from `@agent-custody/receipts`:
+
+```ts
+import { checkPolicy, formatPolicyCheck, loadConfig } from "@agent-custody/receipts";
+const findings = checkPolicy(draftCedar, loadConfig("gateway.json"));
+console.log(formatPolicyCheck(findings));
+if (findings.some((f) => f.level === "error")) process.exitCode = 1;
+```
+
+`checkPolicy(policyText: string, cfg: GatewayConfig): CheckFinding[]` builds a Cedar schema from the config, in the shape of the request the gateway builds (each tool an action, its `inputSchema` as `context.args`, its fact lookups as `context.facts`, and `context.grant`), and runs Cedar's validator in strict mode. It returns `{ level: "ok" | "warn" | "error", check, message }[]`: `validation` errors (an argument, fact, or grant field that does not exist, an attribute read without `has`, a type mismatch, an unknown tool), `validation` warnings (a rule that can never apply), `precommit` warnings (a permit with no condition on a precommitted tool), and `reach` warnings (a tool that no permit reaches). A policy that does not parse gives one `parse` error. It reads no file and calls no upstream. `formatPolicyCheck(findings): string` prints one line per finding and a count. The console runs the same check before it saves a policy. See the [policy guide](https://agent-custody.dev/receipts/policies#checking-a-draft-against-the-configured-tools) and [tutorial 66](https://github.com/svayatta/agent-custody/blob/main/packages/receipts/examples/66-policy-check.ts).
+
 ## Adapters
 
 Each records the framework's tool calls through the issuer. Enforce or observe, never both on one tool.

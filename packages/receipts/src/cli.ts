@@ -61,6 +61,7 @@ import { auditExtends, formatReport, verifyBundle, type VerifyOptions } from "./
 import { CLEAR_WARNING, exportReceipts, formatReceiptExport as formatExportLines } from "./export.ts";
 import { formatSummaryMarkdown, receiptFiles, summarizeReceipts } from "./pr-summary.ts";
 import { formatSimulation, simulatePolicy, verifyOrphanAuthorization, type SimulationSkip } from "./simulate.ts";
+import { checkPolicy, formatPolicyCheck } from "./policy-check.ts";
 import { isRegoFile } from "./policy-rego.ts";
 
 /**
@@ -223,6 +224,11 @@ const USAGE = `agent-custody <command>
   export  --receipts <dir> --out <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--since <ISO time>] [--allow-clear]
                                                    copies the verified receipt bundles that keep their values private into a directory for a pull request, byte for byte.
                                                    Reads only <id>.json at the top level; never salts/, outbox/, or *.authorization.json. Exits 1 when it refuses a receipt, and when it copies none
+  policy check --config <gateway.json> [--policy <draft.cedar>] [--json]
+                                                   the Cedar policy, or a draft of it, against the tools the config describes, before it is saved: Cedar's
+                                                   validator on a schema built from each tool's inputSchema, the fact lookups, and the grant; then a permit
+                                                   with no condition on a precommitted tool, a rule that can never apply, and a tool that no rule reaches.
+                                                   Exits 1 when the policy does not validate
   policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--json] [--out <file>]
   completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
@@ -1208,7 +1214,18 @@ async function main(argv: string[]): Promise<number> {
     }
     case "policy": {
       const [subcommand, ...args] = rest;
-      if (subcommand !== "simulate") throw new Error("policy needs the simulate subcommand: policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>");
+      if (subcommand === "check") {
+        const { values } = parseArgs({ args, options: { config: { type: "string" }, policy: { type: "string" }, json: { type: "boolean", default: false } } });
+        if (!values.config) throw new Error("policy check needs --config <gateway.json>");
+        const cfg = loadConfig(values.config);
+        const file = values.policy ?? cfg.policyFile;
+        if (!file) throw new Error(`policy check reads a Cedar policy, and ${values.config} asks an OPA server: give a Cedar draft with --policy <draft.cedar>`);
+        if (isRegoFile(file)) throw new Error(`policy check reads a Cedar policy, and ${file} is Rego`);
+        const findings = checkPolicy(readFileSync(file, "utf8"), cfg);
+        console.log(values.json ? JSON.stringify(findings, null, 2) : formatPolicyCheck(findings));
+        return findings.some((f) => f.level === "error") ? 1 : 0;
+      }
+      if (subcommand !== "simulate") throw new Error("policy needs the check or the simulate subcommand: policy check --config <gateway.json> [--policy <draft.cedar>], or policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>");
       const { values } = parseArgs({
         args,
         options: {

@@ -277,8 +277,8 @@ The hook text is `agent-custody denied this call: force push rewrites shared his
 ## Gotchas
 
 - **Integers only.** `12.50` is not a Cedar value. Send `1250`.
-- **Test `has` before reading an optional attribute.** `context.facts.customer.verified` errors if there is no `customer` fact, and an error is a deny. Sometimes that is what you want. When it is not, guard with `context.facts has customer`.
-- **No schema means no typo protection.** A policy that reads `context.args.ammount` never matches and every refund is denied. Fail-closed hides typos as denials, so test your policies.
+- **Test `has` before reading an optional attribute.** `context.facts.customer.verified` errors if there is no `customer` fact, and an error is a deny. Sometimes that is what you want. When it is not, guard with `context.facts has customer`. `policy check` reports a read of an optional fact without `has` as an error; to deny when the fact is absent, say so: `when { context.facts has customer && … }` in a `permit`, or `unless { context.facts has customer && … }` in a `forbid`.
+- **The gateway decides without a schema.** A policy that reads `context.args.ammount` never matches and every refund is denied. Fail-closed hides typos as denials. `policy check` validates the policy against a schema built from the config and names the typo ([below](#checking-a-draft-against-the-configured-tools)); test your policies as well.
 - **Scope is enforced outside Cedar.** You cannot use a policy to grant a tool the delegation did not include.
 
 ## Testing a policy
@@ -306,6 +306,30 @@ const d = evaluate(policy, {
 ```
 
 Write one case per branch of every `when` clause, plus one for the missing-attribute path.
+
+## Checking a draft against the configured tools
+
+A replay shows how a draft changes the calls already made. It cannot show a permit that is wider than you meant for calls not made yet, an argument name that the tool does not have, or a tool that no rule reaches. `policy check` checks the policy against the tools that the gateway config describes, with Cedar's own validator. It involves no model, no upstream, and no running gateway.
+
+```bash
+agent-custody policy check --config gateway.json                        # the config's policyFile
+agent-custody policy check --config gateway.json --policy draft.cedar   # a draft, before you save it
+```
+
+The command builds a Cedar schema in the shape of the request that the gateway builds (see [How a tool call becomes a Cedar request](#how-a-tool-call-becomes-a-cedar-request)). Each tool is an action on `Agent` and `Tool`. Its `inputSchema` is `context.args`, the fact lookups configured for it are `context.facts`, and the grant is `context.grant` (`principal`, `scopes`, `chain`). A JSON Schema `string` is a `String`; `integer` and `number` are a `Long`, because Cedar has no floats; `boolean` is a `Boolean`; an `array` with `items` is a `Set`; and an `object` with `properties` is a record. An argument that the schema's `required` list does not name may be absent, so a rule tests it with `has` before it reads it. A fact that is not `optional` is always there; an optional fact needs `context.facts has <name>` first. Then the command validates the policy in Cedar's strict mode and reports:
+
+| Check | Level | What it reports |
+|---|---|---|
+| `validation` | error | A rule reads an argument that the tool's `inputSchema` does not have, a fact that no lookup gives the tool, a grant field that does not exist, or an attribute that may be absent without `has` first; compares values of different types; or names a tool that the config does not have. Such a rule either fails to evaluate, and the gateway denies the call, or never matches. Cedar's message names the line and often a fix, such as ``did you mean `amount`?`` |
+| `validation` | warn | A rule can never apply, for example one guarded by a fact name that no lookup gives the tool (`context.facts has ordr`) |
+| `precommit` | warn | A permit with no condition on a tool the gateway treats as consequential (named in `precommit` or `operations`, or every tool under `precommit: ["*"]` or `strict`): the call is allowed with any arguments |
+| `reach` | warn | No permit names the tool, and no permit applies to every action, so every call to the tool is denied |
+
+The command exits 1 when any finding is an error, so it can gate a pull request that changes the policy. `--json` prints the findings as `{ level, check, message }`. The command reads Cedar only; for Rego, see [Testing and simulating a Rego policy](#testing-and-simulating-a-rego-policy).
+
+The check types what the config does not describe from how the rules read it: a fact's value, the arguments of a tool whose `inputSchema` has no `properties`, an A2A tool's arguments, and the tools of an MCP server. Only the rules that can apply to a tool type what it leaves open, so two tools may read one argument name as different types; rules on one tool that read a value as two different types are an error. An MCP server lists its own tools, so the check knows only the tool names that the config (`precommit`, `facts`, `approvals`, `operations`) and the policy use. It cannot catch a misspelt argument of a tool it has no `inputSchema` for. A REST tool's `inputSchema` is in the config, so describe the arguments there.
+
+The console runs the same check whenever it validates a draft. It shows the report under the editor, and asks before it saves a draft with any error or warning; see [the console](console.md). [Tutorial 66](../examples/66-policy-check.ts) checks the shipped example config with three drafts.
 
 ## Simulating a policy against recorded history
 
