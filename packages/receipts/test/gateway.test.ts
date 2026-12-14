@@ -1,13 +1,21 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { loadPublicKey } from "../src/crypto.ts";
 import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
+
+// Cedar marks partial evaluation as experimental. A test that sets `partial.answer` answers for it; otherwise Cedar does.
+const partial = vi.hoisted(() => ({ answer: undefined as undefined | (() => unknown) }));
+vi.mock("@cedar-policy/cedar-wasm/nodejs", async (importOriginal) => {
+  const cedar = await importOriginal<typeof import("@cedar-policy/cedar-wasm/nodejs")>();
+  const isAuthorizedPartial = (call: Parameters<typeof cedar.isAuthorizedPartial>[0]) => (partial.answer ? partial.answer() : cedar.isAuthorizedPartial(call)) as ReturnType<typeof cedar.isAuthorizedPartial>;
+  return { ...cedar, isAuthorizedPartial, default: { ...cedar, isAuthorizedPartial } };
+});
 
 let fx: Fixture;
 let gw: Gateway;
@@ -90,6 +98,28 @@ permit(principal, action == Action::"stripe.refund", resource) when { context.gr
       expect((await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } })).isError).toBeFalsy();
     } finally {
       await g.close();
+    }
+  });
+
+  it("lists a tool when Cedar's partial answer is not one it expects, and hides it only on an answer that every call is denied", async () => {
+    const all = ["customer.lookup", "stripe.refund"];
+    const answers: [string, () => unknown, string[]][] = [
+      ["a throw", () => { throw new Error("wasm trap"); }, all],
+      ["a failure that the policy's parse does not explain", () => ({ type: "failure", errors: [{ message: "unexpected" }], warnings: [] }), all],
+      ["another type", () => ({ type: "partial" }), all],
+      ["no response", () => ({ type: "residuals" }), all],
+      ["no errored list", () => ({ type: "residuals", response: { decision: null } }), all],
+      ["a deny", () => ({ type: "residuals", response: { decision: "deny", errored: [] } }), []],
+      ["a deny without an errored list", () => ({ type: "residuals", response: { decision: "deny" } }), []],
+      ["an allow beside a rule that always fails to evaluate", () => ({ type: "residuals", response: { decision: "allow", errored: ["policy1"] } }), []],
+    ];
+    try {
+      for (const [what, answer, listed] of answers) {
+        partial.answer = answer;
+        expect((await gw.listTools()).map((t) => t.name).sort(), what).toEqual(listed);
+      }
+    } finally {
+      partial.answer = undefined;
     }
   });
 

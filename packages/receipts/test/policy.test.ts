@@ -176,4 +176,12 @@ permit(principal, action == Action::"customer.lookup", resource) when { context.
     expect(could(`permit(principal, action == Action::"stripe.refund" resource);`, "stripe.refund")).toBe(false);
     expect(could("", "stripe.refund")).toBe(false);
   });
+
+  it("could be when Cedar fails for a reason other than the policy's parse: the tool is listed, and the call decides", () => {
+    const policy = `permit(principal, action == Action::"stripe.refund", resource);`;
+    // Cedar has no floats, so it cannot read this context, though the policy parses
+    const unreadable = { ...grant, limit: 1.5 };
+    expect(couldAllow(policy, { agentId: "support-agent", tool: "stripe.refund", context: { grant: unreadable } })).toBe(true);
+    expect(evaluate(policy, { agentId: "support-agent", tool: "stripe.refund", context: { args: {}, facts: {}, grant: unreadable } }).decision).toBe("deny");
+  });
 });
