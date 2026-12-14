@@ -21,7 +21,8 @@ import { refusedLines } from "./receipt-pending.ts";
 import { openLog, type LogSink } from "./log-sink.ts";
 import { openExporter, type ReceiptExporter } from "./otel.ts";
 import { upstreamEvidenceOf } from "./upstream.ts";
-import { RestRequestRefused, restUpstream, type UpstreamClient } from "./rest.ts";
+import { RestRequestRefused, restUpstream, type RestUpstreamClient, type UpstreamClient } from "./rest.ts";
+import { createTokenExchange, sessionCredentials, tokenEndpointOf, type CredentialRecord, type TokenExchange } from "./token-exchange.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
@@ -113,6 +114,8 @@ interface Authority {
   head: Pick<ReceiptPredicate, "principal" | "agent" | "delegation" | "token">;
   /** what the policy sees of it, beside the arguments and the facts */
   context: { grant: { principal: string; scopes: string[]; chain: string[] } } | { token: { issuer: string; subject: string; clientId: string; scopes: string[] } };
+  /** an access token's session: the caller's credential for an upstream that takes one by exchange, and what the receipt records of it */
+  credential?: (upstream: string) => Promise<{ token: string; record: CredentialRecord }>;
 }
 
 /** Returns null when an optional lookup references a call argument that is absent. */
@@ -175,7 +178,7 @@ export interface GatewayOptions {
    * a host too, and must not append to the log or touch the outbox of a gateway that runs.
    */
   autoFlush?: boolean;
-  /** what reads the authorisation server's metadata and keys for `oauth`; default the global fetch */
+  /** what reads the authorisation server's metadata and keys for `oauth`, and asks its token endpoint for an upstream's credential; default the global fetch */
   fetch?: typeof fetch;
 }
 
@@ -364,6 +367,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   // startup, so a receipt's tool is unambiguous and consumed facts flow across them.
   const upstreamConfigs: { name: string; cfg: UpstreamConfig }[] = cfg.upstreams ? cfg.upstreams.map((u) => ({ name: u.name, cfg: u })) : [{ name: "upstream", cfg: cfg.upstream! }];
   const upstreams = new Map<string, UpstreamClient>();
+  /** the REST upstreams that take a credential for each caller, by exchange of the caller's access token */
+  const exchanges = new Map<string, TokenExchange>();
   const owner = new Map<string, string>();
   const advertised: Tool[] = [];
   const cancelled = options.signal
@@ -386,6 +391,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           return rule ? { ...tool, idempotencyHeader: rule.idempotencyHeader } : tool;
         }) });
         upstreams.set(name, client);
+        if (u.rest.credential) {
+          if (!cfg.oauth) throw new Error(`upstream ${name}: credential.exchange needs oauth in the config: the caller's access token is exchanged at that issuer's token endpoint`);
+          const issuer = cfg.oauth.issuer;
+          exchanges.set(name, createTokenExchange(name, u.rest.credential.exchange, () => tokenEndpointOf(tokens!, issuer), options.fetch ?? fetch));
+        }
       } else if ("a2a" in u) {
         client = a2aUpstream(name, u.a2a);
         upstreams.set(name, client);
@@ -421,6 +431,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     // metadata; A2A has no payment idempotency contract and cannot be used here.
     if (!via || "a2a" in via.cfg) throw new Error(`operation tool ${rule.tool} needs an MCP or REST upstream`);
     if (!readVia || operationRule(rule.reconcile.tool) || precommit.has(rule.reconcile.tool)) throw new Error(`operation ${rule.tool}: reconciliation must name an advertised read tool`);
+    if (exchanges.has(readVia.name)) throw new Error(`operation ${rule.tool}: reconciliation tool ${rule.reconcile.tool} is on upstream ${readVia.name}, which takes the caller's exchanged credential, and a reconciliation runs with no caller`);
     if ("rest" in readVia.cfg && readVia.cfg.rest.tools.find((t) => t.name === rule.reconcile.tool)?.method !== "GET") throw new Error(`operation ${rule.tool}: REST reconciliation must use GET`);
   }
   const operations = cfg.operations ? new OperationStore(cfg.operations.database) : undefined;
@@ -469,14 +480,17 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     return "unknown";
   };
 
-  const callUpstream = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>): Promise<CallToolResult> => {
+  /** `credential` gives the caller's token for an upstream that takes one by exchange; only such an upstream is handed it. */
+  const callUpstream = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>, credential?: (upstream: string) => Promise<string>): Promise<CallToolResult> => {
     const via = owner.get(name);
     if (!via) throw new Error(`no upstream offers tool "${name}"`);
-    return (await upstreams.get(via)!.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) })) as CallToolResult;
+    const params = { name, arguments: args, ...(meta ? { _meta: meta } : {}) };
+    if (exchanges.has(via)) return (upstreams.get(via) as RestUpstreamClient).callTool(params, credential && (() => credential(via)));
+    return (await upstreams.get(via)!.callTool(params)) as CallToolResult;
   };
 
   /** The facts for a call, the argument template of the fact config each one came from (two configs may share a name), and each lookup's full result. */
-  async function gatherFacts(tool: string, args: Record<string, unknown>, meta: Record<string, unknown>): Promise<{ facts: Record<string, FactRecord>; templates: Record<string, Record<string, string>>; results: Record<string, unknown> }> {
+  async function gatherFacts(tool: string, args: Record<string, unknown>, meta: Record<string, unknown>, credential?: (upstream: string) => Promise<string>): Promise<{ facts: Record<string, FactRecord>; templates: Record<string, Record<string, string>>; results: Record<string, unknown> }> {
     // null-prototype, so a fact named __proto__ or constructor is a fact and not a prototype
     const facts: Record<string, FactRecord> = Object.create(null);
     const templates: Record<string, Record<string, string>> = Object.create(null);
@@ -489,7 +503,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // under a private rule.
       let result: CallToolResult;
       try {
-        result = await callUpstream(f.tool, fargs, meta);
+        result = await callUpstream(f.tool, fargs, meta, credential);
       } catch (e) {
         throw new Error(`fact "${f.name}" lookup via ${f.tool} failed: ${String(e instanceof Error ? e.message : e)}`);
       }
@@ -563,6 +577,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     const token = checked.token;
     const agent = `${OAUTH_ID_PREFIX}${token.clientId}`;
     const problem = (at: string = new Date().toISOString()) => accessTokenProblem(token, at);
+    let held: string | undefined = presented;
+    const credentials = exchanges.size ? sessionCredentials(() => held, token, exchanges) : undefined;
     const s = session({
       kind: "token",
       name: "access token",
@@ -581,8 +597,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         token: { ...token, provenance: "observed" },
       },
       context: { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } },
+      ...(credentials ? { credential: credentials.get } : {}),
     });
-    let held: string | undefined = presented;
     return {
       ...s,
       kind: "token",
@@ -593,6 +609,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       },
       async close() {
         held = undefined;
+        // the caller's exchanged tokens end with the session
+        credentials?.clear();
         await s.close();
       },
     };
@@ -626,6 +644,14 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // What the agent had been shown before this call; recorded before this call's own result is seen.
       const consumedNow = [...consumed];
       const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: a.agent, [PRINCIPAL_META_KEY]: a.principal, [CHAIN_META_KEY]: chainAgents, ...(a.kind === "token" ? { [AUTHORITY_META_KEY]: "token" } : {}) };
+      /** the upstreams this call sent, or tried to send, a credential of the caller's in place of the gateway's own, for the receipt */
+      const credentials: CredentialRecord[] = [];
+      const credentialOf = a.credential;
+      const credential = credentialOf && (async (upstream: string) => {
+        const c = await credentialOf(upstream);
+        if (!credentials.some((r) => r.upstream === upstream)) credentials.push(c.record);
+        return c.token;
+      });
 
       let facts: Record<string, FactRecord> = {};
       let factTemplates: Record<string, Record<string, string>> = {};
@@ -693,7 +719,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
         try {
-          ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta));
+          ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta, credential));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
           const context = { args, facts: factValues, ...a.context };
           const decisions: PolicyDecision[] = [];
@@ -838,7 +864,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             execution = { status: "withheld", reason: `the ${a.name} is outside its validity window before the call was forwarded`, provenance: "observed" };
           } else {
             attemptedOperation = !!operation;
-            const result = await callUpstream(tool, args, { ...upstreamMeta, [OBSERVED_META_KEY]: observed, ...(operation ? { [OPERATION_META_KEY]: { id: operation.id, idempotencyKey: operation.idempotencyKey } } : {}) });
+            const result = await callUpstream(tool, args, { ...upstreamMeta, [OBSERVED_META_KEY]: observed, ...(operation ? { [OPERATION_META_KEY]: { id: operation.id, idempotencyKey: operation.idempotencyKey } } : {}) }, credential);
             const evidence = upstreamEvidenceOf(result);
             forwarded = result;
             execution = { status: result.isError ? "failed" : "executed", result, resultDigest: digestOf(result), provenance: "observed", ...(evidence ? { upstream: evidence } : {}) };
@@ -876,6 +902,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         model: { id: typeof modelClaim === "string" ? modelClaim : null, provenance: "claimed" },
         policy: { ...policy, provenance: "observed" },
         ...(authorization ? { authorization } : {}),
+        ...(credentials.length ? { credentials } : {}),
         execution,
       };
       try {

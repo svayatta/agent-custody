@@ -208,7 +208,48 @@ The agent sends the token as `Authorization: Bearer <token>`. Grants still work 
 
 **Upstreams see the authority.** On each call of a token session, the gateway sets `_meta["agent-custody/authority"]` to `"token"` beside the agent and the receipt id. The memory server of `@agent-custody/state` then records the session's writes as claimed, and refuses `memory.confirm` and any supersede or retract of an attested fact from it, since no principal key signed for it.
 
-**Not supported.** Encrypted tokens (JWE). Opaque tokens and token introspection (RFC 7662). Revoking a token before it expires: the gateway admits a token until its `exp`, and `revokedGrants` does not apply to it. Sender-constrained tokens (DPoP, RFC 9449; mutual TLS, RFC 8705): a token is a bearer credential, and anyone who holds it is its client until it expires. Token exchange (RFC 8693) and the `act` and `may_act` claims. The HMAC algorithms. Scopes given in `scp`, or in any form but the space-separated `scope` string. A replay check on `jti`. Tokens through the A2A server and the stdio gateway, which take grants only. The gateway config still needs `trustedPrincipalKeys`, even when every agent presents a token.
+**Not supported.** Encrypted tokens (JWE). Opaque tokens and token introspection (RFC 7662). Revoking a token before it expires: the gateway admits a token until its `exp`, and `revokedGrants` does not apply to it. Sender-constrained tokens (DPoP, RFC 9449; mutual TLS, RFC 8705): a token is a bearer credential, and anyone who holds it is its client until it expires. The `act` and `may_act` claims of a token the agent presents. The HMAC algorithms. Scopes given in `scp`, or in any form but the space-separated `scope` string. A replay check on `jti`. Tokens through the A2A server and the stdio gateway, which take grants only. The gateway config still needs `trustedPrincipalKeys`, even when every agent presents a token.
+
+## A credential per user, by token exchange
+
+A REST upstream can be sent the user's own credential, in place of one the gateway shares across every caller. Give it `credential.exchange`, beside an `oauth` block:
+
+```json
+"upstreams": [
+  {
+    "name": "crm",
+    "rest": {
+      "baseUrl": "https://crm.example.com/api",
+      "credential": {
+        "exchange": { "audience": "https://crm.example.com/api", "scope": "crm.read", "clientId": "agent-gateway", "clientSecretEnv": "CRM_EXCHANGE_SECRET" }
+      },
+      "tools": [{ "name": "crm.contact", "method": "GET", "path": "/contacts/{id}" }]
+    }
+  }
+]
+```
+
+For each call to the upstream, the gateway trades the caller's access token at the token endpoint of the `oauth` issuer for a token whose audience is the upstream, and sends that token as `Authorization: Bearer`. The upstream then sees the user the agent acts for, and its own permissions for that user apply. The gateway asks as an OAuth client of its own, with HTTP Basic authentication.
+
+**The profile.** OAuth 2.0 Token Exchange, RFC 8693 (January 2020), as of 14 December 2026. The gateway posts `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, the caller's token as `subject_token` of type `urn:ietf:params:oauth:token-type:access_token`, the same type as `requested_token_type`, the `audience`, and the `scope` when it is set. It sends no actor token. It finds the token endpoint as `token_endpoint` in the metadata it already reads for `oauth`, and it must be https unless the issuer itself is http on a loopback address.
+
+| key | default | meaning |
+| --- | --- | --- |
+| `audience` | required | the upstream's identifier at the authorisation server: the exchanged token's audience. |
+| `scope` | none | the scopes to ask for, space-separated. Without it, the authorisation server decides. |
+| `clientId` | required | the gateway's client id at the authorisation server. |
+| `clientSecretEnv` | required | the **name** of the environment variable that holds the gateway's client secret. The gateway reads it at startup and does not start without it. |
+| `timeoutMs` | `3000` | how long one exchange may take. |
+
+`headers` and `headerEnv` cannot set `Authorization` on such an upstream; their other headers, such as an API key that names your application, are still sent beside the user's token. The upstream needs `oauth` in the same config, since only a session opened with an access token has a token to exchange.
+
+**It fails closed.** An exchange that does not get a bearer access token of the type asked for sends nothing to the upstream, not even with the gateway's own headers, and the call is refused with a receipt: an error status, no answer within `timeoutMs`, a redirect (never followed), an answer over 64 KiB or that is not JSON, no `access_token`, an `issued_token_type` other than an access token, or a `token_type` other than `Bearer`. The receipt's execution is `withheld`, with the reason; in a fact lookup, the lookup fails and the policy denies the call. A call under a grant has no access token to exchange, so the same refusal applies to it, and that upstream serves token sessions only. A reconciliation runs with no caller, so a reconciliation tool cannot be on such an upstream; the gateway does not start.
+
+**What is kept.** An exchanged token is held in the memory of the session that asked for it, for that upstream only. The gateway uses it again until 30 seconds before its `expires_in` runs out, or before the caller's token expires, whichever is first, and then exchanges again. An answer without `expires_in` serves its own call only. When the session closes, the kept tokens are dropped, and the session exchanges nothing more. No two sessions share a token, and the gateway never writes one to disk.
+
+**What the receipt says.** Each upstream that the gateway sent, or tried to send, the user's credential for the call is named in `credentials`: the upstream, `kind: "exchange"`, the issuer, the audience, and the `sub` of the caller's token as `subject` (as in the `token` record; the principal is `oauth:` and that `sub`), labelled `observed`. The receipt holds neither token. The gateway saw the token endpoint answer, but a reader cannot check what was issued, so this is the gateway's report, not an attestation. Neither token, nor the client secret, appears in a receipt, a log line, or an error. An answer from the upstream that repeats the exchanged token has it replaced with `[credential withheld]`, in the result the agent gets and in the receipt.
+
+**Not supported.** MCP, A2A, and stdio upstreams: a REST upstream only. Client authentication other than HTTP Basic (`client_secret_post`, `private_key_jwt`, mutual TLS). An actor token, or a token endpoint other than the one the issuer's metadata names. The `resource` parameter. An upstream token that is not an access token, such as a JWT assertion or a SAML token.
 
 ## In the Docker image
 
@@ -246,7 +287,7 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | the gateway key loads, and is not readable by other users | error, and a warning |
 | every trusted principal key loads | error |
 | the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision | error, and a warning |
-| every credential variable the config names is set: upstream tokens and headers, the log's token, the capture key, the Splunk token, and the OpenTelemetry headers | **error**: the gateway does not start without it |
+| every credential variable the config names is set: upstream tokens and headers, the token exchange client secret, the log's token, the capture key, the Splunk token, and the OpenTelemetry headers | **error**: the gateway does not start without it |
 | a stdio `command` exists, and a script argument exists | error, and a warning |
 | the receipts, log, revocation, operations database, and approvals paths can be written, and the revocation file is a JSON array | error |
 | the grant the config names verifies, and is inside its window | error, and a warning near expiry |
@@ -261,7 +302,7 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 
 | the message | the cause | the fix |
 | --- | --- | --- |
-| `environment variable X is not set` | a `tokenEnv`, `headerEnv`, `log.tokenEnv`, or `captureKeyEnv` names a variable the process does not have | set it where the gateway runs |
+| `environment variable X is not set` | a `tokenEnv`, `headerEnv`, `clientSecretEnv`, `log.tokenEnv`, or `captureKeyEnv` names a variable the process does not have | set it where the gateway runs |
 | `tool "t" is offered by both upstream "a" and upstream "b"` | two upstreams offer one name | rename one (give REST and A2A tools a prefix) |
 | `unknown key "k" (did you mean "key"?)` | a key that the schema does not know, at any depth, after the path of the object that holds it. Earlier releases dropped such a key, and the setting it was meant for kept its default | correct the spelling or remove the key, then see what the corrected setting does |
 | `version: this release reads config version 1, not 2` | the config names a version of the format that this release does not read, such as a config written for a later release | run a release that reads that version, or write the config for this release and set `version` to 1 |
@@ -272,6 +313,9 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `strict mode needs a remote log` | `"strict": true` with `logFile`, a log the operator can rewrite | set `log.url` to a log someone else runs |
 | `strict mode needs log.hashOnly` | `"strict": true` with a log that would receive whole receipts | add `"hashOnly": true` to `log` |
 | `strict mode needs log.keys` | `"strict": true` with the log's key not pinned | add the log's public key file to `log.keys` |
+| `an upstream's credential.exchange needs oauth` | a REST upstream exchanges the caller's token, and no `oauth` block says whose tokens the gateway accepts | add `oauth`, or remove `credential` |
+| `with credential, the exchanged token goes in Authorization` | `headerEnv` or `headers` on that upstream sets `Authorization` | remove that header; the exchanged token takes its place |
+| `reconciliation tool t is on upstream u, which takes the caller's exchanged credential` | an operation's reconciliation reads through an upstream that has no credential without a caller | serve the reconciliation tool from an upstream with a credential of its own |
 | `fact "f" uses tool t, which precommit names as consequential` | a fact lookup must be a read | use a read tool for the fact |
 | `ENOENT … gateway.key` | the key file does not exist | `agent-custody keygen`, or let the container create it |
 | `EROFS` or a permission error on `receipts` | a writable path points into the read-only `/config` | use an absolute path under `/data` |

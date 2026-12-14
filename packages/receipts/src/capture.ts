@@ -287,8 +287,8 @@ export function setAt<T>(root: T, path: Path, value: unknown): T {
 
 // ---- the choke point ----
 
-/** The structural top-level parts of a statement: ids, keys, times, the grant, the names. Never withheld. */
-const CLEAR_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"]);
+/** The structural top-level parts of a statement: ids, keys, times, the grant, the names. Never withheld. `credentials` names upstreams, an issuer, audiences, and the token's subject: the config's values and one already in clear. */
+const CLEAR_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "credentials", "capture"]);
 /** Inside the parts that carry values: what stays in clear beside them. */
 const CLEAR_IN = {
   request: new Set(["argsDigest", "provenance"]),

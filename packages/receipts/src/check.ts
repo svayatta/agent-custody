@@ -377,6 +377,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     const name = "name" in u ? u.name : "upstream";
     if ("tokenEnv" in u && u.tokenEnv) envNames.push([`upstream ${name}`, u.tokenEnv]);
     if ("rest" in u) for (const v of Object.values(u.rest.headerEnv ?? {})) envNames.push([`upstream ${name}`, v]);
+    if ("rest" in u && u.rest.credential) envNames.push([`upstream ${name}`, u.rest.credential.exchange.clientSecretEnv]);
     if ("a2a" in u) for (const v of Object.values(u.a2a.headerEnv ?? {})) envNames.push([`upstream ${name}`, v]);
   }
   if (cfg.log?.tokenEnv) envNames.push(["log", cfg.log.tokenEnv]);

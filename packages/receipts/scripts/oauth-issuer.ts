@@ -1,16 +1,26 @@
 // A stand-in OAuth authorisation server on a loopback port: RFC 8414 metadata, a key set, and JWT access tokens
 // (RFC 9068) signed with keys of its own. Shared by the tests, the example, and the conformance vectors. It mints test
-// tokens only, and nothing it serves leaves the machine.
+// tokens only, and nothing it serves leaves the machine. Given a client, its token endpoint also exchanges a token it
+// minted (RFC 8693) for one whose audience the client names, with the minted token's client as the actor (`act`).
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { ACCESS_TOKEN_TYPE, TOKEN_EXCHANGE_GRANT } from "../src/token-exchange.ts";
+
+/** How the token endpoint answers one exchange in place of issuing a token: a status (default 200), a body, headers, and a delay first. */
+export interface FixtureAnswer {
+  status?: number;
+  body?: string;
+  headers?: Record<string, string>;
+  delayMs?: number;
+}
 
 export interface FixtureIssuer {
   /** the issuer identifier, `http://127.0.0.1:<port>`; its tokens carry it as `iss` */
   issuer: string;
   /** every path asked for, in order */
   requests: string[];
-  /** while true, the metadata and the key set answer 503 */
+  /** while true, the metadata, the key set, and the token endpoint answer 503 */
   down: boolean;
   /** JWKs served in the key set after the issuer's own two */
   extraKeys: Record<string, unknown>[];
@@ -22,6 +32,12 @@ export interface FixtureIssuer {
    * the P-256 key, a key that is not in the key set, or any private key (RSA, or EC for an ES header).
    */
   mint(opts?: { scope?: string; claims?: Record<string, unknown>; header?: Record<string, unknown>; key?: "rsa" | "ec" | "stranger" | KeyObject }): string;
+  /** every token exchange the token endpoint was asked for, in order: the client that asked, the form it sent, and the token it issued */
+  exchanges: { clientId: string; form: Record<string, string>; issued?: string }[];
+  /** the lifetime of an exchanged token in seconds, given as `expires_in`; null issues it for an hour and leaves `expires_in` out. Default 300 */
+  exchangeSeconds: number | null;
+  /** when set, answers an exchange in place of issuing a token, unless it returns undefined */
+  answer: ((form: URLSearchParams) => FixtureAnswer | undefined) | undefined;
   close(): Promise<void>;
 }
 
@@ -31,13 +47,21 @@ export const jwkOf = (key: KeyObject, kid: string, alg: string) => ({ ...key.exp
 const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
 const defined = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 
-export async function startIssuer(audience: string): Promise<FixtureIssuer> {
+/** `client` is the one client whose token exchanges the token endpoint takes; without it the endpoint answers 404. */
+export async function startIssuer(audience: string, opts: { client?: { id: string; secret: string } } = {}): Promise<FixtureIssuer> {
   const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const stranger = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const requests: string[] = [];
   let issuer = "";
-  const state: { down: boolean; extraKeys: Record<string, unknown>[]; override: FixtureIssuer["override"] } = { down: false, extraKeys: [], override: undefined };
+  const state: { down: boolean; extraKeys: Record<string, unknown>[]; override: FixtureIssuer["override"]; exchangeSeconds: number | null; answer: FixtureIssuer["answer"] } = { down: false, extraKeys: [], override: undefined, exchangeSeconds: 300, answer: undefined };
+  /** the claims of each token minted here, by token: the subject tokens the token endpoint takes */
+  const minted = new Map<string, Record<string, unknown>>();
+  const exchanges: FixtureIssuer["exchanges"] = [];
+  const signed = (claims: Record<string, unknown>) => {
+    const data = `${b64({ alg: "RS256", typ: "at+jwt", kid: "rsa-1" })}.${b64(claims)}`;
+    return `${data}.${sign("sha256", Buffer.from(data), rsa.privateKey).toString("base64url")}`;
+  };
   const server: Server = createServer((req, res) => {
     const path = req.url ?? "/";
     requests.push(path);
@@ -54,6 +78,37 @@ export async function startIssuer(audience: string): Promise<FixtureIssuer> {
     if (state.down) return send(503, { error: "temporarily_unavailable" });
     if (path === "/.well-known/oauth-authorization-server") return send(200, { issuer, jwks_uri: `${issuer}/jwks`, token_endpoint: `${issuer}/token`, scopes_supported: ["tools:customer.lookup", "tools:stripe.refund"] });
     if (path === "/jwks") return send(200, { keys: [jwkOf(rsa.publicKey, "rsa-1", "RS256"), jwkOf(ec.publicKey, "ec-1", "ES256"), ...state.extraKeys] });
+    if (path === "/token" && req.method === "POST" && opts.client) {
+      const client = opts.client;
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", async () => {
+        const form = new URLSearchParams(raw);
+        const basic = /^Basic (.+)$/i.exec(req.headers.authorization ?? "")?.[1];
+        const [id, secret] = Buffer.from(basic ?? "", "base64").toString().split(":").map((v) => decodeURIComponent(v.replaceAll("+", " ")));
+        const asked: FixtureIssuer["exchanges"][number] = { clientId: id ?? "", form: Object.fromEntries(form) };
+        exchanges.push(asked);
+        const given = state.answer?.(form);
+        if (given) {
+          await new Promise((resolve) => setTimeout(resolve, given.delayMs ?? 0));
+          if (res.destroyed) return;
+          res.writeHead(given.status ?? 200, { "content-type": "application/json", ...given.headers });
+          return void res.end(given.body ?? "");
+        }
+        if (id !== client.id || secret !== client.secret) return send(401, { error: "invalid_client" });
+        if (form.get("grant_type") !== TOKEN_EXCHANGE_GRANT || form.get("subject_token_type") !== ACCESS_TOKEN_TYPE) return send(400, { error: "invalid_request" });
+        const subject = minted.get(form.get("subject_token") ?? "");
+        if (!subject || (subject.exp as number) * 1000 <= Date.now()) return send(400, { error: "invalid_grant" });
+        const target = form.get("audience");
+        if (!target) return send(400, { error: "invalid_target" });
+        const now = Math.floor(Date.now() / 1000);
+        const lifetime = state.exchangeSeconds;
+        const token = signed({ iss: issuer, aud: target, sub: subject.sub, client_id: client.id, act: { sub: subject.client_id }, scope: form.get("scope") ?? subject.scope, iat: now, exp: now + (lifetime ?? 3600), jti: randomUUID() });
+        asked.issued = token;
+        send(200, { access_token: token, issued_token_type: ACCESS_TOKEN_TYPE, token_type: "Bearer", ...(lifetime === null ? {} : { expires_in: lifetime }) });
+      });
+      return;
+    }
     send(404, { error: "not found" });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -80,6 +135,19 @@ export async function startIssuer(audience: string): Promise<FixtureIssuer> {
     set override(v: FixtureIssuer["override"]) {
       state.override = v;
     },
+    exchanges,
+    get exchangeSeconds() {
+      return state.exchangeSeconds;
+    },
+    set exchangeSeconds(v: number | null) {
+      state.exchangeSeconds = v;
+    },
+    get answer() {
+      return state.answer;
+    },
+    set answer(v: FixtureIssuer["answer"]) {
+      state.answer = v;
+    },
     mint(opts = {}) {
       const now = Math.floor(Date.now() / 1000);
       const ecKey = opts.key === "ec";
@@ -90,7 +158,9 @@ export async function startIssuer(audience: string): Promise<FixtureIssuer> {
       const signature = header.alg === "none" ? Buffer.alloc(0)
         : key.asymmetricKeyType === "ec" ? sign("sha256", data, { key, dsaEncoding: "ieee-p1363" })
         : sign("sha256", data, key);
-      return `${data.toString()}.${signature.toString("base64url")}`;
+      const token = `${data.toString()}.${signature.toString("base64url")}`;
+      minted.set(token, claims);
+      return token;
     },
     close: () => new Promise<void>((resolve) => {
       server.closeAllConnections?.();

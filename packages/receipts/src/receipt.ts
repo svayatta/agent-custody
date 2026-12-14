@@ -6,6 +6,7 @@ import type { PolicyDecision } from "./policy.ts";
 import type { UpstreamEvidence } from "./upstream.ts";
 import type { ApprovalRecord } from "./approval.ts";
 import type { AccessTokenRecord } from "./access-token.ts";
+import type { CredentialRecord } from "./token-exchange.ts";
 export type { ApprovalRecord } from "./approval.ts";
 
 export const RECEIPT_TYPE = "application/vnd.in-toto+json";
@@ -108,6 +109,12 @@ export interface ReceiptPredicate {
    * side effect exists only after the side effect.
    */
   authorization?: AuthorizationBundle;
+  /**
+   * The upstreams that this call sent, or tried to send, a credential of the caller's in place of the gateway's own, one
+   * record each: the caller's access token exchanged for one whose audience is that upstream, for a lookup or for the
+   * call. Never the credential. Observed: a reader cannot check what the authorisation server issued without the token.
+   */
+  credentials?: CredentialRecord[];
   operation?: OperationEvidence;
   /** The provider read's full result is execution.result and follows the ordinary result capture rule. */
   reconciliation?: ReconciliationEvidence;

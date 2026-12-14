@@ -7,7 +7,9 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { APPROVAL_META_KEY, APPROVAL_TYPE, createApproval } from "../src/approval.ts";
 import { isCommitment, pathKey } from "../src/capture.ts";
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
@@ -26,7 +28,9 @@ import { buildDoorFixture, startOrigin } from "../scripts/door-fixture.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { createDoorHost, RECEIPT_HEADER as DOOR_RECEIPT_HEADER, serveDoor } from "../src/door.ts";
-import { grantHeader } from "../src/gateway-http.ts";
+import { grantHeader, serveHttp } from "../src/gateway-http.ts";
+import { startIssuer } from "../scripts/oauth-issuer.ts";
+import { startTokenApi } from "../scripts/token-api.ts";
 
 const CANARY = `CANARY_${randomBytes(8).toString("hex")}`;
 const decode = (b: ReceiptBundle) => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
@@ -525,4 +529,103 @@ describe("the canary", () => {
       }
     });
   }
+
+  // A credential by token exchange is a path a call can take, and a token the gateway holds for a user: made with the
+  // gateway's client secret from the caller's token. None of the three reaches anything but the token endpoint and the
+  // upstream, even when they echo it back.
+  it("with a credential by token exchange, no exchanged token, caller's token, or client secret reaches a receipt, an authorization, a file, the log, an exporter, the console, the HTTP gateway's log, or the agent", async () => {
+    const SECRET = `${CANARY}_client_secret`;
+    process.env.CANARY_EXCHANGE_SECRET = SECRET;
+    const audience = "https://tools.example/mcp";
+    const as = await startIssuer(audience, { client: { id: "agent-gateway", secret: SECRET } });
+    const api = await startTokenApi(as.issuer, "https://crm.example/api", { echo: true });
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-exchange-")));
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    const exchange = { audience: "https://crm.example/api", clientId: "agent-gateway", clientSecretEnv: "CANARY_EXCHANGE_SECRET", timeoutMs: 2000 };
+    delete cfg.upstream;
+    cfg.upstreams = [
+      { name: "crm", rest: { baseUrl: api.url, credential: { exchange }, tools: [{ name: "crm.me", method: "GET", path: "/v1/me" }, { name: "crm.missing", method: "GET", path: "/v1/missing" }] } },
+      { name: "gone", rest: { baseUrl: "http://127.0.0.1:9", credential: { exchange: { ...exchange, audience: "https://gone.example" } }, tools: [{ name: "gone.me", method: "GET", path: "/v1/me" }] } },
+    ];
+    cfg.oauth = { issuer: as.issuer, audience };
+    // the lookup's answer echoes its token too, and lands in the facts
+    cfg.facts = [{ name: "me", tool: "crm.me", args: {}, forTools: ["crm.missing"] }];
+    cfg.precommit = ["*"];
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    writeFileSync(join(fx.dir, "policy.cedar"), "permit(principal, action, resource);\n");
+    const exports = keepExports();
+    const consoles = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m));
+    const host = await createGatewayHost(loadConfig(fx.configFile), { exporter: exports.exporter });
+    const logs: string[] = [];
+    const running = await serveHttp(host, { port: 0, idleMs: 60_000, log: (m) => logs.push(m) });
+    const callers = [as.mint({ scope: "crm.me crm.missing gone.me" }), as.mint({ scope: "crm.me" })];
+    try {
+      const results: { name: string; result: { _meta?: Record<string, unknown>; isError?: boolean } }[] = [];
+      const client = new Client({ name: "canary-agent", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(running.url), { requestInit: { headers: { authorization: `Bearer ${callers[0]}` } } }));
+      try {
+        // executed; the lookup's echo and then a 404 that echoes; an upstream that cannot be reached
+        for (const [name, tool] of [["executed", "crm.me"], ["failed", "crm.missing"], ["thrown", "gone.me"]] as const) {
+          results.push({ name, result: (await client.callTool({ name: tool, arguments: {} })) as { _meta?: Record<string, unknown>; isError?: boolean } });
+        }
+      } finally {
+        await client.close();
+      }
+      // the token endpoint refuses and echoes what it was sent; then answers with the secret in a page; then with a token of another type
+      const gw = await host.openToken(callers[1]!);
+      const refusals = [
+        (form: URLSearchParams) => ({ status: 400, body: JSON.stringify({ error: `invalid_grant ${SECRET}`, error_description: `${form.get("subject_token")} cannot be exchanged by ${SECRET}` }) }),
+        () => ({ status: 200, body: `<p>${SECRET}</p>` }),
+        () => ({ status: 200, body: JSON.stringify({ access_token: `${CANARY}_id_token`, issued_token_type: "urn:ietf:params:oauth:token-type:id_token", token_type: "Bearer" }) }),
+      ];
+      for (const [i, answer] of refusals.entries()) {
+        as.answer = answer;
+        results.push({ name: `exchange refused ${i}`, result: await gw.handleCall({ name: "crm.me", arguments: {} }) });
+      }
+      as.answer = undefined;
+      // a kept token, then the session closes: nothing is exchanged or sent for it again
+      results.push({ name: "kept", result: await gw.handleCall({ name: "crm.me", arguments: {} }) });
+      await gw.close();
+      results.push({ name: "closed", result: await gw.handleCall({ name: "crm.me", arguments: {} }) });
+
+      const statuses: Record<string, string> = {};
+      const bundles: ReceiptBundle[] = [];
+      for (const { name, result } of results) {
+        const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+        bundles.push(bundle);
+        statuses[name] = decode(bundle).predicate.execution.status;
+        const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [], logFile: fx.logFile });
+        expect(v.ok, `${name}: ${formatReport(v)}`).toBe(true);
+      }
+      expect(statuses).toEqual({ executed: "executed", failed: "failed", thrown: "error", "exchange refused 0": "withheld", "exchange refused 1": "withheld", "exchange refused 2": "withheld", kept: "executed", closed: "withheld" });
+      expect(decode(bundles[0]!).predicate.credentials).toEqual([{ upstream: "crm", kind: "exchange", issuer: as.issuer, audience: "https://crm.example/api", subject: "user_456", provenance: "observed" }]);
+
+      const issued = as.exchanges.flatMap((e) => (e.issued ? [e.issued] : []));
+      // one for crm, kept for the lookup and the call; one for gone; one for the second caller after the refusals
+      expect(issued).toHaveLength(3);
+      const secrets = [SECRET, `${CANARY}_id_token`, ...[...issued, ...callers].flatMap((t) => [t, t.split(".")[2]!])];
+      const places = {
+        "a receipt, or an authorization in it": bundles.map(bundleText).join("\n"),
+        "a file or the log": onDisk(fx.receiptsDir, fx.logFile),
+        "an export": exports.seen.join("\n"),
+        "the console": consoles.flatMap((c) => c.mock.calls.map((a) => a.map(String).join(" "))).join("\n"),
+        "the HTTP gateway's log": logs.join("\n"),
+        "the agent": JSON.stringify(results),
+      };
+      for (const [where, text] of Object.entries(places)) for (const secret of secrets) expect(text, `${where} carries a secret`).not.toContain(secret);
+      // the control: the upstream was sent each crm token and echoed it, and the token endpoint got the secret and the callers' tokens
+      expect(api.answers.join("\n")).toContain(issued[0]);
+      expect(api.answers.join("\n")).toContain(issued[2]);
+      expect(as.exchanges.map((e) => e.form.subject_token)).toEqual([callers[0], callers[0], callers[1], callers[1], callers[1], callers[1]]);
+      expect(api.seen.map((s) => s.subject)).toEqual(["user_456", "user_456", "user_456", "user_456"]);
+      expect(JSON.stringify(results.find((r) => r.name === "executed"))).toContain("Bearer [credential withheld]");
+    } finally {
+      for (const c of consoles) c.mockRestore();
+      await running.close();
+      await host.close();
+      await api.close();
+      await as.close();
+      delete process.env.CANARY_EXCHANGE_SECRET;
+    }
+  });
 });
