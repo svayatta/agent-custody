@@ -103,16 +103,16 @@ export async function startProtectStandIn(): Promise<ProtectStandIn> {
       if (req.method === "POST" && req.url === `/v1/environments/${STANDIN_ENVIRONMENT}/riskEvaluations`) {
         const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
         if (!bearer || !issued.has(bearer)) return send(401, { code: "ACCESS_FAILED" });
-        let asked: { event?: { ip?: unknown; user?: { id?: unknown; name?: unknown; type?: unknown } } };
+        let asked: { event?: { ip?: unknown; user?: { id?: unknown; type?: unknown } } };
         try {
           asked = JSON.parse(body) as typeof asked;
         } catch {
           return send(400, { code: "INVALID_REQUEST" });
         }
         stand.evaluations.push(asked);
-        // [2]: ip, user.id, and user.type are required, and an EXTERNAL user needs its name as well
+        // [1]: ip, user.id, and user.type are required; user.name is optional, though the adapter sends it
         const user = asked.event?.user;
-        if (typeof asked.event?.ip !== "string" || typeof user?.id !== "string" || (user.type !== "EXTERNAL" && user.type !== "PING_ONE") || (user.type === "EXTERNAL" && typeof user.name !== "string")) return send(400, { code: "INVALID_DATA" });
+        if (typeof asked.event?.ip !== "string" || typeof user?.id !== "string" || (user.type !== "EXTERNAL" && user.type !== "PING_ONE")) return send(400, { code: "INVALID_DATA" });
         if (stand.failWith) return send(stand.failWith, { code: "UNEXPECTED_ERROR" });
         return send(201, { ...RECORDED_EVALUATION, result: stand.result });
       }

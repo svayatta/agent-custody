@@ -1,8 +1,8 @@
 // The door's partner engine adapter for PingOne Protect. The door asks it about an arrival, naming the receipt it is
 // writing; the adapter asks Protect's risk evaluation about the arrival's address, user agent, and route, and signs
-// Protect's level and score for that receipt and route with the engine key. Anything short of a level from Protect is
-// no verdict, and the door follows partner.onFailure. The worker application's secret comes from the environment, and
-// no redirect is followed, so the secret and the access token go to Ping's hosts only.
+// Protect's level and score for that receipt and route with the engine key. Anything short of a level and a score from
+// Protect is no verdict, and the door follows partner.onFailure. The worker application's secret comes from the
+// environment, and no redirect is followed, so the secret and the access token go to Ping's hosts only.
 //
 // Run: PINGONE_CLIENT_ID=<id> PINGONE_CLIENT_SECRET=<secret> node scripts/pingone-protect.ts --key <engine.key> --environment <id> [--region com] [--port 8790] [--engine pingone-protect]
 import { createServer, type Server } from "node:http";
@@ -37,6 +37,10 @@ export function riskEvent(q: PartnerQuestion): { event: Record<string, unknown> 
 }
 
 const LEVELS = ["LOW", "MEDIUM", "HIGH"];
+/** Ping's risk policies reference puts a score-based policy's thresholds between 0 and 1000. */
+const MAX_SCORE = 1000;
+/** Far more than the door's question needs: four headers, the path, and some ids. */
+const MAX_QUESTION_BYTES = 65_536;
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
 /**
@@ -47,10 +51,9 @@ export function verdictOf(engine: string, evaluation: unknown): PartnerVerdict |
   const result = isObject(evaluation) ? evaluation.result : undefined;
   if (!isObject(result)) return "the evaluation has no result";
   if (typeof result.level !== "string" || !LEVELS.includes(result.level)) return "the result's level is not LOW, MEDIUM, or HIGH";
-  if (result.score === undefined || result.score === null) return { engine, verdict: result.level };
-  const score = typeof result.score === "number" ? Math.ceil(result.score) : NaN;
-  if (!Number.isSafeInteger(score)) return "the result's score is not a number in range";
-  return { engine, verdict: result.level, score };
+  const score = result.score;
+  if (typeof score !== "number" || !(score >= 0 && score <= MAX_SCORE)) return `the result's score is not a number from 0 to ${MAX_SCORE}`;
+  return { engine, verdict: result.level, score: Math.ceil(score) };
 }
 
 export interface ProtectAdapterOptions {
@@ -106,12 +109,17 @@ export async function startProtectAdapter(key: KeyPair, opts: ProtectAdapterOpti
 
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size <= MAX_QUESTION_BYTES) chunks.push(c);
+    });
     req.on("end", () => {
       const send = (status: number, body: unknown) => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(body));
       };
+      if (size > MAX_QUESTION_BYTES) return send(413, { error: `the question is larger than ${MAX_QUESTION_BYTES} bytes` });
       let q: PartnerQuestion;
       try {
         q = JSON.parse(Buffer.concat(chunks).toString("utf8")) as PartnerQuestion;
@@ -148,6 +156,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error(`usage: PINGONE_CLIENT_ID=<id> PINGONE_CLIENT_SECRET=<secret> node scripts/pingone-protect.ts --key <engine.key> --environment <id> [--region ${REGIONS.join("|")}] [--port 8790] [--engine pingone-protect]`);
     process.exit(2);
   }
-  const adapter = await startProtectAdapter(loadPrivateKey(keyFile), { environmentId, clientId, clientSecret, hosts: protectHosts(arg("--region") ?? "com"), port: Number(arg("--port") ?? 8790), ...(arg("--engine") ? { engine: arg("--engine")! } : {}) });
+  const port = Number(arg("--port") ?? 8790);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    console.error(`--port must be a whole number from 1 to 65535, not ${arg("--port")}`);
+    process.exit(2);
+  }
+  const adapter = await startProtectAdapter(loadPrivateKey(keyFile), { environmentId, clientId, clientSecret, hosts: protectHosts(arg("--region") ?? "com"), port, ...(arg("--engine") ? { engine: arg("--engine")! } : {}) });
   console.error(`PingOne Protect adapter: ${adapter.url}`);
 }

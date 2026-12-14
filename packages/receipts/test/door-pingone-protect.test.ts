@@ -3,8 +3,9 @@
 // and route, the policy decides on it, and the receipt carries it as attested, which the TypeScript, browser, and Python
 // verifiers accept with the adapter's key and refuse without it (the Python side is in packages/python). Protect is
 // told the address, the user agent, and the route, nothing else from the door's question. Anything short of a level
-// from Protect (an error, a refused token, a redirect, silence, an unknown level) is no verdict, so the door refuses
-// the arrival rather than allow it. Protect is a loopback stand-in with a recorded answer; nothing here calls Ping.
+// and a score from Protect (an error, a refused token, a redirect, silence, an unknown level, no score) is no verdict,
+// so the door refuses the arrival rather than allow it. Protect is a loopback stand-in with a recorded answer; nothing
+// here calls Ping.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -152,13 +153,19 @@ describe("a recorded PingOne Protect evaluation as the door's partner verdict", 
   });
 });
 
-describe("the adapter gives no verdict without a level from Protect", () => {
-  it("for an unknown level, refused credentials, a Protect that does not answer in time, or one that redirects", async () => {
-    stand.result = { level: "SEVERE", score: 10, source: "AGGREGATED_SCORES", type: "VALUE" };
-    try {
-      expect(await ask(adapter)).toEqual({ status: 502, answer: { error: "the result's level is not LOW, MEDIUM, or HIGH" } });
-    } finally {
-      stand.result = RECORDED_EVALUATION.result;
+describe("the adapter gives no verdict without a level and a score from Protect", () => {
+  it("for an unknown level, no score, refused credentials, a Protect that does not answer in time, or one that redirects", async () => {
+    const odd: [Record<string, unknown>, string][] = [
+      [{ level: "SEVERE", score: 10, source: "AGGREGATED_SCORES", type: "VALUE" }, "the result's level is not LOW, MEDIUM, or HIGH"],
+      [{ level: "LOW", source: "AGGREGATED_SCORES", type: "VALUE" }, "the result's score is not a number from 0 to 1000"],
+    ];
+    for (const [result, error] of odd) {
+      stand.result = result;
+      try {
+        expect(await ask(adapter)).toEqual({ status: 502, answer: { error } });
+      } finally {
+        stand.result = RECORDED_EVALUATION.result;
+      }
     }
 
     const wrongSecret = await startProtectAdapter(engineKey, { environmentId: stand.environmentId, clientId: stand.clientId, clientSecret: "not-the-secret", hosts: { api: stand.url, auth: stand.url } });
@@ -169,15 +176,16 @@ describe("the adapter gives no verdict without a level from Protect", () => {
     }
 
     // one host that never answers, and one that sends every request on to the stand-in: the secret and the token must
-    // not follow a redirect to another host
-    const odd = createServer((req, res) => {
+    // not follow a redirect to another host, from the token endpoint or from the evaluation endpoint
+    const elsewhere = createServer((req, res) => {
       if (req.url?.startsWith("/silent")) return;
       res.writeHead(307, { location: `${stand.url}${req.url!.slice("/moved".length)}` }).end();
     });
-    await new Promise<void>((r) => odd.listen(0, "127.0.0.1", r));
-    const at = `http://127.0.0.1:${(odd.address() as AddressInfo).port}`;
+    await new Promise<void>((r) => elsewhere.listen(0, "127.0.0.1", r));
+    const at = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}`;
     const silent = await startProtectAdapter(engineKey, { environmentId: stand.environmentId, clientId: stand.clientId, clientSecret: stand.clientSecret, hosts: { api: `${at}/silent`, auth: `${at}/silent` }, timeoutMs: 200 });
     const moved = await startProtectAdapter(engineKey, { environmentId: stand.environmentId, clientId: stand.clientId, clientSecret: stand.clientSecret, hosts: { api: `${at}/moved`, auth: `${at}/moved` } });
+    const evaluationMoved = await startProtectAdapter(engineKey, { environmentId: stand.environmentId, clientId: stand.clientId, clientSecret: stand.clientSecret, hosts: { api: `${at}/moved`, auth: stand.url } });
     try {
       const timedOut = await ask(silent);
       expect(timedOut.status).toBe(502);
@@ -185,11 +193,17 @@ describe("the adapter gives no verdict without a level from Protect", () => {
       const tokens = stand.tokens;
       expect(await ask(moved)).toEqual({ status: 502, answer: { error: "no evaluation from Protect: the token endpoint answered 307" } });
       expect(stand.tokens).toBe(tokens);
+      // a token from the stand-in, and then an evaluation endpoint that redirects: the token goes no further
+      const evaluations = stand.evaluations.length;
+      expect(await ask(evaluationMoved)).toEqual({ status: 502, answer: { error: "Protect answered 307" } });
+      expect(stand.tokens).toBe(tokens + 1);
+      expect(stand.evaluations.length).toBe(evaluations);
     } finally {
       await silent.close();
       await moved.close();
-      odd.closeAllConnections();
-      await new Promise<void>((r) => odd.close(() => r()));
+      await evaluationMoved.close();
+      elsewhere.closeAllConnections();
+      await new Promise<void>((r) => elsewhere.close(() => r()));
     }
   });
 
@@ -215,15 +229,21 @@ describe("verdictOf", () => {
     expect(verdictOf("p", RECORDED_EVALUATION)).toEqual({ engine: "p", verdict: "LOW", score: 0 });
     // the example of Ping's "Reviewing risk evaluations": a recommended action is not carried
     expect(verdictOf("p", { result: { level: "HIGH", score: 80.0, source: "AGGREGATED_SCORES", recommendedAction: "BOT_MITIGATION", type: "VALUE" } })).toEqual({ engine: "p", verdict: "HIGH", score: 80 });
+    // a score-based policy's thresholds run to 1000, and the example policy of Ping's risk policies reference calls 900 to 1000 HIGH
+    expect(verdictOf("p", { result: { level: "HIGH", score: 1000 } })).toEqual({ engine: "p", verdict: "HIGH", score: 1000 });
     // Cedar has no floats; rounded up, a score never reads as less risky than Protect gave it
-    expect(verdictOf("p", { result: { level: "MEDIUM", score: 54.2 } })).toEqual({ engine: "p", verdict: "MEDIUM", score: 55 });
-    expect(verdictOf("p", { result: { level: "LOW" } })).toEqual({ engine: "p", verdict: "LOW" });
-    expect(verdictOf("p", { result: { level: "LOW", score: null } })).toEqual({ engine: "p", verdict: "LOW" });
+    expect(verdictOf("p", { result: { level: "MEDIUM", score: 754.2 } })).toEqual({ engine: "p", verdict: "MEDIUM", score: 755 });
   });
 
-  it("refuses an evaluation that has no result, no known level, or a score that is not a number", () => {
-    for (const evaluation of [null, [], {}, { result: "LOW" }, { result: { score: 0 } }, { result: { level: "low" } }, { result: { level: "SEVERE" } }, { result: { level: "LOW", score: "0" } }, { result: { level: "LOW", score: 1e300 } }]) {
-      expect(typeof verdictOf("p", evaluation), JSON.stringify(evaluation)).toBe("string");
+  it("refuses an evaluation that has no result or no known level", () => {
+    for (const evaluation of [null, [], {}, { result: "LOW" }, { result: { score: 0 } }, { result: { level: "low", score: 0 } }, { result: { level: "SEVERE", score: 0 } }]) {
+      expect(verdictOf("p", evaluation), JSON.stringify(evaluation)).toMatch(/^the (evaluation has no result|result's level is not LOW, MEDIUM, or HIGH)$/);
+    }
+  });
+
+  it("refuses a level without a score from 0 to 1000: none, null, a string, a negative, past 1000, or not finite", () => {
+    for (const score of [undefined, null, "0", -1, 1000.5, 1e300, NaN, Infinity]) {
+      expect(verdictOf("p", { result: { level: "HIGH", score } }), String(score)).toBe("the result's score is not a number from 0 to 1000");
     }
   });
 });
@@ -233,6 +253,23 @@ describe("the adapter's command", () => {
     expect(protectHosts("eu")).toEqual({ api: "https://api.pingone.eu", auth: "https://auth.pingone.eu" });
     expect(protectHosts("com.au")).toEqual({ api: "https://api.pingone.com.au", auth: "https://auth.pingone.com.au" });
     expect(() => protectHosts("us")).toThrow(/unknown PingOne region us/);
+  });
+
+  it("reads at most 64 KiB of a question, and asks Protect nothing about a larger one", async () => {
+    const evaluations = stand.evaluations.length;
+    expect(await ask(adapter, { path: `/api/${"a".repeat(70_000)}` })).toEqual({ status: 413, answer: { error: "the question is larger than 65536 bytes" } });
+    expect(stand.evaluations.length).toBe(evaluations);
+  });
+
+  it("does not start on a port that is not one", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-custody-pingone-cli-"));
+    const { keyFile } = writeKeyPair(generateKeyPair(), dir, "engine");
+    const env = { ...process.env, PINGONE_CLIENT_ID: randomUUID(), PINGONE_CLIENT_SECRET: randomUUID() };
+    for (const port of ["70000", "0", "8790.5", "http"]) {
+      const r = spawnSync(process.execPath, [ADAPTER, "--key", keyFile, "--environment", "e", "--port", port], { encoding: "utf8", env, timeout: 30_000 });
+      expect(r.status, port).toBe(2);
+      expect(r.stderr).toContain(`--port must be a whole number from 1 to 65535, not ${port}`);
+    }
   });
 
   it("takes the worker application's credentials from the environment only, and does not start without them", () => {
