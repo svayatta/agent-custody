@@ -152,7 +152,7 @@ Every receipt names its issuer, and the verifier prints what that issuer kind is
 | Go, Java, Rust, any language with HTTP | sidecar | decide then record | record | [examples/languages](examples/languages), each run against a live sidecar |
 | any MCP host in any language: Claude Agent SDK Python, OpenAI Agents Python | gateway | yes | | the gateway is an MCP server; [usage.md](docs/usage.md#python-hosts) |
 | any REST API, as tools the agent reaches through the gateway | gateway, `rest` upstream | yes | | a stand-in HTTP API; [usage.md](docs/usage.md#setup-step-by-step) |
-| any MCP host whose tools sit behind Amazon Bedrock AgentCore Gateway | gateway, as a Lambda interceptor at the gateway's REQUEST and RESPONSE points | `export { handler } from "@agent-custody/receipts/agentcore"` | | the interceptor events AWS documents for MCP targets, with stand-ins for S3, Secrets Manager, and the log; its SigV4 signer against AWS's published S3 examples; not yet run in an AWS account; [guide](docs/agentcore.md) |
+| any MCP host whose tools sit behind Amazon Bedrock AgentCore Gateway | gateway, as a Lambda interceptor at the gateway's REQUEST and RESPONSE points | `export { handler } from "@agent-custody/receipts/agentcore"` | | the interceptor events AWS documents for MCP targets, with stand-ins for S3, Secrets Manager, and the log; its SigV4 signer against AWS's published S3 examples, and its S3 store against MinIO in CI; not yet run in an AWS account; [guide](docs/agentcore.md) |
 | any agent reached over A2A (Google ADK `RemoteA2aAgent`, or any A2A client) | gateway, `a2a` upstream and `gateway --a2a` | yes | | stand-in A2A agents in both wire formats; ADK's own `to_a2a` and `RemoteA2aAgent` in the Python suite; [usage.md](docs/usage.md#the-gateway-as-an-a2a-agent) |
 | a site any agent arrives at, built on Express or Connect | door, in-process | `app.use(door("door.json"))` | | Express 5.2.1 with `express.json()`, `express.urlencoded()`, and a raw stream read after the door; [guide](docs/door-middleware.md) |
 | a site any agent arrives at, built on Go `net/http`, Rails (Rack), Django (or WSGI), or Spring | door, authz mode, asked by a middleware | `Door(url, timeout)(handler)`, `AgentCustody::Door`, `DoorMiddleware` / `DoorWSGI`, `CustodyDoor` with a filter | | each example against a live door: Go through `ServeHTTP`, Rack with a Rack env, WSGI under `wsgiref`, Django with a stand-in request and `HttpResponse`, the JDK `HttpServer` filter; the Spring filter is a doc snippet, not compiled; [guide](docs/door-languages.md) |
@@ -295,6 +295,7 @@ src/log-store.ts   the log server's backends: the file, and Postgres with tenant
 src/log-http.ts    the sink interface and a remote log over HTTP, every answer checked before it is taken, and `LogRefused` for a refusal of the receipt itself; apart from the file log so a Worker can append
 src/log-sink.ts    where leaves go: the local file, or a remote log over HTTP (log-http.ts); plus the reference log server
 src/policy.ts      Cedar evaluation wrapper, fail-closed
+src/denies.ts      denies(policy): whether an adapter acts on a decision; a deny in observe mode is recorded, not acted on
 src/policy-rego.ts Rego: compiled with opa build, evaluated in-process with the OPA WebAssembly SDK, fail-closed
 src/opa-server.ts  an OPA server's Data API as the policy, with bundle revisions as the digest
 src/simulate.ts    replay recorded policy decisions against a proposed Cedar or Rego policy, grouped changes and run digest
@@ -315,7 +316,7 @@ src/door.ts        the door in Node: a reverse proxy in front of your own HTTP s
 src/door-worker.ts the door as a Cloudflare Worker: its DoorIO from the Worker's bindings (key secret, policy and config variables, R2 and the log), the fetch and cron handlers, Cloudflare Bot Management as an observed fact, and the Durable Object (`DoorNonce`) that keeps Web Bot Auth nonces for every isolate
 src/object-issuer.ts the receipt issuer over an object store (R2): bundles, authorizations, salts, and the outbox, by the file issuer's rules
 src/agentcore.ts   the AgentCore Gateway interceptor: a Lambda handler that decides each `tools/call` at REQUEST and receipts its answer at RESPONSE, with its I/O from the function's environment
-src/aws.ts         AWS without the SDK: Signature Version 4, an S3 bucket as an object store, and a Secrets Manager read, over fetch
+src/aws.ts         AWS without the SDK: Signature Version 4, an S3 bucket (or an S3-compatible server) as an object store, and a Secrets Manager read, over fetch
 src/door-form.ts   the form protector: the script the door serves at /.well-known/agent-custody-door/form.js, from its challenge config
 src/door-error-rates.ts the door's error rates from labelled receipts: the labels file, the questions, verified reading, per-kind rows with Wilson intervals
 src/door-test-set.ts the published labelled test set: arrivals of twelve known kinds decided by the door core in memory, with their labels

@@ -7,7 +7,8 @@
 import { createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
 import { awsFromEnv, readSecret, s3Store, type S3Store } from "./aws.ts";
 import { canonicalize, digestOf, dsseSign, dsseVerify, keyidOf, publicKeyFromPem, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
-import { delegationValidAt, grantChainDigests, verifyDelegation } from "./delegation.ts";
+import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
+import { denies } from "./denies.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
 import type { Issuer } from "./issue.ts";
@@ -27,6 +28,10 @@ const LOG_PENDING_META_KEY = "agent-custody/log-pending";
 export const AGENTCORE_ERROR_CODE = -32000;
 /** a forwarded call's decision, signed so that nothing but this interceptor's own REQUEST can put a decision in a receipt */
 const PENDING_TYPE = "application/vnd.agent-custody.agentcore-pending+json";
+/** a refusal of this interceptor, signed so that the RESPONSE can tell it from a target's answer of the same shape */
+const REFUSAL_TYPE = "application/vnd.agent-custody.agentcore-refusal+json";
+/** how long a forwarded call's decision stands, by default: far past the longest call, a Lambda target's 15 minutes */
+export const PENDING_MAX_AGE_SECONDS = 3600;
 
 /** The function's environment variables. Lambda sets the AWS ones. */
 export interface AgentCoreEnv {
@@ -50,6 +55,8 @@ export interface AgentCoreIO {
   revokedGrants: ReadonlySet<string>;
   /** the tools committed to the log before they are forwarded, by their gateway names; `*` for every tool */
   precommit: ReadonlySet<string>;
+  /** how long a forwarded call's decision stands: an older one is not used, and gives way to the same call made again */
+  pendingMaxAgeMs: number;
 }
 
 const pemKeys = (text: string) => [...text.matchAll(/-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/g)].map((m) => publicKeyFromPem(m[0]));
@@ -80,6 +87,11 @@ export async function agentCoreIO(env: AgentCoreEnv, f: typeof fetch = fetch): P
   };
   const aws = { ...awsFromEnv(env), fetch: f };
   const bucket = need("RECEIPTS_BUCKET");
+  if (bucket.includes(".")) throw new Error(`RECEIPTS_BUCKET may not contain a dot: the bucket is reached as <bucket>.s3.<region>.amazonaws.com, and S3's certificate covers one label there`);
+  const prefix = env.RECEIPTS_PREFIX ?? "";
+  if (prefix.split("/").some((segment) => segment === "." || segment === "..")) throw new Error("RECEIPTS_PREFIX may not have a . or .. segment");
+  const maxAge = env.PENDING_MAX_AGE_SECONDS ?? String(PENDING_MAX_AGE_SECONDS);
+  if (!/^[1-9][0-9]{0,6}$/.test(maxAge)) throw new Error("PENDING_MAX_AGE_SECONDS must be a whole number of seconds, above 0");
   const policy = need("POLICY");
   const trustedPrincipalKeys = pemKeys(need("TRUSTED_PRINCIPAL_KEYS"));
   if (!trustedPrincipalKeys.length) throw new Error("TRUSTED_PRINCIPAL_KEYS holds no public key");
@@ -94,8 +106,7 @@ export async function agentCoreIO(env: AgentCoreEnv, f: typeof fetch = fetch): P
   const key: KeyPair = { privateKey, publicKey, keyid: keyidOf(publicKey) };
   const sink = httpLog(need("LOG_URL"), { keys: logKeys, fetch: f, ...(token ? { token } : {}), ...(env.LOG_ID ? { logId: env.LOG_ID } : {}), ...(env.LOG_HASH_ONLY === "true" ? { hashOnly: true } : {}) });
   const store = s3Store(bucket, aws);
-  const prefix = env.RECEIPTS_PREFIX ?? "";
-  return { key, issuer: createObjectIssuer(key, store, sink, { prefix }), pending: store, prefix, policy, trustedPrincipalKeys, revokedGrants, precommit };
+  return { key, issuer: createObjectIssuer(key, store, sink, { prefix }), pending: store, prefix, policy, trustedPrincipalKeys, revokedGrants, precommit, pendingMaxAgeMs: Number(maxAge) * 1000 };
 }
 
 type Json = Record<string, unknown>;
@@ -118,20 +129,44 @@ export interface InterceptorOutput {
 
 const forward = (body: unknown): InterceptorOutput => ({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayRequest: { body } } });
 const respond = (statusCode: number, headers: unknown, body: unknown): InterceptorOutput => ({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayResponse: { statusCode, ...(isObject(headers) ? { headers } : {}), body } } });
-const rpcError = (id: unknown, text: string, receipt?: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code: AGENTCORE_ERROR_CODE, message: `agent-custody: ${text}`, ...(receipt ? { data: { receipt } } : {}) } });
+const rpcError = (id: unknown, text: string, data?: Json) => ({ jsonrpc: "2.0", id: id ?? null, error: { code: AGENTCORE_ERROR_CODE, message: `agent-custody: ${text}`, ...(data ? { data } : {}) } });
 /** a refusal answered at REQUEST: the gateway sends it to the caller, and the target never runs */
-const refusal = (id: unknown, text: string, receipt?: string) => respond(200, undefined, rpcError(id, text, receipt));
-const isOwnRefusal = (body: unknown) => isObject(body) && isObject(body.error) && body.error.code === AGENTCORE_ERROR_CODE && typeof body.error.message === "string" && body.error.message.startsWith("agent-custody: ");
+const refusal = (id: unknown, text: string, data?: Json) => respond(200, undefined, rpcError(id, text, data));
 const isToolCall = (body: unknown): body is Json => isObject(body) && body.method === "tools/call";
 const headersOf = (mcp: McpPayload): Record<string, string> => {
   const given = mcp.gatewayRequest?.headers;
   return Object.fromEntries(Object.entries(isObject(given) ? given : {}).filter(([, v]) => typeof v === "string").map(([k, v]) => [k.toLowerCase(), v as string]));
 };
 
+/** A request's grant, verified, and what stands against it at a given time: revocation, or its window. */
+interface Grant {
+  envelope: Envelope;
+  delegation: Delegation;
+  keyid: string;
+  chainAgents: string[];
+  problem: (at: string) => string | null;
+}
+
+/** The grant that the request presents, verified under the trusted principal keys; the reason, when no grant verifies. */
+function grantOf(io: AgentCoreIO, headers: Record<string, string>): Grant | string {
+  const envelope = parseGrantHeader({ headers });
+  if (!envelope) return `a grant is required: send the delegation envelope as base64url in ${GRANT_HEADER}, and set passRequestHeaders on the interceptor`;
+  const grant = verifyDelegation(envelope, io.trustedPrincipalKeys);
+  if (!grant.ok) return `delegation grant rejected: ${grant.error}`;
+  const delegation = grant.delegation;
+  const chainAgents = grant.chain.map((d) => d.agent);
+  // A did:key names a key, and over this transport no caller shows that it holds one.
+  if (chainAgents.length > 1 && delegation.agent.startsWith(DID_KEY_PREFIX)) return "delegation grant rejected: the grant is delegated and names its agent by a did:key, and the interceptor cannot check that the caller holds that key";
+  const chainDigests = grantChainDigests(envelope);
+  const problem = (at: string) => (chainDigests.some((d) => io.revokedGrants.has(d)) ? "has been revoked" : delegationValidAt(delegation, at) ? null : Date.parse(at) < Date.parse(delegation.issuedAt) ? "is not yet valid" : "has expired");
+  return { envelope, delegation, keyid: grant.keyid, chainAgents, problem };
+}
+
 /**
  * The interceptor over its I/O, which `load` gives it on each event that needs it. A `tools/call` is decided at
- * REQUEST and recorded at RESPONSE; every other method passes both points unchanged. Whatever fails, a call is
- * forwarded only after its decision is in the bucket, and an answer reaches the agent only with its receipt issued.
+ * REQUEST and recorded at RESPONSE, and a `tools/list` passes only under a grant that verifies; every other method
+ * passes both points unchanged. Whatever fails, a call is forwarded only after its decision is in the bucket, and an
+ * answer reaches the agent only with its receipt issued.
  */
 export function createAgentCoreInterceptor(load: () => Promise<AgentCoreIO>): (event: unknown) => Promise<InterceptorOutput> {
   /**
@@ -142,6 +177,52 @@ export function createAgentCoreInterceptor(load: () => Promise<AgentCoreIO>): (e
     const h = headersOf(mcp);
     const raw = typeof mcp.rawGatewayRequest?.body === "string" ? mcp.rawGatewayRequest.body : canonicalize(mcp.gatewayRequest?.body ?? null);
     return `${io.prefix}pending/${sha256Hex(canonicalize([h[GRANT_HEADER] ?? null, h["mcp-session-id"] ?? null, raw]))}.json`;
+  };
+
+  /** A refusal of a `tools/call`, signed over the call's key, its JSON-RPC id, and the message, for the RESPONSE to know. */
+  const signedRefusal = (io: AgentCoreIO, key: string, id: unknown, text: string, receipt?: string): InterceptorOutput => {
+    const message = `agent-custody: ${text}`;
+    const signature = dsseSign(REFUSAL_TYPE, { key, id: id ?? null, message }, io.key).signatures[0]!.sig;
+    return refusal(id, text, { ...(receipt ? { receipt } : {}), signature });
+  };
+  /** Whether an answer is a refusal that this interceptor signed for this call. A target's answer of the same shape is not. */
+  const isOwnRefusal = (io: AgentCoreIO, key: string, id: unknown, answer: unknown): boolean => {
+    if (!isObject(answer) || !isObject(answer.error) || !isObject(answer.error.data)) return false;
+    const message = answer.error.message;
+    const signature = answer.error.data.signature;
+    if (typeof message !== "string" || typeof signature !== "string") return false;
+    const payload = Buffer.from(canonicalize({ key, id: id ?? null, message })).toString("base64");
+    return dsseVerify({ payloadType: REFUSAL_TYPE, payload, signatures: [{ keyid: io.key.keyid, sig: signature }] }, [io.key]).ok;
+  };
+
+  /** The decision in the bucket under `key`, when this interceptor signed it for that key; null for anything else. */
+  const decisionIn = (io: AgentCoreIO, key: string, text: string): Decided | null => {
+    let signed: unknown;
+    try {
+      signed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!isObject(signed)) return null;
+    const checked = dsseVerify(signed as unknown as Envelope, [io.key]);
+    const record = checked.ok && signed.payloadType === PENDING_TYPE ? (checked.payload as { key?: unknown; predicate: Decided }) : null;
+    return record?.key === key ? record.predicate : null;
+  };
+  const standing = (io: AgentCoreIO, decided: Decided) => Date.now() - Date.parse(decided.timestamp) <= io.pendingMaxAgeMs;
+  /** What holds a call's key in the bucket: nothing, a decision past its time, or anything else, which stands. */
+  const holder = async (io: AgentCoreIO, key: string): Promise<"none" | "stale" | "live"> => {
+    const text = await io.pending.get(key);
+    if (text === null) return "none";
+    const decided = decisionIn(io, key, text);
+    return decided && !standing(io, decided) ? "stale" : "live";
+  };
+  /** Writes a call's decision under its key where none stands. A decision past its time gives way, and the write is tried once more. */
+  const claim = async (io: AgentCoreIO, key: string, text: string): Promise<boolean> => {
+    if (await io.pending.create(key, text)) return true;
+    const held = await holder(io, key);
+    if (held === "live") return false;
+    if (held === "stale") await io.pending.delete(key);
+    return io.pending.create(key, text);
   };
 
   /** Issues the receipt; a log that does not take it leaves it in the bucket's outbox, and `logPending` says so. */
@@ -157,41 +238,35 @@ export function createAgentCoreInterceptor(load: () => Promise<AgentCoreIO>): (e
   };
 
   /** Receipts a call that is not forwarded and answers it with a JSON-RPC error. Without a receipt it is refused all the same. */
-  const refuse = async (io: AgentCoreIO, id: unknown, predicate: ReceiptPredicate, text: string): Promise<InterceptorOutput> => {
+  const refuse = async (io: AgentCoreIO, key: string, id: unknown, predicate: ReceiptPredicate, text: string): Promise<InterceptorOutput> => {
     try {
       await issue(io, predicate);
-      return refusal(id, `${text} (receipt ${predicate.receiptId})`, predicate.receiptId);
+      return signedRefusal(io, key, id, `${text} (receipt ${predicate.receiptId})`, predicate.receiptId);
     } catch (e) {
       console.error(`agent-custody agentcore: no receipt: ${message(e)}`);
-      return refusal(id, `${text} (no receipt: the receipt could not be recorded)`);
+      return signedRefusal(io, key, id, `${text} (no receipt: the receipt could not be recorded)`);
     }
   };
 
   async function onRequest(mcp: McpPayload, body: Json): Promise<InterceptorOutput> {
     const id = body.id;
+    const io = await load();
+    const key = pendingKey(io, mcp);
     const params = isObject(body.params) ? body.params : {};
     const tool = params.name;
     const args = params.arguments ?? {};
-    if (typeof tool !== "string" || !tool || !isObject(args)) return refusal(id, "tools/call needs a tool name and an object of arguments; the call was not forwarded");
+    if (typeof tool !== "string" || !tool || !isObject(args)) return signedRefusal(io, key, id, "tools/call needs a tool name and an object of arguments; the call was not forwarded");
     const headers = headersOf(mcp);
-    const envelope = parseGrantHeader({ headers });
-    if (!envelope) return refusal(id, `a grant is required: send the delegation envelope as base64url in ${GRANT_HEADER}, and set passRequestHeaders on the interceptor; the call was not forwarded`);
-    const io = await load();
-    const grant = verifyDelegation(envelope, io.trustedPrincipalKeys);
-    if (!grant.ok) return refusal(id, `delegation grant rejected: ${grant.error}; the call was not forwarded`);
-    const delegation = grant.delegation;
-    const chainAgents = grant.chain.map((d) => d.agent);
-    // A did:key names a key, and over this transport no caller shows that it holds one.
-    if (chainAgents.length > 1 && delegation.agent.startsWith(DID_KEY_PREFIX)) return refusal(id, "delegation grant rejected: the grant is delegated and names its agent by a did:key, and the interceptor cannot check that the caller holds that key; the call was not forwarded");
-    const chainDigests = grantChainDigests(envelope);
-    const grantProblem = (at: string) => chainDigests.some((d) => io.revokedGrants.has(d)) ? "has been revoked" : delegationValidAt(delegation, at) ? null : Date.parse(at) < Date.parse(delegation.issuedAt) ? "is not yet valid" : "has expired";
+    const grant = grantOf(io, headers);
+    if (typeof grant === "string") return signedRefusal(io, key, id, `${grant}; the call was not forwarded`);
+    const { delegation, chainAgents } = grant;
 
     const receiptId = randomUUID();
     const timestamp = new Date().toISOString();
     const pDigest = policyDigest(io.policy);
     const refused = (error: string): PolicyDecision => ({ decision: "deny", reasons: [], errors: [error], policyDigest: pDigest });
     let policy: PolicyDecision;
-    const problem = grantProblem(timestamp);
+    const problem = grant.problem(timestamp);
     if (problem) policy = refused(`delegation grant ${problem}`);
     else if (!delegation.scopes.includes(tool)) policy = refused(`tool "${tool}" is not in the delegation scopes`);
     else {
@@ -209,46 +284,54 @@ export function createAgentCoreInterceptor(load: () => Promise<AgentCoreIO>): (e
       issuer: { kind: "gateway" as const, keyid: io.issuer.keyid, version: AGENTCORE_VERSION, framework: AGENTCORE_FRAMEWORK },
       principal: { id: delegation.principal, keyid: grant.keyid, provenance: "attested" as const },
       agent: { id: delegation.agent, provenance: "attested" as const },
-      delegation: { envelope, provenance: "attested" as const },
+      delegation: { envelope: grant.envelope, provenance: "attested" as const },
       tool: { name: tool, provenance: "observed" as const },
       request: { args, argsDigest: digestOf(args), provenance: "claimed" as const },
       facts: {},
       policy: { ...policy, provenance: "observed" as const },
     };
     const decided = { ...head, session: { id: headers["mcp-session-id"] ?? null, toolUseId: typeof id === "string" || typeof id === "number" ? String(id) : null, provenance: "claimed" as const }, model: { id: null, provenance: "claimed" as const } };
-    const withheld = (reason: string) => ({ status: "withheld" as const, reason, provenance: "observed" as const });
 
-    if (policy.decision !== "allow") {
+    if (denies(policy)) {
       const reason = [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched";
-      return refuse(io, id, { ...decided, execution: { status: "denied", reason, provenance: "observed" } }, `Denied by policy: ${reason}`);
+      return refuse(io, key, id, { ...decided, execution: { status: "denied", reason, provenance: "observed" } }, `Denied by policy: ${reason}`);
     }
+    const notForwarded = (decision: Decided, reason: string) => refuse(io, key, id, { ...decision, execution: { status: "withheld", reason, provenance: "observed" } }, `Not executed: ${reason}`);
+    // The RESPONSE could not tell the answers of two such calls apart, so only one is in flight at a time.
+    const inFlight = "a call with the same grant, session, JSON-RPC id, and arguments has not finished, so this one was not forwarded";
     let authorized: Decided = decided;
     if (io.precommit.has("*") || io.precommit.has(tool)) {
       try {
+        // checked before the append, so that a call refused as in flight puts no authorization in the log
+        if ((await holder(io, key)) === "live") return notForwarded(decided, inFlight);
+      } catch (e) {
+        return notForwarded(decided, `the bucket could not be read, so the call was not forwarded: ${message(e)}`);
+      }
+      try {
         authorized = { ...decided, authorization: await io.issuer.authorize(head) };
       } catch (e) {
-        const reason = `the log did not commit the authorization, so the call was not forwarded: ${message(e)}`;
-        return refuse(io, id, { ...decided, execution: withheld(reason) }, `Not executed: ${reason}`);
+        return notForwarded(decided, `the log did not commit the authorization, so the call was not forwarded: ${message(e)}`);
       }
     }
-    const late = grantProblem(new Date().toISOString());
-    if (late) {
-      const reason = `the delegation grant ${late} before the call was forwarded`;
-      return refuse(io, id, { ...authorized, execution: withheld(reason) }, `Not executed: ${reason}`);
-    }
+    const late = grant.problem(new Date().toISOString());
+    if (late) return notForwarded(authorized, `the delegation grant ${late} before the call was forwarded`);
     let stored: boolean;
     try {
-      const key = pendingKey(io, mcp);
-      stored = await io.pending.create(key, JSON.stringify(dsseSign(PENDING_TYPE, { key, predicate: authorized }, io.key)));
+      stored = await claim(io, key, JSON.stringify(dsseSign(PENDING_TYPE, { key, predicate: authorized }, io.key)));
     } catch (e) {
-      const reason = `the call could not be recorded as pending, so it was not forwarded: ${message(e)}`;
-      return refuse(io, id, { ...authorized, execution: withheld(reason) }, `Not executed: ${reason}`);
+      return notForwarded(authorized, `the call could not be recorded as pending, so it was not forwarded: ${message(e)}`);
     }
-    if (!stored) {
-      // The RESPONSE could not tell the two answers apart, so only one such call is in flight at a time.
-      const reason = "a call with the same grant, session, JSON-RPC id, and arguments has not finished, so this one was not forwarded";
-      return refuse(io, id, { ...authorized, execution: withheld(reason) }, `Not executed: ${reason}`);
-    }
+    if (!stored) return notForwarded(authorized, inFlight);
+    return forward(body);
+  }
+
+  /** A tool listing goes on only under a grant that verifies and is in its time. It needs no scope, and gets no receipt. */
+  async function onList(mcp: McpPayload, body: Json): Promise<InterceptorOutput> {
+    const io = await load();
+    const grant = grantOf(io, headersOf(mcp));
+    if (typeof grant === "string") return refusal(body.id, `${grant}; the request was not forwarded`);
+    const problem = grant.problem(new Date().toISOString());
+    if (problem) return refusal(body.id, `delegation grant ${problem}; the request was not forwarded`);
     return forward(body);
   }
 
@@ -256,20 +339,18 @@ export function createAgentCoreInterceptor(load: () => Promise<AgentCoreIO>): (e
     const status = typeof response.statusCode === "number" ? response.statusCode : 200;
     const answer = response.body;
     const withhold = (text: string) => respond(status, response.headers, rpcError(id, text));
-    // this interceptor's own refusal, of this call or of another with the same key: its receipt, if any, is issued
-    if (isOwnRefusal(answer)) return respond(status, response.headers, answer);
     const io = await load();
     const key = pendingKey(io, mcp);
+    // this interceptor's own refusal of this call: its receipt, if any, is issued
+    if (isOwnRefusal(io, key, id, answer)) return respond(status, response.headers, answer);
     const text = await io.pending.get(key);
     if (text === null) {
       if (isObject(answer) && "result" in answer) return withhold("no decision was recorded for this call before it was forwarded, so its result is withheld (the interceptor needs passRequestHeaders at both interception points)");
       return respond(status, response.headers, answer);
     }
-    const signed = JSON.parse(text) as Envelope;
-    const checked = dsseVerify(signed, [io.key]);
-    const record = checked.ok && signed.payloadType === PENDING_TYPE ? (checked.payload as { key?: unknown; predicate: Decided }) : null;
-    if (record?.key !== key) throw new Error(`the decision at ${key} is not one this interceptor signed for this call`);
-    const predicate = record.predicate;
+    const predicate = decisionIn(io, key, text);
+    if (!predicate) throw new Error(`the decision at ${key} is not one this interceptor signed for this call`);
+    if (!standing(io, predicate)) throw new Error(`the decision at ${key} is older than PENDING_MAX_AGE_SECONDS allows, so it is not used`);
     let execution: ReceiptPredicate["execution"];
     if (isObject(answer) && isObject(answer.result)) execution = { status: answer.result.isError === true ? "failed" : "executed", result: answer.result, resultDigest: digestOf(answer.result), provenance: "observed" };
     else if (isObject(answer) && isObject(answer.error)) execution = { status: "error", error: `JSON-RPC error ${String(answer.error.code)}: ${String(answer.error.message)}`, provenance: "observed" };
@@ -297,23 +378,28 @@ export function createAgentCoreInterceptor(load: () => Promise<AgentCoreIO>): (e
     const event = input as { interceptorInputVersion?: unknown; mcp?: unknown };
     if (!isObject(event) || event.interceptorInputVersion !== "1.0" || !isObject(event.mcp)) throw new Error("not an AgentCore Gateway interceptor event for an MCP target, input version 1.0");
     const mcp = event.mcp as McpPayload;
-    const body = mcp.gatewayRequest?.body;
+    const request = mcp.gatewayRequest;
+    const body = request?.body;
     const response = mcp.gatewayResponse;
     if (!response) {
-      if (Array.isArray(body)) return refusal(null, "a JSON-RPC batch is not forwarded; send each call on its own");
-      if (!isToolCall(body)) return forward(body);
+      if (!isObject(request)) return refusal(null, "the event carries no gatewayRequest, so nothing was forwarded");
+      if (!isObject(body) || typeof body.method !== "string") return refusal(isObject(body) ? body.id : null, "the body is not one JSON-RPC request, so it was not forwarded; send each request on its own");
       try {
-        return await onRequest(mcp, body);
+        if (body.method === "tools/call") return await onRequest(mcp, body);
+        if (body.method === "tools/list") return await onList(mcp, body);
+        return forward(body);
       } catch (e) {
         return refusal(body.id, `the call was not forwarded: ${message(e)}`);
       }
     }
-    if (!isToolCall(body)) return respond(typeof response.statusCode === "number" ? response.statusCode : 200, response.headers, response.body);
+    const status = typeof response.statusCode === "number" ? response.statusCode : 200;
+    if (!isObject(request)) return respond(status, response.headers, rpcError(null, "the event carries no gatewayRequest, so the answer is withheld"));
+    if (!isToolCall(body)) return respond(status, response.headers, response.body);
     try {
       return await onResponse(mcp, response, body.id);
     } catch (e) {
       console.error(`agent-custody agentcore: ${message(e)}`);
-      return respond(typeof response.statusCode === "number" ? response.statusCode : 200, response.headers, rpcError(body.id, `the call was forwarded, and its receipt could not be recorded, so its answer is withheld; check before you send it again: ${message(e)}`));
+      return respond(status, response.headers, rpcError(body.id, `its answer is withheld, because no receipt could be issued for it: ${message(e)}. The call may have run; check before you send it again`));
     }
   };
 }

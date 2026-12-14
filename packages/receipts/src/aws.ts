@@ -35,8 +35,13 @@ const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).u
 /** Percent-encoding as Signature Version 4 wants it: every byte but A-Z, a-z, 0-9, `-`, `_`, `.`, and `~`. */
 export const awsEncode = (s: string): string => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 
-/** The query string as signed and as sent: names and values encoded, sorted by name. */
-export const awsQuery = (query: Record<string, string>): string => Object.entries(query).map(([k, v]) => `${awsEncode(k)}=${awsEncode(v)}`).sort().join("&");
+/** The query string as signed and as sent: names and values encoded, sorted by encoded name, then by value. */
+export const awsQuery = (query: Record<string, string>): string =>
+  Object.entries(query)
+    .map(([k, v]) => [awsEncode(k), awsEncode(v)] as const)
+    .sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("&");
 
 export interface SignRequest {
   method: string;
@@ -71,13 +76,13 @@ export function signV4(r: SignRequest): Record<string, string> {
   return { ...headers, authorization: `AWS4-HMAC-SHA256 Credential=${r.credentials.accessKeyId}/${scope}, SignedHeaders=${signed}, Signature=${hmac(key, toSign).toString("hex")}` };
 }
 
-/** Sends one signed request. `host` is left to fetch, which sets it from the URL. */
-async function send(t: AwsTarget, service: string, method: string, host: string, path: string, opts: { query?: Record<string, string>; headers?: Record<string, string>; body?: string } = {}): Promise<Response> {
+/** Sends one signed request to `origin` (scheme, host, and any port). `host` is left to fetch, which sets it from the URL. */
+async function send(t: AwsTarget, service: string, method: string, origin: string, path: string, opts: { query?: Record<string, string>; headers?: Record<string, string>; body?: string } = {}): Promise<Response> {
   const body = opts.body ?? "";
-  const headers = signV4({ method, host, path, query: opts.query, headers: opts.headers ?? {}, payloadHash: sha256(body), service, region: t.region, credentials: t.credentials, at: new Date() });
+  const headers = signV4({ method, host: new URL(origin).host, path, query: opts.query, headers: opts.headers ?? {}, payloadHash: sha256(body), service, region: t.region, credentials: t.credentials, at: new Date() });
   delete headers.host;
   const qs = awsQuery(opts.query ?? {});
-  return (t.fetch ?? fetch)(`https://${host}${path}${qs ? `?${qs}` : ""}`, { method, headers, ...(method === "PUT" || method === "POST" ? { body } : {}), signal: AbortSignal.timeout(t.timeoutMs ?? 10_000) });
+  return (t.fetch ?? fetch)(`${origin}${path}${qs ? `?${qs}` : ""}`, { method, headers, ...(method === "PUT" || method === "POST" ? { body } : {}), signal: AbortSignal.timeout(t.timeoutMs ?? 10_000) });
 }
 
 /** "HTTP 403 AccessDenied": the status, and the code of S3's XML error */
@@ -97,11 +102,14 @@ export interface S3Store extends ObjectStore {
  * An S3 bucket as an object store. A put is whole or absent, and a read after a write sees it. The function's role needs
  * s3:PutObject, s3:GetObject, s3:DeleteObject, and s3:ListBucket: without ListBucket, S3 answers 403, not 404, for a
  * key that is not there, and the store throws. Any answer but success throws, except a 404 on a read, which is null.
+ * The bucket is reached at `<bucket>.s3.<region>.amazonaws.com`; with `endpoint`, the origin of an S3-compatible
+ * server, it is reached by path there instead.
  */
-export function s3Store(bucket: string, t: AwsTarget): S3Store {
-  const host = `${bucket}.s3.${t.region}.amazonaws.com`;
-  const path = (key: string) => `/${key.split("/").map(awsEncode).join("/")}`;
-  const put = (key: string, text: string, headers: Record<string, string> = {}) => send(t, "s3", "PUT", host, path(key), { body: text, headers: { "content-type": "application/json", ...headers } });
+export function s3Store(bucket: string, t: AwsTarget, opts: { endpoint?: string | undefined } = {}): S3Store {
+  const origin = opts.endpoint ? new URL(opts.endpoint).origin : `https://${bucket}.s3.${t.region}.amazonaws.com`;
+  const root = opts.endpoint ? `/${awsEncode(bucket)}` : "";
+  const path = (key: string) => `${root}/${key.split("/").map(awsEncode).join("/")}`;
+  const put = (key: string, text: string, headers: Record<string, string> = {}) => send(t, "s3", "PUT", origin, path(key), { body: text, headers: { "content-type": "application/json", ...headers } });
   return {
     async put(key, text) {
       const res = await put(key, text);
@@ -115,7 +123,7 @@ export function s3Store(bucket: string, t: AwsTarget): S3Store {
       return true;
     },
     async get(key) {
-      const res = await send(t, "s3", "GET", host, path(key));
+      const res = await send(t, "s3", "GET", origin, path(key));
       if (res.status === 404) return null;
       if (!res.ok) throw new Error(`S3 get ${key}: ${await s3Problem(res)}`);
       return res.text();
@@ -124,7 +132,7 @@ export function s3Store(bucket: string, t: AwsTarget): S3Store {
       const keys: string[] = [];
       let token: string | undefined;
       do {
-        const res = await send(t, "s3", "GET", host, "/", { query: { "list-type": "2", prefix, ...(token ? { "continuation-token": token } : {}) } });
+        const res = await send(t, "s3", "GET", origin, root || "/", { query: { "list-type": "2", prefix, ...(token ? { "continuation-token": token } : {}) } });
         if (!res.ok) throw new Error(`S3 list ${prefix}: ${await s3Problem(res)}`);
         const xml = await res.text();
         for (const m of xml.matchAll(/<Key>([^<]*)<\/Key>/g)) keys.push(xmlText(m[1]!));
@@ -135,7 +143,7 @@ export function s3Store(bucket: string, t: AwsTarget): S3Store {
       return keys;
     },
     async delete(key) {
-      const res = await send(t, "s3", "DELETE", host, path(key));
+      const res = await send(t, "s3", "DELETE", origin, path(key));
       if (!res.ok) throw new Error(`S3 delete ${key}: ${await s3Problem(res)}`);
     },
   };
@@ -143,7 +151,7 @@ export function s3Store(bucket: string, t: AwsTarget): S3Store {
 
 /** The text of one Secrets Manager secret, its `SecretString`, read with GetSecretValue. Throws when it cannot be read. */
 export async function readSecret(id: string, t: AwsTarget): Promise<string> {
-  const res = await send(t, "secretsmanager", "POST", `secretsmanager.${t.region}.amazonaws.com`, "/", { headers: { "content-type": "application/x-amz-json-1.1", "x-amz-target": "secretsmanager.GetSecretValue" }, body: JSON.stringify({ SecretId: id }) });
+  const res = await send(t, "secretsmanager", "POST", `https://secretsmanager.${t.region}.amazonaws.com`, "/", { headers: { "content-type": "application/x-amz-json-1.1", "x-amz-target": "secretsmanager.GetSecretValue" }, body: JSON.stringify({ SecretId: id }) });
   let answer: { SecretString?: unknown; __type?: unknown } = {};
   try {
     answer = (await res.json()) as typeof answer;

@@ -2,7 +2,7 @@
 // examples, and the S3 store and the Secrets Manager read against a stand-in that checks every request's signature.
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { awsEncode, readSecret, s3Store, signV4 } from "../src/aws.ts";
+import { awsEncode, awsQuery, readSecret, s3Store, signV4 } from "../src/aws.ts";
 import { awsStandIn, BUCKET, CREDENTIALS, REGION } from "./aws-stand-in.ts";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -24,6 +24,12 @@ describe("Signature Version 4", () => {
     expect(signature(list)).toBe("34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7");
   });
 
+  it("orders the query by encoded name, then by value, as the canonical request wants", () => {
+    // sorting the joined pairs would put "a-b=1" first, since "-" sorts before "="
+    expect(awsQuery({ "a-b": "1", a: "2" })).toBe("a=2&a-b=1");
+    expect(awsQuery({ prefix: "dir/a b", "list-type": "2", "continuation-token": "1+2/3=" })).toBe("continuation-token=1%2B2%2F3%3D&list-type=2&prefix=dir%2Fa%20b");
+  });
+
   it("signs the session token of temporary credentials, which Lambda's are", () => {
     const h = signV4({ ...example, credentials: { ...example.credentials, sessionToken: "token" }, method: "GET", path: "/test.txt", headers: {}, payloadHash: sha256("") });
     expect(h["x-amz-security-token"]).toBe("token");
@@ -33,6 +39,17 @@ describe("Signature Version 4", () => {
 
 describe("the S3 store", () => {
   const target = (aws: ReturnType<typeof awsStandIn>, timeoutMs?: number) => ({ region: REGION, credentials: CREDENTIALS, fetch: aws.fetch, ...(timeoutMs ? { timeoutMs } : {}) });
+
+  it("reaches an S3-compatible server by path at its endpoint, its port in the signed host", async () => {
+    const sent: { url: string; headers: Record<string, string> }[] = [];
+    const store = s3Store("receipts", { region: "us-east-1", credentials: CREDENTIALS, fetch: async (input, init) => (sent.push({ url: String(input), headers: init!.headers as Record<string, string> }), new Response(null, { status: 200 })) }, { endpoint: "http://127.0.0.1:9000/" });
+    await store.put("dir/a b+c~d%.json", "{}");
+    await store.list("dir/");
+    expect(sent.map((s) => s.url)).toEqual(["http://127.0.0.1:9000/receipts/dir/a%20b%2Bc~d%25.json", "http://127.0.0.1:9000/receipts?list-type=2&prefix=dir%2F"]);
+    const [put] = sent;
+    const again = signV4({ method: "PUT", host: "127.0.0.1:9000", path: "/receipts/dir/a%20b%2Bc~d%25.json", headers: { "content-type": "application/json" }, payloadHash: sha256("{}"), service: "s3", region: "us-east-1", credentials: CREDENTIALS, at: new Date(`${put!.headers["x-amz-date"]!.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z")}`) });
+    expect(put!.headers.authorization).toBe(again.authorization);
+  });
 
   it("puts, reads, lists page by page, and deletes, every request signed as S3 checks it", async () => {
     const aws = awsStandIn();

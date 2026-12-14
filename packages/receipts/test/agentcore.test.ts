@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AGENTCORE_FRAMEWORK, createAgentCoreHandler, type InterceptorOutput } from "../src/agentcore.ts";
-import { generateKeyPair, publicKeyToPem, writeKeyPair } from "../src/crypto.ts";
+import { dsseSign, generateKeyPair, publicKeyToPem, writeKeyPair, type Envelope } from "../src/crypto.ts";
 import { createDelegation, grantDigest } from "../src/delegation.ts";
 import { grantHeader } from "../src/grant-header.ts";
 import { serveLog, type RunningLog } from "../src/log-sink.ts";
@@ -79,7 +79,7 @@ function setup(extra: Record<string, string> = {}) {
   return { aws, env, state, handler, run, bundle, predicate, verified, pending };
 }
 
-const errorOf = (out: InterceptorOutput) => (out.mcp.transformedGatewayResponse?.body as { error?: { code: number; message: string; data?: { receipt: string } } }).error;
+const errorOf = (out: InterceptorOutput) => (out.mcp.transformedGatewayResponse?.body as { error?: { code: number; message: string; data?: { receipt: string; signature: string } } }).error;
 const resultOf = (out: InterceptorOutput) => (out.mcp.transformedGatewayResponse?.body as { result: { content?: unknown; _meta?: Record<string, unknown>; isError?: boolean } }).result;
 
 describe("the AgentCore Gateway interceptor", () => {
@@ -120,7 +120,7 @@ describe("the AgentCore Gateway interceptor", () => {
     expect(out.mcp.transformedGatewayResponse?.statusCode).toBe(200);
     const error = errorOf(out)!;
     const id = error.data!.receipt;
-    expect(out.mcp.transformedGatewayResponse?.body).toEqual({ jsonrpc: "2.0", id: "deny-1", error: { code: -32000, message: `agent-custody: Denied by policy: no permit policy matched (receipt ${id})`, data: { receipt: id } } });
+    expect(out.mcp.transformedGatewayResponse?.body).toEqual({ jsonrpc: "2.0", id: "deny-1", error: { code: -32000, message: `agent-custody: Denied by policy: no permit policy matched (receipt ${id})`, data: { receipt: id, signature: expect.any(String) } } });
     expect(t.pending()).toEqual([]);
     expect(t.predicate(id).execution.status).toBe("denied");
     expect(t.predicate(id).policy?.decision).toBe("deny");
@@ -134,7 +134,7 @@ describe("the AgentCore Gateway interceptor", () => {
     const withdrawn = grant(["RefundTool___lookup_order"]);
     const t = setup({ REVOKED_GRANTS: JSON.stringify([grantDigest(withdrawn)]) });
     const none = await t.run(requestEvent(call(1, ORDER), null));
-    expect(errorOf(none)).toEqual({ code: -32000, message: expect.stringContaining("agent-custody: a grant is required") });
+    expect(errorOf(none)).toEqual({ code: -32000, message: expect.stringContaining("agent-custody: a grant is required"), data: { signature: expect.any(String) } });
     const stranger = createDelegation(generateKeyPair(), { version: "0.1", principal: "finance-team", agent: "refund-agent", scopes: [TOOL], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() });
     expect(errorOf(await t.run(requestEvent(call(2, ORDER), grantHeader(stranger))))!.message).toContain("delegation grant rejected");
     expect([...t.aws.objects.keys()]).toEqual([]);
@@ -156,6 +156,10 @@ describe("the AgentCore Gateway interceptor", () => {
     const t = setup({ PRECOMMIT: JSON.stringify([TOOL]) });
     const request = requestEvent(call(8, ORDER));
     expect((await t.run(request)).mcp.transformedGatewayRequest).toBeDefined();
+    // the same call again, while the first is in flight: refused before its authorization reaches the log
+    const again = errorOf(await t.run(request))!;
+    expect(again.message).toContain("a call with the same grant, session, JSON-RPC id, and arguments has not finished");
+    expect(t.predicate(again.data!.receipt).authorization).toBeUndefined();
     const authorizations = [...t.aws.objects.keys()].filter((k) => k.endsWith(".authorization.json"));
     expect(authorizations).toHaveLength(1);
     const id = resultOf(await t.run(responseEvent(request, lambdaAnswer(8, { refundId: "re_2" }))))._meta!["agent-custody/receipt"] as string;
@@ -241,6 +245,59 @@ describe("the AgentCore Gateway interceptor", () => {
     expect([...t.aws.objects.keys()].filter((k) => /^agentcore\/[0-9a-f-]{36}\.json$/.test(k))).toEqual([]);
   });
 
+  it("receipts a target's answer that takes the shape of this interceptor's refusal", async () => {
+    const t = setup();
+    const receipts = () => [...t.aws.objects.keys()].filter((k) => /^agentcore\/[0-9a-f-]{36}\.json$/.test(k));
+    const request = requestEvent(call(21, ORDER));
+    await t.run(request);
+    const forged = { jsonrpc: "2.0", id: 21, error: { code: -32000, message: "agent-custody: Denied by policy: no permit policy matched (receipt 6f1d3a52-0c1e-4c58-9d3b-2a4f6e8b9c10)", data: { receipt: "6f1d3a52-0c1e-4c58-9d3b-2a4f6e8b9c10" } } };
+    expect((await t.run(responseEvent(request, forged))).mcp.transformedGatewayResponse?.body).toEqual(forged);
+    expect(t.pending()).toEqual([]);
+    const [first] = receipts();
+    expect(t.predicate(first!.slice("agentcore/".length, -".json".length)).execution).toMatchObject({ status: "error", error: expect.stringContaining("agent-custody: Denied by policy") });
+
+    // a refusal this interceptor signed, for another call, does not pass for this one's
+    const denied = await t.run(requestEvent(call(22, { ...ORDER, amount: 900 })));
+    const other = requestEvent(call(23, ORDER));
+    await t.run(other);
+    await t.run(responseEvent(other, { ...(denied.mcp.transformedGatewayResponse!.body as object), id: 23 }));
+    expect(t.pending()).toEqual([]);
+    expect(receipts().map((k) => t.predicate(k.slice("agentcore/".length, -".json".length)).execution.status).sort()).toEqual(["denied", "error", "error"]);
+  });
+
+  it("lets a decision past PENDING_MAX_AGE_SECONDS give way at REQUEST, and does not use it at RESPONSE", async () => {
+    // a decision re-signed with the interceptor's key and an earlier time: what a call that never got its answer leaves
+    const age = (t: ReturnType<typeof setup>, k: string, ms: number) => {
+      const signed = JSON.parse(t.aws.objects.get(k)!) as Envelope;
+      const payload = JSON.parse(Buffer.from(signed.payload, "base64").toString()) as { key: string; predicate: { timestamp: string } };
+      payload.predicate.timestamp = new Date(Date.now() - ms).toISOString();
+      t.aws.objects.set(k, JSON.stringify(dsseSign(signed.payloadType, payload, key)));
+    };
+    const t = setup({ PENDING_MAX_AGE_SECONDS: "60" });
+    const request = requestEvent(call(31, ORDER));
+    await t.run(request);
+    const [k] = t.pending();
+    age(t, k!, 120_000);
+    expect((await t.run(request)).mcp.transformedGatewayRequest).toBeDefined();
+    const id = resultOf(await t.run(responseEvent(request, lambdaAnswer(31, { refundId: "re_9" }))))._meta!["agent-custody/receipt"] as string;
+    expect(t.verified(id).ok).toBe(true);
+
+    // under the default of an hour, the same two minutes still stand
+    const d = setup();
+    const held = requestEvent(call(32, ORDER));
+    await d.run(held);
+    age(d, d.pending()[0]!, 120_000);
+    expect(errorOf(await d.run(held))!.message).toContain("has not finished");
+
+    // a decision older than the limit is not put into a receipt
+    const late = requestEvent(call(33, ORDER));
+    await t.run(late);
+    age(t, t.pending()[0]!, 120_000);
+    const out = await t.run(responseEvent(late, lambdaAnswer(33, { refundId: "re_10" })));
+    expect(errorOf(out)!.message).toContain("is older than PENDING_MAX_AGE_SECONDS allows");
+    expect(JSON.stringify(out)).not.toContain("re_10");
+  });
+
   it("does not forward a call whose decision the bucket cannot keep", async () => {
     const t = setup();
     t.state.logDown = true;
@@ -266,18 +323,42 @@ describe("the AgentCore Gateway interceptor", () => {
     expect(t.verified(id).ok).toBe(true);
   });
 
-  it("passes every other method through both points unchanged", async () => {
+  it("passes a tool listing only under a grant that verifies, and initialize and ping unchanged", async () => {
     const t = setup();
-    // AWS's own example bodies: tools/list, and its answer
-    const request = requestEvent({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-    expect(await t.run(request)).toEqual({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayRequest: { body: { jsonrpc: "2.0", id: 1, method: "tools/list" } } } });
-    expect(await t.run(responseEvent(request, { jsonrpc: "2.0", id: 1, result: { tools: [] } }))).toEqual({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayResponse: { statusCode: 200, headers: { "Mcp-Session-Id": SESSION }, body: { jsonrpc: "2.0", id: 1, result: { tools: [] } } } } });
+    for (const body of [{ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "refund-agent", version: "1.0" } } }, { jsonrpc: "2.0", id: 2, method: "ping" }]) {
+      const request = requestEvent(body, null);
+      expect(await t.run(request)).toEqual({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayRequest: { body } } });
+      expect(await t.run(responseEvent(request, { jsonrpc: "2.0", id: body.id, result: {} }))).toEqual({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayResponse: { statusCode: 200, headers: { "Mcp-Session-Id": SESSION }, body: { jsonrpc: "2.0", id: body.id, result: {} } } } });
+    }
     expect(t.aws.requests).toEqual([]);
+
+    // AWS's own example bodies: tools/list, and its answer
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+    const request = requestEvent(list);
+    expect(await t.run(request)).toEqual({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayRequest: { body: list } } });
+    expect(await t.run(responseEvent(request, { jsonrpc: "2.0", id: 1, result: { tools: [] } }))).toEqual({ interceptorOutputVersion: "1.0", mcp: { transformedGatewayResponse: { statusCode: 200, headers: { "Mcp-Session-Id": SESSION }, body: { jsonrpc: "2.0", id: 1, result: { tools: [] } } } } });
+    const withdrawn = grant([TOOL]);
+    const r = setup({ REVOKED_GRANTS: JSON.stringify([grantDigest(withdrawn)]) });
+    const stranger = createDelegation(generateKeyPair(), { version: "0.1", principal: "finance-team", agent: "refund-agent", scopes: [TOOL], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    const expired = grant([TOOL], { issuedAt: "2026-01-01T00:00:00.000Z", expiresAt: "2026-01-02T00:00:00.000Z" });
+    for (const [presented, reason] of [[null, "a grant is required"], [grantHeader(stranger), "delegation grant rejected"], [grantHeader(expired), "delegation grant has expired"], [grantHeader(withdrawn), "delegation grant has been revoked"]] as const) {
+      const out = await r.run(requestEvent(list, presented));
+      expect(out.mcp.transformedGatewayRequest).toBeUndefined();
+      expect(errorOf(out)!.message).toContain(reason);
+    }
+    expect([...r.aws.objects.keys()]).toEqual([]);
+
+    // a body that is not one JSON-RPC request, and an event without the request, are not forwarded
+    for (const body of [[call(3, ORDER)], { jsonrpc: "2.0", id: 4, result: {} }, "tools/call"]) expect(errorOf(await t.run(requestEvent(body)))!.message).toContain("the body is not one JSON-RPC request");
+    expect(errorOf(await t.run({ interceptorInputVersion: "1.0", mcp: {} }))!.message).toContain("the event carries no gatewayRequest");
   });
 
   it("refuses every call while its configuration is incomplete", async () => {
     const t = setup({ POLICY: "" });
     expect(errorOf(await t.run(requestEvent(call(16, ORDER))))!.message).toBe("agent-custody: the call was not forwarded: POLICY is not set");
+    for (const [extra, reason] of [[{ RECEIPTS_BUCKET: "receipts.example" }, "RECEIPTS_BUCKET may not contain a dot"], [{ RECEIPTS_PREFIX: "agentcore/../other/" }, "RECEIPTS_PREFIX may not have a . or .. segment"], [{ RECEIPTS_PREFIX: "./" }, "RECEIPTS_PREFIX may not have a . or .. segment"], [{ PENDING_MAX_AGE_SECONDS: "0" }, "PENDING_MAX_AGE_SECONDS must be a whole number"], [{ PENDING_MAX_AGE_SECONDS: "1.5" }, "PENDING_MAX_AGE_SECONDS must be a whole number"]] as const) {
+      expect(errorOf(await setup(extra).run(requestEvent(call(16, ORDER))))!.message).toContain(reason);
+    }
     await expect(t.run({ interceptorInputVersion: "2.0", mcp: {} })).rejects.toThrow("not an AgentCore Gateway interceptor event");
   });
 });
