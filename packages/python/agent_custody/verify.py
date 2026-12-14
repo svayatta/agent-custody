@@ -469,7 +469,7 @@ def _under(path: list[str], prefix: tuple[str, ...]) -> bool:
 
 # What every check reads. A capture note may not name these, the object above them, or anything inside them.
 # The same rule as `noteProblem` in the TypeScript verifiers.
-STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"}
+STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"}
 STRUCTURAL_IN = {
     "approval": {"status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"},
     "request": {"argsDigest", "provenance"},
@@ -590,16 +590,22 @@ def _structural(statement: Any) -> str:
     if "strict" in p["issuer"] and not isinstance(p["issuer"]["strict"], bool):
         return "issuer.strict is not a boolean"
     principal = p.get("principal")
-    if not isinstance(principal, dict) or principal.get("provenance") not in ("attested", "claimed"):
+    if not isinstance(principal, dict) or principal.get("provenance") not in ("attested", "observed", "claimed"):
         return "principal has no provenance"
     if principal["provenance"] == "attested" and not (_is_str(principal.get("id")) and _is_str(principal.get("keyid"))):
         return "attested principal has no id and keyid"
+    if principal["provenance"] == "observed" and not _is_str(principal.get("id")):
+        return "observed principal has no id"
     if not isinstance(p.get("agent"), dict) or not _is_str(p["agent"].get("id")):
         return "agent id is not a string"
     if not isinstance(p.get("tool"), dict) or not _is_str(p["tool"].get("name")):
         return "tool name is not a string"
     if "delegation" in p and not (isinstance(p["delegation"], dict) and _is_envelope(p["delegation"].get("envelope"))):
         return "delegation has no envelope"
+    if "token" in p and not _is_token_record(p["token"]):
+        return "token is not an access token record"
+    if "token" in p and "delegation" in p:
+        return "a receipt carries a grant or an access token, not both"
     request = p.get("request")
     if not isinstance(request, dict) or "args" not in request or not _is_str(request.get("argsDigest")):
         return "request has no args and argsDigest"
@@ -635,6 +641,20 @@ def _structural(statement: Any) -> str:
         if not (isinstance(r, dict) and isinstance(r.get("original"), dict) and isinstance(r.get("lookup"), dict)):
             return "reconciliation has no original and lookup"
     return ""
+
+
+def _is_token_record(t: Any) -> bool:
+    """What the gateway or the door checked of an access token, never the token (isTokenRecord in src/verify.ts)."""
+    return (
+        isinstance(t, dict)
+        and all(_is_str(t.get(k)) for k in ("issuer", "subject", "clientId", "audience", "keyid"))
+        and isinstance(t.get("scopes"), list)
+        and all(_is_str(x) for x in t["scopes"])
+        and parse_instant(t.get("expiresAt")) is not None
+        and ("notBefore" not in t or parse_instant(t["notBefore"]) is not None)
+        and _is_size(t.get("clockSkewSeconds"))
+        and t.get("provenance") == "observed"
+    )
 
 
 def _approval_record_fault(a: Any) -> str:
@@ -864,7 +884,9 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
     add("issuer kind is known", kind in ("gateway", "sdk", "door", "egress", "guardian"), str(kind))
     add("issuer keyid matches signer", p["issuer"]["keyid"] in signers, p["issuer"]["keyid"][:12])
     if kind == "gateway":
-        add("gateway receipt carries a delegation", "delegation" in p)
+        # an access token's checks stand in for the delegation's
+        if "token" not in p:
+            add("gateway receipt carries a delegation", "delegation" in p)
         add("gateway receipt carries a policy decision", isinstance(p.get("policy"), dict))
     if kind == "door":
         add("door receipt carries a policy decision", isinstance(p.get("policy"), dict))
@@ -969,7 +991,44 @@ def _log_leaf(line: Any) -> Optional[bytes]:
     return None
 
 
+def _token_binds(p: dict) -> bool:
+    """The principal and the agent are the token's subject and client, observed, on a gateway or door receipt."""
+    t = p["token"]
+    return (
+        p["issuer"].get("kind") in ("gateway", "door")
+        and p["principal"]["provenance"] == "observed"
+        and p["principal"]["id"] == t["subject"]
+        and p["agent"].get("provenance") == "observed"
+        and p["agent"]["id"] == t["clientId"]
+    )
+
+
+def _token_valid_at(t: dict, at: Optional[float]) -> bool:
+    """Inside [notBefore, expiresAt), widened by the clock skew the issuer allowed (accessTokenProblem in src/access-token.ts)."""
+    if at is None:
+        return False
+    skew = t["clockSkewSeconds"]
+    return ("notBefore" not in t or at >= parse_instant(t["notBefore"]) - skew) and at < parse_instant(t["expiresAt"]) + skew
+
+
+def _token_checks(p: dict, add, must_be_in_window: bool) -> None:
+    # the gateway or the door checked the authorisation server's signature; the receipt does not hold the token, so no reader can again
+    t = p["token"]
+    add("access token binds principal and agent", _token_binds(p), f"subject {t['subject']}, client {t['clientId']}, from {t['issuer']}")
+    at = parse_instant(p.get("timestamp"))
+    inside = _token_valid_at(t, at)
+    if inside or not must_be_in_window:
+        add("access token valid at receipt time", at is not None, "" if inside else "outside the window, but the call was not forwarded")
+    else:
+        add("access token valid at receipt time", False, "a forwarded call outside the token's window")
+    if p["execution"]["status"] in ("executed", "failed"):
+        add("executed tool within token scope", p["tool"]["name"] in t["scopes"], p["tool"]["name"])
+
+
 def _delegation_checks(p: dict, trust: Trust, add, must_be_in_window: bool) -> None:
+    if "token" in p:
+        _token_checks(p, add, must_be_in_window)
+        return
     if "delegation" not in p:
         add("principal is claimed, not attested", p["principal"]["provenance"] == "claimed" and p["agent"].get("provenance") != "attested")
         return
@@ -1459,7 +1518,7 @@ def _reconciliation_checks(p: dict, bundle: dict, trust: Trust, report: Report, 
         and op.get("originalReceiptId") == q.get("receiptId")
         and p["receiptId"] != q.get("receiptId")
         and _same_operation(op, first)
-        and all(canonical_json(p.get(k)) == canonical_json(q.get(k)) for k in ("principal", "agent", "tool", "delegation"))
+        and all(canonical_json(p.get(k)) == canonical_json(q.get(k)) for k in ("principal", "agent", "tool", "delegation", "token"))
         and p["issuer"]["keyid"] == _at(q, ("issuer", "keyid"))
         and first_t is not None
         and t is not None
@@ -1538,15 +1597,20 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
     # the original is held to what the reader asks of the receipt, as an original receipt is
     if require_strict:
         _strict_checks(p["issuer"], bundle["treeHead"], trust, report.add)
-    links, fault, root_signers = _delegation_chain(_at(p, ("delegation", "envelope")), trust.principal) if "delegation" in p else (None, "no delegation", [])
-    report.add("delegation signature (principal key)", links is not None, fault)
-    if links is not None:
-        leaf = links[0]
-        principal = p["principal"]
-        report.add("delegation binds principal and agent", principal["provenance"] == "attested" and leaf["principal"] == principal["id"] and leaf["agent"] == p["agent"]["id"] and principal["keyid"] in root_signers)
-        t = parse_instant(p.get("timestamp"))
-        report.add("delegation valid at receipt time", t is not None and max(parse_instant(x["issuedAt"]) for x in links) <= t < min(parse_instant(x["expiresAt"]) for x in links))
-        report.add("executed tool within delegated scope", p["tool"]["name"] in leaf["scopes"])
+    if "token" in p:
+        report.add("access token binds principal and agent", _token_binds(p))
+        report.add("access token valid at receipt time", _token_valid_at(p["token"], parse_instant(p.get("timestamp"))))
+        report.add("executed tool within token scope", p["tool"]["name"] in p["token"]["scopes"])
+    else:
+        links, fault, root_signers = _delegation_chain(_at(p, ("delegation", "envelope")), trust.principal) if "delegation" in p else (None, "no delegation", [])
+        report.add("delegation signature (principal key)", links is not None, fault)
+        if links is not None:
+            leaf = links[0]
+            principal = p["principal"]
+            report.add("delegation binds principal and agent", principal["provenance"] == "attested" and leaf["principal"] == principal["id"] and leaf["agent"] == p["agent"]["id"] and principal["keyid"] in root_signers)
+            t = parse_instant(p.get("timestamp"))
+            report.add("delegation valid at receipt time", t is not None and max(parse_instant(x["issuedAt"]) for x in links) <= t < min(parse_instant(x["expiresAt"]) for x in links))
+            report.add("executed tool within delegated scope", p["tool"]["name"] in leaf["scopes"])
     paths = _note_paths(p)[0] or []
     report.add("captured commitments are well formed", all(is_commitment(_at(p, path)) for path in paths))
     args_withheld = any(_under(path, ("request", "args")) for path in paths)

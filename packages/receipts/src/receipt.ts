@@ -5,6 +5,7 @@ import type { InclusionProof } from "./log.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { UpstreamEvidence } from "./upstream.ts";
 import type { ApprovalRecord } from "./approval.ts";
+import type { AccessTokenRecord } from "./access-token.ts";
 export type { ApprovalRecord } from "./approval.ts";
 
 export const RECEIPT_TYPE = "application/vnd.in-toto+json";
@@ -71,10 +72,17 @@ export interface ReceiptPredicate {
   timestamp: string;
   /** `strict` is the gateway's own statement that it ran in strict mode: every call precommitted to a remote, hash-only log, and no outbox */
   issuer: { kind: IssuerKind; keyid: string; version: string; framework?: string; strict?: boolean };
-  principal: { id: string; keyid: string; provenance: "attested" } | { id: string | null; provenance: "claimed" };
+  /** `observed` only beside `token`: the token's subject, whom the authorisation server's signature vouched for */
+  principal: { id: string; keyid: string; provenance: "attested" } | { id: string; provenance: "observed" } | { id: string | null; provenance: "claimed" };
   agent: { id: string; provenance: Provenance };
-  /** Present on gateway receipts. Absent when the issuer had no signed grant to check against. */
+  /** Present on gateway receipts of a grant. Absent when the issuer had no signed grant to check against. */
   delegation?: { envelope: Envelope; provenance: "attested" };
+  /**
+   * Present in place of `delegation` when the call's authority was an OAuth access token: what the issuer checked of it,
+   * never the token. Observed, because the receipt does not hold the token, so a reader cannot check the authorisation
+   * server's signature again. No principal key signed anything.
+   */
+  token?: AccessTokenRecord & { provenance: "observed" };
   /** The gateway's payload-bound human approval check, when this tool requires approval. */
   approval?: ApprovalRecord;
   /** Correlation ids from the host, when it supplied any. Never checked, always claimed. */
@@ -125,7 +133,7 @@ export interface ReceiptPredicate {
 }
 
 /** What the gateway commits before a consequential call goes out: everything the receipt will say, except the outcome. */
-export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "approval" | "tool" | "request" | "facts" | "consumed" | "policy" | "capture" | "operation">;
+export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "token" | "approval" | "tool" | "request" | "facts" | "consumed" | "policy" | "capture" | "operation">;
 
 export interface AuthorizationStatement {
   _type: "https://in-toto.io/Statement/v1";

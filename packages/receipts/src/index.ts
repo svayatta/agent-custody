@@ -72,6 +72,7 @@ export * from "./operations.ts";
 export { takeLock } from "./lock.ts";
 export * from "./crypto.ts";
 export * from "./delegation.ts";
+export * from "./access-token.ts";
 export { base58btcDecode, base58btcEncode, DID_KEY_PREFIX, didKeyOf, publicKeyFromDidKey } from "./did-key.ts";
 export { AGENT_VERSION, compareVersions, DEFAULT_PASSPORT_SECONDS, EndpointSchema, MAX_AGENT_HISTORY, MAX_ENDPOINT_CHARS, MAX_PASSPORT_HEADER, MAX_PASSPORT_SECONDS, MAX_PROOF_CLOCK_SKEW_SECONDS, PASSPORT_HEADER, PASSPORT_TYPE, PassportSchema, REGISTRATION_PROOF_SECONDS, REGISTRY_DOCUMENT_PATH, issuePassport, parsePassportHeader, passportDigest, passportHeader, registrationMessage, registrationProof, verifyPassport } from "./registry.ts";
 export type { AgentEntry, Passport, PassportVerifyResult } from "./registry.ts";

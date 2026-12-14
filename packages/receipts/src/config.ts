@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { isAddressRange } from "./addresses.ts";
 import { agentOrigin, normalizeAuthority } from "./web-bot-auth.ts";
+import { ACCESS_TOKEN_ALGORITHMS, authorizationServerUrlProblem } from "./access-token.ts";
 
 function distance(a: string, b: string): number {
   const row = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -239,6 +240,23 @@ export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOn
   return out;
 }
 
+/** An authorisation server whose JWT access tokens (RFC 9068) are accepted in place of a grant, at a gateway over HTTP or at a door. */
+const OAuthSchema = strict({
+  /** the authorisation server's issuer identifier, exactly as its tokens' `iss`: https, or http to a loopback address, with no query or fragment */
+  issuer: z.string().refine((u) => authorizationServerUrlProblem(u) === null && !new URL(u).search && !new URL(u).hash, { message: "the issuer is an https URL, or http to a loopback address, with no credentials, query, or fragment" }),
+  /** this gateway's or door's resource identifier: a token is accepted only when its `aud` names it */
+  audience: z.string().min(1),
+  /** the signature algorithms accepted. Default RS256, which RFC 9068 asks every authorisation server to support */
+  algorithms: z.array(z.enum(ACCESS_TOKEN_ALGORITHMS)).min(1).default(["RS256"]),
+  /** how far the authorisation server's clock may be from this one, for `exp`, `nbf`, and `iat`. Default 60, at most 300 */
+  clockSkewSeconds: z.number().int().nonnegative().max(300).default(60),
+  /** one metadata or key set fetch's budget. Default 3000 */
+  timeoutMs: z.number().int().positive().default(3_000),
+  /** how long the metadata and key set are kept; a failed fetch is retried after 30 s. Default 300 */
+  cacheSeconds: z.number().int().positive().default(300),
+});
+export type OAuthConfig = z.infer<typeof OAuthSchema>;
+
 export const GatewayConfigSchema = strict({
   version: ConfigVersionSchema,
   identity: strict({ keyFile: z.string() }),
@@ -249,6 +267,8 @@ export const GatewayConfigSchema = strict({
   /** the one grant a stdio gateway serves; over HTTP each connection presents its own, and this is not needed */
   grantFile: z.string().optional(),
   trustedPrincipalKeys: z.array(z.string()).min(1),
+  /** over HTTP, a connection may present a JWT access token from this authorisation server in place of a grant */
+  oauth: OAuthSchema.optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */
@@ -358,6 +378,8 @@ export const DoorConfigSchema = strict({
   unmatchedRoute: z.string().min(1).default("other"),
   /** principal keys whose grants the door accepts as a passport: an arrival carrying one of their grants, in scope for its route, is `verified` */
   trustedPrincipalKeys: z.array(z.string()).default([]),
+  /** an arrival may present a JWT access token from this authorisation server in place of a grant: one in scope for its route is `verified`. The door then keeps any Bearer JWT in Authorization for itself and does not relay it */
+  oauth: OAuthSchema.optional(),
   /** agent registry keys (the key document at the registry's /.well-known/agent-custody-registry.json): an arrival that presents a passport one of them signed, and signs the request with the did:key the passport names, is `verified`. Needs `webBotAuth`, which checks the signature */
   trustedRegistryKeys: z.array(z.union([z.string().min(1), strict({ key: z.string().min(1), registry: z.string().url().refine((u) => /^https?:\/\//.test(u), { message: "registry is an http(s) URL" }) })])).default([]),
   /** a JSON file listing digests of revoked grant envelopes, the same file and format as the gateway's (`agent-custody revoke --config door.json` appends to it); re-read whenever it changes, checked on every arrival. A grant it lists, or one whose chain it lists, is `revoked` */

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { captureKeyFrom, createDelegation, createGateway, createIssuer, digestOf, dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, RECEIPT_META_KEY, verifyBundle, writeKeyPair, loadConfig, type ReceiptPredicate } from "@agent-custody/receipts";
 import { Ledger } from "../src/ledger.ts";
-import { buildActionPack, formatExplain, signActionPack, verifyActionPack } from "../src/explain.ts";
+import { buildActionPack, decodeStatement, formatExplain, signActionPack, verifyActionPack } from "../src/explain.ts";
 import { listReceipts, renderReceipt } from "../src/review.ts";
 
 const value = (r: any) => JSON.parse(r.content[0].text);
@@ -291,5 +291,17 @@ describe("negative verification cases for the explanation (#284)", () => {
     expect(text).toMatch(/DID ANYTHING DEPEND ON THIS\s+this call wrote no beliefs; nothing in the ledger descends from it/);
     expect(text).toMatch(/WHAT NEEDS REVERSAL\s+nothing/);
     await ledger.close();
+  });
+
+  it("says of a call made under an access token whose token it was, and that no principal key signed it", async () => {
+    const vectors = JSON.parse(readFileSync(join(import.meta.dirname, "../../receipts/vectors/receipts.json"), "utf8"));
+    const bundle = vectors.cases.find((c: { name: string }) => c.name === "gateway-token-executed").bundle;
+    const id = decodeStatement(bundle).predicate.receiptId;
+    const dir = mkdtempSync(join(tmpdir(), "explain-token-"));
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify(bundle));
+    const text = formatExplain(await buildActionPack(dir, id), null, false);
+    expect(text).toMatch(/^WHO\s+support-agent \(observed, the client of an access token from http:\/\/127\.0\.0\.1:\d+\)$/m);
+    expect(text).toMatch(/WHO AUTHORIZED IT\s+user_456, the subject of an access token from http:\/\/127\.0\.0\.1:\d+, valid to \S+ \(observed: the gateway checked the token's signature; no principal key signed anything\)/);
+    expect(text).toMatch(/WHAT WAS ALLOWED\s+tools customer\.lookup, the access token's scopes/);
   });
 });

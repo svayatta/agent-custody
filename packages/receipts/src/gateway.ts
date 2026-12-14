@@ -9,7 +9,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { strictRefusals, type FactConfig, type GatewayConfig, type UpstreamConfig } from "./config.ts";
+import { strictRefusals, type FactConfig, type GatewayConfig, type OAuthConfig, type UpstreamConfig } from "./config.ts";
+import { accessTokenProblem, createAccessTokenVerifier, type AccessTokenRecord } from "./access-token.ts";
 import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, type Envelope } from "./crypto.ts";
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
@@ -63,12 +64,41 @@ export interface Gateway {
   delegation: Delegation;
   /** sha256 over the grant's signed payload (`grantDigest` in delegation.ts): what `revoke` names */
   grantDigest: string;
-  /** null while the grant is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
+  /** null while the grant, or a session's access token, is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
   grantProblem(at?: string): string | null;
   /** the tools in the grant's scopes; throws, as a call refuses, when the grant is not in force (`grantProblem`) */
   listTools(): Promise<Tool[]>;
   handleCall(params: CallParams): Promise<CallToolResult>;
   close(): Promise<void>;
+}
+
+/** A session opened with an OAuth access token in place of a grant: its agent is the token's client, its principal the token's subject. */
+export interface TokenGateway extends Omit<Gateway, "delegation" | "grantDigest"> {
+  /** what the gateway checked of the token, as each receipt of the session records it */
+  token: AccessTokenRecord;
+  /** the token as presented, held in memory for this session's calls; never written to a receipt or a log */
+  accessToken: string;
+}
+
+/** Who a session acts for and what it may call: a grant, or an access token. */
+interface Authority {
+  /** how refusals name it: "delegation grant" or "access token" */
+  name: string;
+  /** where a tool outside `scopes` is said not to be */
+  scopesName: string;
+  principal: string;
+  agent: string;
+  scopes: string[];
+  /** the agents the policy decides for, root first: one, unless a grant was delegated */
+  chain: string[];
+  /** a delegated grant: no approval can count for it */
+  delegated: boolean;
+  problem(at?: string): string | null;
+  validAt(at: string): boolean;
+  /** the receipt's principal, agent, and grant or token */
+  head: Pick<ReceiptPredicate, "principal" | "agent" | "delegation" | "token">;
+  /** what the policy sees of it, beside the arguments and the facts */
+  context: { grant: { principal: string; scopes: string[]; chain: string[] } } | { token: { issuer: string; subject: string; clientId: string; scopes: string[] } };
 }
 
 /** Returns null when an optional lookup references a call argument that is absent. */
@@ -141,6 +171,10 @@ export interface GatewayHost {
   keyid: string;
   /** a session for this grant: the grant is verified against the trusted principal keys and its validity window first */
   open(grantEnvelope: Envelope): Gateway;
+  /** the authorisation server whose access tokens `openToken` accepts, from the config's `oauth`; absent when it accepts none */
+  oauth: OAuthConfig | undefined;
+  /** a session for this JWT access token, checked against `oauth` first; rejects, never with the token in its message, when the token is refused or cannot be checked */
+  openToken(accessToken: string): Promise<TokenGateway>;
   /** revokes a grant by its digest: every session under it refuses its next call, and no new session opens for it. Written to the config's revokedGrants file when there is one. */
   revoke(grantDigest: string): void;
   /** the digests revoked so far */
@@ -476,7 +510,63 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       if (!delegationValidAt(delegation, at)) return Date.parse(at) < Date.parse(delegation.issuedAt) ? "is not yet valid" : "has expired";
       return null;
     };
+    return {
+      ...session({
+        name: "delegation grant",
+        scopesName: "delegation scopes",
+        principal: delegation.principal,
+        agent: delegation.agent,
+        scopes: delegation.scopes,
+        chain: chainAgents,
+        delegated,
+        problem: grantProblem,
+        validAt: (at) => delegationValidAt(delegation, at),
+        head: {
+          principal: { id: delegation.principal, keyid: principalKeyid, provenance: "attested" },
+          agent: { id: delegation.agent, provenance: "attested" },
+          delegation: { envelope: grantEnvelope, provenance: "attested" },
+        },
+        context: { grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } },
+      }),
+      delegation,
+      grantDigest,
+    };
+  }
 
+  const tokens = cfg.oauth ? createAccessTokenVerifier(cfg.oauth, fetch) : undefined;
+  async function openToken(accessToken: string): Promise<TokenGateway> {
+    if (!tokens) throw new Error("access token rejected: this gateway's config has no oauth, so it accepts no access tokens");
+    const checked = await tokens.verify(accessToken);
+    if (!checked.ok) throw new Error(`access token rejected: ${checked.error}`);
+    const token = checked.token;
+    const problem = (at: string = new Date().toISOString()) => accessTokenProblem(token, at);
+    return {
+      ...session({
+        name: "access token",
+        scopesName: "access token's scopes",
+        principal: token.subject,
+        agent: token.clientId,
+        scopes: token.scopes,
+        chain: [token.clientId],
+        delegated: false,
+        problem,
+        validAt: (at) => problem(at) === null,
+        // the authorisation server's signature vouched for the subject and the client; the receipt cannot repeat that check
+        head: {
+          principal: { id: token.subject, provenance: "observed" },
+          agent: { id: token.clientId, provenance: "observed" },
+          token: { ...token, provenance: "observed" },
+        },
+        context: { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } },
+      }),
+      token,
+      accessToken,
+    };
+  }
+
+  /** The calls of one session, under one grant or one access token. */
+  function session(a: Authority): Omit<Gateway, "delegation" | "grantDigest"> {
+    const { chain: chainAgents, delegated, problem: grantProblem } = a;
     /** Every fact id an upstream has declared it served to this session, in order of first sight. A session is one agent under one grant. */
     const consumed: string[] = [];
     const noteServedFacts = (result: CallToolResult) => {
@@ -501,7 +591,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const modelClaim = params._meta?.[MODEL_META_KEY];
       // What the agent had been shown before this call; recorded before this call's own result is seen.
       const consumedNow = [...consumed];
-      const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: delegation.agent, [PRINCIPAL_META_KEY]: delegation.principal, [CHAIN_META_KEY]: chainAgents };
+      const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: a.agent, [PRINCIPAL_META_KEY]: a.principal, [CHAIN_META_KEY]: chainAgents };
 
       let facts: Record<string, FactRecord> = {};
       let factTemplates: Record<string, Record<string, string>> = {};
@@ -514,12 +604,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let approval: ApprovalRecord | undefined;
       let approvedWindow: { issuedAt: number; expiresAt: number } | undefined;
       const rule = approvalRule(tool);
-      const approvalBinding = { principal: delegation.principal, agent: delegation.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
+      const approvalBinding = { principal: a.principal, agent: a.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
       // Human in the loop: a protected call without an approval either takes the envelope an approver signed for
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
       // Only for a call the grant allows: nobody is asked to approve a call that would be refused regardless.
-      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !grantProblem(timestamp) && delegation.scopes.includes(tool)) {
+      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !grantProblem(timestamp) && a.scopes.includes(tool)) {
         try {
           const maxLifetimeSeconds = cfg.approvals.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
           const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }));
@@ -560,18 +650,18 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // The grant is enforced in every mode: a call outside its scopes, or after it expired or was revoked, is denied
       // and never forwarded, observe mode or not. Observe mode suspends the Cedar policy, nothing else.
       const problem = grantProblem(timestamp);
-      const inScope = delegation.scopes.includes(tool);
+      const inScope = a.scopes.includes(tool);
       if (problem) {
-        policy = { decision: "deny", reasons: [], errors: [`delegation grant ${problem}`], policyDigest: pDigest };
+        policy = { decision: "deny", reasons: [], errors: [`${a.name} ${problem}`], policyDigest: pDigest };
       } else if (!inScope) {
-        policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the delegation scopes`], policyDigest: pDigest };
+        policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the ${a.scopesName}`], policyDigest: pDigest };
       } else if (approvalProblem) {
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
         try {
           ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
-          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } };
+          const context = { args, facts: factValues, ...a.context };
           const decisions: PolicyDecision[] = [];
           for (const agentId of chainAgents) {
             const request = { agentId, tool, context };
@@ -601,9 +691,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         receiptId,
         timestamp,
         issuer: issuedBy,
-        principal: { id: delegation.principal, keyid: principalKeyid, provenance: "attested" as const },
-        agent: { id: delegation.agent, provenance: "attested" as const },
-        delegation: { envelope: grantEnvelope, provenance: "attested" as const },
+        ...a.head,
         tool: { name: tool, provenance: "observed" as const, ...(owner.has(tool) && upstreamConfigs.length > 1 ? { upstream: owner.get(tool)! } : {}) },
         request: { args, argsDigest: digestOf(args), provenance: "claimed" as const },
         facts,
@@ -620,7 +708,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           if (args[financial.currencyField] !== budget.currency) throw new Error(`operation currency must match budget ${budget.id}`);
           const amount = args[financial.amountField];
           if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount <= 0) throw new Error("operation amount must be a positive safe integer in minor units");
-          const reserved = operations!.reserve({ id: operationId, issuerKeyid: issuer.keyid, providerDigest: providerDigest(tool), principal: delegation.principal, agent: delegation.agent, tool, argsDigest: digestOf(args), budget: budget.id, currency: budget.currency, amount, limit: budget.limit, originalReceiptId: receiptId, unsent: { ...head, policy: { ...policy, provenance: "observed" } } });
+          const reserved = operations!.reserve({ id: operationId, issuerKeyid: issuer.keyid, providerDigest: providerDigest(tool), principal: a.principal, agent: a.agent, tool, argsDigest: digestOf(args), budget: budget.id, currency: budget.currency, amount, limit: budget.limit, originalReceiptId: receiptId, unsent: { ...head, policy: { ...policy, provenance: "observed" } } });
           operation = reserved.operation;
           createdOperation = reserved.created;
           head.operation = operationEvidence(operation, operation.status === "submitted" && !createdOperation ? "unknown" : operation.status);
@@ -697,7 +785,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         // withheld: nothing was forwarded
       } else if (late) {
         // the grant ran out, or was revoked, while the facts were gathered or the authorization logged
-        execution = { status: "withheld", reason: `the delegation grant ${late} before the call was forwarded`, provenance: "observed" };
+        execution = { status: "withheld", reason: `the ${a.name} ${late} before the call was forwarded`, provenance: "observed" };
       } else if (forward) {
         try {
           // The upstream learns which receipt this call is, and who the grant says is calling. An upstream that keeps
@@ -712,8 +800,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             const reason = approvedWindow && forwardMs < approvedWindow.issuedAt ? "approval is not yet valid" : "approval has expired";
             approval = { ...approval!, status: "denied", reason, approverKeyids: [] };
             execution = { status: "withheld", reason: `approval rejected before the call was forwarded: ${reason}`, provenance: "observed" };
-          } else if (!delegationValidAt(delegation, forwardAt)) {
-            execution = { status: "withheld", reason: "the delegation grant is outside its validity window before the call was forwarded", provenance: "observed" };
+          } else if (!a.validAt(forwardAt)) {
+            execution = { status: "withheld", reason: `the ${a.name} is outside its validity window before the call was forwarded`, provenance: "observed" };
           } else {
             attemptedOperation = !!operation;
             const result = await callUpstream(tool, args, { ...upstreamMeta, [OBSERVED_META_KEY]: observed, ...(operation ? { [OPERATION_META_KEY]: { id: operation.id, idempotencyKey: operation.idempotencyKey } } : {}) });
@@ -795,14 +883,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     }
 
     return {
-      agentId: delegation.agent,
-      delegation,
-      grantDigest,
+      agentId: a.agent,
       grantProblem,
       async listTools() {
         const problem = grantProblem();
-        if (problem) throw new Error(`delegation grant ${problem}`);
-        return advertised.filter((t) => delegation.scopes.includes(t.name));
+        if (problem) throw new Error(`${a.name} ${problem}`);
+        return advertised.filter((t) => a.scopes.includes(t.name));
       },
       handleCall,
       async close() {
@@ -829,6 +915,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   return {
     keyid: issuer.keyid,
     open,
+    oauth: cfg.oauth,
+    openToken,
     revoke,
     policyDigest: () => currentPolicy().digest,
     tools: () => advertised.map((t) => t.name),
@@ -876,7 +964,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         const predicate: ReceiptPredicate = {
           receiptId: randomUUID(), timestamp: new Date().toISOString(),
           issuer: issuedBy,
-          principal: initial.principal, agent: initial.agent, delegation: initial.delegation,
+          principal: initial.principal, agent: initial.agent, delegation: initial.delegation, ...(initial.token ? { token: initial.token } : {}),
           session: { id: null, toolUseId: null, provenance: "claimed" }, model: { id: null, provenance: "claimed" },
           tool: initial.tool, request: { args: lookup.args, argsDigest: digestOf(lookup.args), provenance: "claimed" },
           facts: {}, policy: { decision: "allow", reasons: ["reconciliation: the gateway read the provider record and evaluated no policy"], errors: [], policyDigest: currentPolicy().digest, provenance: "observed" },

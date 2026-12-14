@@ -32,6 +32,7 @@ import { createEgressHost, serveEgress } from "../src/egress.ts";
 import { loadEgressConfig } from "../src/config.ts";
 import { EGRESS_AGENT, EGRESS_SECRET, buildEgressFixture, connectThrough, proxyAuth, startEcho } from "./egress-fixture.ts";
 import { ACS_RECEIPT_KEY, createAcsGuardian, type AcsResponse } from "../src/acs.ts";
+import { startIssuer } from "./oauth-issuer.ts";
 
 const out = join(import.meta.dirname, "..", "vectors");
 const decode = (b: ReceiptBundle) => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
@@ -872,6 +873,53 @@ try {
     addCase({ name: "door-partner-wrong-key", description: "The same receipt with the principal's key offered as the engine's key: `fact partner signature (upstream key)` fails; everything else passes.", bundle: partnerOrders, ...D, upstreamKeys: ["door-principal"], log: dlog });
     addCase({ name: "resigned-door-partner-moved", description: "The signed verdict of one arrival pasted into another arrival's receipt, re-signed with the door's key. The signature binds the receipt it was made for, so `fact partner signature (upstream key)` fails with the engine's key given (and the log inclusion of the changed leaf).", bundle: resigned(partnerInvoices, doorKey, (st) => { st.predicate.facts.partner = decode(partnerOrders).predicate.facts.partner!; }), ...D, upstreamKeys: ["door-partner"], log: dlog });
   } finally { await door.close(); await dhost.close(); await partner.close(); await origin.close(); }
+}
+
+// ---- an OAuth access token in place of a grant, at the gateway and at the door: principal and agent observed ----
+{
+  const audience = "https://tools.example/mcp";
+  const as = await startIssuer(audience);
+  const origin = await startOrigin();
+  try {
+    const tfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-token-")));
+    key("token-gateway", tfx.gatewayPub);
+    const tcfg = JSON.parse(readFileSync(tfx.configFile, "utf8"));
+    writeFileSync(tfx.configFile, JSON.stringify({ ...tcfg, oauth: { issuer: as.issuer, audience } }));
+    const thost = await createGatewayHost(loadConfig(tfx.configFile));
+    const session = await thost.openToken(as.mint({ scope: "customer.lookup" }));
+    const lookup = await session.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
+    const outside = await session.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } });
+    await thost.close();
+    const tokenExecuted = bundleFile(tfx.receiptsDir, String(lookup._meta?.[RECEIPT_META_KEY]));
+    const tokenKey = loadPrivateKey(join(tfx.dir, "keys", "gateway.key"));
+    const T = { issuerKeys: ["token-gateway"], principalKeys: [] as string[], logKeys: [] as string[], log: logLines(tfx.logFile) };
+    addCase({ name: "gateway-token-executed", description: "A customer lookup through the gateway by a session opened with a JWT access token (RFC 9068) in place of a grant. The principal is the token's subject and the agent its client, both observed: the gateway checked the authorisation server's signature, and the receipt carries what it checked (`token`: issuer, subject, client, scopes, audience, expiry, clock skew, the key's id), never the token. No principal key is needed. The access token checks run and pass.", bundle: tokenExecuted, ...T });
+    addCase({ name: "gateway-token-out-of-scope", description: "The same session asks for a refund, which its token's scopes do not name. The gateway denies the call before any policy runs, and the receipt verifies.", bundle: bundleFile(tfx.receiptsDir, String(outside._meta?.[RECEIPT_META_KEY])), ...T });
+    addCase({ name: "resigned-token-principal-not-subject", description: "The executed token receipt re-signed with another principal: `access token binds principal and agent` fails (and the log inclusion of the changed leaf).", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.principal = { id: "someone-else", provenance: "observed" }; }), ...T });
+    addCase({ name: "resigned-token-principal-attested", description: "The executed token receipt re-signed with its principal marked attested by a key id. No principal key signed anything for a token: `access token binds principal and agent` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.principal = { id: "user_456", keyid: "0".repeat(64), provenance: "attested" }; }), ...T });
+    addCase({ name: "resigned-token-expired-executed", description: "The executed token receipt re-signed with the token's expiry an hour before the receipt's time, beyond the clock skew it records: an executed call outside the token's window fails `access token valid at receipt time`.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.token!.expiresAt = new Date(Date.parse(st.predicate.timestamp) - 3600_000).toISOString(); }), ...T });
+    addCase({ name: "resigned-token-tool-out-of-scope", description: "The executed token receipt re-signed with scopes that do not name the tool: `executed tool within token scope` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.token!.scopes = ["stripe.refund"]; }), ...T });
+    addCase({ name: "resigned-token-removed", description: "The executed token receipt re-signed without its token. A gateway receipt then needs a grant, and its observed principal is neither attested nor claimed: `gateway receipt carries a delegation` and `principal is claimed, not attested` fail.", bundle: resigned(tokenExecuted, tokenKey, (st) => { delete st.predicate.token; }), ...T });
+    addCase({ name: "resigned-token-and-delegation", description: "The executed token receipt re-signed with a grant beside its token. A receipt carries one or the other: `structural parts in clear` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.delegation = decode(executed).predicate.delegation; }), ...T });
+    addCase({ name: "resigned-token-withheld", description: "The executed token receipt re-signed with its token behind a commitment, named in the capture note. The token record is structural, never withheld: `structural parts in clear` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { (st.predicate as unknown as { token: unknown }).token = withhold(st.predicate.token).commitment; st.predicate.capture = { mode: "digest", withheld: [["token"]] }; }), ...T });
+
+    const tdfx = buildDoorFixture(mkdtempSync(join(tmpdir(), "vectors-door-token-")), origin.url, { oauth: { issuer: as.issuer, audience } });
+    key("token-door", tdfx.doorPub);
+    const tdhost = await createDoorHost(loadDoorConfig(tdfx.configFile));
+    const tdoor = await serveDoor(tdhost, { port: 0, log: () => {} });
+    try {
+      const refund = async (scope: string) => {
+        const res = await fetch(`${tdoor.url}/refunds`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${as.mint({ scope })}` }, body: JSON.stringify({ order: "o_t1", amount: 1000 }) });
+        await res.arrayBuffer();
+        return bundleFile(tdfx.receiptsDir, res.headers.get(RECEIPT_HEADER)!);
+      };
+      const inScope = await refund("refund");
+      const outOfScope = await refund("api");
+      const TD = { issuerKeys: ["token-door"], principalKeys: [] as string[], logKeys: [] as string[], log: logLines(tdfx.logFile) };
+      addCase({ name: "door-token-verified-executed", description: "An agent presents a JWT access token in scope for the refund route. The arrival is verified (`token: \"verified\"` in the arrival fact), the principal and agent are the token's subject and client, observed, and the refund is committed to the log and relayed without the token. The access token checks run and pass.", bundle: inScope, ...TD });
+      addCase({ name: "door-token-out-of-scope", description: "An agent presents a JWT access token whose scopes do not name the refund route. The arrival is a claim (`token: \"out-of-scope\"`), the refund is refused, and the receipt carries no token and verifies.", bundle: outOfScope, ...TD });
+    } finally { await tdoor.close(); await tdhost.close(); }
+  } finally { await origin.close(); await as.close(); }
 }
 
 // ---- the door answering a proxy's authz check: issuer kind "door", framework "authz", a decision and never a result ----

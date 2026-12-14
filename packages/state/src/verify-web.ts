@@ -480,14 +480,20 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
   add("authorization permits the original call", p.policy?.decision === "allow" ? Array.isArray(p.policy.errors) && p.policy.errors.length === 0 : p.policy?.decision === "deny" && p.policy.enforced === false);
   // the original is held to what the reader asks of the receipt, as an original receipt is
   if (opts.requireStrict) await strictChecks(p.issuer, bundle.treeHead, opts, add);
-  const del = p.delegation && await verifyDelegationChain(p.delegation.envelope, opts.principalKeys);
-  add("delegation signature (principal key)", !!del?.ok);
-  if (del?.ok) {
-    const d = del.delegation;
-    add("delegation binds principal and agent", d.principal === p.principal.id && d.agent === p.agent.id && p.principal.provenance === "attested" && p.principal.keyid === del.keyid);
-    const at = Date.parse(p.timestamp);
-    add("delegation valid at receipt time", !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at < Date.parse(d.expiresAt));
-    add("executed tool within delegated scope", d.scopes.includes(p.tool.name));
+  if (p.token) {
+    add("access token binds principal and agent", tokenBinds(p));
+    add("access token valid at receipt time", tokenValidAt(p.token, p.timestamp));
+    add("executed tool within token scope", p.token.scopes.includes(p.tool.name));
+  } else {
+    const del = p.delegation && await verifyDelegationChain(p.delegation.envelope, opts.principalKeys);
+    add("delegation signature (principal key)", !!del?.ok);
+    if (del?.ok) {
+      const d = del.delegation;
+      add("delegation binds principal and agent", d.principal === p.principal.id && d.agent === p.agent.id && p.principal.provenance === "attested" && p.principal.keyid === del.keyid);
+      const at = Date.parse(p.timestamp);
+      add("delegation valid at receipt time", !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at < Date.parse(d.expiresAt));
+      add("executed tool within delegated scope", d.scopes.includes(p.tool.name));
+    }
   }
   const getAt = (root: any, path: string[]) => path.reduce((v, k) => isObj(v) && Object.hasOwn(v, k) ? v[k] : undefined, root);
   const paths: string[][] = p.capture?.withheld ?? [];
@@ -540,7 +546,20 @@ const iso = (v: unknown) => {
   const days = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]!;
 };
-const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"]);
+/** mirrors isTokenRecord in src/verify.ts: what the issuer checked of an access token, never the token */
+const isTokenRecord = (t: unknown) =>
+  isObj(t) && typeof t.issuer === "string" && typeof t.subject === "string" && typeof t.clientId === "string" && typeof t.audience === "string" && typeof t.keyid === "string" &&
+  Array.isArray(t.scopes) && t.scopes.every((x: unknown) => typeof x === "string") && iso(t.expiresAt) && (t.notBefore === undefined || iso(t.notBefore)) &&
+  Number.isSafeInteger(t.clockSkewSeconds) && t.clockSkewSeconds >= 0 && t.provenance === "observed";
+/** mirrors tokenBinds in src/verify.ts: the principal and the agent are the token's subject and client, observed, on a gateway or door receipt */
+const tokenBinds = (p: any): boolean => !!p.token && (p.issuer.kind === "gateway" || p.issuer.kind === "door") && p.principal.provenance === "observed" && p.principal.id === p.token.subject && p.agent.provenance === "observed" && p.agent.id === p.token.clientId;
+/** mirrors accessTokenProblem in src/access-token.ts: inside [notBefore, expiresAt), widened by the clock skew the issuer allowed */
+const tokenValidAt = (t: any, at: string): boolean => {
+  const ms = Date.parse(at);
+  const skew = t.clockSkewSeconds * 1000;
+  return !Number.isNaN(ms) && (t.notBefore === undefined || ms >= Date.parse(t.notBefore) - skew) && ms < Date.parse(t.expiresAt) + skew;
+};
+const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"]);
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
 const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]) };
 const pathTextOf = (w: string[]) => w.map((s) => (/^[A-Za-z0-9_$-]+$/.test(s) ? s : JSON.stringify(s))).join(".");
@@ -581,6 +600,8 @@ export function structuralProblem(p: unknown): string | null {
   if (!isObj(p.facts) || Object.values(p.facts).some((f) => !isObj(f) || typeof f.tool !== "string")) return "facts is not a map of facts";
   if (p.consumed !== undefined && !isObj(p.consumed)) return "consumed is not an object";
   if (p.delegation !== undefined && (!isObj(p.delegation) || !isObj(p.delegation.envelope))) return "delegation is not a signed envelope";
+  if (p.token !== undefined && !isTokenRecord(p.token)) return "token is not an access token record";
+  if (p.token !== undefined && p.delegation !== undefined) return "a receipt carries a grant or an access token, not both";
   if (p.authorization !== undefined && (!isObj(p.authorization) || !isObj(p.authorization.envelope) || !isObj(p.authorization.treeHead) || !isObj(p.authorization.inclusion))) return "authorization is not a bundle";
   if (p.approval !== undefined) {
     const a = p.approval;
@@ -661,7 +682,8 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   }
 
   if (p.issuer.kind === "gateway") {
-    add("gateway receipt carries a delegation", p.delegation !== undefined);
+    // mirrors src/verify.ts: an access token's checks below stand in for the delegation's
+    if (!p.token) add("gateway receipt carries a delegation", p.delegation !== undefined);
     add("gateway receipt carries a policy decision", p.policy !== null);
   }
   if (p.issuer.kind === "door") add("door receipt carries a policy decision", p.policy !== null);
@@ -714,6 +736,18 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
       add("delegation valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant ${forwarded ? "had to be" : "need not have been"} in force`);
       add("executed tool within delegated scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${d.scopes.join(", ")}]`);
     }
+  } else if (p.token) {
+    // mirrors src/verify.ts: the gateway or the door checked the authorisation server's signature, which the receipt cannot repeat
+    const t = p.token;
+    const binds = tokenBinds(p);
+    add("access token binds principal and agent", binds, binds ? `subject ${t.subject}, client ${t.clientId}, from ${t.issuer}: the ${p.issuer.kind} checked the authorisation server's signature (key ${short(t.keyid)}), and the receipt does not hold the token, so the check cannot be repeated` : "on a gateway or door receipt, the principal and the agent must be the token's subject and client, observed");
+    const executed = p.execution.status === "executed" || p.execution.status === "failed";
+    const forwarded = executed || p.execution.status === "error";
+    const valid = tokenValidAt(t, p.timestamp);
+    const window = `${t.notBefore ?? "issued"} .. ${t.expiresAt}, ${t.clockSkewSeconds} s allowed for clock skew`;
+    add("access token valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? window : p.reconciliation ? "operator reconciliation; the original authorization's token window is checked separately" : `${window}; the call was ${p.execution.status}, so the token ${forwarded ? "had to be" : "need not have been"} in force`);
+    const inScope = t.scopes.includes(p.tool.name);
+    add("executed tool within token scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${t.scopes.join(", ")}]`);
   } else {
     add("principal is claimed, not attested", p.principal.provenance === "claimed", "no signed delegation in this receipt");
   }
@@ -871,7 +905,7 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
     add("reconciliation original evidence verifies", eligible && originalOk);
     const o = original?.operation;
     const op = p.operation;
-    const linked = !!o && !!op && !operationProblem(o) && ["submitted", "pending", "unknown"].includes(o.status) && o.originalReceiptId === original!.receiptId && op.originalReceiptId === original!.receiptId && p.receiptId !== original!.receiptId && (op.id === undefined || o.id === undefined || op.id === o.id) && op.idempotencyKey === o.idempotencyKey && op.lookupDigest === o.lookupDigest && canonicalize(op.budget) === canonicalize(o.budget) && canonicalize(p.principal) === canonicalize(original!.principal) && canonicalize(p.agent) === canonicalize(original!.agent) && canonicalize(p.tool) === canonicalize(original!.tool) && canonicalize(p.delegation) === canonicalize(original!.delegation) && p.issuer.keyid === original!.issuer.keyid && Date.parse(p.timestamp) >= Date.parse(original!.timestamp);
+    const linked = !!o && !!op && !operationProblem(o) && ["submitted", "pending", "unknown"].includes(o.status) && o.originalReceiptId === original!.receiptId && op.originalReceiptId === original!.receiptId && p.receiptId !== original!.receiptId && (op.id === undefined || o.id === undefined || op.id === o.id) && op.idempotencyKey === o.idempotencyKey && op.lookupDigest === o.lookupDigest && canonicalize(op.budget) === canonicalize(o.budget) && canonicalize(p.principal) === canonicalize(original!.principal) && canonicalize(p.agent) === canonicalize(original!.agent) && canonicalize(p.tool) === canonicalize(original!.tool) && canonicalize(p.delegation) === canonicalize(original!.delegation) && canonicalize(p.token) === canonicalize(original!.token) && p.issuer.keyid === original!.issuer.keyid && Date.parse(p.timestamp) >= Date.parse(original!.timestamp);
     add("reconciliation links the original operation", linked);
     add("reconciliation lookup matches authorization", !!o && (await digestOf(r.lookup)) === o.lookupDigest);
     const lookupArgs = region(["request", "args"]);

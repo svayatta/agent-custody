@@ -167,6 +167,39 @@ In the Docker image that is `/config/keys/principal.pub`, mounted read-only; on 
 
 `agent-custody init` in the Docker image writes a *demo* principal key under `/config/demo` so that you can try the gateway in a minute. Delete that directory before production, and make the real key where grants are issued.
 
+## An OAuth access token instead of a grant
+
+An agent that holds an OAuth access token from your authorisation server can present it when it connects, in place of a grant. Name the server in `oauth`:
+
+```json
+"oauth": {
+  "issuer": "https://auth.example.com",
+  "audience": "https://tools.example.com/mcp",
+  "algorithms": ["RS256"]
+}
+```
+
+The agent sends the token as `Authorization: Bearer <token>`. Grants still work beside it, and a gateway without `oauth` accepts grants only. [The door](door.md#an-oauth-access-token) takes the same block.
+
+**The profile.** The gateway accepts JWT access tokens as RFC 9068 defines them (JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens, October 2021). That is the profile this release follows, as of 14 December 2026. It finds the server's keys through the server's RFC 8414 metadata at `/.well-known/oauth-authorization-server`, or else through OpenID discovery at `/.well-known/openid-configuration`. The metadata must name the configured issuer exactly.
+
+| key | default | meaning |
+| --- | --- | --- |
+| `issuer` | required | the authorisation server's issuer identifier: an https URL, or http to a loopback address. A token must carry it as `iss`. |
+| `audience` | required | this gateway's resource identifier. A token's `aud` must include it. |
+| `algorithms` | `["RS256"]` | the signing algorithms accepted, from RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, and EdDSA. `none` and the HMAC algorithms are never accepted. |
+| `clockSkewSeconds` | `60` | the allowance for a difference between clocks on `exp`, `nbf`, and `iat`; at most 300. |
+| `timeoutMs` | `3000` | how long one read of the metadata or the keys may take. |
+| `cacheSeconds` | `300` | how long the metadata and the keys are kept. A token signed by a key that is not in the kept set makes the gateway read them again, at most once every 30 seconds. |
+
+**What is checked.** The token is signed by a key from the server's key set, with an algorithm that `algorithms` allows. Its `typ` is `at+jwt`. Its `iss` is `issuer`, its `aud` includes `audience`, `exp` has not passed, `nbf` (when present) has, and `iat` is not in the future, each with `clockSkewSeconds` allowed. It names a `sub` and a `client_id`. Its `scope` names the tools the session may call, as a grant's scopes do. The session ends when the token expires: the next request answers 403, and the agent connects again with a new token. Approvals work as they do under a grant.
+
+**It fails closed.** When the metadata or the keys cannot be read in time, are malformed, or name another issuer, the token is refused, and no session opens. Keys already read stay in use until `cacheSeconds` has passed. A token never appears in a receipt, a log line, or an error.
+
+**What the receipt says.** The principal is the token's `sub` and the agent is its `client_id`, both labelled `observed`. The `token` record names the issuer, the subject, the client, the scopes, the audience, the window, the clock skew allowed, and the id of the key that signed the token. It does not hold the token. The authorisation server's signature attests the subject, but a reader of the receipt cannot check that signature again without the token, so the receipt reports what the gateway checked. No principal key signed anything. The policy reads the token as `context.token` ([policies](policies.md)).
+
+**Not supported.** Encrypted tokens (JWE). Opaque tokens and token introspection (RFC 7662). Revoking a token before it expires: the gateway admits a token until its `exp`, and `revokedGrants` does not apply to it. Sender-constrained tokens (DPoP, RFC 9449; mutual TLS, RFC 8705): a token is a bearer credential, and anyone who holds it is its client until it expires. Token exchange (RFC 8693) and the `act` and `may_act` claims. The HMAC algorithms. Scopes given in `scp`, or in any form but the space-separated `scope` string. A replay check on `jti`. Tokens through the A2A server and the stdio gateway, which take grants only. The gateway config still needs `trustedPrincipalKeys`, even when every agent presents a token.
+
 ## In the Docker image
 
 The same `gateway.json` works in the [gateway image](https://github.com/svayatta/agent-custody/blob/main/deploy/gateway/README.md), with these rules:
@@ -233,5 +266,6 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `ENOENT … gateway.key` | the key file does not exist | `agent-custody keygen`, or let the container create it |
 | `EROFS` or a permission error on `receipts` | a writable path points into the read-only `/config` | use an absolute path under `/data` |
 | `403 delegation grant rejected: …` (an agent's connection) | the grant is expired, revoked, not signed by a trusted principal, or missing | issue a new grant, and check `trustedPrincipalKeys` |
+| `403 access token rejected: …` (an agent's connection) | the token is expired, for another audience or issuer, signed with an algorithm `algorithms` does not allow, or the authorisation server's metadata or keys could not be read | have the agent get a new token, check `oauth`, and check that the server answers at its metadata URL |
 
 The gateway image runs the static check every time it starts and does not start on an error (`GATEWAY_CHECK=advisory` prints the findings and starts anyway; `off` skips it), and the command exits 1 on an error, so it can gate a deploy. Run `agent-custody check --connect` first: it reports most of these together, instead of one at a time.

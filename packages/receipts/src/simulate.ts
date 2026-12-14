@@ -4,6 +4,7 @@ import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { isCommitment, pathText, restorePaths, under } from "./capture.ts";
 import { canonicalize, dsseVerify, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, DELEGATION_TYPE, delegationValidAt, grantChainAgents } from "./delegation.ts";
+import { accessTokenProblem } from "./access-token.ts";
 import { ARRIVAL_FACT, type Arrival } from "./door-core.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
 import { chainDecision, evaluate, policyDigest, type PolicyDecision } from "./policy.ts";
@@ -81,8 +82,8 @@ function gateProblem(p: ReceiptPredicate): string | null {
   // A Rego deny rule puts its own strings in errors, and its reason names the rule: the policy ran, whatever the strings say.
   if (p.policy?.reasons.some((r) => /^data\..+\.deny$/.test(r))) return null;
   const messages = Array.isArray(p.policy?.errors) ? p.policy.errors : [];
-  const gate = messages.find((s) => /^delegation grant /s.test(s)
-    || /^tool ".*" is not in the delegation scopes$/s.test(s)
+  const gate = messages.find((s) => /^(delegation grant|access token) /s.test(s)
+    || /^tool ".*" is not in the (delegation scopes|access token's scopes)$/s.test(s)
     || /^fact argument ".*" needs call argument ".*", which is missing$/s.test(s)
     || /^fact ".*" lookup via .* failed:/s.test(s));
   return gate ? `non-policy gate: ${gate}` : null;
@@ -197,8 +198,14 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     // the door decides as "unknown" unless it verified the arrival's agent, so a claimed name never satisfies a permit
     const arrival = p.issuer.kind === "door" ? p.facts[ARRIVAL_FACT]?.value as Partial<Arrival> | undefined : undefined;
     let agents = [p.issuer.kind !== "door" || arrival?.class === "verified" ? p.agent.id : "unknown"];
-    // a door receipt carries a grant only when the arrival presented one; the policy then saw context.grant, else not
-    if (p.issuer.kind === "gateway" || (p.issuer.kind === "door" && p.delegation)) {
+    // a receipt carries an access token, or at the door a grant, only when the call presented one; the policy then saw
+    // context.token or context.grant, else neither
+    if (p.token) {
+      if (p.token.subject !== p.principal.id || p.token.clientId !== p.agent.id) { skip("the recorded access token does not name this agent and principal"); continue; }
+      if (!p.token.scopes.includes(tool)) { skip("the tool is outside the recorded access token's scopes"); continue; }
+      if (accessTokenProblem(p.token, p.timestamp)) { skip("the recorded access token was outside its validity window at receipt time"); continue; }
+      context.token = { issuer: p.token.issuer, subject: p.token.subject, clientId: p.token.clientId, scopes: p.token.scopes };
+    } else if (p.issuer.kind === "gateway" || (p.issuer.kind === "door" && p.delegation)) {
       const envelope = p.delegation?.envelope;
       const grant = envelope?.payloadType === DELEGATION_TYPE ? decodeDelegation(envelope) : null;
       if (!grant || grant.agent !== p.agent.id || grant.principal !== p.principal.id) {

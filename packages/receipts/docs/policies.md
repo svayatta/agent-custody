@@ -8,12 +8,13 @@ For an intercepted call to tool `T` by the agent named in the grant:
 
 | Cedar slot | value |
 | --- | --- |
-| `principal` | `Agent::"<agent id from the grant>"`. For a [delegated grant](#delegated-grants), the policy decides one time for each agent in the chain. |
+| `principal` | `Agent::"<agent id from the grant>"`, or the `client_id` of an [access token](configuration.md#an-oauth-access-token-instead-of-a-grant). For a [delegated grant](#delegated-grants), the policy decides one time for each agent in the chain. |
 | `action` | `Action::"<T>"` |
 | `resource` | `Tool::"<T>"` |
 | `context.args` | the call's arguments, exactly as the agent sent them. **Provenance: claimed.** |
 | `context.facts` | results of the gateway's own upstream lookups configured in `facts`. In Cedar, a `null` field is left out, because Cedar has no null, so `context.facts.payment has description` is false when Stripe returned `"description": null`; a `null` inside a list denies the call, because leaving it out would move the elements after it. The receipt keeps the result as returned, and Rego and OPA policies see it unchanged. **Provenance: observed.** |
 | `context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` holds the agent id of each grant in the chain, and has one id for a grant that the principal signed. **Provenance: attested**; in `chain`, the principal attests only the first id. |
+| `context.token` | `{ issuer, subject, clientId, scopes }` from an [access token](configuration.md#an-oauth-access-token-instead-of-a-grant), present instead of `context.grant` when the session opened with a token. **Provenance: observed**: the gateway checked the authorisation server's signature, and the receipt does not hold the token. |
 
 No entity hierarchy or schema is loaded yet, so policies reason about `context` and the three identifiers above.
 
@@ -184,6 +185,7 @@ The input is the Cedar request with plain strings for the three identifiers:
 | `input.context.args` | the call's arguments. **Provenance: claimed.** |
 | `input.context.facts` | the gateway's own upstream lookups. **Provenance: observed.** |
 | `input.context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` is the list of agent ids in the chain, root first. **Provenance: attested**; in `chain`, the principal attests only the first id. |
+| `input.context.token` | `{ issuer, subject, clientId, scopes }` from an access token, present instead of `input.context.grant` when the session opened with one. **Provenance: observed.** |
 
 The policy declares `package agentcustody` and defines two rules:
 
@@ -309,7 +311,7 @@ Write one case per branch of every `when` clause, plus one for the missing-attri
 
 ## Simulating a policy against recorded history
 
-Use `policy simulate` before enforcing a tighter policy. It verifies local receipt bundles with your public keys, then evaluates the proposed Cedar text against the arguments and fact values each receipt recorded at call time. Gateway receipts also supply the principal and scopes from their signed delegation as `context.grant`; SDK receipts keep their original context of `args` and `facts: {}`. Replay runs offline, without fetching new facts or executing tools.
+Use `policy simulate` before enforcing a tighter policy. It verifies local receipt bundles with your public keys, then evaluates the proposed Cedar text against the arguments and fact values each receipt recorded at call time. Gateway receipts also supply the principal and scopes from their signed delegation as `context.grant`, or from their access token record as `context.token`; SDK receipts keep their original context of `args` and `facts: {}`. Replay runs offline, without fetching new facts or executing tools.
 
 ```bash
 agent-custody policy simulate --policy proposed.cedar --receipts receipts \
