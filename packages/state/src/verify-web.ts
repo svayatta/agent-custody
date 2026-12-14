@@ -554,7 +554,7 @@ const iso = (v: unknown) => {
 };
 const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"]);
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
-const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]) };
+const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]), resultPolicy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"]) };
 const pathTextOf = (w: string[]) => w.map((s) => (/^[A-Za-z0-9_$-]+$/.test(s) ? s : JSON.stringify(s))).join(".");
 /** Why a capture note is malformed or names a structural part, or null. */
 function noteProblem(note: unknown): string | null {
@@ -566,7 +566,7 @@ function noteProblem(note: unknown): string | null {
     if (note.withheld.some((o: unknown) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
     const head = path[0]!;
     // a structural part, the object above it, or a path inside it; the Python verifier applies the same rule
-    const named = STRUCTURAL_TOP.has(head) || (Object.hasOwn(STRUCTURAL_IN, head) && (path.length === 1 || STRUCTURAL_IN[head]!.has(path[1]!))) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path[1] === "upstream" && (path.length === 2 || path[2] === "provider")) || (head === "execution" && path[1] === "result" && path[2] === "isError");
+    const named = STRUCTURAL_TOP.has(head) || (Object.hasOwn(STRUCTURAL_IN, head) && (path.length === 1 || STRUCTURAL_IN[head]!.has(path[1]!))) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path[1] === "upstream" && (path.length === 2 || path[2] === "provider")) || (head === "execution" && path[1] === "result" && path[2] === "isError") || (head === "resultPolicy" && path[1] === "redaction" && !(path[2] === "fields" && path.length >= 4));
     if (named) return `the capture note names a structural part: ${pathTextOf(path)}`;
   }
   return null;
@@ -619,6 +619,12 @@ export function structuralProblem(p: unknown): string | null {
     if (typeof l.tool !== "string" || !l.tool.length || !isObj(l.args) || !path(l.statusPath) || !path(l.identityPath) || !statuses(l.confirmed) || !statuses(l.failed) || (l.confirmed as string[]).some((s) => (l.failed as string[]).includes(s))) return "reconciliation lookup is malformed or its terminal statuses overlap";
   }
   if (isObj(p.execution.upstream) && typeof p.execution.upstream.provider !== "undefined" && typeof p.execution.upstream.provider !== "string") return "execution.upstream.provider is not a string";
+  if (p.resultPolicy !== undefined) {
+    const r = p.resultPolicy;
+    if (!isObj(r) || (r.decision !== "allow" && r.decision !== "deny") || !Array.isArray(r.reasons) || typeof r.policyDigest !== "string" || (r.enforced !== undefined && typeof r.enforced !== "boolean") || r.provenance !== "observed" || !["delivered", "withheld", "redacted"].includes(r.outcome as string)) return "resultPolicy is not a decision on the result";
+    const x = r.redaction;
+    if (x !== undefined && (!isObj(x) || !isObj(x.fields) || x.decision !== "allow" || !Array.isArray(x.reasons) || typeof x.policyDigest !== "string")) return "resultPolicy.redaction is not a redaction";
+  }
   return null;
 }
 
@@ -987,6 +993,31 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
     const errors = isCommitment(p.policy.errors) || (Array.isArray(p.policy.errors) && p.policy.errors.length > 0);
     add("no policy errors on an allow", !(p.policy.decision === "allow" && errors));
   }
+  if (p.resultPolicy) {
+    // A result is decided on only once the call ran. The agent got the result on an allow, or on a deny that observe
+    // mode did not enforce; an enforced deny withheld it, or removed at least one field before the policy allowed the rest.
+    const r = p.resultPolicy;
+    const errors = isCommitment(r.errors) || (Array.isArray(r.errors) && r.errors.length > 0);
+    const removed = r.redaction ? Object.keys(r.redaction.fields).length : 0;
+    const consistent = executedOrFailed && (r.outcome === "delivered" ? !r.redaction && (r.decision === "allow" ? !errors : r.enforced === false) : r.decision === "deny" && r.enforced !== false && (r.outcome === "withheld" ? !r.redaction : removed > 0));
+    add("result decision consistent with outcome", consistent, `${r.decision}${r.enforced === false ? " (observe mode, not enforced)" : ""} -> ${r.outcome}${removed ? ` without ${removed} field(s)` : ""}, ${p.execution.status}`);
+    // What the agent did not get is a commitment the note names, never in clear: the result but for its error flag, what
+    // the upstream wrote beside it but for the provider's name, the decision's error text, and each removed field.
+    if (r.outcome === "withheld" || r.outcome === "redacted") {
+      const named = new Set((note?.withheld ?? []).map((w) => JSON.stringify(w)));
+      const valueAt = (path: string[]) => path.reduce<any>((o, k) => (isObj(o) && Object.hasOwn(o, k) ? o[k] : undefined), p);
+      const committed = (path: string[]) => named.has(JSON.stringify(path)) && isCommitment(valueAt(path));
+      const res = p.execution.result;
+      const upstream = p.execution.upstream;
+      const inClear = [
+        ...(committed(["execution", "result"]) ? [] : isObj(res) ? Object.entries(res).filter(([k, v]) => (k === "isError" ? typeof v !== "boolean" : !committed(["execution", "result", k]))).map(([k]) => `execution.result.${k}`) : ["execution.result"]),
+        ...(isObj(upstream) ? Object.keys(upstream).filter((k) => k !== "provider" && !committed(["execution", "upstream", k])).map((k) => `execution.upstream.${k}`) : []),
+        ...(Array.isArray(r.errors) && r.errors.length === 0 || committed(["resultPolicy", "errors"]) ? [] : ["resultPolicy.errors"]),
+        ...(r.redaction ? Object.keys(r.redaction.fields).filter((f) => !committed(["resultPolicy", "redaction", "fields", f])).map((f) => `resultPolicy.redaction.fields.${f}`) : []),
+      ];
+      add("result kept from the agent is withheld", inClear.length === 0, inClear.length ? `in clear: ${inClear.join(", ")}` : `the result${removed ? ` and ${removed} removed field(s)` : ""} committed`);
+    }
+  }
   if (p.reconciliation) {
     const r = p.reconciliation;
     // Refuse nesting before the recursive verifier is called; the original must be the first operation attempt.
@@ -1177,5 +1208,6 @@ export function formatReport(r: Result): string {
   const attestedAs = upstreamCheck?.ok ? (byProvider ? "attested (shared secret)" : "attested") : p.execution.provenance;
   const note = !hasUpstream ? "" : upstreamCheck ? (upstreamCheck.ok ? ` (${byProvider ? upstreamCheck.detail : `signed by upstream ${upstreamCheck.detail}`})` : " (upstream signature FAILED)") : byProvider ? " (carries a provider delivery; add the provider secret to check it)" : " (carries an upstream signature; add the upstream key to check it)";
   row("execution", attestedAs, `${p.reconciliation ? "provider read, " : ""}${p.execution.status}${note}`);
+  if (p.resultPolicy) row("result policy", p.resultPolicy.provenance, `${p.resultPolicy.decision}${p.resultPolicy.enforced === false ? " (observe mode, not enforced)" : ""} [${p.resultPolicy.reasons.join(",")}] -> ${p.resultPolicy.outcome}${p.resultPolicy.redaction ? ` without ${Object.keys(p.resultPolicy.redaction.fields).join(", ")}` : ""}`);
   return lines.join("\n");
 }

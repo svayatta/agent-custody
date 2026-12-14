@@ -267,6 +267,10 @@ const OperationsSchema = strict({
 });
 export type OperationsConfig = z.infer<typeof OperationsSchema>;
 export type OperationToolConfig = z.infer<typeof OperationToolSchema>;
+/** The most calls in the last 10 seconds (`burst`), 60 seconds (`minute`), and 24 hours (`day`), the call itself included. */
+const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), minute: z.number().int().positive().optional(), day: z.number().int().positive().optional() })
+  .refine((limit) => limit.burst !== undefined || limit.minute !== undefined || limit.day !== undefined, { message: "a rate limit names at least one of burst, minute, and day" });
+export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
 /** What strict mode refuses in a config, whether or not it is on: an empty list means the config can run strict. */
 export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOnly?: boolean | undefined; keys?: string[] | undefined } | undefined }): string[] {
@@ -289,6 +293,23 @@ export const GatewayConfigSchema = strict({
   /** the one grant a stdio gateway serves; over HTTP each connection presents its own, and this is not needed */
   grantFile: z.string().optional(),
   trustedPrincipalKeys: z.array(z.string()).min(1),
+  /**
+   * over HTTP, the origins of the browser pages the gateway serves, e.g. ["https://app.example.com"]. A request with any
+   * other Origin header gets 403, and with none listed so does every request that has one. A request without Origin is served
+   */
+  allowedOrigins: z.array(z.string().refine((o) => {
+    try {
+      const u = new URL(o);
+      return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && u.pathname === "/" && !u.search && !u.hash;
+    } catch {
+      return false;
+    }
+  }, { message: "an origin is http or https, a host, and a port if it is not the default, with no path, query, or credentials" }).transform((o) => new URL(o).origin)).optional(),
+  /**
+   * over HTTP, the Host values the gateway serves, each host or host:port (e.g. "gateway.example.com"), checked on any bind.
+   * Without it, the Host is checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the gateway's port are served
+   */
+  allowedHosts: z.array(z.string().refine((h) => /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) && URL.canParse(`http://${h}`), { message: "a Host is a name or an address, and a port if clients send one, with no scheme, path, wildcard, or spaces" }).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */
@@ -318,12 +339,25 @@ export const GatewayConfigSchema = strict({
   approvals: ApprovalsSchema.optional(),
   /** Durable idempotency, daily budget reservations, and provider reconciliation for financial operations. */
   operations: OperationsSchema.optional(),
+  /**
+   * Counts recent calls by agent and by tool and gives them to the policy as `context.rate`. A call that would take a
+   * count past a limit here is refused before the policy, in every mode. `tools` names a tool, or "*" for each tool
+   * without an entry of its own. With `{}` the gateway counts the calls and refuses none.
+   */
+  rateLimits: strict({ agent: RateLimitSchema.optional(), tools: z.record(z.string().min(1), RateLimitSchema).optional() }).optional(),
   /** a JSON file listing digests of revoked grant envelopes (`agent-custody revoke` appends to it); re-read whenever it changes, checked on every call */
   revokedGrants: z.string().min(1).optional(),
   /** private evidence: what the receipt file carries of each tool's arguments, result, and facts */
   capture: CaptureSchema.optional(),
   /** the environment variable holding the 32-byte key (hex or base64) that encrypts withheld fields in mode encrypted; read at startup, never in the file */
   captureKeyEnv: z.string().min(1).optional(),
+  /**
+   * Per tool: the policy decides a second time, on the upstream's result, before the agent gets it. On a deny the agent
+   * gets an error, or with `redact` the result without the fields at those dot paths, when the policy allows what is left.
+   */
+  resultPolicy: z.record(z.string().min(1), strict({
+    redact: z.array(z.string().min(1).max(512).refine((path) => path.split(".").every((part) => part.length > 0), { message: "a redact path must have nonempty dot-separated parts" })).min(1).optional(),
+  })).optional(),
   /**
    * "enforce" (the default when absent) denies what the policy denies. "observe" forwards every call the grant and required human approval allow and records the
    * decision the policy would have made, with `enforced: false` on the receipt: the way to run a new policy against
@@ -344,6 +378,12 @@ export const GatewayConfigSchema = strict({
   .superRefine((c, ctx) => { if (c.strict) for (const message of strictRefusals(c)) ctx.addIssue({ code: "custom", path: ["strict"], message }); })
   .refine((c) => !c.requirePrecommit || !c.log || c.precommit.length > 0 || !!c.strict, { message: "requirePrecommit is set and precommit is empty: name the consequential tools in precommit, or [\"*\"]" })
   .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" })
+  // a retry of a financial operation answers with the stored result, which no decision on the result would see
+  .refine((c) => !c.operations || !c.operations.tools.some((tool) => c.resultPolicy && Object.hasOwn(c.resultPolicy, tool.tool)), { message: "resultPolicy cannot name a financial operation tool: a retry answers with the stored result" })
+  // a fact lookup's answer goes into the policy's context and the receipt's facts, where no decision on the result sees it
+  .superRefine((c, ctx) => {
+    for (const fact of c.facts) if (c.resultPolicy && Object.hasOwn(c.resultPolicy, fact.tool)) ctx.addIssue({ code: "custom", path: ["resultPolicy", fact.tool], message: `fact "${fact.name}" looks up ${fact.tool}: its answers reach receipts as a fact, which no decision on the result sees; use a capture rule to keep them out of receipts` });
+  })
   // the IdP's token carries the action's digest unsalted, which would confirm a guess of withheld arguments
   .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;

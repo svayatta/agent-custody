@@ -354,7 +354,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
           unchanged: report.unchanged,
           reconciliations: report.reconciliations,
           complete: report.complete,
-          changes: report.changes.slice(0, 200).map((c) => ({ receiptId: c.receiptId, tool: c.tool, from: c.previous.decision, to: c.proposed.decision })),
+          changes: report.changes.slice(0, 200).map((c) => ({ receiptId: c.receiptId, tool: c.phase ? `${c.tool} (${c.phase})` : c.tool, from: c.previous.decision, to: c.proposed.decision })),
           changeCount: report.changes.length,
           skipped: report.skipped.slice(0, 50),
         },

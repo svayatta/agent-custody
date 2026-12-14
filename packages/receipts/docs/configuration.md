@@ -10,7 +10,7 @@ Who may use which tools, and where those tools live, is set in three files and a
 | --- | --- | --- | --- |
 | **The grant** | `<agent>.grant.json`, signed | the principal (the person or organisation delegating), with `agent-custody grant` | which agent may use which tool names, until when |
 | **The policy** | `policy.cedar` | the operator or security owner | whether this particular call, with these arguments and these facts, is allowed |
-| **The gateway config** | `gateway.json` | the operator | where the tools live (the upstreams), what the gateway looks up for itself (facts), which tools are consequential (`precommit`), where receipts and the log go |
+| **The gateway config** | `gateway.json` | the operator | where the tools live (the upstreams), what the gateway looks up for itself (facts), which tools are consequential (`precommit`), where receipts and the log go, and, over HTTP, which browser origins and host names it serves |
 | **Credentials** | environment variables | the operator | the tokens the gateway uses to reach the tools; never in a file, never in an agent |
 
 The agent configures none of them. It connects to the gateway as an MCP server, presents its grant, and sees only the tools the grant names.
@@ -25,10 +25,11 @@ For each call, in this order, and a refusal at any step is a signed receipt:
 
 1. **The grant** is valid, signed by a trusted principal, inside its window, and not revoked.
 2. **The tool** is one of the grant's scopes.
-3. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config).
-4. **The policy** permits the call: Cedar, a Rego file, or an OPA server ([policies.md](policies.md#rego)). Nothing permitting it means deny.
-5. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
-6. **The call** is forwarded to the upstream that owns the tool.
+3. **The rate limits** in `rateLimits`, when there are any, have room for the call ([usage.md](usage.md#rate-limits)).
+4. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config).
+5. **The policy** permits the call: Cedar, a Rego file, or an OPA server ([policies.md](policies.md#rego)). Nothing permitting it means deny.
+6. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
+7. **The call** is forwarded to the upstream that owns the tool.
 
 The one thing that ties all of it together is the **tool name**. The grant's scopes, the policy's `action == Action::"..."`, `facts`, and `precommit` all name the tools the upstreams offer, so a name that is spelled differently in one place is a rule that never applies.
 
@@ -186,6 +187,15 @@ The same `gateway.json` works in the [gateway image](https://github.com/svayatta
 
 - `docker run ... <image> init` writes a starter config into an empty `/config`. [The gateway README](https://github.com/svayatta/agent-custody/blob/main/deploy/gateway/README.md) has the whole run, and the limits of a shared gateway.
 
+## Browsers and host names over HTTP
+
+With `--http`, the gateway checks two headers of every request to `/mcp` before it reads the grant, against DNS rebinding. Both are in the config, and both are read at start.
+
+- **`allowedOrigins`**: the origins of the browser pages that may use the gateway, such as `"allowedOrigins": ["https://app.example.com"]`. A browser sends an `Origin` header; SDK and command-line MCP clients send none, and are served as before. A request whose `Origin` is not in the list gets `403`. Without the list, every request with an `Origin` gets `403`, so a browser-based MCP client works only once its origin is listed. The `Origin` must be as a browser sends it: the scheme, the host, and the port only when it is not the default, in any case. One with a path, a query, or a fragment gets `403`. Only `http` and `https` origins can be listed, so a client whose `Origin` is of another scheme, or is `null`, cannot be allowed: a browser extension (`chrome-extension://…`), a VS Code webview (`vscode-webview://…`), or a page opened from a file (`file://`), which sends `null`. The gateway sends no CORS headers: a page on another origin also needs a proxy in front of the gateway that answers the browser's preflight.
+- **`allowedHosts`**: the `Host` values the gateway serves, such as `"allowedHosts": ["gateway.example.com", "gateway:8790"]`, each a name or address with its port when the clients' URL has one. An entry with a scheme, a path, a wildcard, or a space is a config error. When the gateway binds a loopback address (`--host 127.0.0.1`, the default), it serves `127.0.0.1`, `localhost`, and `[::1]` at its port, and the names in `allowedHosts`. When it binds any other address, as the image does with `0.0.0.0`, it checks the `Host` only when `allowedHosts` is set. Set, the list is enforced on any bind, so it must name every host that clients use: in the compose example, `gateway:8790` for agents on the compose network and `127.0.0.1:8790` for the published port.
+
+A reverse proxy on the same machine as a gateway bound to loopback may pass the client's `Host` on; Caddy and Traefik do by default. Add that name to `allowedHosts`, or have the proxy send the gateway's own address as the `Host`. `GET /health` is not checked, so health probes are not affected.
+
 ## Check it before you start it
 
 `agent-custody check --config gateway.json` reads the config the way the gateway would and reports what would go wrong at startup:
@@ -209,8 +219,9 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | the grant the config names verifies, and is inside its window | error, and a warning near expiry |
 | a remote log with an empty `precommit` | warning: a log outage after a call puts its receipt in the outbox, so the side effect is in the log only after the outbox is appended. Not reported under `strict`, which precommits every tool |
 | what [strict mode](usage.md#strict-mode) would refuse: a local log, a remote log that is not `hashOnly`, one without `keys` | with `"strict": true`, **error**: the gateway does not start; without it, listed under `strict` as what turning it on would refuse |
+| what the HTTP gateway does with a browser's `Origin` and with the `Host` (`allowedOrigins`, `allowedHosts`), and that the `Host` check is off on a bind that is not loopback while `allowedHosts` is not set | reported under `allowedOrigins` and `allowedHosts`; an entry that is not an origin, an entry that is not a host, or an empty `allowedHosts`, is a config **error** |
 
-With **`--connect`** it also starts the upstreams, which is where an unreachable server or **two upstreams offering the same tool** shows up, prints the tools they offer, and compares every tool name in `precommit`, `facts`, `approvals`, `operations`, and the grant's scopes with that list. A name in `precommit`, `facts`, `approvals`, or `operations` that no upstream offers is an **error** (for `precommit` it means the tool you meant is forwarded before it is logged); a grant scope that names nothing is a warning. `--connect` starts your stdio upstreams and may create the receipts directory. It exits 1 on any error, so it can gate a deploy.
+With **`--connect`** it also starts the upstreams, which is where an unreachable server or **two upstreams offering the same tool** shows up, prints the tools they offer, and compares every tool name in `precommit`, `facts`, `approvals`, `operations`, `resultPolicy`, and the grant's scopes with that list. A name in `precommit`, `facts`, `approvals`, `operations`, or `resultPolicy` that no upstream offers is an **error** (for `precommit` it means the tool you meant is forwarded before it is logged); a grant scope that names nothing is a warning. `--connect` starts your stdio upstreams and may create the receipts directory. It exits 1 on any error, so it can gate a deploy.
 
 **A console for all of this.** [The gateway console](console.md) shows the same config, the tools, and the check in a browser, and edits the policy with a replay of recorded calls before it saves.
 
@@ -230,8 +241,16 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `strict mode needs log.hashOnly` | `"strict": true` with a log that would receive whole receipts | add `"hashOnly": true` to `log` |
 | `strict mode needs log.keys` | `"strict": true` with the log's key not pinned | add the log's public key file to `log.keys` |
 | `fact "f" uses tool t, which precommit names as consequential` | a fact lookup must be a read | use a read tool for the fact |
+| `resultPolicy names "t", which no upstream offers` | a tool in `resultPolicy` that no upstream offers; the tool meant would answer with no decision on its result | correct the name |
+| `resultPolicy cannot name a financial operation tool` | a tool in both `resultPolicy` and `operations`: a retry answers with the stored result, which no decision on the result would see | take the tool out of one of them |
+| `fact "f" looks up t: its answers reach receipts as a fact, which no decision on the result sees` | a tool in `resultPolicy` that a fact looks up: the fact's answers go into the policy's context and the receipts of the calls it is for, unseen by the decision on the result | take the tool out of `resultPolicy`, or give the fact its own tool; a capture rule on the calls' `facts` keeps the answers out of receipts in clear |
 | `ENOENT … gateway.key` | the key file does not exist | `agent-custody keygen`, or let the container create it |
 | `EROFS` or a permission error on `receipts` | a writable path points into the read-only `/config` | use an absolute path under `/data` |
 | `403 delegation grant rejected: …` (an agent's connection) | the grant is expired, revoked, not signed by a trusted principal, or missing | issue a new grant, and check `trustedPrincipalKeys` |
+| `allowedOrigins.0: an origin is http or https, …` | an entry with a path, a query, or credentials; one of another scheme, such as `chrome-extension://…`; or `null` | write the origin alone: `https://app.example.com`. An origin of another scheme cannot be listed |
+| `allowedHosts.0: a Host is a name or an address, …` | an entry with a scheme (`https://…`), a path, a wildcard (`*.example.com`), or a space | write the name alone, with the port if clients send one: `gateway.example.com`, `gateway:8790` |
+| `allowedHosts: list at least one Host, or leave allowedHosts out` | an empty list | name the hosts that clients use, or remove the key |
+| `403 the origin … may not use this gateway` (a browser client's connection) | the client sends an `Origin` that `allowedOrigins` does not list. A browser extension, a VS Code webview, or a page opened from a file sends one that cannot be listed | add the origin to `allowedOrigins`, and restart |
+| `403 the Host … is not a name of this gateway` (a connection) | on a loopback bind, the `Host` is not a loopback name at the gateway's port; or `allowedHosts` does not list it | add the name that clients use to `allowedHosts`, and restart. Behind a proxy, you can instead have the proxy send the gateway's own address |
 
 The gateway image runs the static check every time it starts and does not start on an error (`GATEWAY_CHECK=advisory` prints the findings and starts anyway; `off` skips it), and the command exits 1 on an error, so it can gate a deploy. Run `agent-custody check --connect` first: it reports most of these together, instead of one at a time.

@@ -1,6 +1,6 @@
 // Cedar policy evaluation. Fails closed: any evaluation error is a deny.
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
-import { sha256Hex } from "./crypto.ts";
+import { canonicalize, sha256Hex } from "./crypto.ts";
 
 export interface PolicyDecision {
   decision: "allow" | "deny";
@@ -153,6 +153,98 @@ export function cedarFactValue(value: unknown, path = "facts"): { value: unknown
   return { value };
 }
 
+/**
+ * Why a JSON text reads differently to the policy than to the agent, which gets the text: a key twice in one object,
+ * where JSON.parse keeps the last, or a number that JSON.parse cannot hold: one that is not finite once read, such as
+ * 1e400, one above 2^53 - 1 in magnitude, whose integer part may have been rounded, or one with a non-zero digit before
+ * its exponent that reads as 0, such as 1e-400. A number written another way with the same value, such as 12.50 or 1e2,
+ * reads the same. Undefined when there is no such difference. The text must parse.
+ */
+function ambiguousJson(text: string): string | undefined {
+  const frames: { keys?: Set<string>; atKey: boolean }[] = [];
+  const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  for (let i = 0; i < text.length; ) {
+    const c = text[i]!;
+    const top = frames[frames.length - 1];
+    if (c === '"') {
+      let end = i + 1;
+      while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      if (top?.keys && top.atKey) {
+        const key = JSON.parse(text.slice(i, end + 1)) as string;
+        if (top.keys.has(key)) return `the result's JSON has the key ${JSON.stringify(key)} twice in one object`;
+        top.keys.add(key);
+        top.atKey = false;
+      }
+      i = end + 1;
+    } else if (c === "-" || (c >= "0" && c <= "9")) {
+      number.lastIndex = i;
+      const token = number.exec(text)![0];
+      const n = Number(token);
+      const why = !Number.isFinite(n) ? "is not finite once read" : Math.abs(n) > Number.MAX_SAFE_INTEGER ? "is above 2^53 - 1 in magnitude" : n === 0 && /[1-9]/.test(token.split(/[eE]/)[0]!) ? "reads as 0" : undefined;
+      if (why) return `the result's JSON has the number ${token.length > 40 ? `${token.slice(0, 40)}…` : token}, which ${why}`;
+      i += token.length;
+    } else {
+      if (c === "{") frames.push({ keys: new Set(), atKey: true });
+      else if (c === "[") frames.push({ atKey: false });
+      else if (c === "}" || c === "]") frames.pop();
+      else if (c === "," && top?.keys) top.atKey = true;
+      i++;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * What the policy reads of a tool result, as `context.result`: the error flag, and the value of its one text item,
+ * JSON when it parses, or of its structured content. A result the policy could read only in part, or otherwise than
+ * the agent, is an error: more than one content item, an item that is not text, structured content that differs from
+ * the text, or JSON with a key twice in one object or a number that is not finite once read, above 2^53 - 1 in
+ * magnitude, or non-zero as written and 0 once read.
+ */
+export function resultInput(result: { content?: unknown; structuredContent?: unknown; isError?: unknown }): { isError: boolean; value: unknown } | { error: string } {
+  const content = Array.isArray(result.content) ? result.content : [];
+  if (content.length > 1) return { error: `the result has ${content.length} content items, and the policy reads one text item` };
+  const item = content[0] as { type?: unknown; text?: unknown } | undefined;
+  if (item && (item.type !== "text" || typeof item.text !== "string")) return { error: `the result's content is ${JSON.stringify(item.type)}, and the policy reads text` };
+  let value: unknown = null;
+  if (item) {
+    let parsed = true;
+    try {
+      value = JSON.parse(item.text as string);
+    } catch {
+      parsed = false;
+      value = item.text;
+    }
+    const ambiguous = parsed ? ambiguousJson(item.text as string) : undefined;
+    if (ambiguous) return { error: ambiguous };
+  }
+  if (result.structuredContent !== undefined) {
+    if (item && canonicalize(value) !== canonicalize(result.structuredContent)) return { error: "the result's structured content differs from its text, and the policy reads one value" };
+    value = result.structuredContent;
+  }
+  return { isError: result.isError === true, value };
+}
+
+/** The value without the fields at the dot paths, through own properties of objects, never arrays; and each removed value by its path. */
+export function redactFields(value: unknown, paths: readonly string[]): { value: unknown; removed: Record<string, unknown> } {
+  // a field named __proto__ is a field
+  const set = (o: Record<string, unknown>, k: string, v: unknown) => Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+  const removed: Record<string, unknown> = {};
+  const without = (v: unknown, parts: string[], path: string): unknown => {
+    if (!v || typeof v !== "object" || Array.isArray(v) || !Object.hasOwn(v, parts[0]!)) return v;
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (k !== parts[0]) set(out, k, x);
+      else if (parts.length > 1) set(out, k, without(x, parts.slice(1), path));
+      else set(removed, path, x);
+    }
+    return out;
+  };
+  let out = value;
+  for (const path of paths) out = without(out, path.split("."), path);
+  return { value: out, removed };
+}
+
 interface ParsedPolicy {
   /** the id the policy set is preparsed under in cedar-wasm; unused when parseErrors is non-empty */
   slot: string;
@@ -206,12 +298,20 @@ export function evaluate(policyText: string, req: PolicyRequest): PolicyDecision
   const digest = policy.digest;
   const reserved = reservedCedarForm(req.context.args);
   if (reserved) return { decision: "deny", reasons: [], errors: [`argument ${reserved} uses a reserved Cedar form; arguments are data, never entities or extension values`], policyDigest: digest };
+  // a result can repeat what the agent wrote, through a tool that stores or echoes it
+  const reservedInResult = reservedCedarForm(req.context.result, "result");
+  if (reservedInResult) return { decision: "deny", reasons: [], errors: [`${reservedInResult} uses a reserved Cedar form; a result is data, never entities or extension values`], policyDigest: digest };
   if (policy.parseErrors.length > 0) return { decision: "deny", reasons: [], errors: [...policy.parseErrors], policyDigest: digest };
   let context = req.context as Record<string, unknown>;
   if (context.facts !== undefined) {
     const facts = cedarFactValue(context.facts);
     if ("nullAt" in facts) return { decision: "deny", reasons: [], errors: [`${facts.nullAt} is null inside a list, which Cedar cannot read; the call is denied rather than the list compacted`], policyDigest: digest };
     context = { ...context, facts: facts.value };
+  }
+  if (context.result !== undefined) {
+    const result = cedarFactValue(context.result, "result");
+    if ("nullAt" in result) return { decision: "deny", reasons: [], errors: [`${result.nullAt} is null inside a list, which Cedar cannot read; the result is denied rather than the list compacted`], policyDigest: digest };
+    context = { ...context, result: result.value };
   }
   const answer = cedar.statefulIsAuthorized({
     principal: { type: "Agent", id: req.agentId },

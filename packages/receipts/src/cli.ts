@@ -506,8 +506,9 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       if (values.http) {
-        const host = await createGatewayHost(loadConfig(values.config), { autoFlush: true });
-        const running = await serveHttp(host, { port: Number(values.port), host: values.host, idleMs: Number(values["idle-minutes"]) * 60_000 });
+        const cfg = loadConfig(values.config);
+        const host = await createGatewayHost(cfg, { autoFlush: true });
+        const running = await serveHttp(host, { port: Number(values.port), host: values.host, idleMs: Number(values["idle-minutes"]) * 60_000, allowedOrigins: cfg.allowedOrigins, allowedHosts: cfg.allowedHosts });
         console.error(`agent-custody gateway: ${running.url} keyid=${host.keyid} one session per grant; GET /health`);
         await untilStopped();
         await running.close();

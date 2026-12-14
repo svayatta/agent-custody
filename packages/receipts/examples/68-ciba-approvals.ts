@@ -1,5 +1,5 @@
 // Aspect: approvals through the enterprise IdP, by OpenID CIBA. Source: src/approval-idp.ts, src/gateway.ts, src/verify.ts
-// Run:    node examples/66-ciba-approvals.ts
+// Run:    node examples/68-ciba-approvals.ts
 //
 // A refund needs a person's approval, and the person answers through the company's identity provider, not with a key
 // of their own. The gateway holds the call and asks the IdP to authenticate the approver named in the config, with the
@@ -54,7 +54,7 @@ const idp = createServer((req, res) => {
 await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${(idp.address() as { port: number }).port}`;
 
-const fx = buildFixture(out("66-ciba-approvals"));
+const fx = buildFixture(out("68-ciba-approvals"));
 const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
 process.env.EXAMPLE_CIBA_SECRET = "example-client-secret";
 cfg.approvals = {

@@ -53,6 +53,10 @@
       "types": "./dist/door-app.d.ts",
       "default": "./dist/door-app.js"
     },
+    "./agentcore": {
+      "types": "./dist/agentcore.d.ts",
+      "default": "./dist/agentcore.js"
+    },
     "./cli": {
       "types": "./dist/cli.d.ts",
       "default": "./dist/cli.js"
