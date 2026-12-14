@@ -26,7 +26,7 @@ For each call, in this order, and a refusal at any step is a signed receipt:
 1. **The grant** is valid, signed by a trusted principal, inside its window, and not revoked.
 2. **The tool** is one of the grant's scopes.
 3. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config).
-4. **The policy** permits the call: Cedar, a Rego file, or an OPA server ([policies.md](policies.md#rego)). Nothing permitting it means deny.
+4. **The policy** permits the call: Cedar, a Rego file, an OPA server ([policies.md](policies.md#rego)), or an AuthZEN decision service ([policies.md](policies.md#an-authzen-decision-service)). Nothing permitting it means deny, and so does a service that does not answer.
 5. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
 6. **The call** is forwarded to the upstream that owns the tool.
 
@@ -202,8 +202,8 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | a key that is not in the schema, at any depth (a typo such as `precomit` or `log.hashonly`), which the gateway refuses at start | **error**, with its path and the key it nearly is; the other checks run once the config loads |
 | the gateway key loads, and is not readable by other users | error, and a warning |
 | every trusted principal key loads | error |
-| the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision | error, and a warning |
-| every credential variable the config names is set: upstream tokens and headers, the log's token, the capture key, the Splunk token, and the OpenTelemetry headers | **error**: the gateway does not start without it |
+| the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision; an AuthZEN endpoint is `https` or `http` on a loopback address, and its `keyFile` loads (the service is not asked: a question to it is a decision) | error, and a warning |
+| every credential variable the config names is set: upstream tokens and headers, the log's token, the capture key, the Splunk token, the OpenTelemetry headers, and the AuthZEN service's token | **error**: the gateway does not start without it |
 | a stdio `command` exists, and a script argument exists | error, and a warning |
 | the receipts, log, revocation, operations database, and approvals paths can be written, and the revocation file is a JSON array | error |
 | the grant the config names verifies, and is inside its window | error, and a warning near expiry |
@@ -224,6 +224,7 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `version: this release reads config version 1, not 2` | the config names a version of the format that this release does not read, such as a config written for a later release | run a release that reads that version, or write the config for this release and set `version` to 1 |
 | `exactly one of upstream or upstreams is required` | both, or neither | use `upstream` for one source and `upstreams` for several |
 | `exactly one of logFile or log is required` | both, or neither | a local file, or a remote log |
+| `exactly one of policyFile, opa, or authzen is required` | none of them, or more than one | a policy file, an OPA server, or an AuthZEN service |
 | `precommit with a remote log needs log.keys` | a remote log gating consequential calls without a pinned key | add the log's public key file to `log.keys` |
 | `requirePrecommit is set and precommit is empty` | a remote log with no consequential tools named | name them in `precommit`, or `["*"]` |
 | `strict mode needs a remote log` | `"strict": true` with `logFile`, a log the operator can rewrite | set `log.url` to a log someone else runs |

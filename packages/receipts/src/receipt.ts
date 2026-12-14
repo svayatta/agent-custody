@@ -1,4 +1,5 @@
 // The receipt: an in-toto Statement whose predicate records one tool call with per-field provenance.
+import type { AuthzenEvidence } from "./authzen.ts";
 import type { Envelope } from "./crypto.ts";
 import type { CaptureNote, Commitment } from "./capture.ts";
 import type { InclusionProof } from "./log.ts";
@@ -91,8 +92,12 @@ export interface ReceiptPredicate {
    * saw those results itself. Absent on SDK receipts. This is what the agent relied on, as an upper bound.
    */
   consumed?: { factIds: string[] | Commitment; provenance: "observed" };
-  /** null when the issuer evaluated no policy. Under a capture rule a non-empty `errors` is a commitment: the evaluator's messages can repeat a withheld value. */
-  policy: (Omit<PolicyDecision, "errors"> & { errors: string[] | Commitment; provenance: Provenance }) | null;
+  /**
+   * null when the issuer evaluated no policy. Under a capture rule a non-empty `errors` is a commitment: the evaluator's
+   * messages can repeat a withheld value; so is `authzen`. `attested` only when the AuthZEN service signed its answer
+   * for this receipt and tool, checked by the issuer; a verifier checks it again under the service's key.
+   */
+  policy: (Omit<PolicyDecision, "errors" | "authzen"> & { errors: string[] | Commitment; authzen?: AuthzenEvidence | Commitment; provenance: Provenance }) | null;
   /**
    * Present when the tool is one the gateway treats as consequential: the authorization statement it committed to the
    * log before forwarding the call, with that leaf's inclusion proof and tree head. A verifier checks that it names

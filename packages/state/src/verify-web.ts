@@ -445,6 +445,33 @@ async function attestedFactChecks(p: any, opts: Options, add: Add): Promise<void
   }
 }
 
+/** Mirrors `attestedPolicyCheck` in src/verify.ts: `policy signature (upstream key)` for a decision its AuthZEN service signed. */
+async function attestedPolicyCheck(p: any, opts: Options, add: Add): Promise<void> {
+  if (p.policy?.provenance !== "attested") return;
+  const label = "policy signature (upstream key)";
+  const withheld: string[][] = p.capture?.withheld ?? [];
+  const e = p.policy.authzen;
+  const env = e?.attestation;
+  const isObj = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
+  const wellFormed = isObj(e) && typeof e.requestDigest === "string" && isObj(e.answer) && !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
+  if (withheld.some((w) => w.length >= 2 && w[0] === "policy" && w[1] === "authzen")) add("policy signature not checked", true, "the service's answer is withheld; disclose it with the command-line verifier to check its signature");
+  else if (!wellFormed) add(label, false, "the decision is marked attested and carries no signed answer, and the capture note does not say it is withheld");
+  else if (!opts.upstreamKeys?.length) add(label, false, "the decision is marked attested; give the service's public key to check it");
+  else {
+    const u = await dsseVerify(env, opts.upstreamKeys);
+    let ok = u.ok && env.payloadType === UPSTREAM_TYPE;
+    let detail = u.ok ? (ok ? `keyid ${short(u.keyid)}` : `payload type ${env.payloadType}`) : u.error;
+    if (ok && u.ok) {
+      const decision = e.answer.decision;
+      if (u.payload.receiptId !== p.receiptId) { ok = false; detail = "signed for a different receipt"; }
+      else if (u.payload.tool !== p.tool.name) { ok = false; detail = `signed for tool ${u.payload.tool}`; }
+      else if (u.payload.contentDigest !== await digestOf({ request: e.requestDigest, answer: e.answer })) { ok = false; detail = "signed content differs from the result in the receipt"; }
+      else if (typeof decision !== "boolean" || decision !== (p.policy.decision === "allow")) { ok = false; detail = `the signed answer's decision is ${JSON.stringify(decision)}, and the receipt says ${p.policy.decision}`; }
+    }
+    add(label, ok, detail);
+  }
+}
+
 /** Mirrors `strictChecks` in src/verify.ts. */
 async function strictChecks(issuer: any, treeHead: any, opts: Options, add: Add): Promise<void> {
   add("strict mode in force", issuer.kind === "gateway" && issuer.strict === true, issuer.strict === true ? undefined : "the issuer does not say it ran in strict mode");
@@ -514,6 +541,7 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
     }
   }
   await attestedFactChecks(p, opts, add);
+  await attestedPolicyCheck(p, opts, add);
   const th = await dsseVerify(bundle.treeHead, headKeys(opts));
   // a tree size is a count: a tree head with a size of another type does not verify, and no tree computation reads it
   const sized = th.ok && isSize(th.payload?.treeSize);
@@ -812,6 +840,7 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
   const declared = (path: Path) => (note?.withheld ?? []).some((w) => JSON.stringify(w) === JSON.stringify(path));
   // a fact its source signed (the door's partner verdict), marked attested by the issuer: checked again under the key the reader trusts for that source
   await attestedFactChecks(p, opts, add);
+  await attestedPolicyCheck(p, opts, add);
   if (executedOrFailed && p.execution.upstream && isProvider(p.execution.upstream)) {
     if (opts.providerSecrets) {
       const parts = ["rawBody", "signature", "bind"];
@@ -1025,7 +1054,11 @@ export function formatReport(r: Result): string {
     row(`fact.${k}`, f.provenance, `${JSON.stringify(f.value)}${signed ? (signed.ok ? ` (signed by ${signed.detail})` : " (signature FAILED)") : " (signature not checked)"}`);
   }
   if (p.reconciliation) row("policy", "-", "(none evaluated: a provider read, not a call)");
-  else if (p.policy) row("policy", p.policy.provenance, `${p.policy.decision}${p.policy.enforced === false ? " (observe mode, not enforced)" : ""} [${p.policy.reasons.join(",")}] policy ${short(p.policy.policyDigest)}`); else row("policy", "-", "(none evaluated)");
+  else if (p.policy) {
+    const signed = p.policy.provenance === "attested" ? r.checks.find((c) => c.name === "policy signature (upstream key)") : undefined;
+    const note = p.policy.provenance !== "attested" ? "" : signed ? (signed.ok ? ` (signed by ${signed.detail})` : " (signature FAILED)") : " (signature not checked)";
+    row("policy", p.policy.provenance, `${p.policy.decision}${p.policy.enforced === false ? " (observe mode, not enforced)" : ""} [${p.policy.reasons.join(",")}] policy ${short(p.policy.policyDigest)}${note}`);
+  } else row("policy", "-", "(none evaluated)");
   if (p.consumed) row("consumed", p.consumed.provenance, !Array.isArray(p.consumed.factIds) ? "(withheld under the capture rule)" : p.consumed.factIds.length === 0 ? "(no facts shown before this call)" : p.consumed.factIds);
   if (p.approval) row("approval", p.approval.provenance, `${p.approval.status}; ${p.approval.requiredApprovers} approver(s) required${p.approval.consumedAt ? `; consumed ${p.approval.consumedAt}` : ""}${typeof p.approval.reason === "string" ? `; ${p.approval.reason}` : ""}`);
   const upstreamCheck = r.checks.find((c) => c.name === "upstream signature (upstream key)" || c.name === "upstream signature (provider secret)");

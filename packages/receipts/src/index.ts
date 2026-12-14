@@ -88,6 +88,7 @@ export * from "./log-sink.ts";
 export * from "./policy.ts";
 export * from "./policy-rego.ts";
 export * from "./opa-server.ts";
+export * from "./authzen.ts";
 export * from "./receipt.ts";
 export * from "./verify.ts";
 export * from "./sdk/index.ts";

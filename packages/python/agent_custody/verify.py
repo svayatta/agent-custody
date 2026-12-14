@@ -916,6 +916,7 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         _approval_checks(p, trust, add, forwarded, approval_withheld, args_withheld)
     _digest_checks(statement, paths, add)
     _fact_attestation_checks(p, paths, trust, add)
+    _policy_attestation_check(p, paths, trust, add)
     _upstream_checks(p, paths, trust, add)
 
     policy = p.get("policy")
@@ -1161,6 +1162,38 @@ def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
                 and payload.get("contentDigest") == digest(fact.get("value"))
             )
             add(label, ok)
+
+
+def _policy_attestation_check(p: dict, paths: list, trust: Trust, add) -> None:
+    # A decision its service signed (an AuthZEN answer), marked attested by the issuer: the signature binds this receipt
+    # and tool to the digest of the request and to the answer, and the answer's decision must be the receipt's.
+    policy = p.get("policy")
+    if not isinstance(policy, dict) or policy.get("provenance") != "attested":
+        return
+    label = "policy signature (upstream key)"
+    evidence = policy.get("authzen")
+    env = evidence.get("attestation") if isinstance(evidence, dict) else None
+    answer = evidence.get("answer") if isinstance(evidence, dict) else None
+    if any(_under(path, ("policy", "authzen")) for path in paths):
+        add("policy signature not checked", True, "the service's answer is withheld")
+    elif not (_is_envelope(env) and isinstance(answer, dict) and isinstance(evidence.get("requestDigest"), str)):
+        add(label, False, "the decision is marked attested and carries no signed answer, and the capture note does not say it is withheld")
+    elif not trust.upstream:
+        add(label, False, "the decision is marked attested; give the service's public key to check it")
+    else:
+        payload = dsse_payload(env)
+        decision = answer.get("decision")
+        ok = (
+            env["payloadType"] == UPSTREAM
+            and bool(dsse_first_signer(env, trust.upstream))
+            and isinstance(payload, dict)
+            and payload.get("receiptId") == p["receiptId"]
+            and payload.get("tool") == p["tool"]["name"]
+            and payload.get("contentDigest") == digest({"request": evidence["requestDigest"], "answer": answer})
+            and isinstance(decision, bool)
+            and decision == (policy.get("decision") == "allow")
+        )
+        add(label, ok)
 
 
 def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
@@ -1561,6 +1594,7 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
             # with the arguments withheld, the principal, agent, tool, and check time still bind; the arguments stay committed
             report.add("approval payload binding", _approval_binds(payload, p, pre.get("fields", {}), args_withheld) and _within(parse_instant(pre["checkedAt"]), payload))
     _fact_attestation_checks(p, paths, trust, report.add)
+    _policy_attestation_check(p, paths, trust, report.add)
     head = _tree_head(bundle["treeHead"], trust, report)
     if head is not None:
         if log_id is not None:

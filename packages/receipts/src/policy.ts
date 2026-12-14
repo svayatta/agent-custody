@@ -1,5 +1,6 @@
 // Cedar policy evaluation. Fails closed: any evaluation error is a deny.
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
+import type { AuthzenEvidence } from "./authzen.ts";
 import { sha256Hex } from "./crypto.ts";
 
 export interface PolicyDecision {
@@ -11,6 +12,8 @@ export interface PolicyDecision {
   policyDigest: string;
   /** false when the issuer ran in observe mode: the decision was recorded but a deny was not enforced. Absent means enforced. */
   enforced?: boolean;
+  /** the exchange with the AuthZEN service that decided: its endpoint, the request's digest, its answer, and its signature when it signed */
+  authzen?: AuthzenEvidence;
 }
 
 export interface PolicyRequest {

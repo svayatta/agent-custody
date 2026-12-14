@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildFixture, buildSdkFixture, SDK_POLICY, type SdkFixture } from "../scripts/fixture.ts";
+import { startAuthzen } from "../scripts/fake-authzen.ts";
 import { pathKey } from "../src/capture.ts";
 import { loadConfig, loadSdkConfig } from "../src/config.ts";
 import { APPROVAL_META_KEY, createApproval } from "../src/approval.ts";
@@ -319,6 +320,39 @@ describe("policy simulate with human approvals", () => {
     expect(report).toMatchObject({ total: 2, evaluated: 1, unchanged: 1, changes: [], complete: false });
     expect(report.skipped).toEqual([{ receiptId: String(refused._meta?.[RECEIPT_META_KEY]), tool: "stripe.refund", reason: expect.stringContaining("approval was refused before Cedar ran") }]);
     expect(keyed.status).toBe(1);
+  });
+
+  it("replays the calls an AuthZEN service decided against a local policy, never asking the service, and needs its key for a signed decision", async () => {
+    const zfx = buildFixture(join(dir, "authzen"));
+    const service = writeKeyPair(generateKeyPair(), join(zfx.dir, "keys"), "authzen");
+    const svc = await startAuthzen({ key: loadPrivateKey(service.keyFile) });
+    try {
+      const cfg = loadConfig(zfx.configFile);
+      delete cfg.policyFile;
+      cfg.authzen = { url: svc.url, keyFile: service.pubFile };
+      const gw = await createGateway(cfg);
+      const error = console.error;
+      console.error = () => {};
+      try {
+        expect((await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } })).isError).toBeFalsy();
+        expect((await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 500000 } })).isError).toBe(true);
+      } finally {
+        console.error = error;
+        await gw.close();
+      }
+      const asked = svc.seen.length;
+      // the fixture's Cedar file holds the service's rules: as the proposed policy, it changes no decision
+      const base = ["policy", "simulate", "--policy", join(zfx.dir, "policy.cedar"), "--receipts", zfx.receiptsDir, "--issuer-key", zfx.gatewayPub, "--principal-key", zfx.principalPub, "--json"];
+      const unkeyed = run(...base);
+      expect(unkeyed.status).toBe(1);
+      expect(unkeyed.stderr).toContain("policy signature (upstream key)");
+      const keyed = run(...base, "--upstream-key", service.pubFile, "--upstream-key", zfx.upstreamPub);
+      expect(keyed.status, keyed.stderr).toBe(0);
+      expect(JSON.parse(keyed.stdout) as SimulationReport).toMatchObject({ total: 2, evaluated: 2, unchanged: 2, changes: [], complete: true });
+      expect(svc.seen.length).toBe(asked);
+    } finally {
+      await svc.close();
+    }
   });
 });
 

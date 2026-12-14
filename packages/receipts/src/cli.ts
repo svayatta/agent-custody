@@ -223,7 +223,7 @@ const USAGE = `agent-custody <command>
   export  --receipts <dir> --out <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--since <ISO time>] [--allow-clear]
                                                    copies the verified receipt bundles that keep their values private into a directory for a pull request, byte for byte.
                                                    Reads only <id>.json at the top level; never salts/, outbox/, or *.authorization.json. Exits 1 when it refuses a receipt, and when it copies none
-  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--json] [--out <file>]
+  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--upstream-key <pub>]... [--json] [--out <file>]
   completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
@@ -1218,6 +1218,7 @@ async function main(argv: string[]): Promise<number> {
           "principal-key": { type: "string", multiple: true },
           "approval-key": { type: "string", multiple: true },
           "log-key": { type: "string", multiple: true },
+          "upstream-key": { type: "string", multiple: true },
           "capture-key-env": { type: "string" },
           disclose: { type: "string", multiple: true },
           json: { type: "boolean", default: false },
@@ -1231,6 +1232,7 @@ async function main(argv: string[]): Promise<number> {
         principalKeys: (values["principal-key"] ?? []).map(loadPublicKey),
         approvalKeys: (values["approval-key"] ?? []).map(loadPublicKey),
         logKeys: (values["log-key"] ?? []).map(loadPublicKey),
+        ...(values["upstream-key"] ? { upstreamKeys: values["upstream-key"].map(loadPublicKey) } : {}),
       };
       const names = readdirSync(values.receipts, { withFileTypes: true })
         .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json"))

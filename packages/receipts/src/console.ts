@@ -55,8 +55,9 @@ class HttpError extends Error {
   }
 }
 
-/** The console edits Cedar files. A Rego file is edited where it lives, and an OPA server's policy in its bundles. */
+/** The console edits Cedar files. A Rego file is edited where it lives, an OPA server's policy in its bundles, and an AuthZEN service's where the service keeps it. */
 function cedarPolicyFile(cfg: GatewayConfig): string {
+  if (cfg.authzen) throw new HttpError(409, `this gateway asks the AuthZEN service at ${cfg.authzen.url} for its decisions; edit the policy in that service`);
   if (!cfg.policyFile) throw new HttpError(409, `this gateway asks the OPA server at ${cfg.opa?.url} for its decisions; edit the policy in the server's bundles`);
   if (isRegoFile(cfg.policyFile)) throw new HttpError(409, `${basename(cfg.policyFile)} is a Rego policy; the console edits Cedar policies only, so edit it in place and the gateway compiles it on its next call`);
   return cfg.policyFile;

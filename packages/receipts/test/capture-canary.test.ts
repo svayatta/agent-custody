@@ -22,6 +22,7 @@ import { createSdkIssuer } from "../src/sdk/index.ts";
 import { hecEvent } from "../src/splunk.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
 import { buildFixture, buildSdkFixture } from "../scripts/fixture.ts";
+import { startAuthzen } from "../scripts/fake-authzen.ts";
 import { buildDoorFixture, startOrigin } from "../scripts/door-fixture.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { createDelegation } from "../src/delegation.ts";
@@ -419,6 +420,53 @@ describe("the canary", () => {
       expect(exports.seen.join("\n")).toContain(CANARY);
     } finally {
       await gw.close();
+    }
+  });
+
+  it("under one private rule, an AuthZEN service's answer that repeats the secret reaches nothing in clear: allowed, refused, unanswered; the control finds it", async () => {
+    for (const rule of [{ "*": { args: { mode: "digest", clear: ["amount"] } } }, undefined]) {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-authzen-")));
+      const service = writeKeyPair(generateKeyPair(), join(fx.dir, "keys"), "authzen");
+      const svc = await startAuthzen({ key: loadPrivateKey(service.keyFile) });
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.upstream.args[2] = resolve(import.meta.dirname, "..", "scripts", "fake-canary.ts");
+      delete cfg.policyFile;
+      cfg.authzen = { url: svc.url, keyFile: "keys/authzen.pub" };
+      cfg.precommit = ["stripe.refund"];
+      if (rule) cfg.capture = rule;
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      const exports = keepExports();
+      const gw = await createGateway(loadConfig(fx.configFile), { exporter: exports.exporter });
+      try {
+        const results = [];
+        // allowed; refused, with an answer that names the customer; and unanswered
+        for (const [amount, mode] of [[2500, "answer"], [5_000_000, "answer"], [2500, "error"]] as const) {
+          svc.mode = mode;
+          results.push(await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, amount } }));
+        }
+        const predicates = results.map((r) => {
+          const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+          const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], upstreamKeys: [loadPublicKey(service.pubFile), loadPublicKey(fx.upstreamPub)], logFile: fx.logFile });
+          expect(v.ok, formatReport(v)).toBe(true);
+          if (rule) {
+            expect(bundleText(bundle), "the receipt carries the canary").not.toContain(CANARY);
+            expect(formatReport(v), "the report carries the canary").not.toContain(CANARY);
+          }
+          return decode(bundle).predicate;
+        });
+        expect(predicates.map((p) => [p.execution.status, p.policy!.provenance])).toEqual([["executed", "attested"], ["denied", "attested"], ["denied", "observed"]]);
+        if (rule) {
+          // the answer, the request's digest, and the signature are withheld whole: the service wrote the answer, and the digest is over the arguments
+          for (const p of predicates) expect(isCommitment(p.policy!.authzen), p.execution.status).toBe(true);
+          expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
+          expect(exports.seen.join("\n"), "an export carries the canary").not.toContain(CANARY);
+        } else {
+          expect(JSON.stringify(predicates[1]!.policy!.authzen)).toContain(CANARY);
+        }
+      } finally {
+        await gw.close();
+        await svc.close();
+      }
     }
   });
 

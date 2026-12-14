@@ -260,6 +260,16 @@ export const GatewayConfigSchema = strict({
     /** milliseconds one decision may take before the call is denied; default 2000 */
     timeoutMs: z.number().int().positive().optional(),
   }).optional(),
+  /** an OpenID AuthZEN service that decides each call instead of a local file, asked at its access evaluation endpoint */
+  authzen: strict({
+    /** the access evaluation endpoint, e.g. https://pdp.example.com/access/v1/evaluation */
+    url: z.string().url(),
+    tokenEnv: z.string().min(1).optional(),
+    /** milliseconds one decision may take, the answer included, before the call is denied; default 2000 */
+    timeoutMs: z.number().int().positive().optional(),
+    /** the service's public key file: only an answer it signed for the call counts, and the decision is attested */
+    keyFile: z.string().min(1).optional(),
+  }).optional(),
   facts: z.array(FactSchema).default([]),
   /**
    * Consequential tools, by name or "*" for all: before forwarding one of these, the gateway commits a signed
@@ -297,7 +307,7 @@ export const GatewayConfigSchema = strict({
   otel: OtelSchema.optional(),
   splunk: SplunkSchema.optional(),
 }).refine(hasOneLog, oneLog).refine((c) => (c.upstream ? 1 : 0) + (c.upstreams ? 1 : 0) === 1, { message: "exactly one of upstream or upstreams is required" })
-  .refine((c) => (c.policyFile ? 1 : 0) + (c.opa ? 1 : 0) === 1, { message: "exactly one of policyFile or opa is required" })
+  .refine((c) => (c.policyFile ? 1 : 0) + (c.opa ? 1 : 0) + (c.authzen ? 1 : 0) === 1, { message: "exactly one of policyFile, opa, or authzen is required" })
   // a key fetched from the log itself proves nothing about a log that is dishonest from the start, so a remote log that
   // gates consequential calls must have its keys pinned in the config (issue #99)
   .refine((c) => !c.log || (!c.precommit.length && !c.operations) || !!c.log.keys?.length, { message: "precommit with a remote log needs log.keys: the log's public key files, pinned, to check its answer before a consequential call is forwarded" })
@@ -318,6 +328,7 @@ export function loadConfig(path: string): GatewayConfig {
     ...(cfg.grantFile ? { grantFile: r(cfg.grantFile) } : {}),
     trustedPrincipalKeys: cfg.trustedPrincipalKeys.map(r),
     ...(cfg.policyFile ? { policyFile: r(cfg.policyFile) } : {}),
+    ...(cfg.authzen?.keyFile ? { authzen: { ...cfg.authzen, keyFile: r(cfg.authzen.keyFile) } } : {}),
     receiptsDir: r(cfg.receiptsDir),
     ...(cfg.logFile ? { logFile: r(cfg.logFile) } : {}),
     ...(cfg.log?.keys ? { log: { ...cfg.log, keys: cfg.log.keys.map(r) } } : {}),

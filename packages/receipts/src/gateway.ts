@@ -26,6 +26,7 @@ import { captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
+import { createAuthzenPolicy } from "./authzen.ts";
 import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
 export { revokeGrant, writeRevokedGrants } from "./revocation.ts";
@@ -238,8 +239,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     recordReload({ event: "opa-provenance", to: p.digest, decision: p.decision, bundles: p.bundles, ...(warnings.length ? { warnings } : {}) });
   }) : undefined;
   if (opaServer) await opaServer.probe();
+  // An AuthZEN service is not probed at start: a question to it is a decision about a call. A call it does not answer is denied.
+  const authzen = cfg.authzen ? createAuthzenPolicy(cfg.authzen) : undefined;
   const currentPolicy = (): Policy => {
     if (opaServer) return { text: "", digest: opaServer.digest() };
+    if (authzen) return { text: "", digest: authzen.digest };
     const unreadable = (seen: string, e: unknown) => {
       if (unreadableSeen !== seen) refuseReload(null, [`cannot be read (${e instanceof Error ? e.message : String(e)})`]);
       unreadableSeen = seen;
@@ -575,7 +579,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           const decisions: PolicyDecision[] = [];
           for (const agentId of chainAgents) {
             const request = { agentId, tool, context };
-            decisions.push(opaServer ? await opaServer.decide(request) : regoPolicy ? evaluateRego(regoPolicy, pDigest, request) : evaluate(policyText, request));
+            decisions.push(opaServer ? await opaServer.decide(request) : authzen ? await authzen.decide(request, receiptId) : regoPolicy ? evaluateRego(regoPolicy, pDigest, request) : evaluate(policyText, request));
           }
           policy = chainDecision(chainAgents, decisions);
         } catch (e) {
@@ -586,6 +590,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // tell a policy that was being tested from one that was in force.
       if (cfg.mode === "observe" && !problem && inScope && !approvalProblem) policy = { ...policy, enforced: false };
       const forward = policy.decision === "allow" || policy.enforced === false;
+      // attested only when the AuthZEN service signed its answer for this call, and the signature held under authzen.keyFile
+      const recordedPolicy = { ...policy, provenance: policy.authzen?.attestation ? "attested" as const : "observed" as const };
 
       // Private evidence is applied by the issuer to the whole statement. What it cannot know by itself: a fact's lookup
       // arguments are copied from the call, so a fact argument may stay in clear only when its template is a constant or
@@ -620,7 +626,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           if (args[financial.currencyField] !== budget.currency) throw new Error(`operation currency must match budget ${budget.id}`);
           const amount = args[financial.amountField];
           if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount <= 0) throw new Error("operation amount must be a positive safe integer in minor units");
-          const reserved = operations!.reserve({ id: operationId, issuerKeyid: issuer.keyid, providerDigest: providerDigest(tool), principal: delegation.principal, agent: delegation.agent, tool, argsDigest: digestOf(args), budget: budget.id, currency: budget.currency, amount, limit: budget.limit, originalReceiptId: receiptId, unsent: { ...head, policy: { ...policy, provenance: "observed" } } });
+          const reserved = operations!.reserve({ id: operationId, issuerKeyid: issuer.keyid, providerDigest: providerDigest(tool), principal: delegation.principal, agent: delegation.agent, tool, argsDigest: digestOf(args), budget: budget.id, currency: budget.currency, amount, limit: budget.limit, originalReceiptId: receiptId, unsent: { ...head, policy: recordedPolicy } });
           operation = reserved.operation;
           createdOperation = reserved.created;
           head.operation = operationEvidence(operation, operation.status === "submitted" && !createdOperation ? "unknown" : operation.status);
@@ -649,7 +655,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         // will not take the authorization, the call is not forwarded; in observe mode nothing is withheld, and the
         // missing authorization is printed instead, unless the call is financial or the mode is strict.
         try {
-          authorization = await issuer.authorize({ ...head, policy: { ...policy, provenance: "observed" } }, captureCtx);
+          authorization = await issuer.authorize({ ...head, policy: recordedPolicy }, captureCtx);
         } catch (e) {
           if (cfg.mode === "observe" && !financial && !cfg.strict) console.error(`agent-custody gateway (observe mode): the log did not commit the authorization for ${tool}, receipt ${receiptId}; the call was forwarded without it: ${String(e instanceof Error ? e.message : e)}`);
           else execution = { status: "withheld", reason: `the log did not commit the authorization, so the call was not forwarded: ${String(e instanceof Error ? e.message : e)}`, provenance: "observed" };
@@ -752,7 +758,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         ...(approval ? { approval } : {}),
         session: { id: null, toolUseId: null, provenance: "claimed" },
         model: { id: typeof modelClaim === "string" ? modelClaim : null, provenance: "claimed" },
-        policy: { ...policy, provenance: "observed" },
+        policy: recordedPolicy,
         ...(authorization ? { authorization } : {}),
         execution,
       };

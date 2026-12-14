@@ -274,6 +274,28 @@ describe("the console, under the review's cases", () => {
     }
   });
 
+  it("a gateway that asks an AuthZEN service has no policy file here: the policy editor says where its policy lives, and saves nothing", async () => {
+    const other = buildFixture(join(mkdtempSync(join(tmpdir(), "console-authzen-")), "fx"));
+    const cfg = JSON.parse(readFileSync(other.configFile, "utf8"));
+    const before = readFileSync(join(other.dir, "policy.cedar"), "utf8");
+    delete cfg.policyFile;
+    cfg.authzen = { url: "http://127.0.0.1:9/access/v1/evaluation" };
+    writeFileSync(other.configFile, JSON.stringify(cfg));
+    const c = await serveConsole({ configFile: other.configFile, token: TOKEN, port: 0, log: () => {} });
+    try {
+      const send = async (method: string, path: string, body?: unknown) => {
+        const r = await fetch(new URL(path, c.url), { method, headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        return { status: r.status, body: (await r.json()) as { error?: string } };
+      };
+      const read = await send("GET", "/api/policy");
+      const save = await send("PUT", "/api/policy", { text: "permit(principal, action, resource);", expectDigest: "", confirm: true });
+      for (const r of [read, save]) expect(r).toEqual({ status: 409, body: { error: "this gateway asks the AuthZEN service at http://127.0.0.1:9/access/v1/evaluation for its decisions; edit the policy in that service" } });
+      expect(readFileSync(join(other.dir, "policy.cedar"), "utf8")).toBe(before);
+    } finally {
+      await c.close();
+    }
+  });
+
   it("a connect check that does not finish is stopped when its time is up, the upstream it started is closed, and the next one can run", async () => {
     const hang = buildFixture(join(mkdtempSync(join(tmpdir(), "console-hang-")), "fx"));
     const marker = join(hang.dir, "child.pid");
