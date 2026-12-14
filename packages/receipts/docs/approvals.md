@@ -25,7 +25,7 @@ Generate approver keys with `agent-custody keygen --dir keys --name approver`, k
 
 This is an addition to the [gateway config](usage.md#setup-step-by-step), with paths relative to that file. `maxLifetimeSeconds` caps the approval lifetime, `expiresAt` minus `issuedAt`. The default is `3600`. The signer chooses the expiry, so the gateway refuses an approval with a longer lifetime, in every mode. This keeps an unused approval, which the agent holds, from staying usable for years. `minApprovers` is `1` by default, or `2` for two distinct trusted signing keys. A repeated signature or the same key listed twice counts once. The operator must assign those keys to distinct people; signatures establish possession of keys, not independent human identities.
 
-`tool: "*"` protects every agent call, with an exact tool rule taking precedence. Wildcard rules do not require approvals for the gateway's internal fact lookups. A named fact-lookup tool cannot also have an exact approval rule: startup rejects that configuration. The gateway does not start with an empty trust list, an empty tools list, or duplicate tool rules.
+`tool: "*"` protects every agent call, with an exact tool rule taking precedence. Wildcard rules do not require approvals for the gateway's internal fact lookups. A named fact-lookup tool cannot also have an exact approval rule: startup rejects that configuration. The gateway does not start with an empty tools list or duplicate tool rules, or with an empty trust list while a rule takes signed approvals. A rule that asks [through the IdP](#ask-through-the-enterprise-idp-openid-ciba) needs no trusted key.
 
 The default action argument names are `amount`, `currency`, and `beneficiary`. For a refund whose recipient is `customer_id`, map it explicitly:
 
@@ -101,6 +101,48 @@ When the agent sends the same call again with no approval in `_meta`, the gatewa
 The request directory is untrusted storage. A request file counts only when its id and its argument digest are those of the call it holds. The gateway, `list`, `show`, and the console skip a file that fails this check, `approve` and the console's signing refuse it with an error that names it, and the gateway opens the request again on the next call. `list`, `show`, and the console take the number of approvers from the tool's rule in the gateway config, and name as signers only the keys whose signature verifies with a trusted key over the statement of the call. The other fields of a request (`createdAt`, `receiptId`, and the `reason` of a denial) are the directory's word: no code checks them, and no signature covers them. `--json` prints each file as it is. The directory carries requests and signed envelopes, and the gateway uses an envelope from it only if it verifies against `trustedKeys` and binds this exact call. A forged file, an envelope signed by another key, or one for other arguments is not used. The refusal says why, and a new request is opened. The same holds for signing: `approve` and the console sign only the statement that they build from the call the request names, never a payload copied from the directory. They add a second signature only to an envelope whose first signature already verifies with a trusted key, binds that call, is within `maxLifetimeSeconds`, and whose payload is exactly the statement of that call. A planted envelope is refused, never countersigned. A single-approver request that carries a signature while pending is refused too. A write to the directory can do no more than an agent can do by sending `_meta`. It can deny, which an operator who can write there could do anyway by not approving.
 
 A request holds the complete arguments in clear, because the approver must see what they sign. A capture rule withholds arguments from receipts, not from the request directory. Keep it with the gateway's other private state, mode `0700` as the gateway creates it, and delete requests once they are decided. [Tutorial 57](../examples/57-approval-requests.ts) runs the loop end to end.
+
+## Ask through the enterprise IdP: OpenID CIBA
+
+An approver can answer on the device their identity provider already reaches, such as Okta, Ping, or Entra, instead of holding a signing key. The gateway holds the protected call and asks the IdP, by [OpenID CIBA](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html) in poll mode, to authenticate the approver named in the config. The IdP's signed ID token is the approval. It is attested by the IdP's key, not by the approver's own, and the receipt and the verifier say so.
+
+```json
+{
+  "approvals": {
+    "usedDir": "approvals-used",
+    "idp": {
+      "issuer": "https://login.example.com",
+      "backchannelEndpoint": "https://login.example.com/oauth2/bc-authorize",
+      "tokenEndpoint": "https://login.example.com/oauth2/token",
+      "jwksUri": "https://login.example.com/oauth2/keys",
+      "clientId": "agent-custody-gateway",
+      "clientSecretEnv": "CIBA_CLIENT_SECRET",
+      "binding": "authorization_details"
+    },
+    "tools": [
+      { "tool": "stripe.refund", "idp": { "approver": "alice@example.com" } }
+    ]
+  }
+}
+```
+
+The endpoints come from the IdP's discovery document. They are `https`, or `http` to `localhost` for a local IdP. The client secret is read from the environment variable that `clientSecretEnv` names, never from the config file, and the gateway does not start without it. The gateway authenticates with `client_secret_basic`. `approver` is the IdP's `login_hint`: the person who is asked, fixed by the config. The approver is never the caller. The gateway refuses, without asking, a rule whose approver is the call's principal or agent, and a token whose subject is either of them. A rule with `idp` has one approver (`minApprovers` is `1`) and ignores an approval the agent sends in `_meta`.
+
+The request carries the digest of the exact action: the principal, the agent, the tool, the digest of the full arguments, and the amount, currency, and beneficiary. With `binding: "authorization_details"` it goes in an [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396) `authorization_details` entry of type `agent_custody_action` (`authorizationDetailsType` changes the type), with the action fields beside the digest, so that the IdP can show them. The IdP must grant that entry back in its token response, or the gateway refuses the answer. Where the IdP does not support `authorization_details`, use `binding: "binding_message"`: the digest goes in the `binding_message`, which the IdP shows to the approver.
+
+The gateway polls the token endpoint at the interval the IdP gives (5 seconds by default, plus 5 on each `slow_down`) and holds the call for at most `holdSeconds`, 50 by default and 600 at most. That is below the 60-second request timeout of most MCP clients. Every fetch has a timeout of its own. The call is denied, with a denial receipt, when the approver refuses (`access_denied`), when the request expires at the IdP (`expired_token`), when nobody answers within `holdSeconds`, and when the IdP answers anything else or cannot be reached. A token is checked as an approval only when it verifies under a key from the IdP's `jwksUri` (RS256 or ES256 only), names the IdP as its issuer and the gateway's client as its audience, has a subject, and is in its time window (`iat` less 60 seconds of clock skew, up to `exp`). It is then used once: the gateway consumes it in `usedDir` under the SHA-256 of its signed part, as it consumes a signed approval, so a token the IdP answers again is refused before anything is forwarded.
+
+The receipt's approval record carries `idp`: `attestedBy: "idp-key"`, the issuer, the client id, the approver who was asked, where the digest went, the action digest, and the ID token itself. The access token is never kept: it is a credential, and receipts are read by others. Verify with the IdP's key set, as its `jwksUri` serves it:
+
+```bash
+agent-custody verify receipts/<id>.json \
+  --issuer-key keys/gateway.pub --principal-key keys/principal.pub \
+  --idp-keys idp-jwks.json
+```
+
+`approval signature (IdP key)` checks the token against those keys and says that the IdP's key attested the approval, not the approver's own. It fails without the IdP's keys; the gateway's key and human approval keys never stand in for them. `approval valid at forward time` checks the token's window, and `approval payload binding` recomputes the action digest from the receipt. An ID token carries the digest only when the IdP copies the granted `authorization_details` into it. A token that does not carry the digest cannot prove what was approved: the check passes, and its detail says that only the gateway's record ties the token to the call. A token that names another action fails. The Python verifier takes `--idp-keys` too; the browser verifier takes the keys in code (`idpKeys`).
+
+The token carries the action digest unsalted, and the action fields when the IdP copies them. So a tool under an IdP rule takes no capture rule that withholds, for that tool or for `*`: the gateway does not start with one. The IdP also learns the action it is asked about. The gateway supports poll mode, `client_secret_basic`, and endpoints set in the config; push and ping modes, `private_key_jwt`, and discovery are not supported. [Tutorial 66](../examples/66-ciba-approvals.ts) runs the loop against a fixture IdP.
 
 ## Consumption and failure recovery
 

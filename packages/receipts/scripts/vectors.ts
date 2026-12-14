@@ -18,11 +18,13 @@ import { fileLog, serveLog, type LogSink } from "../src/log-sink.ts";
 import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { auditExtends, verifyBundle, type VerifyOptions } from "../src/verify.ts";
+import type { IdpKey } from "../src/approval-idp.ts";
 import { stripeSignature } from "../src/upstream.ts";
 import { buildFixture, buildSdkFixture } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
-import { randomUUID, sign as rawSign } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign as rawSign, type KeyObject } from "node:crypto";
+import { createServer } from "node:http";
 import { createDoorHost, RECEIPT_HEADER, serveDoor } from "../src/door.ts";
 import { grantHeader } from "../src/gateway-http.ts";
 import { loadDoorConfig } from "../src/config.ts";
@@ -47,6 +49,8 @@ interface Case {
   logKeys: string[];
   upstreamKeys?: string[];
   approvalKeys?: string[];
+  /** the IdP keys (see `idpKeys`) for an approval that the IdP attested */
+  idpKeys?: string[];
   /** shared secrets for provider-native deliveries; test values, published on purpose */
   providerSecrets?: { stripe?: string; github?: string };
   /** the log id the verifier is told to expect on the tree head */
@@ -59,6 +63,8 @@ interface Case {
 
 const keys: Record<string, { publicKeyPem: string; keyid: string }> = {};
 const pems: Record<string, string> = {};
+/** IdP public keys as JWKs: an IdP's keys are RSA or P-256, not Ed25519, so they are kept apart from `keys` */
+const idpKeys: Record<string, IdpKey> = {};
 function key(name: string, pubFile: string) {
   const pem = readFileSync(pubFile, "utf8");
   pems[name] = pem;
@@ -93,6 +99,7 @@ function addCase(c: Omit<Case, "expected">, opts?: Partial<VerifyOptions>) {
     logKeys: c.logKeys.map((k) => keyFrom(k)),
     ...(c.upstreamKeys ? { upstreamKeys: c.upstreamKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.approvalKeys ? { approvalKeys: c.approvalKeys.map((k) => keyFrom(k)) } : {}),
+    ...(c.idpKeys ? { idpKeys: c.idpKeys.map((k) => idpKeys[k]!) } : {}),
     ...(c.providerSecrets ? { providerSecrets: c.providerSecrets } : {}),
     ...(c.logId ? { logId: c.logId } : {}),
     ...(c.requireStrict ? { requireStrict: true } : {}),
@@ -352,6 +359,89 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   st.predicate.approval!.checkedAt = st.predicate.approval!.checkedAt.replace("Z", "");
   st.predicate.approval!.consumedAt = st.predicate.approval!.consumedAt!.replace("Z", "");
 }), ...A, log: alog });
+
+// ---- approvals through the enterprise IdP: the gateway asks the approver by OpenID CIBA, and the IdP's signed ID token is the approval ----
+{
+  const idpPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  idpKeys.idp = { ...(idpPair.publicKey.export({ format: "jwk" }) as Record<string, string>), kid: "vector-idp-1", use: "sig", alg: "RS256" };
+  const issuer = "https://idp.vectors.invalid";
+  const clientId = "vector-gateway";
+  const mint = (claims: Record<string, unknown>, k: KeyObject = idpPair.privateKey) => {
+    const h = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "vector-idp-1" })).toString("base64url");
+    const b = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    return `${h}.${b}.${rawSign("sha256", Buffer.from(`${h}.${b}`), k).toString("base64url")}`;
+  };
+  const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as Record<string, unknown>;
+  // a fixture CIBA server on loopback: it approves, or refuses, at the first poll, and puts the requested
+  // authorization_details into the ID token
+  let refuse = false;
+  const requests = new Map<string, URLSearchParams>();
+  const idp = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => body += chunk);
+    req.on("end", () => {
+      const json = (status: number, value: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+      if (req.url === "/jwks") return json(200, { keys: [idpKeys.idp] });
+      const form = new URLSearchParams(body);
+      if (req.url === "/bc-authorize") {
+        const id = randomUUID();
+        requests.set(id, form);
+        return json(200, { auth_req_id: id, expires_in: 60, interval: 1 });
+      }
+      const asked = requests.get(form.get("auth_req_id") ?? "");
+      if (!asked) return json(400, { error: "invalid_grant" });
+      if (refuse) return json(400, { error: "access_denied" });
+      const details = asked.has("authorization_details") ? JSON.parse(asked.get("authorization_details")!) : undefined;
+      const now = Math.floor(Date.now() / 1000);
+      json(200, { access_token: "vector-access-token", token_type: "Bearer", id_token: mint({ iss: issuer, sub: "approver-7", aud: clientId, iat: now, exp: now + 600, ...(details ? { authorization_details: details } : {}) }), ...(details ? { authorization_details: details } : {}) });
+    });
+  });
+  await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(idp.address() as { port: number }).port}`;
+  process.env.AGENT_CUSTODY_VECTORS_CIBA_SECRET = "vector-client-secret";
+  const run = async (name: string, binding: "authorization_details" | "binding_message") => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), `vectors-idp-${name}-`)));
+    key(`idp-${name}-gateway`, fx.gatewayPub);
+    key(`idp-${name}-principal`, fx.principalPub);
+    const cfg = loadConfig(fx.configFile);
+    cfg.approvals = { trustedKeys: [], usedDir: join(fx.dir, "used-approvals"), idp: { issuer, backchannelEndpoint: `${base}/bc-authorize`, tokenEndpoint: `${base}/token`, jwksUri: `${base}/jwks`, clientId, clientSecretEnv: "AGENT_CUSTODY_VECTORS_CIBA_SECRET", binding }, tools: [{ tool: "stripe.refund", minApprovers: 1, idp: { approver: "alice@example.com" } }] };
+    cfg.precommit = ["stripe.refund"];
+    const g = await createGateway(cfg);
+    refuse = false;
+    const approvedCall = await g.handleCall({ name: "stripe.refund", arguments: aargs });
+    refuse = true;
+    const refusedCall = await g.handleCall({ name: "stripe.refund", arguments: aargs });
+    await g.close();
+    const ids = { issuerKeys: [`idp-${name}-gateway`], principalKeys: [`idp-${name}-principal`], logKeys: [] as string[], log: logLines(fx.logFile) };
+    return { ids, gatewayKey: loadPrivateKey(join(fx.dir, "keys", "gateway.key")), approved: bundleFile(fx.receiptsDir, String(approvedCall._meta?.[RECEIPT_META_KEY])), refused: bundleFile(fx.receiptsDir, String(refusedCall._meta?.[RECEIPT_META_KEY])) };
+  };
+  const rar = await run("rar", "authorization_details");
+  const message = await run("message", "binding_message");
+  idp.close();
+  const I = { ...rar.ids, idpKeys: ["idp"] };
+  addCase({ name: "gateway-idp-approved", description: "The gateway held a refund, asked the configured approver through the IdP by OpenID CIBA with the action digest in authorization_details, and forwarded the call once the IdP's signed ID token approved it. The token carries the action digest. With the IdP's keys, `approval signature (IdP key)` passes: the approval is attested by the IdP's key, not by the approver's own.", bundle: rar.approved, ...I });
+  addCase({ name: "gateway-idp-approved-without-idp-keys", description: "The same receipt with no IdP keys given. Neither the gateway's key nor any human key substitutes for the IdP's: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids });
+  addCase({ name: "gateway-idp-approved-binding-message", description: "The digest went in binding_message, and the IdP's token does not carry it. The approval verifies under the IdP's keys, and `approval payload binding` passes with a detail saying that the token cannot prove what was approved.", bundle: message.approved, ...message.ids, idpKeys: ["idp"] });
+  addCase({ name: "gateway-idp-refused", description: "The approver refused at the IdP (access_denied). The call is denied, the receipt records the refusal and no token, and it verifies without the IdP's keys.", bundle: rar.refused, ...rar.ids });
+  // a re-signed receipt whose approval, in the receipt and in its precommit, is changed by `edit`
+  const both = (edit: (idp: NonNullable<NonNullable<ReceiptStatement["predicate"]["approval"]>["idp"]>, a: NonNullable<ReceiptStatement["predicate"]["approval"]>) => void) => resigned(rar.approved, rar.gatewayKey, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString()) as AuthorizationStatement;
+    for (const a of [st.predicate.approval!, original.predicate.approval!]) edit(a.idp!, a);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, rar.gatewayKey);
+  });
+  const claims = claimsOf(decode(rar.approved).predicate.approval!.idp!.token!);
+  const strangerToken = mint(claims, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey);
+  const otherActionToken = mint({ ...claims, authorization_details: [{ type: "agent_custody_action", actionDigest: "0".repeat(64) }] });
+  const callerToken = mint({ ...claims, sub: "user_456" });
+  const noDigestToken = mint({ ...claims, authorization_details: undefined });
+  addCase({ name: "resigned-idp-token-another-key", description: "The token, in the receipt and in its precommit, is replaced by one with the same claims signed by a key the IdP does not list: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.token = strangerToken; }), ...I });
+  addCase({ name: "resigned-idp-token-another-action", description: "The token is replaced by one the IdP signed for another action: its authorization_details carry another digest. `approval payload binding` fails.", bundle: both((i) => { i.token = otherActionToken; }), ...I });
+  addCase({ name: "resigned-idp-approver-is-caller", description: "The token is replaced by one the IdP signed for the principal of the call. The approver is never the caller: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.token = callerToken; }), ...I });
+  addCase({ name: "resigned-idp-record-another-action", description: "The record's action digest is changed beside a token that carries no digest. The record no longer names this call: `approval payload binding` fails.", bundle: both((i) => { i.actionDigest = "1".repeat(64); i.token = noDigestToken; }), ...I });
+  addCase({ name: "resigned-idp-envelope-beside-token", description: "The approval carries a human approval envelope beside the IdP's record. An approval is one or the other: `structural parts in clear` fails.", bundle: both((_i, a) => { a.envelope = { payloadType: APPROVAL_TYPE, payload: "e30=", signatures: [] }; }), ...I });
+  addCase({ name: "resigned-idp-key-ids-named", description: "The receipt's approval names an approver key id. No approver key signed an approval the IdP attested: `approval consistent with execution` fails.", bundle: resigned(rar.approved, rar.gatewayKey, (st) => { st.predicate.approval!.approverKeyids = ["0".repeat(64)]; }), ...I });
+}
 
 // ---- arguments with special keys: an own property named __proto__ is in the digest, as it was in the call ----
 const protoFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-proto-")));
@@ -993,7 +1083,7 @@ try {
 const witness = generateKeyPair();
 keys.witness = { publicKeyPem: publicKeyToPem(witness.publicKey), keyid: witness.keyid };
 pems.witness = keys.witness.publicKeyPem;
-writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, cases }, null, 2) + "\n");
+writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`, and `idpKeys` for an IdP's JWKs) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, idpKeys, cases }, null, 2) + "\n");
 
 // ---- audit: consistency between two signed tree heads ----
 const otherLogHead = dsseSign(TREEHEAD_TYPE, { ...(JSON.parse(Buffer.from(remoteHeadLater.treeHead.payload, "base64").toString()) as object), log: "another-log" }, logKp);

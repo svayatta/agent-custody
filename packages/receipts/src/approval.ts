@@ -43,9 +43,33 @@ export interface ApprovalBinding {
   fields?: { amount?: string; currency?: string; beneficiary?: string };
 }
 
+/** The type of the action whose digest an IdP approval carries. */
+export const IDP_ACTION_TYPE = "application/vnd.agent-custody.approval-action+json";
+
+/**
+ * An approval that the enterprise IdP attested by OpenID CIBA: its signed ID token, checked against the IdP's keys. The
+ * IdP's key attests it, not the approver's own, and `attestedBy` says so.
+ */
+export interface IdpApprovalRecord {
+  attestedBy: "idp-key";
+  /** the IdP, as its tokens name it */
+  issuer: string;
+  /** the gateway's client id at the IdP: the ID token's audience */
+  clientId: string;
+  /** whom the gateway asked (`login_hint`): the config's approver, never one the call names */
+  approver: string;
+  /** where the request carried the action digest */
+  binding: "authorization_details" | "binding_message";
+  /** `approvalActionDigest` of the call */
+  actionDigest: string;
+  /** the IdP's signed ID token; absent when the IdP gave none */
+  token?: string;
+}
+
 /** The gateway's observation of its approval check, embedded in the authorization and the receipt. */
 export interface ApprovalRecord {
   envelope?: Envelope;
+  idp?: IdpApprovalRecord;
   /** Effective argument names used for the action fields. */
   fields?: ApprovalBinding["fields"];
   requiredApprovers: 1 | 2;
@@ -102,6 +126,16 @@ function actionFor(input: ApprovalBinding): Pick<Approval, "principal" | "agent"
     }
   }
   return action;
+}
+
+/** The action an approval binds: the principal, the agent, the tool, the argument digest, and the action fields. Throws for arguments that are not JSON data. */
+export function approvalAction(binding: ApprovalBinding): Pick<Approval, "principal" | "agent" | "tool" | "argsDigest" | "amount" | "currency" | "beneficiary"> {
+  return actionFor(binding);
+}
+
+/** The digest of the action that an IdP approval carries. */
+export function approvalActionDigest(binding: ApprovalBinding): string {
+  return digestOf({ type: IDP_ACTION_TYPE, ...actionFor(binding) });
 }
 
 /** Sign the exact arguments and their explicit action fields. A second approver uses dsseCountersign. */
@@ -182,9 +216,10 @@ export function approvalConsumed(usedDir: string, approvalId: string): boolean {
 /**
  * Burn an approval before any side effect. Exclusive creation shares replay protection across processes and restarts.
  * A subsequent write, log, or upstream failure deliberately leaves the marker in place: retry needs a new approval.
+ * `approvalId` is a signed approval's id, or the `tokenId` of an IdP's token.
  */
 export function consumeApproval(usedDir: string, approvalId: string, receiptId: string, at: string): void {
-  ApprovalId.parse(approvalId);
+  z.union([ApprovalId, z.string().regex(/^[0-9a-f]{64}$/)]).parse(approvalId);
   Nonempty.parse(receiptId);
   Timestamp.parse(at);
   const created = mkdirSync(usedDir, { recursive: true, mode: 0o700 });

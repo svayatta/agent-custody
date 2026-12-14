@@ -163,9 +163,38 @@ const FactSchema = strict({
   optional: z.boolean().default(false),
 });
 
+type CaptureRuleConfig = z.infer<typeof CaptureSchema>[string];
+const ownRule = (capture: Record<string, CaptureRuleConfig> | undefined, tool: string) => (capture && Object.hasOwn(capture, tool) ? capture[tool] : undefined);
+const privateRule = (rule: CaptureRuleConfig | undefined) => !!rule && [rule.args, rule.result, rule.facts].some((side) => !!side && side.mode !== "clear");
+
+/** The client secret goes to these URLs: https, or http to this host only (a local IdP, a test). */
+const idpUrl = z.string().url().refine((u) => {
+  const url = new URL(u);
+  return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+}, { message: "an IdP URL is https, or http to localhost" });
+/** The enterprise IdP that approvers answer through, by OpenID CIBA in poll mode. */
+const ApprovalIdpSchema = strict({
+  /** the IdP's issuer, as its ID tokens name it */
+  issuer: z.string().min(1),
+  /** the endpoints, from the IdP's discovery document */
+  backchannelEndpoint: idpUrl,
+  tokenEndpoint: idpUrl,
+  jwksUri: idpUrl,
+  clientId: z.string().min(1),
+  /** the environment variable holding the client secret; the gateway authenticates with client_secret_basic */
+  clientSecretEnv: z.string().min(1),
+  /** where the request carries the action digest: RFC 9396 authorization_details, where the IdP supports them, or binding_message */
+  binding: z.enum(["authorization_details", "binding_message"]),
+  /** the authorization_details type that the IdP knows; default "agent_custody_action" */
+  authorizationDetailsType: z.string().min(1).optional(),
+  /** how long a call is held for the approver's answer; default 50 */
+  holdSeconds: z.number().int().positive().max(600).optional(),
+});
+
 /** Signed human approvals are independent of Cedar: an approving artifact binds the whole call and is used once. */
 const ApprovalsSchema = strict({
-  trustedKeys: z.array(z.string().min(1)).min(1),
+  /** the approvers' public keys; needed when a tool rule takes signed approvals */
+  trustedKeys: z.array(z.string().min(1)).default([]),
   usedDir: z.string().min(1),
   /** The longest lifetime (expiresAt minus issuedAt) that the gateway accepts. The signer chooses the expiry, and this caps it. Default: 3600. */
   maxLifetimeSeconds: z.number().int().positive().optional(),
@@ -174,13 +203,19 @@ const ApprovalsSchema = strict({
    * signs with `agent-custody approvals approve`; the same call sent again then takes the signed envelope from it.
    */
   requests: strict({ dir: z.string().min(1) }).optional(),
+  /** The IdP that the tool rules with `idp` ask through. */
+  idp: ApprovalIdpSchema.optional(),
   tools: z.array(strict({
     tool: z.string().min(1),
     minApprovers: z.union([z.literal(1), z.literal(2)]).default(1),
     /** Argument names carrying these values; omitted names default to amount, currency, and beneficiary. */
     fields: strict({ amount: z.string().min(1).optional(), currency: z.string().min(1).optional(), beneficiary: z.string().min(1).optional() }).optional(),
+    /** Hold the call and ask this approver (the IdP's `login_hint`) through `approvals.idp`, in place of a signed approval. */
+    idp: strict({ approver: z.string().min(1) }).optional(),
   })).min(1).refine((tools) => new Set(tools.map((t) => t.tool)).size === tools.length, { message: "approval tool names must be unique" }),
-});
+}).refine((a) => a.tools.every((t) => t.idp) || a.trustedKeys.length > 0, { message: "trustedKeys needs a key for a tool rule that takes signed approvals", path: ["trustedKeys"] })
+  .refine((a) => !a.tools.some((t) => t.idp) || !!a.idp, { message: "a tool rule with idp needs approvals.idp", path: ["idp"] })
+  .refine((a) => a.tools.every((t) => !t.idp || t.minApprovers === 1), { message: "an approval through the IdP has one approver: minApprovers is 1", path: ["tools"] });
 /** Amounts and limits are integer minor units; one budget is shared by every principal and agent on this database. */
 const OperationBudgetSchema = strict({ id: z.string().min(1).max(128), currency: z.string().regex(/^[A-Z]{3}$/), limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) });
 const OperationReconcileSchema = strict({
@@ -303,7 +338,9 @@ export const GatewayConfigSchema = strict({
   .refine((c) => !c.log || (!c.precommit.length && !c.operations) || !!c.log.keys?.length, { message: "precommit with a remote log needs log.keys: the log's public key files, pinned, to check its answer before a consequential call is forwarded" })
   .superRefine((c, ctx) => { if (c.strict) for (const message of strictRefusals(c)) ctx.addIssue({ code: "custom", path: ["strict"], message }); })
   .refine((c) => !c.requirePrecommit || !c.log || c.precommit.length > 0 || !!c.strict, { message: "requirePrecommit is set and precommit is empty: name the consequential tools in precommit, or [\"*\"]" })
-  .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" });
+  .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" })
+  // the IdP's token carries the action's digest unsalted, which would confirm a guess of withheld arguments
+  .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 export type FactConfig = z.infer<typeof FactSchema>;
 

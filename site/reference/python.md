@@ -55,6 +55,7 @@ agent-custody-verify receipts/<id>.json --issuer-key gateway.pub --principal-key
 | flag | meaning |
 | --- | --- |
 | `--issuer-key`, `--principal-key`, `--approval-key`, `--upstream-key`, `--log-key` | PEM public keys, each repeatable; signatures are matched by keyid. With `--log-key` given, every tree head must verify under a log key |
+| `--idp-keys` | the JWKS file of the IdP that attests approvals through the IdP; repeatable |
 | `--provider-secret-env PROVIDER=VAR` | the environment variable holding a provider's shared secret (`stripe`, `github`); never the secret itself |
 | `--log` | a copy of the log, one JSON value per line |
 | `--log-id` | the log id that the tree head, and the tree head of an embedded authorization, must name |

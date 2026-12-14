@@ -34,6 +34,7 @@ def test_receipt_vector(case):
         upstream=keys(case.get("upstreamKeys")),
         log=keys(case["logKeys"]),
         provider_secrets=case.get("providerSecrets") or {},
+        idp=[RECEIPTS["idpKeys"][n] for n in case.get("idpKeys") or []],
     )
     report = v.verify_bundle(case["bundle"], trust, log=case["log"], log_id=case.get("logId"), require_strict=bool(case.get("requireStrict")))
     assert sorted(report.failing) == sorted(case["expected"]["failing"]), [(c.name, c.ok, c.detail) for c in report.checks]

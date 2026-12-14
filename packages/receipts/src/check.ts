@@ -384,6 +384,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   for (const v of Object.values(cfg.otel?.headersEnv ?? {})) envNames.push(["otel", v]);
   if (cfg.captureKeyEnv) envNames.push(["capture", cfg.captureKeyEnv]);
   if (cfg.opa?.tokenEnv) envNames.push(["opa", cfg.opa.tokenEnv]);
+  if (cfg.approvals?.idp) envNames.push(["approvals.idp", cfg.approvals.idp.clientSecretEnv]);
   const skipEnvironment = options.environment === "skip";
   const missing = skipEnvironment ? [] : envNames.filter(([, v]) => !process.env[v]);
   for (const [who, v] of missing) add("error", "environment", `${who}: the variable ${v} is not set here, and a gateway does not start without it`);
