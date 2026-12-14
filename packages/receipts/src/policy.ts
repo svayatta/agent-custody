@@ -156,9 +156,9 @@ export function cedarFactValue(value: unknown, path = "facts"): { value: unknown
 /**
  * Why a JSON text reads differently to the policy than to the agent, which gets the text: a key twice in one object,
  * where JSON.parse keeps the last, or a number that JSON.parse cannot hold: one that is not finite once read, such as
- * 1e400, or one above 2^53 - 1 in magnitude, whose integer part may have been rounded. A number written another way
- * with the same value, such as 12.50 or 1e2, reads the same. Undefined when there is no such difference. The text must
- * parse.
+ * 1e400, one above 2^53 - 1 in magnitude, whose integer part may have been rounded, or one with a non-zero digit before
+ * its exponent that reads as 0, such as 1e-400. A number written another way with the same value, such as 12.50 or 1e2,
+ * reads the same. Undefined when there is no such difference. The text must parse.
  */
 function ambiguousJson(text: string): string | undefined {
   const frames: { keys?: Set<string>; atKey: boolean }[] = [];
@@ -180,7 +180,8 @@ function ambiguousJson(text: string): string | undefined {
       number.lastIndex = i;
       const token = number.exec(text)![0];
       const n = Number(token);
-      if (!Number.isFinite(n) || Math.abs(n) > Number.MAX_SAFE_INTEGER) return `the result's JSON has the number ${token.length > 40 ? `${token.slice(0, 40)}…` : token}, which ${Number.isFinite(n) ? "is above 2^53 - 1 in magnitude" : "is not finite once read"}`;
+      const why = !Number.isFinite(n) ? "is not finite once read" : Math.abs(n) > Number.MAX_SAFE_INTEGER ? "is above 2^53 - 1 in magnitude" : n === 0 && /[1-9]/.test(token.split(/[eE]/)[0]!) ? "reads as 0" : undefined;
+      if (why) return `the result's JSON has the number ${token.length > 40 ? `${token.slice(0, 40)}…` : token}, which ${why}`;
       i += token.length;
     } else {
       if (c === "{") frames.push({ keys: new Set(), atKey: true });
@@ -197,7 +198,8 @@ function ambiguousJson(text: string): string | undefined {
  * What the policy reads of a tool result, as `context.result`: the error flag, and the value of its one text item,
  * JSON when it parses, or of its structured content. A result the policy could read only in part, or otherwise than
  * the agent, is an error: more than one content item, an item that is not text, structured content that differs from
- * the text, or JSON with a key twice in one object or a number that is not finite once read or above 2^53 - 1 in magnitude.
+ * the text, or JSON with a key twice in one object or a number that is not finite once read, above 2^53 - 1 in
+ * magnitude, or non-zero as written and 0 once read.
  */
 export function resultInput(result: { content?: unknown; structuredContent?: unknown; isError?: unknown }): { isError: boolean; value: unknown } | { error: string } {
   const content = Array.isArray(result.content) ? result.content : [];

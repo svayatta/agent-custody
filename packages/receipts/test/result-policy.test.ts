@@ -360,6 +360,10 @@ describe("a result whose JSON reads one way to the policy and another to the age
     expect(resultInput({ content: [{ type: "text", text: '{"limit":1e400}' }] })).toMatchObject({ error: expect.stringMatching(/number 1e400, which is not finite/) });
     expect(resultInput({ content: [{ type: "text", text: '{"id":9007199254740993}' }] })).toMatchObject({ error: expect.stringMatching(/number 9007199254740993, which is above 2\^53 - 1/) });
     for (const n of ["9007199254740992", "-9007199254740992", "9.5e15", "9007199254740991.5", "1e21", "-1e400"]) expect(resultInput({ content: [{ type: "text", text: `[${n}]` }] }), n).toHaveProperty("error");
+    // a non-zero number that reads as 0: a rule such as value > 0 would answer otherwise than the text
+    expect(resultInput({ content: [{ type: "text", text: '{"balance":1e-400}' }] })).toMatchObject({ error: expect.stringMatching(/number 1e-400, which reads as 0/) });
+    expect(resultInput({ content: [{ type: "text", text: "[-1e-400]" }] })).toMatchObject({ error: expect.stringMatching(/number -1e-400, which reads as 0/) });
+    expect(resultInput({ content: [{ type: "text", text: "[0,0.0,-0,0e5,0.000e-400,5e-324]" }] })).toEqual({ isError: false, value: [0, 0, -0, 0, 0, 5e-324] });
     expect(resultInput({ content: [{ type: "text", text: '{"a":{"b":1,"b":2}}' }] })).toHaveProperty("error");
     expect(resultInput({ content: [{ type: "text", text: '{"a":[{"b":1},{"b":1,"b":2}]}' }] })).toHaveProperty("error");
     // the same value written another way reads the same to the policy and the agent
