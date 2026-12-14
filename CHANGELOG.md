@@ -5,6 +5,7 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 ## Unreleased
 
 - **Cursor Bugbot no longer reviews pull requests in this repository.** Its review rules, `.cursor/BUGBOT.md`, are removed, and so is the line in `CONTRIBUTING.md` that asked to keep them in step. The packages do not change.
+- **Docs: the receipts README counts nine door flags, as the code has.** It had said seven since the door's behaviour and fingerprint signals came in (#434). `packages/receipts/docs/door-signals.md` already said nine.
 
 ## 0.18.1 — 2026-12-07
 
