@@ -25,10 +25,11 @@ For each call, in this order, and a refusal at any step is a signed receipt:
 
 1. **The grant** is valid, signed by a trusted principal, inside its window, and not revoked.
 2. **The tool** is one of the grant's scopes.
-3. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config).
-4. **The policy** permits the call: Cedar, a Rego file, or an OPA server ([policies.md](policies.md#rego)). Nothing permitting it means deny.
-5. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
-6. **The call** is forwarded to the upstream that owns the tool.
+3. **The rate limits** in `rateLimits`, when there are any, have room for the call ([usage.md](usage.md#rate-limits)).
+4. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config).
+5. **The policy** permits the call: Cedar, a Rego file, or an OPA server ([policies.md](policies.md#rego)). Nothing permitting it means deny.
+6. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
+7. **The call** is forwarded to the upstream that owns the tool.
 
 The one thing that ties all of it together is the **tool name**. The grant's scopes, the policy's `action == Action::"..."`, `facts`, and `precommit` all name the tools the upstreams offer, so a name that is spelled differently in one place is a rule that never applies.
 

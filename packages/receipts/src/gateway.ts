@@ -9,10 +9,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { strictRefusals, type FactConfig, type GatewayConfig, type UpstreamConfig } from "./config.ts";
+import { strictRefusals, type FactConfig, type GatewayConfig, type RateLimitConfig, type UpstreamConfig } from "./config.ts";
 import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, type Envelope } from "./crypto.ts";
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
+import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "./door-core.ts";
 import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, consumeApproval, verifyApproval, verifyApprovalStatement } from "./approval.ts";
 import { APPROVAL_REQUEST_META_KEY, pickupApproval, type ApprovalPickup } from "./approval-requests.ts";
 import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } from "./issue.ts";
@@ -26,7 +27,7 @@ import { captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
-import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
+import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, RateEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
 export { revokeGrant, writeRevokedGrants } from "./revocation.ts";
 import { OPERATION_META_KEY, OperationClosed, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
@@ -103,6 +104,15 @@ function extractValue(result: CallToolResult): unknown {
 /** Match both verifiers: dot paths traverse own properties of JSON objects, never arrays or prototypes. */
 function providerField(result: CallToolResult, path: string): unknown {
   return path.split(".").reduce<unknown>((value, part) => value && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, part) ? (value as Record<string, unknown>)[part] : undefined, extractValue(result));
+}
+
+/** Each window of `limit` that `counts`, the call itself included, would take past it, as the refusal names it. */
+function passedLimits(limit: RateLimitConfig | undefined, counts: { burst: number; minute: number }, path: string, calls: string): string[] {
+  return (["burst", "minute"] as const).flatMap((w) => {
+    const most = limit?.[w];
+    const before = counts[w] - 1;
+    return most !== undefined && counts[w] > most ? [`rate limit ${path}.${w} is ${most}: ${before} call${before === 1 ? "" : "s"} ${calls} in the last ${(w === "burst" ? RATE_BURST_MS : RATE_MINUTE_MS) / 1000} seconds`] : [];
+  });
 }
 
 /**
@@ -356,6 +366,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         advertised.push(t);
       }
     }
+    for (const name of Object.keys(cfg.rateLimits?.tools ?? {})) if (name !== "*" && !owner.has(name)) throw new Error(`rateLimits.tools names "${name}", which no upstream offers, so its limit would limit nothing`);
   } catch (e) {
     // an upstream that was started stays running unless it is closed here: a failed or cancelled start leaves nothing behind
     for (const c of upstreams.values()) await c.close().catch(() => {});
@@ -449,6 +460,31 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     return { facts, templates, results };
   }
 
+  // Calls in the last 10 and 60 seconds, by agent and by tool, in this process's memory. A key is an agent a principal
+  // signed a grant for, or a tool in a grant's scopes, so the keys are bounded and none is forgotten while calls go on.
+  const rates = cfg.rateLimits ? createRateTracker(undefined, { maxSources: Infinity }) : undefined;
+  /**
+   * The counts a call makes, this call included, and the limits it would take a count past. A call that passes no limit
+   * is counted. One that would pass a limit is not, so that an agent refused at its own limit takes no share of a tool's.
+   */
+  const admit = (agent: string, tool: string): { counts: Omit<RateEvidence, "provenance">; over: string[] } => {
+    const limits = cfg.rateLimits!;
+    const named = limits.tools && Object.hasOwn(limits.tools, tool) ? tool : "*";
+    const toolLimit = limits.tools && Object.hasOwn(limits.tools, named) ? limits.tools[named] : undefined;
+    const keys = { agent: `agent:${agent}`, tool: `tool:${tool}` };
+    const next = (key: string) => {
+      const c = rates!.count(key);
+      return { burst: c.burst + 1, minute: c.minute + 1 };
+    };
+    const counts = { agent: next(keys.agent), tool: next(keys.tool) };
+    const over = [...passedLimits(limits.agent, counts.agent, "rateLimits.agent", `by agent ${JSON.stringify(agent)}`), ...passedLimits(toolLimit, counts.tool, `rateLimits.tools[${JSON.stringify(named)}]`, `to tool ${JSON.stringify(tool)}`)];
+    if (!over.length) {
+      rates!.hit(keys.agent);
+      rates!.hit(keys.tool);
+    }
+    return { counts, over };
+  };
+
   function open(grantEnvelope: Envelope): Gateway {
     const grant = verifyDelegation(grantEnvelope, trusted);
     if (!grant.ok) throw new Error(`delegation grant rejected: ${grant.error}`);
@@ -513,13 +549,18 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let authorization: AuthorizationBundle | undefined;
       let approval: ApprovalRecord | undefined;
       let approvedWindow: { issuedAt: number; expiresAt: number } | undefined;
+      const problem = grantProblem(timestamp);
+      const inScope = delegation.scopes.includes(tool);
+      // Only a call the grant allows is counted. One over a rate limit is refused before it can open an approval request
+      // or start a fact lookup. The principal attests only the first agent of a chain, so the agents below count as it.
+      const rate = rates && !problem && inScope ? admit(chainAgents[0]!, tool) : undefined;
       const rule = approvalRule(tool);
       const approvalBinding = { principal: delegation.principal, agent: delegation.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
       // Human in the loop: a protected call without an approval either takes the envelope an approver signed for
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
       // Only for a call the grant allows: nobody is asked to approve a call that would be refused regardless.
-      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !grantProblem(timestamp) && delegation.scopes.includes(tool)) {
+      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !problem && inScope && !rate?.over.length) {
         try {
           const maxLifetimeSeconds = cfg.approvals.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
           const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }));
@@ -558,20 +599,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let attemptedOperation = false;
 
       // The grant is enforced in every mode: a call outside its scopes, or after it expired or was revoked, is denied
-      // and never forwarded, observe mode or not. Observe mode suspends the Cedar policy, nothing else.
-      const problem = grantProblem(timestamp);
-      const inScope = delegation.scopes.includes(tool);
+      // and never forwarded, observe mode or not. So are the rate limits. Observe mode suspends the Cedar policy, nothing else.
       if (problem) {
         policy = { decision: "deny", reasons: [], errors: [`delegation grant ${problem}`], policyDigest: pDigest };
       } else if (!inScope) {
         policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the delegation scopes`], policyDigest: pDigest };
+      } else if (rate?.over.length) {
+        policy = { decision: "deny", reasons: [], errors: rate.over, policyDigest: pDigest };
       } else if (approvalProblem) {
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
         try {
           ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
-          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } };
+          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, ...(rate ? { rate: rate.counts } : {}) };
           const decisions: PolicyDecision[] = [];
           for (const agentId of chainAgents) {
             const request = { agentId, tool, context };
@@ -584,7 +625,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
       // Observe mode: the decision is recorded, never enforced. The receipt says so on every call, so a verifier can
       // tell a policy that was being tested from one that was in force.
-      if (cfg.mode === "observe" && !problem && inScope && !approvalProblem) policy = { ...policy, enforced: false };
+      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !approvalProblem) policy = { ...policy, enforced: false };
       const forward = policy.decision === "allow" || policy.enforced === false;
 
       // Private evidence is applied by the issuer to the whole statement. What it cannot know by itself: a fact's lookup
@@ -608,6 +649,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         request: { args, argsDigest: digestOf(args), provenance: "claimed" as const },
         facts,
         consumed: { factIds: consumedNow, provenance: "observed" as const },
+        ...(rate ? { rate: { ...rate.counts, provenance: "observed" as const } } : {}),
         ...(approval ? { approval } : {}),
         operation: undefined as OperationEvidence | undefined,
       };
@@ -892,6 +934,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     refusedReceipts: () => issuer.refused(),
     async close() {
       if (outboxTimer) clearInterval(outboxTimer);
+      rates?.close();
       await flushing?.catch(() => {});
       for (const c of upstreams.values()) await c.close();
       operations?.close();

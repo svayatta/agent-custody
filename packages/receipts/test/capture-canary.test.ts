@@ -250,14 +250,16 @@ describe("the canary", () => {
     // the second gateway's log refuses authorizations; it keeps its own log file and receipts, as two writers of one log would not
     const withheldDir = join(fx.dir, "receipts-withheld");
     const withheldLogFile = join(fx.dir, "log-withheld.jsonl");
-    writeFileSync(join(fx.dir, "gateway-withheld.json"), JSON.stringify({ ...cfg, receiptsDir: "receipts-withheld", logFile: "log-withheld.jsonl" }));
+    // it also counts calls, and its agent limit lets one call through: the receipts carry the counts, and the next call is refused by the limit
+    writeFileSync(join(fx.dir, "gateway-withheld.json"), JSON.stringify({ ...cfg, receiptsDir: "receipts-withheld", logFile: "log-withheld.jsonl", rateLimits: { agent: { minute: 1 } } }));
     const gwWithheld = await createGateway(loadConfig(join(fx.dir, "gateway-withheld.json")), { exporter: exports.exporter, log: withheldLog(fileLog(withheldLogFile, loadPrivateKey(join(fx.dir, "keys", "gateway.key")))) });
     try {
       const calls = await everyGatewayPath(gw, gwWithheld);
+      calls.push({ name: "rate limited", result: await gwWithheld.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, account_ref: CANARY, amount: 2500 } }) });
       const statuses: Record<string, string> = {};
       for (const { name, result } of calls) {
         const id = String(result._meta![RECEIPT_META_KEY]);
-        const own = name === "withheld" ? { receiptsDir: withheldDir, logFile: withheldLogFile } : { receiptsDir: fx.receiptsDir, logFile: fx.logFile };
+        const own = name === "withheld" || name === "rate limited" ? { receiptsDir: withheldDir, logFile: withheldLogFile } : { receiptsDir: fx.receiptsDir, logFile: fx.logFile };
         const bundle = JSON.parse(readFileSync(join(own.receiptsDir, `${id}.json`), "utf8")) as ReceiptBundle;
         const p = decode(bundle).predicate;
         statuses[name] = p.execution.status;
@@ -269,7 +271,8 @@ describe("the canary", () => {
         if (p.execution.status === "denied" || p.execution.status === "withheld") expect(formatReport(v)).toMatch(/: \(reason withheld under the capture rule\)/);
         expect(p.tool.name).toBe(TOOLS[name] ?? "stripe.refund");
       }
-      expect(statuses).toEqual({ executed: "executed", failed: "failed", thrown: "error", denied: "denied", "lookup isError": "denied", "lookup throws": "denied", "out of scope": "denied", withheld: "withheld" });
+      expect(statuses).toEqual({ executed: "executed", failed: "failed", thrown: "error", denied: "denied", "lookup isError": "denied", "lookup throws": "denied", "out of scope": "denied", withheld: "withheld", "rate limited": "denied" });
+      expect((calls.at(-1)!.result as { content: { text: string }[] }).content[0]!.text).toContain("rate limit rateLimits.agent.minute is 1");
       expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
       expect(onDisk(withheldDir, withheldLogFile), "a file on disk carries the canary").not.toContain(CANARY);
       expect(exports.seen.join("\n"), "an export carries the canary").not.toContain(CANARY);

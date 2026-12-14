@@ -227,6 +227,10 @@ const OperationsSchema = strict({
 });
 export type OperationsConfig = z.infer<typeof OperationsSchema>;
 export type OperationToolConfig = z.infer<typeof OperationToolSchema>;
+/** The most calls in the last 10 seconds (`burst`) and in the last 60 seconds (`minute`), the call itself included. */
+const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), minute: z.number().int().positive().optional() })
+  .refine((limit) => limit.burst !== undefined || limit.minute !== undefined, { message: "a rate limit names burst, minute, or both" });
+export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
 /** What strict mode refuses in a config, whether or not it is on: an empty list means the config can run strict. */
 export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOnly?: boolean | undefined; keys?: string[] | undefined } | undefined }): string[] {
@@ -278,6 +282,12 @@ export const GatewayConfigSchema = strict({
   approvals: ApprovalsSchema.optional(),
   /** Durable idempotency, daily budget reservations, and provider reconciliation for financial operations. */
   operations: OperationsSchema.optional(),
+  /**
+   * Counts recent calls by agent and by tool and gives them to the policy as `context.rate`. A call that would take a
+   * count past a limit here is refused before the policy, in every mode. `tools` names a tool, or "*" for each tool
+   * without an entry of its own. With `{}` the gateway counts the calls and refuses none.
+   */
+  rateLimits: strict({ agent: RateLimitSchema.optional(), tools: z.record(z.string().min(1), RateLimitSchema).optional() }).optional(),
   /** a JSON file listing digests of revoked grant envelopes (`agent-custody revoke` appends to it); re-read whenever it changes, checked on every call */
   revokedGrants: z.string().min(1).optional(),
   /** private evidence: what the receipt file carries of each tool's arguments, result, and facts */

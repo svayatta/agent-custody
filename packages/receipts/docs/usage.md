@@ -222,6 +222,22 @@ The standalone `.case.html` repeats cryptographic checks on the signed evidence 
 
 For payments, configure `operations` to bind a caller-retained operation UUID to the full call, reserve its amount atomically, and pass an idempotency key to the provider. Existing operations are never forwarded again on retry, and an allowed retry gets a `withheld` receipt of its own. API execution and financial settlement have separate statuses; uncertain outcomes hold their reservations until an operator's provider read commits a reconciliation receipt. The [financial operations guide](financial-operations.md) has the config, provider contract, and `agent-custody reconcile` command. [Tutorial 29](../examples/29-financial-operations.ts) runs the lost-response/restart scenario offline.
 
+## Rate limits
+
+An agent that calls a tool in a loop can use up an API's quota before anyone notices. Add `rateLimits` to stop it at the gateway:
+
+```json
+{
+  "rateLimits": { "agent": { "minute": 60 }, "tools": { "stripe.refund": { "burst": 2, "minute": 10 } } }
+}
+```
+
+Here each agent may make 60 calls a minute, and `stripe.refund` takes at most 2 calls in 10 seconds and 10 in a minute from all agents together. The call that would pass a limit is refused before the policy runs, in observe mode too, nothing goes upstream, and the receipt names the limit. The refused call is not counted, so the agent gets through again as its older calls leave the window, and its refusals do not use up the other agents' share of a tool.
+
+The counts also go to the policy as `context.rate`, so a Cedar rule can decide by them, and observe mode can try such a rule before it becomes a limit. `{}` turns the counts on with no limit.
+
+The counts live in the memory of one gateway process. They start from zero when the gateway starts, and a policy reload keeps them. Two gateway processes do not share them, and there is no shared store for them yet, so behind a load balancer each process allows the full limit. The fields, what is counted, and the refusal are in [the reference](../../../site/reference/gateway.md#rate-limits).
+
 ## Private evidence
 
 A receipt carries the call as it happened: the arguments, the result, and the facts the policy decided on. Some of that a reviewer has no business seeing: the note on a refund with the caller's phone number, the customer record the policy read, the provider's full answer. `capture` in the config says, per tool, what the receipt file carries of each part:
