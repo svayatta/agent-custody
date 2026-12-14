@@ -125,6 +125,34 @@ export function accessTokenIssuer(token: string): string | null {
   }
 }
 
+/** RFC 9728 metadata: what a gateway or door with `oauth` tells anyone who asks about the resource it protects. */
+export interface ResourceMetadata {
+  resource: string;
+  authorization_servers: string[];
+  scopes_supported: string[];
+}
+
+/** a value a token's `scope` can carry (RFC 6749 section 3.3): no space, quote, or backslash */
+const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+
+/**
+ * The metadata of the resource an `oauth` block protects, its `resource` or else its `audience` (the config check makes
+ * sure one of them is a URL), with the scope that names each of `names` (tools, or routes), and where RFC 9728 puts it:
+ * the well-known suffix between the host and the path.
+ */
+export function resourceMetadata(oauth: { issuer: string; audience: string; resource?: string | undefined; scopePrefix: string }, names: readonly string[]): { url: string; path: string; metadata: ResourceMetadata } {
+  const resource = oauth.resource ?? oauth.audience;
+  const u = new URL(resource);
+  const at = new URL(`/.well-known/oauth-protected-resource${u.pathname === "/" ? "" : u.pathname}`, u.origin);
+  const scopes = [...new Set(names.map((n) => scopeOf(n, oauth.scopePrefix)))].filter((s) => SCOPE_TOKEN.test(s));
+  return { url: at.href, path: at.pathname, metadata: { resource, authorization_servers: [oauth.issuer], scopes_supported: scopes } };
+}
+
+/** `WWW-Authenticate` for a refusal that a token from the authorisation server could change (RFC 6750, RFC 9728) */
+export function bearerChallenge(metadataUrl: string, error?: "invalid_token" | "insufficient_scope", scope?: string): string {
+  return `Bearer ${error ? `error="${error}", ` : ""}${scope && SCOPE_TOKEN.test(scope) ? `scope="${scope}", ` : ""}resource_metadata="${metadataUrl}"`;
+}
+
 /** Why a checked token is not in force at `at`, or null. The same rule at the gateway, the door, and each verifier. */
 export function accessTokenProblem(t: Pick<AccessTokenRecord, "expiresAt" | "notBefore" | "clockSkewSeconds">, at: string): "is not yet valid" | "has expired" | null {
   const ms = Date.parse(at);

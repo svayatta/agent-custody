@@ -240,12 +240,17 @@ export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOn
   return out;
 }
 
+/** a URL that can name a protected resource (RFC 9728, RFC 8707): https, or http to a loopback address, with no credentials, query, or fragment */
+const resourceIdentifier = (u: string) => authorizationServerUrlProblem(u) === null && !new URL(u).search && !new URL(u).hash;
+
 /** An authorisation server whose JWT access tokens (RFC 9068) are accepted in place of a grant, at a gateway over HTTP or at a door. */
 const OAuthSchema = strict({
   /** the authorisation server's issuer identifier, exactly as its tokens' `iss`: https, or http to a loopback address, with no query or fragment */
   issuer: z.string().refine((u) => authorizationServerUrlProblem(u) === null && !new URL(u).search && !new URL(u).hash, { message: "the issuer is an https URL, or http to a loopback address, with no credentials, query, or fragment" }),
   /** this gateway's or door's resource identifier: a token is accepted only when its `aud` names it */
   audience: z.string().min(1),
+  /** the URL that the protected resource metadata names, and that its address and the 401 challenge are made from. Default `audience`, which must then be such a URL */
+  resource: z.string().refine(resourceIdentifier, { message: "the resource is an https URL, or http to a loopback address, with no credentials, query, or fragment" }).optional(),
   /** the signature algorithms accepted. Default RS256, which RFC 9068 asks every authorisation server to support */
   algorithms: z.array(z.enum(ACCESS_TOKEN_ALGORITHMS)).min(1).default(["RS256"]),
   /** how far the authorisation server's clock may be from this one, for `exp`, `nbf`, and `iat`. Default 60, at most 300 */
@@ -256,7 +261,7 @@ const OAuthSchema = strict({
   cacheSeconds: z.number().int().positive().max(3_600).default(300),
   /** what a scope that names a tool (or, at the door, a route) starts with, such as "tools:"; other scopes name nothing. Default empty: every scope names one */
   scopePrefix: z.string().default(""),
-});
+}).refine((o) => o.resource !== undefined || resourceIdentifier(o.audience), { path: ["resource"], message: "the audience is not an https URL, or http to a loopback address, with no credentials, query, or fragment, so it cannot name the resource in its metadata: set resource to this gateway's or door's URL" });
 export type OAuthConfig = z.infer<typeof OAuthSchema>;
 
 export const GatewayConfigSchema = strict({

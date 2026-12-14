@@ -92,6 +92,16 @@ export interface TokenGateway extends Omit<Gateway, "kind" | "delegation" | "gra
   accessToken(): string;
 }
 
+/** Why `openToken` opened no session: `invalid`, the token failed a check, so another token may pass; `unavailable`, the authorisation server could not be read. */
+export class AccessTokenRejected extends Error {
+  readonly outcome: "invalid" | "unavailable";
+  constructor(outcome: "invalid" | "unavailable", reason: string, options?: ErrorOptions) {
+    super(`access token rejected: ${reason}`, options);
+    this.name = "AccessTokenRejected";
+    this.outcome = outcome;
+  }
+}
+
 /** Who a session acts for and what it may call: a grant, or an access token. */
 interface Authority {
   kind: "grant" | "token";
@@ -191,7 +201,7 @@ export interface GatewayHost {
   oauth: OAuthConfig | undefined;
   /** the check `openToken` runs, with the authorisation server's metadata it keeps (`metadata()`); absent without `oauth` */
   accessTokens: AccessTokenVerifier | undefined;
-  /** a session for this JWT access token, checked against `oauth` first; rejects, never with the token in its message, when the token is refused or cannot be checked */
+  /** a session for this JWT access token, checked against `oauth` first; rejects with `AccessTokenRejected`, never with the token in its message, when the token is refused or cannot be checked */
   openToken(accessToken: string): Promise<TokenGateway>;
   /** revokes a grant by its digest: every session under it refuses its next call, and no new session opens for it. Written to the config's revokedGrants file when there is one. */
   revoke(grantDigest: string): void;
@@ -556,10 +566,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
 
   const tokens = cfg.oauth ? createAccessTokenVerifier(cfg.oauth, options.fetch ?? fetch) : undefined;
   async function openToken(presented: string): Promise<TokenGateway> {
-    if (!tokens) throw new Error("access token rejected: this gateway's config has no oauth, so it accepts no access tokens");
+    if (!tokens) throw new AccessTokenRejected("invalid", "this gateway's config has no oauth, so it accepts no access tokens");
     const checked = await tokens.verify(presented);
     // why the authorisation server could not be used is the operator's to read, not the caller's
-    if (!checked.ok) throw new Error(`access token rejected: ${checked.error}`, checked.detail ? { cause: checked.detail } : undefined);
+    if (!checked.ok) throw new AccessTokenRejected(checked.outcome, checked.error, checked.detail ? { cause: checked.detail } : undefined);
     const token = checked.token;
     const agent = `${OAUTH_ID_PREFIX}${token.clientId}`;
     const problem = (at: string = new Date().toISOString()) => accessTokenProblem(token, at);

@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { ResourceMetadata } from "./access-token.ts";
 import { registryKeyEntry, type DoorConfig } from "./config.ts";
 import { loadPrivateKey, loadPublicKey } from "./crypto.ts";
 import { createIssuer, type FlushResult } from "./issue.ts";
@@ -41,6 +42,8 @@ export interface DoorHost {
   refusedReceipts(): number;
   /** the form protector script, when the door has a challenge to protect forms with */
   formScript?(): string | null;
+  /** with `oauth`: the RFC 9728 metadata and the path it is served at */
+  resourceMetadata?(): { url: string; path: string; metadata: ResourceMetadata } | null;
   close(): Promise<void>;
 }
 
@@ -176,6 +179,7 @@ export async function createDoorHost(cfg: DoorConfig, options: DoorOptions = {})
     pendingReceipts: core.pendingReceipts,
     refusedReceipts: core.refusedReceipts,
     formScript: () => (cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null),
+    resourceMetadata: core.resourceMetadata,
     async close() {
       core.close();
     },
@@ -227,6 +231,7 @@ function createAuthzHost(cfg: DoorConfig, options: DoorOptions): DoorHost {
     pendingReceipts: core.pendingReceipts,
     refusedReceipts: core.refusedReceipts,
     formScript: () => (cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null),
+    resourceMetadata: core.resourceMetadata,
     async close() {
       core.close();
     },
@@ -247,7 +252,7 @@ export interface RunningDoor {
 /**
  * Serves a door host over plain HTTP. Bind to loopback or put TLS in front. `GET /.well-known/agent-custody-door` answers
  * the key id and the policy digest; with a challenge configured, `GET /.well-known/agent-custody-door/form.js` is the
- * form protector script.
+ * form protector script; with `oauth`, the RFC 9728 metadata is served at its well-known path.
  */
 export async function serveDoor(host: DoorHost, opts: DoorServerOptions): Promise<RunningDoor> {
   const bind = opts.host ?? "127.0.0.1";
@@ -269,6 +274,8 @@ export async function serveDoor(host: DoorHost, opts: DoorServerOptions): Promis
       res.end(script);
       return;
     }
+    const discovery = host.resourceMetadata?.() ?? null;
+    if (discovery && req.method === "GET" && (req.url ?? "").split("?")[0] === discovery.path) return sendAnswer(res, json(200, {}, discovery.metadata));
     host.handle(req, res).catch((e: unknown) => {
       log(`agent-custody door: ${e instanceof Error ? e.message : String(e)}`);
       if (!res.headersSent) {

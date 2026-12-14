@@ -1,16 +1,18 @@
-// A stand-in OAuth authorisation server on a loopback port: RFC 8414 metadata, a key set, and JWT access tokens
-// (RFC 9068) signed with keys of its own. Shared by the tests, the example, and the conformance vectors. It mints test
-// tokens only, and nothing it serves leaves the machine.
-import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
+// A stand-in OAuth authorisation server on a loopback port: RFC 8414 metadata, a key set, JWT access tokens (RFC 9068)
+// signed with keys of its own, and a token endpoint for one client by the client credentials grant. Shared by the
+// tests, the example, and the conformance vectors. It mints test tokens only, and nothing it serves leaves the machine.
+import { generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 export interface FixtureIssuer {
   /** the issuer identifier, `http://127.0.0.1:<port>`; its tokens carry it as `iss` */
   issuer: string;
+  /** the one client the token endpoint knows, `support-agent`, with a secret made for this server */
+  client: { id: string; secret: string };
   /** every path asked for, in order */
   requests: string[];
-  /** while true, the metadata and the key set answer 503 */
+  /** while true, every path answers 503 */
   down: boolean;
   /** JWKs served in the key set after the issuer's own two */
   extraKeys: Record<string, unknown>[];
@@ -38,6 +40,7 @@ export async function startIssuer(audience: string): Promise<FixtureIssuer> {
   const requests: string[] = [];
   let issuer = "";
   const state: { down: boolean; extraKeys: Record<string, unknown>[]; override: FixtureIssuer["override"] } = { down: false, extraKeys: [], override: undefined };
+  const client = { id: "support-agent", secret: randomBytes(16).toString("hex") };
   const server: Server = createServer((req, res) => {
     const path = req.url ?? "/";
     requests.push(path);
@@ -52,15 +55,32 @@ export async function startIssuer(audience: string): Promise<FixtureIssuer> {
       return res.end(answer.body ?? "");
     }
     if (state.down) return send(503, { error: "temporarily_unavailable" });
-    if (path === "/.well-known/oauth-authorization-server") return send(200, { issuer, jwks_uri: `${issuer}/jwks`, token_endpoint: `${issuer}/token`, scopes_supported: ["tools:customer.lookup", "tools:stripe.refund"] });
+    // an MCP client's schema requires an authorization endpoint and response types; only the token endpoint answers
+    if (path === "/.well-known/oauth-authorization-server") return send(200, { issuer, jwks_uri: `${issuer}/jwks`, token_endpoint: `${issuer}/token`, scopes_supported: ["tools:customer.lookup", "tools:stripe.refund"], authorization_endpoint: `${issuer}/authorize`, response_types_supported: [], grant_types_supported: ["client_credentials"], token_endpoint_auth_methods_supported: ["client_secret_basic"] });
     if (path === "/jwks") return send(200, { keys: [jwkOf(rsa.publicKey, "rsa-1", "RS256"), jwkOf(ec.publicKey, "ec-1", "ES256"), ...state.extraKeys] });
+    if (path === "/token" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        const basic = /^basic (.+)$/i.exec(req.headers.authorization ?? "")?.[1];
+        const [id, secret] = basic ? Buffer.from(basic, "base64").toString("utf8").split(":") : [];
+        if (id !== client.id || secret !== client.secret) return send(401, { error: "invalid_client" });
+        if (params.get("grant_type") !== "client_credentials") return send(400, { error: "unsupported_grant_type" });
+        // the token is for the resource the client names (RFC 8707), with the scope it asked for
+        const scope = params.get("scope") ?? "";
+        send(200, { access_token: fixture.mint({ scope, claims: { aud: params.get("resource") ?? audience } }), token_type: "Bearer", expires_in: 3600, scope });
+      });
+      return;
+    }
     send(404, { error: "not found" });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  return {
+  const fixture: FixtureIssuer = {
     issuer,
+    client,
     requests,
     get down() {
       return state.down;
@@ -97,4 +117,5 @@ export async function startIssuer(audience: string): Promise<FixtureIssuer> {
       server.close(() => resolve());
     }),
   };
+  return fixture;
 }

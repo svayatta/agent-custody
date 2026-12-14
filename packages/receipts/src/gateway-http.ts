@@ -6,7 +6,9 @@
 // authenticate a connection, and a grant that is expired, revoked by time, or signed by a stranger gets 403 with the
 // reason in the body. (Not 401: the MCP client transport treats 401 as an OAuth challenge and hides the body.)
 // With `oauth` in the config, a connection may present a JWT access token from that authorisation server instead,
-// and the session is the token's: its client is the agent, its subject the principal, its scopes the tools.
+// and the session is the token's: its client is the agent, its subject the principal, its scopes the tools. The
+// gateway then publishes RFC 9728 metadata for its resource, and a first request with no credential, or with a token
+// that fails its check, gets 401 with a challenge that points there, so that an MCP client can fetch a token itself.
 // Bind to loopback or put TLS in front; the transport itself is plain HTTP.
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
@@ -14,9 +16,9 @@ import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
+import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
-import { bearerAccessToken, OAUTH_ID_PREFIX } from "./access-token.ts";
+import { bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 
@@ -56,12 +58,16 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   const idleMs = opts.idleMs ?? 30 * 60_000;
   const log = opts.log ?? ((m) => console.error(m));
   const sessions = new Map<string, Session>();
+  const oauth = host.oauth;
+  const discovery = oauth ? resourceMetadata(oauth, []) : undefined;
 
-  const json = (res: ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  const json = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
     res.end(JSON.stringify(body));
   };
-  const rpcError = (res: ServerResponse, status: number, message: string) => json(res, status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null });
+  const rpcError = (res: ServerResponse, status: number, message: string, headers?: Record<string, string>) => json(res, status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
+  /** 401 with the challenge an MCP client follows to the metadata, and from there to the authorisation server */
+  const challenge = (res: ServerResponse, url: string, message: string, error?: "invalid_token") => rpcError(res, 401, message, { "www-authenticate": bearerChallenge(url, error) });
 
   const readBody = async (req: IncomingMessage): Promise<unknown> => {
     let text = "";
@@ -84,13 +90,18 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> => {
     const envelope = parseGrantHeader(req);
     const token = envelope || !host.oauth ? null : bearerAccessToken(req.headers.authorization);
-    if (!envelope && !token) return rpcError(res, 403, `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`);
+    if (!envelope && !token) {
+      const required = `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`;
+      return discovery ? challenge(res, discovery.url, required) : rpcError(res, 403, required);
+    }
     let gateway: Gateway | TokenGateway;
     try {
       gateway = envelope ? host.open(envelope) : await host.openToken(token!);
     } catch (e) {
       // the answer says what was refused; why an authorisation server could not be used goes to the operator's log only
       if (e instanceof Error && typeof e.cause === "string") log(`agent-custody gateway: ${e.message}: ${e.cause}`);
+      // a token that failed its check is challenged, so that the client fetches another; an unreadable authorisation server is not
+      if (discovery && e instanceof AccessTokenRejected && e.outcome === "invalid") return challenge(res, discovery.url, e.message, "invalid_token");
       return rpcError(res, 403, e instanceof Error ? e.message : String(e));
     }
     const transport = new StreamableHTTPServerTransport({
@@ -113,6 +124,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) return json(res, 400, { error: "the request target is not a path" });
     if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, sessions: sessions.size, keyid: host.keyid, pendingReceipts: host.pendingReceipts(), refusedReceipts: host.refusedReceipts() });
+    if (oauth && discovery && req.method === "GET" && url.pathname === discovery.path) return json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {
       const sid = req.headers["mcp-session-id"];
@@ -122,7 +134,9 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
         const problem = existing.gateway.problem();
         if (problem) {
           await closeSession(sid as string, `grant ${problem}`);
-          return rpcError(res, 403, existing.gateway.kind === "token" ? `the access token for this session ${problem}; initialize again with a current token` : `the grant for this session ${problem}; initialize again with a current grant`);
+          if (existing.gateway.kind !== "token") return rpcError(res, 403, `the grant for this session ${problem}; initialize again with a current grant`);
+          const expired = `the access token for this session ${problem}; initialize again with a current token`;
+          return discovery ? challenge(res, discovery.url, expired, "invalid_token") : rpcError(res, 403, expired);
         }
         existing.lastSeen = Date.now();
         const body = req.method === "POST" ? await readBody(req) : undefined;

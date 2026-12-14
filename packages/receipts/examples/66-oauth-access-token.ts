@@ -62,7 +62,7 @@ await client.close();
 await gateway.close();
 await host.close();
 
-step(4, "at the door: a token whose scope tools:refund names the refund route is verified; an expired one is a claim");
+step(4, "at the door: a token whose scope tools:refund names the refund route is verified; an expired one is a claim, refused with 401 invalid_token");
 const origin = await startOrigin();
 const dfx = buildDoorFixture(`${dir}/door`, origin.url, { oauth });
 const doorHost = await createDoorHost(loadDoorConfig(dfx.configFile));
@@ -86,7 +86,7 @@ await as.close();
 
 if (tools.join() !== "customer.lookup" || calls[0]!.status !== "executed" || calls[1]!.status !== "denied" || !calls.every((c) => c.verified) ||
   first.principal.id !== "oauth:user_456" || first.agent.id !== "oauth:support-agent" || first.principal.provenance !== "observed" || first.token?.subject !== "user_456" || JSON.stringify(calls).includes(token) ||
-  arrivals[0]!.status !== 200 || arrivals[0]!.arrival.token !== "verified" || arrivals[1]!.status !== 403 || arrivals[1]!.arrival.token !== "invalid" || !arrivals.every((a) => a.verified) || relayed !== 0) {
+  arrivals[0]!.status !== 200 || arrivals[0]!.arrival.token !== "verified" || arrivals[1]!.status !== 401 || arrivals[1]!.arrival.token !== "invalid" || !arrivals.every((a) => a.verified) || relayed !== 0) {
   throw new Error("the access token did not behave as described");
 }
 console.log("\nOK");

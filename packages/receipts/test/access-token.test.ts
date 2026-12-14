@@ -310,7 +310,9 @@ describe("an access token at the HTTP gateway", () => {
     try {
       vi.setSystemTime(Date.now() + 3601_000);
       const res = await post(running.url, { "mcp-session-id": sid }, { jsonrpc: "2.0", id: 2, method: "tools/list" });
-      expect(res.status).toBe(403);
+      // an expired token is challenged, so that the client fetches a current one (RFC 6750 invalid_token)
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toBe('Bearer error="invalid_token", resource_metadata="https://tools.example/.well-known/oauth-protected-resource/mcp"');
       expect(await res.json()).toMatchObject({ error: { message: "the access token for this session has expired; initialize again with a current token" } });
       expect(running.sessions().map((s) => s.id)).not.toContain(sid);
     } finally {
@@ -533,9 +535,10 @@ describe("an access token at the door", () => {
   });
 
   it("a token out of scope for the route, or expired, is a claim: the refund is refused and the receipt verifies without a token", async () => {
-    for (const [token, outcome] of [[as.mint({ scope: "api" }), "out-of-scope"], [as.mint({ scope: "refund", claims: { exp: seconds() - 120 } }), "invalid"]] as const) {
+    // a token without the route's scope is 403 insufficient_scope; an expired one is challenged with 401 invalid_token
+    for (const [token, outcome, status] of [[as.mint({ scope: "api" }), "out-of-scope", 403], [as.mint({ scope: "refund", claims: { exp: seconds() - 120 } }), "invalid", 401]] as const) {
       const res = await refund({ authorization: `Bearer ${token}` });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(status);
       expect(res.headers.get(CLASS_HEADER)).toBe("claimed");
       const bundle = await receiptOf(res);
       expect(arrivalOf(bundle)).toMatchObject({ class: "claimed", token: outcome });
