@@ -76,12 +76,12 @@ There is no `human` class. The door cannot tell a person from a program that pre
 
 | the refused arrival | answer |
 | --- | --- |
-| presented nothing: no grant, no token from the configured issuer, no signature, no passport, no challenge token | 401, `WWW-Authenticate: Bearer resource_metadata="https://shop.example/.well-known/oauth-protected-resource"` |
+| sent no credential: no `Authorization` header of any scheme, no grant header, no signature, no passport, and no challenge token. A name declared in `X-Agent-Custody-Agent` is not a credential | 401, `WWW-Authenticate: Bearer resource_metadata="https://shop.example/.well-known/oauth-protected-resource"` |
 | a token that failed a check (`token: "invalid"`) | 401, `WWW-Authenticate: Bearer error="invalid_token", resource_metadata="…"` |
 | a token whose scopes do not name the route (`token: "out-of-scope"`) | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="tools:refund", resource_metadata="…"`, with the route's scope |
-| anything else: a grant, a signature, a passport, or a challenge token that was refused, a token refused as `unavailable`, or an arrival whose credential passed and whose request the policy refused | 403, as without `oauth` |
+| anything else: a grant, a signature, a passport, or a challenge token that was refused, any other `Authorization` (an opaque or Basic one, or a JWT from another issuer), a token refused as `unavailable`, or an arrival whose credential passed and whose request the policy refused | 403, as without `oauth` |
 
-The body and the receipt are the same as for any refusal. A form that [the challenge protects](#protecting-a-form-with-one-line) is posted with its challenge token, so its refusals keep their 403. Without `oauth`, nothing changes, and nothing is served at that path.
+The body and the receipt are the same as for any refusal. A form that [the challenge protects](#protecting-a-form-with-one-line) is posted with its challenge token, so its refusals keep their 403. The metadata is served on `GET` at its path, with any query string; another method, or the path with a trailing or encoded slash, is an ordinary arrival. Without `oauth`, nothing changes, and nothing is served at that path.
 
 **A grant alone is bearer-grade; a grant under its agent's signature is bound to its sender.** The door checks the grant's signature, window, and scope. On its own, that does not show that the sender holds the agent's key. Anyone who holds the grant's bytes is that agent until the grant expires, and every verified receipt carries the grant in `delegation`, so a person who can read one receipt can replay its grant. When the request also carries a Web Bot Auth signature that the door verified, and the grant names that signature agent (`"agent": "https://crawler.example"`), the grant is bound to its sender: a thief has the grant's bytes but not the agent's signing key, and a captured signature serves one request (its nonce) for at most `maxAgeSeconds`. A grant presented under another agent's signature is `wrong-sender`, and the arrival is `claimed`. A grant with no signature, or with one that did not verify, is still verified, bearer-grade, as before, so a route that needs the binding says so in its policy: `context.facts.arrival.grant == "verified" && context.facts.arrival.signature == "verified"` holds only for a bound grant, since a mismatch makes `grant` `wrong-sender`. For bearer grants, issue door grants with short lifetimes (minutes, not days), scope them to the routes they need, bound what a route allows per call in the policy, and treat receipt files and logs as holding live credentials until those grants expire.
 
@@ -456,7 +456,7 @@ A redirect from the origin to its own host, on any scheme or port, is rewritten 
 
 Every answer carries `X-Agent-Custody-Receipt` and `X-Agent-Custody-Class`. When the log did not take the receipt, it waits in `receipts/outbox/` and the answer also carries `X-Agent-Custody-Log-Pending: true`; a serving door appends the outbox every 30 seconds and sets aside a receipt that the log refuses, as the gateway does ([when the log fails](usage.md#when-the-log-fails)).
 
-`GET /.well-known/agent-custody-door` answers the door's key id, the policy digest in force, the version, and the count of pending receipts. With `oauth`, `GET /.well-known/oauth-protected-resource`, followed by the resource's path when it has one, answers the [metadata](#how-an-agent-finds-the-authorisation-server).
+`GET /.well-known/agent-custody-door` answers the door's key id, the policy digest in force, the version, and the count of pending receipts. With `oauth`, `GET /.well-known/oauth-protected-resource`, followed by the resource's path when it has one, answers the [metadata](#how-an-agent-finds-the-authorisation-server). The door answers these, and the [form script](#protecting-a-form-with-one-line), only to a request that carries neither `X-Original-Method` nor `X-Original-URI`, and decides a request that carries either, as it decides a [check in authz mode](#behind-nginx-or-envoy-authz-mode). So a proxy in front of the door must not add those headers to the requests it sends for them.
 
 ## What a receipt records of the query and the body
 
@@ -478,9 +478,23 @@ A site that already runs nginx or Envoy need not send its traffic through the do
 { "identity": { "keyFile": "keys/door.key" }, "authz": true, "trustProxy": true, "routes": [...], "policyFile": "policy.cedar", "receiptsDir": "receipts", "logFile": "log.jsonl" }
 ```
 
+With `oauth` in the config, the proxy must also send the [metadata](#how-an-agent-finds-the-authorisation-server)'s path to the door, and the stock configs do not. In nginx.conf, add `location = /.well-known/oauth-protected-resource { proxy_pass http://door:8780; }`. In envoy.yaml, add a route before the one for `/` that sends the path to the door with the check turned off for it:
+
+```yaml
+- match: { path: "/.well-known/oauth-protected-resource" }
+  route: { cluster: door }
+  typed_per_filter_config:
+    envoy.filters.http.ext_authz:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+      disabled: true
+```
+
+For a resource with a path, use the metadata's whole path, such as `/.well-known/oauth-protected-resource/shop`.
+
 - **What the door reads.** The proxy sets `X-Original-Method` (the original request's method) and `X-Original-URI` (its path and query), and `X-Forwarded-For` (the client's address; `trustProxy` is required, and the door takes the last address), and passes the client's headers the door reads: the grant, `X-Agent-Custody-Agent`, `Signature`, `Signature-Input`, `Signature-Agent`, the challenge header, `User-Agent`, `Accept`, `Content-Type`, and the client's `Host`. The check request's own method and path are the proxy's and are ignored; the door decides, and checks a [Web Bot Auth](#web-bot-auth-signatures) signature, on the original method, target, and `Host`; a check without the two `X-Original-*` headers is answered 400 with no receipt.
 - **The behaviour signals.** With `behaviour` in the config, the door reads the signals from the check. The proxy selects the headers of a check, so the door records no header order and no header count, and `fingerprint.headers.mismatch` is always false. For the other signals the proxy must forward `Referer`, `Origin`, `Accept`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User`, `Sec-CH-UA`, `X-Agent-Custody-Form`, and the header that `behaviour.tlsHeader` names. The proxy must set the `tlsHeader` itself and replace any copy from the client. The door relays nothing in authz mode, so the proxy removes `X-Agent-Custody-Form` before the origin, as the stock configs do.
 - **What it answers.** 200 with `X-Agent-Custody-Receipt` and `X-Agent-Custody-Class`, which the proxy passes to the origin in place of anything the client sent under those names, and `X-Envoy-Auth-Headers-To-Remove`, which names the request headers the door consumed (the grant, `Authorization` when it holds a grant, the declared agent, the passport, the challenge token, the form report); 403 on a refusal, or with `oauth` the [401 or 403 challenge](#how-an-agent-finds-the-authorisation-server); 503 when the log refused the authorization of a request that can change something; 400 for a path that does not decode cleanly. nginx relays only on a 2xx, refuses on 401 and 403, and answers 500 for anything else; Envoy relays only on 200 and returns anything else to the client. nginx passes the door's `WWW-Authenticate` to the client on a 401, and not on a 403, so behind nginx a token without the route's scope gets a 403 with no challenge. Envoy passes every header of a refusal. Both stock configs fail closed when the door is down.
+- **A check is decided wherever it is sent.** A request that carries `X-Original-Method` or `X-Original-URI` is a check, at any path. The door answers its own documents, `/.well-known/agent-custody-door`, the form script, and the OAuth metadata, only to a request without them, because the proxy would take that 200 for an allow.
 - **Commit before relay still holds.** Any method but GET, HEAD, and OPTIONS, and any route in `precommit`, is committed to the log before the door answers 200, so the evidence exists before the proxy can relay the request.
 
 **What its receipts record: the decision, not the result.** In authz mode the door never sees the request body or the origin's answer. The proxy holds the body and relays it after the 200, and the answer goes from the origin to the client through the proxy. So:

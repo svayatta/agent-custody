@@ -150,7 +150,9 @@ export function resourceMetadata(oauth: { issuer: string; audience: string; reso
 
 /** `WWW-Authenticate` for a refusal that a token from the authorisation server could change (RFC 6750, RFC 9728) */
 export function bearerChallenge(metadataUrl: string, error?: "invalid_token" | "insufficient_scope", scope?: string): string {
-  return `Bearer ${error ? `error="${error}", ` : ""}${scope && SCOPE_TOKEN.test(scope) ? `scope="${scope}", ` : ""}resource_metadata="${metadataUrl}"`;
+  // the URL is a quoted-string (RFC 9110): a quote or a backslash in it is escaped
+  const quoted = metadataUrl.replace(/["\\]/g, "\\$&");
+  return `Bearer ${error ? `error="${error}", ` : ""}${scope && SCOPE_TOKEN.test(scope) ? `scope="${scope}", ` : ""}resource_metadata="${quoted}"`;
 }
 
 /** Why a checked token is not in force at `at`, or null. The same rule at the gateway, the door, and each verifier. */

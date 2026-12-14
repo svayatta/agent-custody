@@ -658,8 +658,8 @@ export interface DoorDecision {
   relay?: string;
   /** the body, or null when it passed `maxBodyBytes` */
   body: Buffer | null;
-  /** set when the door refuses the arrival: what the receipt records, and the status the arrival is answered */
-  refused?: { execution: Execution; status: number };
+  /** set when the door refuses the arrival: what the receipt records, the status the arrival is answered, and with `oauth` the `WWW-Authenticate` of a denial that a token could change */
+  refused?: { execution: Execution; status: number; challenge?: string };
   head: ReceiptHead;
   authorization?: AuthorizationBundle;
 }
@@ -717,14 +717,15 @@ export const jsonAnswer = (status: number, headers: Record<string, string>, body
 const json = jsonAnswer;
 
 /**
- * The OAuth challenge on a policy refusal at a door with `oauth` (RFC 6750, RFC 9728): 401 for an arrival that presented
- * nothing, and for a token that failed its check; 403 with `insufficient_scope` for a token without the route's scope.
- * Any other credential that was refused (a grant, a signature, a passport, a challenge token) keeps its plain 403.
+ * The OAuth challenge on a policy refusal at a door with `oauth` (RFC 6750, RFC 9728): 401 for an arrival that sent no
+ * credential, and for a token from the configured issuer that failed its check; 403 with `insufficient_scope` for a
+ * token without the route's scope. A credential that was sent and could not be used (a grant, any other `Authorization`,
+ * a signature, a passport, a challenge token) keeps its plain 403. A name declared in a header is no credential.
  */
-function tokenChallenge(a: Arrival, scope: string, metadataUrl: string): { status: 401 | 403; header: string } | undefined {
+function tokenChallenge(a: Arrival, headers: IncomingHttpHeaders, scope: string, metadataUrl: string): { status: 401 | 403; header: string } | undefined {
   if (a.token === "invalid") return { status: 401, header: bearerChallenge(metadataUrl, "invalid_token") };
   if (a.token === "out-of-scope") return { status: 403, header: bearerChallenge(metadataUrl, "insufficient_scope", scope) };
-  const nothing = a.grant === "absent" && a.token === undefined && a.signature === "absent" && a.passport === undefined && (a.challenge === undefined || a.challenge.outcome === "absent");
+  const nothing = headers.authorization === undefined && headers[GRANT_HEADER] === undefined && a.signature === "absent" && a.passport === undefined && (a.challenge === undefined || a.challenge.outcome === "absent");
   return nothing ? { status: 401, header: bearerChallenge(metadataUrl) } : undefined;
 }
 
@@ -1001,7 +1002,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     if (unreadBody && cfg.mode === "observe") console.error(`agent-custody door (observe mode): the policy reads the body, and ${unreadBody}; not enforced, receipt ${receiptId}`);
 
     if (!forward) {
-      decision.refused = { status: 403, execution: { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" } };
+      const asked = discovery ? tokenChallenge(arrival, req.headers, scopeOf(route, cfg.oauth!.scopePrefix), discovery.url) : undefined;
+      decision.refused = { status: asked?.status ?? 403, ...(asked ? { challenge: asked.header } : {}), execution: { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" } };
     } else if (partnerRefusal && cfg.mode !== "observe") {
       decision.refused = { status: 503, execution: { status: "withheld", reason: `not relayed: ${partnerRefusal}`, provenance: "observed" } };
     } else if ("problem" in norm) {
@@ -1073,11 +1075,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     mark,
     refusal(d, logPending) {
       const execution = d.refused!.execution as { status: "denied" | "withheld"; reason: string };
-      if (execution.status === "denied") {
-        const asked = discovery ? tokenChallenge(d.arrival, scopeOf(d.route, cfg.oauth!.scopePrefix), discovery.url) : undefined;
-        // A refused arrival that could have passed a challenge is told how: the provider, the public site key, and the header
-        return json(asked?.status ?? 403, { ...mark(d, logPending), ...(asked ? { "www-authenticate": asked.header } : {}) }, { error: "refused by the door's policy", reason: execution.reason, receipt: d.receiptId, ...(cfg.challenge && d.arrival.challenge?.outcome !== "passed" ? { challenge: { provider: cfg.challenge.provider, siteKey: cfg.challenge.siteKey, header: cfg.challenge.header } } : {}) });
-      }
+      // A refused arrival that could have passed a challenge is told how: the provider, the public site key, and the header
+      if (execution.status === "denied") return json(d.refused!.status, { ...mark(d, logPending), ...(d.refused!.challenge ? { "www-authenticate": d.refused!.challenge } : {}) }, { error: "refused by the door's policy", reason: execution.reason, receipt: d.receiptId, ...(cfg.challenge && d.arrival.challenge?.outcome !== "passed" ? { challenge: { provider: cfg.challenge.provider, siteKey: cfg.challenge.siteKey, header: cfg.challenge.header } } : {}) });
       return json(d.refused!.status, mark(d, logPending), { error: "not relayed", reason: execution.reason, receipt: d.receiptId });
     },
     resourceMetadata: () => discovery,

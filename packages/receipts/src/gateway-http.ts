@@ -18,7 +18,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
-import { bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
+import { accessTokenIssuer, bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 
@@ -92,7 +92,9 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     const token = envelope || !host.oauth ? null : bearerAccessToken(req.headers.authorization);
     if (!envelope && !token) {
       const required = `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`;
-      return discovery ? challenge(res, discovery.url, required) : rpcError(res, 403, required);
+      // only a request that sent no credential is challenged; one that sent something unusable is told so
+      const nothing = req.headers.authorization === undefined && req.headers[GRANT_HEADER] === undefined;
+      return discovery && nothing ? challenge(res, discovery.url, required) : rpcError(res, 403, required);
     }
     let gateway: Gateway | TokenGateway;
     try {
@@ -100,8 +102,9 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     } catch (e) {
       // the answer says what was refused; why an authorisation server could not be used goes to the operator's log only
       if (e instanceof Error && typeof e.cause === "string") log(`agent-custody gateway: ${e.message}: ${e.cause}`);
-      // a token that failed its check is challenged, so that the client fetches another; an unreadable authorisation server is not
-      if (discovery && e instanceof AccessTokenRejected && e.outcome === "invalid") return challenge(res, discovery.url, e.message, "invalid_token");
+      // a token from the configured issuer that failed its check is challenged, so that the client fetches another; a token
+      // from anywhere else, or one refused because the authorisation server could not be read, is not
+      if (discovery && e instanceof AccessTokenRejected && e.outcome === "invalid" && token !== null && accessTokenIssuer(token) === host.oauth?.issuer) return challenge(res, discovery.url, e.message, "invalid_token");
       return rpcError(res, 403, e instanceof Error ? e.message : String(e));
     }
     const transport = new StreamableHTTPServerTransport({

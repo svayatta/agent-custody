@@ -14,6 +14,7 @@ import { ClientCredentialsProvider } from "@modelcontextprotocol/sdk/client/auth
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { bearerChallenge, resourceMetadata } from "../src/access-token.ts";
 import { loadConfig, loadDoorConfig } from "../src/config.ts";
 import { generateKeyPair, loadPublicKey } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
@@ -113,7 +114,7 @@ describe("an MCP client at a gateway with oauth", () => {
     expect((await fetch(metadataUrl, { method: "POST" })).status).toBe(404);
   });
 
-  it("challenges a token that fails its check with invalid_token, and keeps a plain 403 for a grant that fails", async () => {
+  it("challenges a token from its issuer that fails its check with invalid_token, and keeps a plain 403 for a grant that fails and for a token from anywhere else", async () => {
     const expired = await initialize(running.url, { authorization: `Bearer ${as.mint({ claims: { exp: seconds() - 120 } })}` });
     expect(expired.status).toBe(401);
     expect(expired.headers.get("www-authenticate")).toBe(`Bearer error="invalid_token", resource_metadata="${metadataUrl}"`);
@@ -123,6 +124,40 @@ describe("an MCP client at a gateway with oauth", () => {
     expect(stranger.status).toBe(403);
     expect(stranger.headers.get("www-authenticate")).toBeNull();
     expect(await stranger.json()).toMatchObject({ error: { message: expect.stringMatching(/^delegation grant rejected/) } });
+    // nor is a token that this gateway's authorisation server did not issue, or a value with a dot that is no JWT
+    const other = await startIssuer(resource);
+    try {
+      for (const value of [other.mint(), "not.a-jwt"]) {
+        const res = await initialize(running.url, { authorization: `Bearer ${value}` });
+        expect(res.status, value).toBe(403);
+        expect(res.headers.get("www-authenticate")).toBeNull();
+        expect(await res.json()).toMatchObject({ error: { message: expect.stringMatching(/^access token rejected: /) } });
+      }
+    } finally {
+      await other.close();
+    }
+  });
+
+  it("challenges only a request that sent no credential: a cut grant, a grant header that is not one, an opaque Bearer, and Basic are a 403 that says what is needed", async () => {
+    const bare = await initialize(running.url);
+    expect(bare.status).toBe(401);
+    expect(bare.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${metadataUrl}"`);
+    const grant = grantHeader(JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8")));
+    for (const headers of [{ authorization: `Bearer ${grant.slice(0, 40)}` }, { [GRANT_HEADER]: "!!not-base64url" }, { authorization: "Bearer opaque123" }, { authorization: "Basic dTpw" }] as Record<string, string>[]) {
+      const res = await initialize(running.url, headers);
+      expect(res.status, JSON.stringify(headers)).toBe(403);
+      expect(res.headers.get("www-authenticate")).toBeNull();
+      expect(await res.json()).toMatchObject({ error: { message: expect.stringMatching(/^a grant is required: /) } });
+    }
+  });
+
+  it("serves the metadata on GET at its own path only: a query string is ignored, and HEAD, a trailing slash, an encoded slash, and other methods are not found", async () => {
+    expect(await (await fetch(`${metadataUrl}?v=1`)).json()).toMatchObject({ resource });
+    const base = new URL(running.url).origin;
+    for (const [method, target] of [["HEAD", "/.well-known/oauth-protected-resource/mcp"], ["GET", "/.well-known/oauth-protected-resource/mcp/"], ["GET", "/.well-known/oauth-protected-resource%2Fmcp"], ["GET", "/.well-known/oauth-protected-resource"], ["OPTIONS", "/.well-known/oauth-protected-resource/mcp"], ["DELETE", "/.well-known/oauth-protected-resource/mcp"]] as const) {
+      const res = await fetch(`${base}${target}`, { method });
+      expect(res.status, `${method} ${target}`).toBe(404);
+    }
   });
 
   it("keeps a plain 403 when the authorisation server cannot be read: another token would fail the same way", async () => {
@@ -194,7 +229,7 @@ describe("a door with oauth", () => {
   let running: RunningDoor;
   const oauth = () => ({ issuer: as.issuer, audience: AUDIENCE, resource: RESOURCE });
   const refund = (headers: Record<string, string>, amount = 1000, url = running.url) => fetch(`${url}/refunds`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ order: "o_1", amount }) });
-  const verified = (res: Response, dir = dfx.receiptsDir) => verifyBundle(readBundle(dir, res.headers.get(RECEIPT_HEADER)!), { issuerKeys: [loadPublicKey(dfx.doorPub)], principalKeys: [] }).ok;
+  const verified = (res: Response, fixture: DoorFixture = dfx) => verifyBundle(readBundle(fixture.receiptsDir, res.headers.get(RECEIPT_HEADER)!), { issuerKeys: [loadPublicKey(fixture.doorPub)], principalKeys: [] }).ok;
 
   beforeAll(async () => {
     as = await startIssuer(AUDIENCE);
@@ -255,6 +290,25 @@ describe("a door with oauth", () => {
     expect(catalogue.headers.get("www-authenticate")).toBeNull();
   });
 
+  it("challenges only an arrival that sent no credential: a cut grant, a grant header that is not one, an opaque or Basic Authorization, and another issuer's JWT keep a plain 403, and a declared name is no credential", async () => {
+    const grant = grantHeader(createDelegation(dfx.principalKey, { version: "0.1", principal: "shop-owner", agent: "buyer-bot", scopes: ["refund"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 3600_000).toISOString() }));
+    const other = await startIssuer(AUDIENCE);
+    try {
+      for (const headers of [{ authorization: `Bearer ${grant.slice(0, 40)}` }, { [GRANT_HEADER]: "!!not-base64url" }, { authorization: "Bearer app-session-123" }, { authorization: "Basic dTpw" }, { authorization: `Bearer ${other.mint({ scope: "refund" })}` }] as Record<string, string>[]) {
+        const res = await refund(headers);
+        expect(res.status, JSON.stringify(headers)).toBe(403);
+        expect(res.headers.get("www-authenticate")).toBeNull();
+        expect(verified(res)).toBe(true);
+      }
+    } finally {
+      await other.close();
+    }
+    const declared = await refund({ "x-agent-custody-agent": "buyer-bot" });
+    expect(declared.status).toBe(401);
+    expect(declared.headers.get(CLASS_HEADER)).toBe("claimed");
+    expect(declared.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${METADATA}"`);
+  });
+
   it("keeps a plain 403 when the authorisation server cannot be read", async () => {
     const gone = await startIssuer(AUDIENCE);
     const token = gone.mint({ scope: "refund" });
@@ -289,6 +343,55 @@ describe("a door with oauth", () => {
     } finally {
       await served.close();
       await ahost.close();
+    }
+  });
+
+  it("in authz mode, decides a check wherever the proxy sends it: at the door's status, its form script, or its metadata, a check gets a decision and a receipt, never the document", async () => {
+    process.env.DOOR_DISCOVERY_TEST_TURNSTILE = "test-secret";
+    const afx = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-discovery-checks-")), "http://unused.invalid", { authz: true, trustProxy: true, oauth: oauth(), challenge: { provider: "turnstile", siteKey: "site-1", secretEnv: "DOOR_DISCOVERY_TEST_TURNSTILE", hostnames: ["shop.example"] } });
+    const ahost = await createDoorHost(loadDoorConfig(afx.configFile));
+    const served = await serveDoor(ahost, { port: 0, log: () => {} });
+    try {
+      // the documents are still served to a request that is not a check
+      expect((await fetch(`${served.url}/.well-known/agent-custody-door/form.js`)).status).toBe(200);
+      for (const at of ["/.well-known/agent-custody-door", "/.well-known/agent-custody-door/form.js", "/.well-known/oauth-protected-resource"]) {
+        const res = await fetch(`${served.url}${at}`, { headers: { [ORIGINAL_METHOD_HEADER]: "POST", [ORIGINAL_URI_HEADER]: "/refunds" } });
+        expect(res.status, at).toBe(401);
+        expect(res.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${METADATA}"`);
+        expect(await res.json()).toMatchObject({ error: "refused by the door's policy", receipt: res.headers.get(RECEIPT_HEADER) });
+        expect(verified(res, afx)).toBe(true);
+      }
+    } finally {
+      await served.close();
+      await ahost.close();
+      delete process.env.DOOR_DISCOVERY_TEST_TURNSTILE;
+    }
+  });
+
+  it("with a resource that has a path, serves the metadata on GET at that path only: a query string is ignored, and the bare well-known path, HEAD, a trailing slash, an encoded slash, POST, and a request that names an original request are arrivals that the door decides", async () => {
+    const pfx = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-discovery-path-")), origin.url, { oauth: { ...oauth(), resource: `${RESOURCE}/shop` } });
+    const phost = await createDoorHost(loadDoorConfig(pfx.configFile));
+    const served = await serveDoor(phost, { port: 0, log: () => {} });
+    try {
+      for (const target of ["/.well-known/oauth-protected-resource/shop", "/.well-known/oauth-protected-resource/shop?v=1"]) {
+        const res = await fetch(`${served.url}${target}`);
+        expect(res.headers.get(RECEIPT_HEADER), target).toBeNull();
+        expect(await res.json()).toEqual({ resource: `${RESOURCE}/shop`, authorization_servers: [as.issuer], scopes_supported: ["catalogue", "refund", "api", "other"] });
+      }
+      const reached = origin.seen.length;
+      for (const [method, target] of [["GET", "/.well-known/oauth-protected-resource"], ["HEAD", "/.well-known/oauth-protected-resource/shop"], ["GET", "/.well-known/oauth-protected-resource/shop/"], ["GET", "/.well-known/oauth-protected-resource%2Fshop"], ["POST", "/.well-known/oauth-protected-resource/shop"]] as const) {
+        const res = await fetch(`${served.url}${target}`, { method });
+        expect(res.status, `${method} ${target}`).toBe(401);
+        expect(res.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${RESOURCE}/.well-known/oauth-protected-resource/shop"`);
+        expect(verified(res, pfx)).toBe(true);
+      }
+      const named = await fetch(`${served.url}/.well-known/oauth-protected-resource/shop`, { headers: { [ORIGINAL_URI_HEADER]: "/.well-known/oauth-protected-resource/shop" } });
+      expect(named.status).toBe(401);
+      expect(verified(named, pfx)).toBe(true);
+      expect(origin.seen).toHaveLength(reached);
+    } finally {
+      await served.close();
+      await phost.close();
     }
   });
 
@@ -344,11 +447,21 @@ describe("a door without oauth", () => {
 describe("the oauth resource", () => {
   it("is a URL that can name a protected resource; an audience that is one is the default, and an audience that is not one needs it", () => {
     const fx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-oauth-resource-")));
-    withConfig(fx.configFile, (c) => { c.oauth = { issuer: "https://as.example", audience: "api://tools" }; });
-    expect(() => loadConfig(fx.configFile)).toThrow(/oauth\.resource: the audience is not an https URL, or http to a loopback address, with no credentials, query, or fragment, so it cannot name the resource in its metadata: set resource/);
-    for (const resource of ["http://tools.example/mcp", "https://tools.example/mcp#top", "https://tools.example/mcp?tenant=a", "https://user:secret@tools.example/mcp", "tools.example/mcp"]) {
+    for (const audience of ["api://tools", "https://Tools.example/mcp"]) {
+      withConfig(fx.configFile, (c) => { c.oauth = { issuer: "https://as.example", audience }; });
+      expect(() => loadConfig(fx.configFile), audience).toThrow(/oauth\.resource: the audience is not an https URL, or http to a loopback address, with no credentials, query, or fragment, in normal form, so it cannot name the resource in its metadata: set resource/);
+    }
+    // a resource the metadata could name differently from the one its address is made from: an empty query or fragment,
+    // a host in capitals, a default port, dot segments, or a backslash, which a URL parser reads as a slash
+    for (const resource of ["http://tools.example/mcp", "https://tools.example/mcp#top", "https://tools.example/mcp?tenant=a", "https://tools.example/mcp#", "https://tools.example/mcp?", "https://Tools.example/mcp", "https://tools.example:443/mcp", "https://tools.example/a/../mcp", "https://tools.example/a\\mcp", "https://user:secret@tools.example/mcp", "tools.example/mcp"]) {
       withConfig(fx.configFile, (c) => { c.oauth = { issuer: "https://as.example", audience: "api://tools", resource }; });
-      expect(() => loadConfig(fx.configFile), resource).toThrow(/oauth\.resource: the resource is an https URL, or http to a loopback address, with no credentials, query, or fragment/);
+      expect(() => loadConfig(fx.configFile), resource).toThrow(/oauth\.resource: the resource is an https URL, or http to a loopback address, with no credentials, query, or fragment, in normal form/);
+    }
+    // and the metadata of one that is accepted names it as it is served: a resource with no path may leave out its slash
+    for (const [resource, url] of [["https://x.example", "https://x.example/.well-known/oauth-protected-resource"], ["https://x.example/", "https://x.example/.well-known/oauth-protected-resource"], ["https://x.example/mcp", "https://x.example/.well-known/oauth-protected-resource/mcp"]] as const) {
+      withConfig(fx.configFile, (c) => { c.oauth = { issuer: "https://as.example", audience: "api://tools", resource }; });
+      const oauth = loadConfig(fx.configFile).oauth!;
+      expect(resourceMetadata(oauth, []), resource).toMatchObject({ url, metadata: { resource } });
     }
     withConfig(fx.configFile, (c) => { c.oauth = { issuer: "https://as.example", audience: "api://tools", resource: "https://tools.example/mcp" }; });
     expect(loadConfig(fx.configFile).oauth).toMatchObject({ audience: "api://tools", resource: "https://tools.example/mcp" });
@@ -356,5 +469,14 @@ describe("the oauth resource", () => {
     expect(loadConfig(fx.configFile).oauth?.resource).toBeUndefined();
     const dfx = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-oauth-resource-door-")), "http://unused.invalid", { oauth: { issuer: "https://as.example", audience: "api://shop" } });
     expect(() => loadDoorConfig(dfx.configFile)).toThrow(/oauth\.resource: the audience is not an https URL/);
+  });
+});
+
+describe("the challenge header", () => {
+  it("quotes the metadata URL as RFC 9110 asks, and names only a scope that a token could carry", () => {
+    expect(bearerChallenge("https://x.example/.well-known/oauth-protected-resource")).toBe('Bearer resource_metadata="https://x.example/.well-known/oauth-protected-resource"');
+    expect(bearerChallenge('https://x.example/a"b\\c')).toBe('Bearer resource_metadata="https://x.example/a\\"b\\\\c"');
+    expect(bearerChallenge("https://x.example/m", "insufficient_scope", "tools:refund")).toBe('Bearer error="insufficient_scope", scope="tools:refund", resource_metadata="https://x.example/m"');
+    expect(bearerChallenge("https://x.example/m", "insufficient_scope", 'a "b"')).toBe('Bearer error="insufficient_scope", resource_metadata="https://x.example/m"');
   });
 });
