@@ -227,6 +227,10 @@ const OperationsSchema = strict({
 });
 export type OperationsConfig = z.infer<typeof OperationsSchema>;
 export type OperationToolConfig = z.infer<typeof OperationToolSchema>;
+/** The most calls in the last 10 seconds (`burst`), 60 seconds (`minute`), and 24 hours (`day`), the call itself included. */
+const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), minute: z.number().int().positive().optional(), day: z.number().int().positive().optional() })
+  .refine((limit) => limit.burst !== undefined || limit.minute !== undefined || limit.day !== undefined, { message: "a rate limit names at least one of burst, minute, and day" });
+export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
 /** What strict mode refuses in a config, whether or not it is on: an empty list means the config can run strict. */
 export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOnly?: boolean | undefined; keys?: string[] | undefined } | undefined }): string[] {
@@ -249,6 +253,23 @@ export const GatewayConfigSchema = strict({
   /** the one grant a stdio gateway serves; over HTTP each connection presents its own, and this is not needed */
   grantFile: z.string().optional(),
   trustedPrincipalKeys: z.array(z.string()).min(1),
+  /**
+   * over HTTP, the origins of the browser pages the gateway serves, e.g. ["https://app.example.com"]. A request with any
+   * other Origin header gets 403, and with none listed so does every request that has one. A request without Origin is served
+   */
+  allowedOrigins: z.array(z.string().refine((o) => {
+    try {
+      const u = new URL(o);
+      return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && u.pathname === "/" && !u.search && !u.hash;
+    } catch {
+      return false;
+    }
+  }, { message: "an origin is http or https, a host, and a port if it is not the default, with no path, query, or credentials" }).transform((o) => new URL(o).origin)).optional(),
+  /**
+   * over HTTP, the Host values the gateway serves, each host or host:port (e.g. "gateway.example.com"), checked on any bind.
+   * Without it, the Host is checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the gateway's port are served
+   */
+  allowedHosts: z.array(z.string().refine((h) => /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) && URL.canParse(`http://${h}`), { message: "a Host is a name or an address, and a port if clients send one, with no scheme, path, wildcard, or spaces" }).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */
@@ -278,6 +299,12 @@ export const GatewayConfigSchema = strict({
   approvals: ApprovalsSchema.optional(),
   /** Durable idempotency, daily budget reservations, and provider reconciliation for financial operations. */
   operations: OperationsSchema.optional(),
+  /**
+   * Counts recent calls by agent and by tool and gives them to the policy as `context.rate`. A call that would take a
+   * count past a limit here is refused before the policy, in every mode. `tools` names a tool, or "*" for each tool
+   * without an entry of its own. With `{}` the gateway counts the calls and refuses none.
+   */
+  rateLimits: strict({ agent: RateLimitSchema.optional(), tools: z.record(z.string().min(1), RateLimitSchema).optional() }).optional(),
   /** a JSON file listing digests of revoked grant envelopes (`agent-custody revoke` appends to it); re-read whenever it changes, checked on every call */
   revokedGrants: z.string().min(1).optional(),
   /** private evidence: what the receipt file carries of each tool's arguments, result, and facts */

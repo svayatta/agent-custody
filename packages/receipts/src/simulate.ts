@@ -71,6 +71,9 @@ export interface SimulationOptions {
 
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+const windows = (v: unknown) => !!v && typeof v === "object" && ["burst", "minute", "day"].every((w) => Number.isSafeInteger((v as Record<string, unknown>)[w]));
+/** The gateway's counts, as it gave them to the policy as `context.rate`. */
+const rateCounts = (v: unknown) => !!v && typeof v === "object" && windows((v as { agent?: unknown }).agent) && windows((v as { tool?: unknown }).tool);
 
 /** A gateway can deny before Cedar runs. Such a denial cannot be changed by replacing Cedar text. */
 function gateProblem(p: ReceiptPredicate): string | null {
@@ -92,6 +95,7 @@ function gateProblem(p: ReceiptPredicate): string | null {
   const messages = Array.isArray(p.policy?.errors) ? p.policy.errors : [];
   const gate = messages.find((s) => /^delegation grant /s.test(s)
     || /^tool ".*" is not in the delegation scopes$/s.test(s)
+    || /^rate limit rateLimits\./s.test(s)
     || /^fact argument ".*" needs call argument ".*", which is missing$/s.test(s)
     || /^fact ".*" lookup via .* failed:/s.test(s));
   return gate ? `non-policy gate: ${gate}` : null;
@@ -187,7 +191,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     if (restored.problems.length) {
       skip(`malformed capture: ${restored.problems.map((p) => p.error).join("; ")}`); continue;
     }
-    const missing = restored.missing.filter((p) => under(p, ["request", "args"]) || (p[0] === "facts" && p[2] === "value"));
+    const missing = restored.missing.filter((p) => under(p, ["request", "args"]) || (p[0] === "facts" && p[2] === "value") || under(p, ["rate"]));
     if (missing.length) { skip(`required policy inputs are withheld: ${missing.map(pathText).join(", ")}`); continue; }
     const p = restored.predicate;
     if (tool === "(unknown tool)" && p.issuer.kind === "gateway" && p.capture) {
@@ -198,9 +202,11 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     }
     const gate = gateProblem(p);
     if (gate) { skip(gate); continue; }
+    if (p.rate !== undefined && !rateCounts(p.rate)) { skip("malformed receipt: the recorded rate counts are malformed"); continue; }
     const context: Record<string, unknown> = {
       args: p.request.args,
       facts: Object.fromEntries(Object.entries(p.facts).map(([name, fact]) => [name, fact.value])),
+      ...(p.rate !== undefined ? { rate: { agent: p.rate.agent, tool: p.rate.tool } } : {}),
     };
     // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it; without a grant,
     // the door decides as "unknown" unless it verified the arrival's agent, so a claimed name never satisfies a permit

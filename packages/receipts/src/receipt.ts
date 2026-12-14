@@ -60,6 +60,19 @@ export interface OperationEvidence {
   provenance: "observed";
 }
 
+/**
+ * The calls a gateway with `rateLimits` let past its limits in the last 10 seconds (`burst`), 60 seconds (`minute`),
+ * and 24 hours (`day`, counted by the minute, so a call stays in it for at least 24 hours and less than 24 hours and a
+ * minute), this call included: by the agent the principal's grant names (for a delegated grant, the first agent of the
+ * chain), and to this tool by every agent. Counted in the gateway process's memory. A refused call is not counted: its
+ * counts are the ones it would have made.
+ */
+export interface RateEvidence {
+  agent: { burst: number; minute: number; day: number };
+  tool: { burst: number; minute: number; day: number };
+  provenance: "observed";
+}
+
 /** A later provider read, observed by the gateway, linked to the original signed, logged operation. */
 export interface ReconciliationEvidence {
   original: ReceiptBundle | AuthorizationBundle;
@@ -91,6 +104,8 @@ export interface ReceiptPredicate {
    * saw those results itself. Absent on SDK receipts. This is what the agent relied on, as an upper bound.
    */
   consumed?: { factIds: string[] | Commitment; provenance: "observed" };
+  /** Present on a gateway receipt when the config has `rateLimits`, for a call under a grant in force and in its scopes: the counts the policy saw as `context.rate`. */
+  rate?: RateEvidence;
   /** null when the issuer evaluated no policy. Under a capture rule a non-empty `errors` is a commitment: the evaluator's messages can repeat a withheld value. */
   policy: (Omit<PolicyDecision, "errors"> & { errors: string[] | Commitment; provenance: Provenance }) | null;
   /**
@@ -138,7 +153,7 @@ export interface ReceiptPredicate {
 }
 
 /** What the gateway commits before a consequential call goes out: everything the receipt will say, except the outcome. */
-export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "approval" | "tool" | "request" | "facts" | "consumed" | "policy" | "capture" | "operation">;
+export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "approval" | "tool" | "request" | "facts" | "consumed" | "rate" | "policy" | "capture" | "operation">;
 
 export interface AuthorizationStatement {
   _type: "https://in-toto.io/Statement/v1";

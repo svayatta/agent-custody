@@ -327,6 +327,34 @@ describe("agent-custody check", () => {
     expect(warns(await checkConfig(fx.configFile)).some((f) => f.check === "precommit")).toBe(true);
   });
 
+  it("reports the HTTP front's settings: unset, every request with an Origin is refused and the Host check is off beyond loopback; set, the lists it serves", async () => {
+    const fx = fresh();
+    const unset = await checkConfig(fx.configFile);
+    expect(unset).toContainEqual(finding("ok", "allowedOrigins", "every request with an Origin header gets 403"));
+    expect(unset).toContainEqual(finding("ok", "allowedHosts", "on any other bind, such as the image's 0.0.0.0, the Host check is off"));
+    edit(fx.configFile, (c) => { c.allowedOrigins = ["https://App.Example.com/", "http://localhost:6274"]; c.allowedHosts = ["Gateway.Example.com:443", "gateway:8790"]; });
+    const set = await checkConfig(fx.configFile);
+    expect(errors(set)).toEqual([]);
+    expect(set).toContainEqual(finding("ok", "allowedOrigins", "served only from https://app.example.com, http://localhost:6274"));
+    expect(set).toContainEqual(finding("ok", "allowedHosts", "the Host must be gateway.example.com, gateway:8790 on any bind"));
+  });
+
+  it("allowedOrigins takes only http and https origins, and allowedHosts at least one name or address, each with a port or none: anything else is a config error", async () => {
+    const fx = fresh();
+    for (const bad of ["https://app.example.com/mcp", "app.example.com", "null", "chrome-extension://abcdefgh", "https://user:pw@app.example.com", "https://app.example.com/?x=1"]) {
+      edit(fx.configFile, (c) => { c.allowedOrigins = [bad]; });
+      expect(errors(await checkConfig(fx.configFile)), bad).toEqual([finding("error", "config", "allowedOrigins.0: an origin is http or https")]);
+    }
+    for (const bad of ["https://gateway.example.com", "gateway.example.com/mcp", "*.example.com", "gateway example.com", " gateway.example.com", "user@gateway.example.com", "gateway:99999", "::1"]) {
+      edit(fx.configFile, (c) => { delete c.allowedOrigins; c.allowedHosts = [bad]; });
+      expect(errors(await checkConfig(fx.configFile)), bad).toEqual([finding("error", "config", "allowedHosts.0: a Host is a name or an address")]);
+    }
+    edit(fx.configFile, (c) => { c.allowedHosts = ["gateway.example.com", "gateway:8790", "my_gateway:8790", "127.0.0.1:8790", "[::1]:8790"]; });
+    expect(errors(await checkConfig(fx.configFile))).toEqual([]);
+    edit(fx.configFile, (c) => { c.allowedHosts = []; });
+    expect(errors(await checkConfig(fx.configFile))).toEqual([finding("error", "config", "allowedHosts: list at least one Host")]);
+  });
+
   it("--connect names a tool in precommit, facts, or the grant that no upstream offers", async () => {
     const fx = fresh();
     edit(fx.configFile, (c) => {
