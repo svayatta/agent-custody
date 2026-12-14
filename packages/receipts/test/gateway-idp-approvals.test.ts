@@ -375,6 +375,38 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(verifyBundle(bundle, keysOf(fx)).ok).toBe(true);
   });
 
+  it("asks nobody about a call over a rate limit, so an agent calling in a loop cannot flood the approver with requests", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { fx, gw } = await fixture({ change: (raw) => { raw.rateLimits = { agent: { minute: 1 } }; } });
+    expect((await refund(gw)).isError).toBeFalsy();
+    const over = await refund(gw);
+    expect(over.isError).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(refunds).toBe(1);
+    const p = predicateOf(bundleOf(fx, over));
+    expect(p.policy?.errors).toEqual([expect.stringMatching(/^rate limit rateLimits\.agent\.minute is 1: /)]);
+    expect(p.approval).toMatchObject({ status: "denied", reason: "the approver was not asked: the call is denied" });
+  });
+
+  it("keeps the IdP's approval in clear beside a decision on the result that withholds the result, and both verify", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { fx, gw } = await fixture({
+      change: (raw) => { raw.resultPolicy = { "stripe.refund": {} }; },
+      policy: `permit(principal, action, resource);\nforbid(principal, action == Action::"stripe.refund", resource) when { context has result && context.result.value has refund_id };\n`,
+    });
+    const result = await refund(gw);
+    expect(result.isError).toBe(true);
+    expect(text(result)).not.toContain("re_approved");
+    expect(refunds).toBe(1);
+    const bundle = bundleOf(fx, result);
+    const p = predicateOf(bundle);
+    expect(p.approval).toMatchObject({ status: "approved", idp: { attestedBy: "idp-key", token: tokens[0] } });
+    expect(p.resultPolicy).toMatchObject({ decision: "deny", outcome: "withheld" });
+    const r = verifyBundle(bundle, keysOf(fx, trusted()));
+    expect(r.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(r.checks.map((c) => c.name)).toEqual(expect.arrayContaining(["approval signature (IdP key)", "approval payload binding", "result kept from the agent is withheld"]));
+  });
+
   it("holds at most maxPending calls at once: past it, a call is refused at once, and the IdP is not asked", async () => {
     behaviour = { answer: "pending", echoDetails: true };
     const { gw } = await fixture({ change: (raw) => { raw.approvals.idp.holdSeconds = 2; raw.approvals.idp.maxPending = 2; } });
