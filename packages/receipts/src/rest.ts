@@ -25,6 +25,15 @@ export interface RestUpstreamClient extends UpstreamClient {
 /** what an answer that repeats the caller's exchanged token holds in its place */
 export const CREDENTIAL_WITHHELD = "[credential withheld]";
 
+/** `+`, `/` and `=` as an answer may write them back: as they are, escaped in JSON, percent-encoded, or as HTML entities. */
+const SPELLINGS: Record<string, string> = {
+  "+": String.raw`\+|\\u002[bB]|%2[bB]|&#0*43;|&#[xX]0*2[bB];|&plus;`,
+  "/": String.raw`/|\\/|\\u002[fF]|%2[fF]|&#0*47;|&#[xX]0*2[fF];|&sol;`,
+  "=": String.raw`=|\\u003[dD]|%3[dD]|&#0*61;|&#[xX]0*3[dD];|&equals;`,
+};
+/** Every copy of a bearer token in an answer: each `+`, `/` and `=` in any of its spellings, every other character as it is. */
+const copiesOf = (token: string) => new RegExp([...token].map((c) => (SPELLINGS[c] ? `(?:${SPELLINGS[c]})` : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join(""), "g");
+
 export interface RestOptions {
   fetch?: typeof fetch;
   /** the environment the header secrets are read from; default process.env */
@@ -162,7 +171,7 @@ export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOp
       // a caller's token goes to the configured URL and to no Location
       const res = await f(url, { method, headers: requestHeaders, ...(body !== null ? { body } : {}), ...(bearer ? { redirect: "manual" as const } : {}), signal: AbortSignal.timeout(cfg.timeoutMs) });
       const answer = await res.text();
-      const text = bearer ? answer.replaceAll(bearer, CREDENTIAL_WITHHELD) : answer;
+      const text = bearer ? answer.replace(copiesOf(bearer), CREDENTIAL_WITHHELD) : answer;
       // The result is what the API returned, as text. JSON stays JSON so policy facts and consumers can read it.
       return { content: [{ type: "text", text: text.length ? text : JSON.stringify({ status: res.status }) }], ...(res.ok ? {} : { isError: true }) };
     },

@@ -110,9 +110,10 @@ export interface ReceiptPredicate {
    */
   authorization?: AuthorizationBundle;
   /**
-   * The upstreams that this call sent, or tried to send, a credential of the caller's in place of the gateway's own, one
-   * record each: the caller's access token exchanged for one whose audience is that upstream, for a lookup or for the
-   * call. Never the credential. Observed: a reader cannot check what the authorisation server issued without the token.
+   * The upstreams that this call asked for a credential of the caller's for, in place of the gateway's own, one record
+   * each, for a lookup or for the call: the caller's access token, exchanged for one whose audience is that upstream.
+   * Recorded before the exchange, so a failed one is named too; the execution says whether anything was sent. Never the
+   * credential. Observed: a reader cannot check what the authorisation server issued without the token.
    */
   credentials?: CredentialRecord[];
   operation?: OperationEvidence;

@@ -114,8 +114,8 @@ interface Authority {
   head: Pick<ReceiptPredicate, "principal" | "agent" | "delegation" | "token">;
   /** what the policy sees of it, beside the arguments and the facts */
   context: { grant: { principal: string; scopes: string[]; chain: string[] } } | { token: { issuer: string; subject: string; clientId: string; scopes: string[] } };
-  /** an access token's session: the caller's credential for an upstream that takes one by exchange, and what the receipt records of it */
-  credential?: (upstream: string) => Promise<{ token: string; record: CredentialRecord }>;
+  /** an access token's session: what the receipt records of the caller's credential for an upstream that takes one by exchange, and the credential */
+  credential?: { record(upstream: string): CredentialRecord; token(upstream: string): Promise<string> };
 }
 
 /** Returns null when an optional lookup references a call argument that is absent. */
@@ -597,7 +597,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         token: { ...token, provenance: "observed" },
       },
       context: { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } },
-      ...(credentials ? { credential: credentials.get } : {}),
+      ...(credentials ? { credential: credentials } : {}),
     });
     return {
       ...s,
@@ -644,13 +644,13 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // What the agent had been shown before this call; recorded before this call's own result is seen.
       const consumedNow = [...consumed];
       const upstreamMeta = { [RECEIPT_META_KEY]: receiptId, [AGENT_META_KEY]: a.agent, [PRINCIPAL_META_KEY]: a.principal, [CHAIN_META_KEY]: chainAgents, ...(a.kind === "token" ? { [AUTHORITY_META_KEY]: "token" } : {}) };
-      /** the upstreams this call sent, or tried to send, a credential of the caller's in place of the gateway's own, for the receipt */
+      /** the upstreams this call asked for a credential of the caller's for, in place of the gateway's own, for the receipt */
       const credentials: CredentialRecord[] = [];
       const credentialOf = a.credential;
       const credential = credentialOf && (async (upstream: string) => {
-        const c = await credentialOf(upstream);
-        if (!credentials.some((r) => r.upstream === upstream)) credentials.push(c.record);
-        return c.token;
+        // recorded before the exchange, so that the receipt of a failed one names it
+        if (!credentials.some((r) => r.upstream === upstream)) credentials.push(credentialOf.record(upstream));
+        return credentialOf.token(upstream);
       });
 
       let facts: Record<string, FactRecord> = {};

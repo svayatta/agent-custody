@@ -178,7 +178,8 @@ describe("an upstream credential by token exchange", () => {
     const p = predicateOf(r);
     expect(p.execution).toMatchObject({ status: "withheld", reason: expect.stringMatching(reason) });
     expect(p.policy?.decision).toBe("allow");
-    expect(p.credentials).toBeUndefined();
+    // the attempt is on record: the receipt names whose credential was asked for, and for which upstream
+    expect(p.credentials).toEqual([{ upstream: "crm", kind: "exchange", issuer: as.issuer, audience: CRM, subject: "user_456", provenance: "observed" }]);
     expect(JSON.stringify(p) + textOf(r)).not.toContain(SECRET);
     expect(verifyBundle(receiptOf(r), keys()).checks.filter((c) => !c.ok)).toEqual([]);
   });
@@ -211,6 +212,52 @@ describe("an upstream credential by token exchange", () => {
         server.closeAllConnections();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
+    }
+  });
+
+  it("an answer that repeats the user's token has every copy withheld from the agent and the receipt: as it is, with `+`, `/` and `=` escaped in JSON, percent-encoded in either case, or as HTML entities", async () => {
+    // RFC 6750 allows + / and = in a bearer token; a JWT has none of them
+    const core = randomBytes(6).toString("hex");
+    const token = `tok+${core}/x+y/z==`;
+    const each = (f: (code: number) => string) => [...token].map((c) => ("+/=".includes(c) ? f(c.charCodeAt(0)) : c)).join("");
+    const forms = [
+      token,
+      token.replaceAll("/", "\\/"),
+      each((n) => `\\u00${n.toString(16).toUpperCase()}`),
+      encodeURIComponent(token),
+      each((n) => `%${n.toString(16)}`),
+      each((n) => `&#${n};`),
+      each((n) => `&#x${n.toString(16).toUpperCase()};`),
+      each((n) => `&#x${n.toString(16)};`),
+      token.replaceAll("+", "&plus;").replaceAll("/", "&sol;").replaceAll("=", "&equals;"),
+    ];
+    let seen: string | undefined;
+    let sent = "";
+    const echo = createServer((req, res) => {
+      seen = req.headers.authorization;
+      sent = `{"echo":[${forms.map((f) => `"${f}"`).join(",")}]}`;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(sent);
+    });
+    await new Promise<void>((resolve) => echo.listen(0, "127.0.0.1", resolve));
+    const efx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-exchange-echo-")));
+    const other = await createGatewayHost(tokenGateway(efx, as, [restUpstream("crm", `http://127.0.0.1:${(echo.address() as AddressInfo).port}`, CRM)]));
+    as.answer = () => ({ body: JSON.stringify({ access_token: token, issued_token_type: ACCESS_TOKEN_TYPE, token_type: "Bearer", expires_in: 60 }) });
+    try {
+      const r = await (await other.openToken(as.mint({ scope: "crm.me" }))).handleCall({ name: "crm.me", arguments: {} });
+      // the control: the API was sent this token, and its answer held every form
+      expect(seen).toBe(`Bearer ${token}`);
+      for (const f of forms) expect(sent).toContain(f);
+      expect(r.isError).toBeFalsy();
+      expect(textOf(r)).toBe(`{"echo":[${forms.map(() => '"[credential withheld]"').join(",")}]}`);
+      const bundle = readBundle(efx.receiptsDir, String(r._meta?.[RECEIPT_META_KEY]));
+      const statement = Buffer.from(bundle.envelope.payload, "base64").toString();
+      for (const text of [JSON.stringify(r), statement, JSON.stringify(bundle)]) expect(text).not.toContain(core);
+      expect(verifyBundle(bundle, { issuerKeys: [loadPublicKey(efx.gatewayPub)], principalKeys: [] }).checks.filter((c) => !c.ok)).toEqual([]);
+    } finally {
+      await other.close();
+      echo.closeAllConnections();
+      await new Promise<void>((resolve) => echo.close(() => resolve()));
     }
   });
 
@@ -328,7 +375,8 @@ describe("an upstream credential by token exchange", () => {
       const d = statementOf(dbundle).predicate;
       expect(d.execution.status).toBe("denied");
       expect(d.policy?.errors).toEqual(['fact "me" lookup via crm.me failed: the token exchange for upstream crm failed: the token endpoint answered 400 (invalid_grant)']);
-      expect(d.credentials).toBeUndefined();
+      // the lookup asked for the caller's credential for crm, and the call never reached hr
+      expect(d.credentials?.map((c) => [c.upstream, c.subject])).toEqual([["crm", "user_456"]]);
       expect(hr.seen.length).toBe(seen);
       expect(verifyBundle(dbundle, { issuerKeys: [loadPublicKey(ffx.gatewayPub)], principalKeys: [] }).checks.filter((c) => !c.ok)).toEqual([]);
     } finally {

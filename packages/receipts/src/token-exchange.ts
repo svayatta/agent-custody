@@ -23,9 +23,13 @@ export interface TokenExchangeOptions {
   timeoutMs: number;
 }
 
-/** What a receipt records of a credential that an upstream was sent for the caller, in place of the gateway's own. Never the credential. */
+/**
+ * What a receipt records of a credential the gateway asked for, for the caller, to send an upstream in place of its own.
+ * It is recorded before the exchange, so a failed exchange is named too; whether anything was sent is the execution's to
+ * say. Never the credential.
+ */
 export interface CredentialRecord {
-  /** the upstream that was sent it */
+  /** the upstream it was for */
   upstream: string;
   /** how it was made: the caller's access token, exchanged under RFC 8693 */
   kind: "exchange";
@@ -35,7 +39,7 @@ export interface CredentialRecord {
   audience: string;
   /** whom the caller's token named as its subject, and so whom the credential was asked for */
   subject: string;
-  /** the gateway saw the exchange answered; the receipt holds no token, so a reader cannot check what was issued */
+  /** the gateway's own account: the receipt holds no token, so a reader cannot check what was issued */
   provenance: "observed";
 }
 
@@ -140,21 +144,28 @@ export function createTokenExchange(upstream: string, opts: TokenExchangeOptions
  */
 export function sessionCredentials(subjectToken: () => string | undefined, caller: Pick<AccessTokenRecord, "issuer" | "subject" | "expiresAt">, exchanges: ReadonlyMap<string, TokenExchange>, now: () => number = () => Date.now()) {
   const held = new Map<string, { token: string; until: number }>();
+  const exchangeOf = (upstream: string) => {
+    const exchange = exchanges.get(upstream);
+    if (!exchange) throw new Error(`upstream ${upstream} takes no exchanged credential`);
+    return exchange;
+  };
   return {
-    /** the caller's credential for `upstream`, and what the receipt records of it; throws when there is none */
-    async get(upstream: string): Promise<{ token: string; record: CredentialRecord }> {
-      const exchange = exchanges.get(upstream);
-      if (!exchange) throw new Error(`upstream ${upstream} takes no exchanged credential`);
-      const record: CredentialRecord = { upstream, kind: "exchange", issuer: caller.issuer, audience: exchange.audience, subject: caller.subject, provenance: "observed" };
+    /** what the receipt records of the caller's credential for `upstream`: all of it is known before the exchange */
+    record(upstream: string): CredentialRecord {
+      return { upstream, kind: "exchange", issuer: caller.issuer, audience: exchangeOf(upstream).audience, subject: caller.subject, provenance: "observed" };
+    },
+    /** the caller's credential for `upstream`; throws when there is none */
+    async token(upstream: string): Promise<string> {
+      const exchange = exchangeOf(upstream);
       const kept = held.get(upstream);
-      if (kept && now() < kept.until) return { token: kept.token, record };
+      if (kept && now() < kept.until) return kept.token;
       held.delete(upstream);
       const subject = subjectToken();
       if (!subject) throw new Error(`the token exchange for upstream ${upstream} failed: the session has closed`);
       const got = await exchange.exchange(subject);
       const until = Math.min(got.expiresAt ?? -Infinity, Date.parse(caller.expiresAt)) - EARLY_MS;
       if (now() < until && subjectToken()) held.set(upstream, { token: got.token, until });
-      return { token: got.token, record };
+      return got.token;
     },
     clear(): void {
       held.clear();
