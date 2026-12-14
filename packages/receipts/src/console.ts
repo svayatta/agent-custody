@@ -136,7 +136,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   };
 
   /** the keys the console verifies receipts with: the gateway's own public key and the trusted principals' */
-  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; problems: string[] } => {
+  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; problems: string[] } => {
     const problems: string[] = [];
     const issuerKeys: PublicKeyRef[] = [];
     try {
@@ -155,7 +155,16 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
         problems.push(`${f}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    return { issuerKeys, principalKeys, problems };
+    // the AuthZEN service's key, for its signed decisions only: as an upstream key it would also be asked to check the results that an upstream signed
+    const policyKeys: PublicKeyRef[] = [];
+    if (cfg.authzen?.keyFile) {
+      try {
+        policyKeys.push(loadPublicKey(cfg.authzen.keyFile));
+      } catch (e) {
+        problems.push(`${cfg.authzen.keyFile}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { issuerKeys, principalKeys, policyKeys, problems };
   };
 
   const revokedList = (cfg: GatewayConfig): string[] => {
@@ -176,6 +185,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   const verifyOptionsFor = (cfg: GatewayConfig, keys: ReturnType<typeof keysOf>) => ({
     issuerKeys: keys.issuerKeys,
     principalKeys: keys.principalKeys,
+    ...(keys.policyKeys.length ? { policyKeys: keys.policyKeys } : {}),
     ...(cfg.logFile && existsSync(cfg.logFile) ? { logFile: cfg.logFile } : {}),
   });
 

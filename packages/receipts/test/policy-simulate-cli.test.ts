@@ -340,16 +340,18 @@ describe("policy simulate with human approvals", () => {
         console.error = error;
         await gw.close();
       }
+      expect(svc.seen).toHaveLength(2);
+      // from here on the service counts every question: a replay asks none, since an answer now would be a new decision
       const asked = svc.seen.length;
       // the fixture's Cedar file holds the service's rules: as the proposed policy, it changes no decision
       const base = ["policy", "simulate", "--policy", join(zfx.dir, "policy.cedar"), "--receipts", zfx.receiptsDir, "--issuer-key", zfx.gatewayPub, "--principal-key", zfx.principalPub, "--json"];
       const unkeyed = run(...base);
       expect(unkeyed.status).toBe(1);
-      expect(unkeyed.stderr).toContain("policy signature (upstream key)");
-      const keyed = run(...base, "--upstream-key", service.pubFile, "--upstream-key", zfx.upstreamPub);
+      expect(unkeyed.stderr).toContain("policy signature (policy key)");
+      const keyed = run(...base, "--policy-key", service.pubFile);
       expect(keyed.status, keyed.stderr).toBe(0);
       expect(JSON.parse(keyed.stdout) as SimulationReport).toMatchObject({ total: 2, evaluated: 2, unchanged: 2, changes: [], complete: true });
-      expect(svc.seen.length).toBe(asked);
+      expect(svc.seen.length - asked).toBe(0);
     } finally {
       await svc.close();
     }

@@ -28,6 +28,7 @@ import { grantHeader } from "../src/gateway-http.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { buildDoorFixture, startOrigin } from "./door-fixture.ts";
 import { startPartner } from "./fake-partner.ts";
+import { signAuthzenAnswer } from "../src/authzen.ts";
 import { startAuthzen } from "./fake-authzen.ts";
 import { createEgressHost, serveEgress } from "../src/egress.ts";
 import { loadEgressConfig } from "../src/config.ts";
@@ -47,6 +48,8 @@ interface Case {
   principalKeys: string[];
   logKeys: string[];
   upstreamKeys?: string[];
+  /** keys of decision services that sign their answers (an AuthZEN service) */
+  policyKeys?: string[];
   approvalKeys?: string[];
   /** shared secrets for provider-native deliveries; test values, published on purpose */
   providerSecrets?: { stripe?: string; github?: string };
@@ -93,6 +96,7 @@ function addCase(c: Omit<Case, "expected">, opts?: Partial<VerifyOptions>) {
     principalKeys: c.principalKeys.map((k) => keyFrom(k)),
     logKeys: c.logKeys.map((k) => keyFrom(k)),
     ...(c.upstreamKeys ? { upstreamKeys: c.upstreamKeys.map((k) => keyFrom(k)) } : {}),
+    ...(c.policyKeys ? { policyKeys: c.policyKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.approvalKeys ? { approvalKeys: c.approvalKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.providerSecrets ? { providerSecrets: c.providerSecrets } : {}),
     ...(c.logId ? { logId: c.logId } : {}),
@@ -438,22 +442,55 @@ addCase({ name: "gateway-rego-denied-private", description: "A refund that a Reg
   const [observed, unanswered] = await run({ url: plain.url }, [{ amount: 5000 }, { amount: 5000, mode: "error" }]);
   const [attested, attestedOther, attestedDenied] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }, { amount: 7000 }, { amount: 500000 }]);
   const [attestedPrivate] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }], { "*": { args: { mode: "digest" } } });
+  // a sub-agent under a chain (principal -> planner -> refunder): the service is asked about each agent under one receipt id
+  writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen: { url: signing.url, keyFile: "keys/authzen.pub" } }));
+  const zPrincipal = loadPrivateKey(join(zfx.dir, "keys", "principal.key"));
+  const zPlanner = generateKeyPair();
+  const zt0 = Date.now();
+  const zParent = createDelegation(zPrincipal, { version: "0.1", principal: "user_456", agent: "planner", scopes: ["stripe.refund", "customer.lookup"], issuedAt: new Date(zt0 - 3600_000).toISOString(), expiresAt: new Date(zt0 + 7200_000).toISOString(), agentKey: publicKeyToPem(zPlanner.publicKey) });
+  const zChild = delegateFrom(zParent, zPlanner, { agent: "refunder", scopes: ["stripe.refund"] });
+  const zHost = await createGatewayHost(loadConfig(zfx.configFile));
+  const zSession = zHost.open(zChild);
+  const chainCall = async () => {
+    const before = signing.seen.length;
+    const r = await zSession.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } });
+    return { bundle: bundleFile(zfx.receiptsDir, String(r._meta?.[RECEIPT_META_KEY])), asked: signing.seen.slice(before) };
+  };
+  const chainAllowed = await chainCall();
+  signing.refuse = { planner: "deny" };
+  const chainRefused = await chainCall();
+  signing.refuse = {};
+  await zHost.close();
   await signing.close();
   await plain.close();
   const zlog = logLines(zfx.logFile);
   const zKey = loadPrivateKey(join(zfx.dir, "keys", "gateway.key"));
   const Z = { issuerKeys: ["authzen-gateway"], principalKeys: ["authzen-principal"], logKeys: [] as string[], log: zlog };
-  const keyed = { upstreamKeys: ["authzen-service", "authzen-upstream"] };
+  const keyed = { policyKeys: ["authzen-service"] };
   addCase({ name: "gateway-authzen-observed", description: "An AuthZEN service decided the refund: the gateway sent it the agent with its principal as the subject, the tool as the action and the resource, and the arguments, facts, and grant as the context. The receipt's `policy` carries `reasons: [\"authzen\"]`, the sha256 of the endpoint as `policyDigest`, and `authzen: { url, requestDigest, answer }`. The service does not sign, so the decision is observed and the receipt verifies with the gateway's keys alone.", bundle: observed!, ...Z });
   addCase({ name: "gateway-authzen-unanswered", description: "The service answered 500. No answer is a deny: the call is refused, `policy.errors` says why, and `policy.authzen` carries the endpoint and the digest of the request sent, with no answer. The receipt verifies.", bundle: unanswered!, ...Z });
-  addCase({ name: "gateway-authzen-attested", description: "The service signs its answer in the upstream attestation format, for the receipt named in X-Request-ID and the tool, over the digest of `{ request: <requestDigest>, answer }`. The gateway checked it under `authzen.keyFile`, so the decision is attested and the envelope is in `policy.authzen.attestation`. With the service's key given as an upstream key, `policy signature (upstream key)` passes in every verifier.", bundle: attested!, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-attested", description: "The service signs its answer in the upstream attestation format, for the receipt named in X-Request-ID and the tool, over the digest of `{ request: <requestDigest>, answer }`. The gateway checked it under `authzen.keyFile`, so the decision is attested and the envelope is in `policy.authzen.attestation`. With the service's key given as a policy key, `policy signature (policy key)` passes in every verifier: the signature holds, and `requestDigest` is the digest of the request rebuilt from the receipt's arguments, facts, and grant.", bundle: attested!, ...Z, ...keyed });
   addCase({ name: "gateway-authzen-attested-denied", description: "A refund over the limit: the service signs `decision: false` with a reason in its context, the call is refused, and the attested deny verifies with the service's key.", bundle: attestedDenied!, ...Z, ...keyed });
-  addCase({ name: "gateway-authzen-without-key", description: "The attested receipt checked without the service's key. The decision is marked attested and the reader cannot confirm it, so `policy signature (upstream key)` fails rather than being skipped.", bundle: attested!, ...Z });
-  addCase({ name: "gateway-authzen-wrong-key", description: "The attested receipt with the principal's key offered in place of the service's: `policy signature (upstream key)` fails; everything else passes.", bundle: attested!, ...Z, upstreamKeys: ["authzen-principal", "authzen-upstream"] });
+  addCase({ name: "gateway-authzen-without-key", description: "The attested receipt checked without the service's key. The decision is marked attested and the reader cannot confirm it, so `policy signature (policy key)` fails rather than being skipped.", bundle: attested!, ...Z });
+  addCase({ name: "gateway-authzen-wrong-key", description: "The attested receipt with the principal's key offered in place of the service's: `policy signature (policy key)` fails; everything else passes.", bundle: attested!, ...Z, policyKeys: ["authzen-principal"] });
+  addCase({ name: "gateway-authzen-upstream-keys-only", description: "The attested receipt with the service's key offered as an upstream key, beside the key of the upstream that signed the result. An upstream key checks a signed result only: the result's signature passes, and `policy signature (policy key)` fails, since no policy key was given.", bundle: attested!, ...Z, upstreamKeys: ["authzen-service", "authzen-upstream"] });
   addCase({ name: "gateway-authzen-attested-private", description: "An attested decision under a rule that withholds the arguments (digest). `policy.authzen` is withheld whole: the answer is the service's text and the request digest is over the arguments. The policy row stays in clear, and `policy signature not checked` passes with the service's key given.", bundle: attestedPrivate!, ...Z, ...keyed });
-  addCase({ name: "resigned-authzen-moved", description: "The signed answer of one allowed refund pasted into another allowed refund's receipt, re-signed with the gateway's key. The signature binds the receipt it was made for, so `policy signature (upstream key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(attestedOther!, zKey, (st) => { st.predicate.policy = decode(attested!).predicate.policy; }), ...Z, ...keyed });
-  addCase({ name: "resigned-authzen-decision-flipped", description: "The attested deny re-signed with the decision changed to allow. The signed answer still verifies, but its decision is false: `policy signature (upstream key)` fails, beside `policy decision consistent with execution` (and the log inclusion of the changed leaf).", bundle: resigned(attestedDenied!, zKey, (st) => { st.predicate.policy!.decision = "allow"; }), ...Z, ...keyed });
-  addCase({ name: "resigned-authzen-attested-unsigned", description: "The observed receipt re-signed with the decision marked attested. It carries the answer and no signature, so `policy signature (upstream key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(observed!, zKey, (st) => { st.predicate.policy!.provenance = "attested"; }), ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-chain-attested", description: "A refund by a sub-agent under a delegation chain (principal -> planner -> refunder). The gateway asked the service about each agent, the planner first, under one receipt id, and records the last agent's exchange for an allow: `requestDigest` is the digest of the request whose subject is the refunder, rebuilt from the receipt with the chain in `context.grant.chain`.", bundle: chainAllowed.bundle, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-chain-refused", description: "The same chain with the service refusing the planner. One refusal denies the call, and the receipt records the refusing agent's exchange: the signed `decision: false` to the request whose subject is the planner. `policy.errors` says the planner, above the refunder in the chain, is not allowed.", bundle: chainRefused.bundle, ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-moved", description: "The signed answer of one allowed refund pasted into another allowed refund's receipt, re-signed with the gateway's key. The signature binds the receipt it was made for, so `policy signature (policy key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(attestedOther!, zKey, (st) => { st.predicate.policy = decode(attested!).predicate.policy; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-decision-flipped", description: "The attested deny re-signed with the decision changed to allow. The signed answer still verifies, but its decision is false: `policy signature (policy key)` fails, beside `policy decision consistent with execution` (and the log inclusion of the changed leaf).", bundle: resigned(attestedDenied!, zKey, (st) => { st.predicate.policy!.decision = "allow"; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-attested-unsigned", description: "The observed receipt re-signed with the decision marked attested. It carries the answer and no signature, so `policy signature (policy key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(observed!, zKey, (st) => { st.predicate.policy!.provenance = "attested"; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-args-changed", description: "The attested allow of a refund of 5000 re-signed with the gateway's key as a refund of 500000, the receipt id, the tool, and the signed answer kept. The signature still holds, but the request rebuilt from the receipt's arguments is not the one the service answered, so `policy signature (policy key)` fails (and the log inclusion of the changed leaf).", bundle: resigned(attested!, zKey, (st) => { st.predicate.request.args = { ...st.predicate.request.args, amount: 500000 }; st.predicate.request.argsDigest = digestOf(st.predicate.request.args); st.subject[0]!.digest.sha256 = st.predicate.request.argsDigest; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-args-withheld", description: "The attested allow re-signed with the arguments withheld behind a commitment, as a capture rule does, and the signed answer left in clear. Without the arguments the request cannot be rebuilt, so no verifier may pass the signature as bound to this call: `policy signature not checked` passes in its place, and only the log inclusion of the changed leaf fails.", bundle: resigned(attested!, zKey, (st) => { st.predicate.request.args = { $rest: withhold(st.predicate.request.args).commitment }; st.predicate.capture = { mode: "digest", withheld: [["request", "args", "$rest"]] }; }), ...Z, ...keyed });
+  {
+    // the planner's allow, signed by the service for this receipt, recorded for the call: an allow needs every agent's,
+    // and the receipt records the last agent's, so an earlier agent's answer does not support it
+    const st = decode(chainAllowed.bundle);
+    const planner = chainAllowed.asked.find((a) => a.body.subject.id === "planner")!;
+    const answer = { decision: true };
+    const authzen = { url: signing.url, requestDigest: planner.digest, answer, attestation: signAuthzenAnswer(answer, serviceKey, st.predicate.receiptId, "stripe.refund", planner.digest) };
+    addCase({ name: "resigned-authzen-chain-earlier-agent", description: "The chain's allowed refund re-signed with the planner's signed allow in place of the refunder's, a genuine answer for this receipt and tool. For an allow the receipt records the last agent's exchange, so `policy signature (policy key)` fails (and the log inclusion of the changed leaf).", bundle: resigned(chainAllowed.bundle, zKey, (x) => { (x.predicate.policy as { authzen?: unknown }).authzen = authzen; }), ...Z, ...keyed });
+  }
 }
 // commitment-shaped data without a capture note is ordinary data: the digest covers it and a verifier must not take it for a withheld field
 const shapedFx = buildSdkFixture(mkdtempSync(join(tmpdir(), "vectors-shaped-")));

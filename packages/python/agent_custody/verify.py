@@ -560,6 +560,7 @@ class Trust:
     approval: list[PublicKey] = field(default_factory=list)
     upstream: list[PublicKey] = field(default_factory=list)
     log: list[PublicKey] = field(default_factory=list)
+    policy: list[PublicKey] = field(default_factory=list)
     provider_secrets: dict = field(default_factory=dict)
 
 
@@ -1166,34 +1167,68 @@ def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
 
 def _policy_attestation_check(p: dict, paths: list, trust: Trust, add) -> None:
     # A decision its service signed (an AuthZEN answer), marked attested by the issuer: the signature binds this receipt
-    # and tool to the digest of the request and to the answer, and the answer's decision must be the receipt's.
+    # and tool to the digest of the request and to the answer, the request is the one rebuilt from the call the receipt
+    # records, and the answer's decision must be the receipt's.
     policy = p.get("policy")
     if not isinstance(policy, dict) or policy.get("provenance") != "attested":
         return
-    label = "policy signature (upstream key)"
+    label = "policy signature (policy key)"
     evidence = policy.get("authzen")
     env = evidence.get("attestation") if isinstance(evidence, dict) else None
     answer = evidence.get("answer") if isinstance(evidence, dict) else None
-    if any(_under(path, ("policy", "authzen")) for path in paths):
+
+    def hidden(prefix: tuple) -> bool:
+        return any(_under(path, prefix) or _under(list(prefix), tuple(path)) for path in paths)
+
+    if hidden(("policy", "authzen")):
         add("policy signature not checked", True, "the service's answer is withheld")
     elif not (_is_envelope(env) and isinstance(answer, dict) and isinstance(evidence.get("requestDigest"), str)):
         add(label, False, "the decision is marked attested and carries no signed answer, and the capture note does not say it is withheld")
-    elif not trust.upstream:
+    elif hidden(("request", "args")) or hidden(("delegation",)) or any(hidden(("facts", name, "value")) for name in p["facts"]):
+        add("policy signature not checked", True, "the call's arguments, facts, or grant are withheld")
+    elif not trust.policy:
         add(label, False, "the decision is marked attested; give the service's public key to check it")
     else:
         payload = dsse_payload(env)
         decision = answer.get("decision")
         ok = (
             env["payloadType"] == UPSTREAM
-            and bool(dsse_first_signer(env, trust.upstream))
+            and bool(dsse_first_signer(env, trust.policy))
             and isinstance(payload, dict)
             and payload.get("receiptId") == p["receiptId"]
             and payload.get("tool") == p["tool"]["name"]
             and payload.get("contentDigest") == digest({"request": evidence["requestDigest"], "answer": answer})
+            and _authzen_asked_about(p, evidence["requestDigest"])
             and isinstance(decision, bool)
             and decision == (policy.get("decision") == "allow")
         )
         add(label, ok)
+
+
+def _authzen_asked_about(p: dict, request_digest: str) -> bool:
+    """True when request_digest is that of a request the gateway sends for this call (authzenRequest in
+    src/authzen.ts): one per agent of the delegation chain, the last agent's recorded for an allow and a refusing
+    agent's for a deny. Mirrors askedAbout in src/verify.ts."""
+    delegation = p.get("delegation")
+    env = delegation.get("envelope") if isinstance(delegation, dict) else None
+    grant = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == DELEGATION else None
+    args = p["request"].get("args") if isinstance(p.get("request"), dict) else None
+    if not isinstance(grant, dict) or _delegation_payload_fault(grant) or not isinstance(args, dict):
+        return False
+    chain: list = []
+    link: Any = grant
+    while isinstance(link, dict) and not _delegation_payload_fault(link) and len(chain) <= MAX_CHAIN_DEPTH:
+        chain.insert(0, link["agent"])
+        parent = link.get("parent")
+        link = dsse_payload(parent) if _is_envelope(parent) else None
+    facts = {name: fact["value"] for name, fact in p["facts"].items() if isinstance(fact, dict) and "value" in fact}
+    context = {"args": args, "facts": facts, "grant": {"principal": grant["principal"], "scopes": grant["scopes"], "chain": chain}}
+    tool = p["tool"]["name"]
+    agents = chain[-1:] if p["policy"].get("decision") == "allow" else chain
+    return any(
+        digest({"subject": {"type": "agent", "id": agent, "properties": {"principal": grant["principal"]}}, "action": {"name": tool}, "resource": {"type": "tool", "id": tool}, "context": context}) == request_digest
+        for agent in agents
+    )
 
 
 def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
@@ -1653,6 +1688,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--principal-key", action="append", help="PEM public key of a trusted principal; repeatable")
     parser.add_argument("--approval-key", action="append", help="PEM public key of a trusted human approver; repeatable")
     parser.add_argument("--upstream-key", action="append", help="PEM public key of a trusted upstream; repeatable")
+    parser.add_argument("--policy-key", action="append", help="PEM public key of a trusted decision service (an AuthZEN service that signs its answers); repeatable")
     parser.add_argument("--log-key", action="append", help="PEM public key of a trusted remote log; repeatable")
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
     parser.add_argument("--log", help="a copy of the log, one leaf per line")
@@ -1673,6 +1709,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         approval=_keys(args.approval_key),
         upstream=_keys(args.upstream_key),
         log=_keys(args.log_key),
+        policy=_keys(args.policy_key),
         provider_secrets=secrets,
     )
     with open(args.bundle, encoding="utf-8") as f:

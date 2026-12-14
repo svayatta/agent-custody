@@ -54,7 +54,7 @@ agent-custody-verify receipts/<id>.json --issuer-key gateway.pub --principal-key
 
 | flag | meaning |
 | --- | --- |
-| `--issuer-key`, `--principal-key`, `--approval-key`, `--upstream-key`, `--log-key` | PEM public keys, each repeatable; signatures are matched by keyid. With `--log-key` given, every tree head must verify under a log key |
+| `--issuer-key`, `--principal-key`, `--approval-key`, `--upstream-key`, `--policy-key`, `--log-key` | PEM public keys, each repeatable; signatures are matched by keyid. With `--log-key` given, every tree head must verify under a log key. `--policy-key` is the key of a decision service that signs its answers (an AuthZEN service) |
 | `--provider-secret-env PROVIDER=VAR` | the environment variable holding a provider's shared secret (`stripe`, `github`); never the secret itself |
 | `--log` | a copy of the log, one JSON value per line |
 | `--log-id` | the log id that the tree head, and the tree head of an embedded authorization, must name |
@@ -67,7 +67,7 @@ Exit code 0 when every check passes, 1 otherwise.
 | --- | --- |
 | `verify_bundle(bundle, trust, *, log=None, log_id=None, require_strict=False)` | a `Report`: `ok`, `failing`, and `checks`, each a `Check(name, ok, detail)` named as the specification names it |
 | `audit_extends(older, newer, proof, keys, log_id=None, witness_keys=None)` | a `Report` with `older tree head signature`, `newer tree head signature`, `older is not larger than newer`, `newer log extends older log`; with `log_id`, `both tree heads name the expected log`, else `both tree heads name the same log` when they differ; with `witness_keys`, `newer tree head countersigned by a witness` |
-| `Trust(issuer, principal=[], approval=[], upstream=[], log=[], provider_secrets={})` | the keys and secrets a verifier holds |
+| `Trust(issuer, principal=[], approval=[], upstream=[], log=[], policy=[], provider_secrets={})` | the keys and secrets a verifier holds; `policy` holds the keys of decision services that sign their answers |
 | `load_public_key(pem)` | a `PublicKey` with its `keyid`; a `ValueError` for a key that is not Ed25519, is of small order, is not on the curve, or is not canonically encoded |
 | `read_log(path)` | the leaves of a log file, for `log=` |
 | `canonical_json(value)`, `digest(value)`, `pae(payload_type, payload)` | the building blocks of the specification |

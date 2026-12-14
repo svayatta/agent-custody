@@ -446,7 +446,7 @@ describe("the canary", () => {
         }
         const predicates = results.map((r) => {
           const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
-          const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], upstreamKeys: [loadPublicKey(service.pubFile), loadPublicKey(fx.upstreamPub)], logFile: fx.logFile });
+          const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], upstreamKeys: [loadPublicKey(fx.upstreamPub)], policyKeys: [loadPublicKey(service.pubFile)], logFile: fx.logFile });
           expect(v.ok, formatReport(v)).toBe(true);
           if (rule) {
             expect(bundleText(bundle), "the receipt carries the canary").not.toContain(CANARY);

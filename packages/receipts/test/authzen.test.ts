@@ -1,17 +1,20 @@
 // An AuthZEN service decides each call. The gateway asks it about the agent and its principal, the tool, and the
 // context a Cedar policy reads; it allows a call only on a well-formed answer whose decision is true, and the receipt
 // records the service, its answer, and the digest of the request. A service that signs its answer makes the decision
-// attested, and a reader holding its key checks the signature again.
+// attested, and a reader holding its key checks the signature again, against the request rebuilt from the call that
+// the receipt records.
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { authzenDigest, checkAuthzenAnswer, signAuthzenAnswer, type AuthzenEvidence } from "../src/authzen.ts";
+import { pathKey, restorePaths } from "../src/capture.ts";
 import { checkConfig } from "../src/check.ts";
 import { GatewayConfigSchema, loadConfig } from "../src/config.ts";
-import { dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type KeyPair, type PublicKeyRef } from "../src/crypto.ts";
-import { createGateway, RECEIPT_META_KEY } from "../src/gateway.ts";
+import { digestOf, dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyToPem, writeKeyPair, type KeyPair, type PublicKeyRef } from "../src/crypto.ts";
+import { createDelegation, delegateFrom } from "../src/delegation.ts";
+import { createGateway, createGatewayHost, RECEIPT_META_KEY } from "../src/gateway.ts";
 import { RECEIPT_TYPE, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "../src/receipt.ts";
 import { UPSTREAM_TYPE } from "../src/upstream.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
@@ -56,15 +59,14 @@ const serviceKey = (fx: Fixture, name = "authzen"): { key: KeyPair; pub: PublicK
 const bundleOf = (fx: Fixture, result: { _meta?: Record<string, unknown> }) => JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
 const predicateOf = (b: ReceiptBundle) => (JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement).predicate;
 const evidenceOf = (p: ReceiptPredicate) => p.policy!.authzen as AuthzenEvidence;
-/** the fixture's upstream signs its results, so its key goes beside the service's whenever upstream keys are given */
-const verify = (fx: Fixture, b: ReceiptBundle, upstreamKeys?: PublicKeyRef[]) =>
-  verifyBundle(b, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile, ...(upstreamKeys ? { upstreamKeys: [...upstreamKeys, loadPublicKey(fx.upstreamPub)] } : {}) });
+const verify = (fx: Fixture, b: ReceiptBundle, policyKeys?: PublicKeyRef[]) =>
+  verifyBundle(b, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile, ...(policyKeys ? { policyKeys } : {}) });
 const failing = (v: ReturnType<typeof verifyBundle>) => v.checks.filter((c) => !c.ok).map((c) => c.name);
-const policyCheck = (v: ReturnType<typeof verifyBundle>) => v.checks.find((c) => c.name === "policy signature (upstream key)");
+const policyCheck = (v: ReturnType<typeof verifyBundle>) => v.checks.find((c) => c.name === "policy signature (policy key)");
 /** the receipt with its statement edited and signed again by the issuer, as a dishonest or broken issuer could */
-const resigned = (fx: Fixture, b: ReceiptBundle, edit: (p: ReceiptPredicate) => void): ReceiptBundle => {
+const resigned = (fx: Fixture, b: ReceiptBundle, edit: (p: ReceiptPredicate, st: ReceiptStatement) => void): ReceiptBundle => {
   const st = JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
-  edit(st.predicate);
+  edit(st.predicate, st);
   return { ...b, envelope: dsseSign(RECEIPT_TYPE, st, loadPrivateKey(join(fx.dir, "keys", "gateway.key"))) };
 };
 
@@ -106,7 +108,7 @@ describe("a gateway that asks an AuthZEN service", () => {
     }
   });
 
-  it("denies when the service fails, is slow, redirects, or answers outside the API: no answer is never an allow", async () => {
+  it("denies when the service fails, is slow, redirects, cannot be reached, or answers outside the API: no answer is never an allow", async () => {
     const svc = await service({ slowMs: 300 });
     const fx = fixture({ url: svc.url, timeoutMs: 100 });
     const gw = await quietly(() => createGateway(loadConfig(fx.configFile)));
@@ -118,6 +120,10 @@ describe("a gateway that asks an AuthZEN service", () => {
         // an allow sent with any status but 200 is not the API's answer
         ["accepted", /^authzen: the service answered 202$/],
         ["malformed", /^authzen: the answer's decision is not a boolean$/],
+        ["large", /^authzen: the answer is larger than 65536 bytes$/],
+        ["notjson", /^authzen: the answer is not JSON$/],
+        // written into the receipt as canonical JSON, a deep enough answer would overflow the stack
+        ["deep", /^authzen: the answer nests more than 32 levels deep$/],
       ] as const) {
         svc.mode = mode;
         const result = await quietly(() => gw.handleCall(refund()));
@@ -135,6 +141,22 @@ describe("a gateway that asks an AuthZEN service", () => {
       expect(predicateOf(bundleOf(fx, await gw.handleCall(refund()))).policy!.decision).toBe("allow");
     } finally {
       await gw.close();
+    }
+    // nothing listens at the endpoint any more: the connection is refused
+    const gone = await startAuthzen();
+    await gone.close();
+    const fx2 = fixture({ url: gone.url });
+    const gw2 = await quietly(() => createGateway(loadConfig(fx2.configFile)));
+    try {
+      const b = bundleOf(fx2, await quietly(() => gw2.handleCall(refund())));
+      const p = predicateOf(b);
+      expect(p.execution.status).toBe("denied");
+      expect(p.policy).toMatchObject({ decision: "deny", reasons: [], provenance: "observed" });
+      expect((p.policy!.errors as string[])[0]).toMatch(/^authzen: the service did not answer: /);
+      expect(evidenceOf(p)).toEqual({ url: gone.url, requestDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(verify(fx2, b).ok, formatReport(verify(fx2, b))).toBe(true);
+    } finally {
+      await gw2.close();
     }
   });
 
@@ -186,9 +208,12 @@ describe("a gateway that asks an AuthZEN service", () => {
         expect(policyCheck(v)).toMatchObject({ ok: true, detail: `keyid ${k.pub.keyid.slice(0, 12)}` });
         expect(formatReport(v)).toMatch(new RegExp(`^policy\\s+attested\\s+${decision} \\[authzen\\] policy \\w+ \\(signed by keyid ${k.pub.keyid.slice(0, 12)}\\)$`, "m"));
         // without the service's key the claim cannot be checked, so it fails rather than passing unchecked
-        expect(failing(verify(fx, b)), decision).toEqual(["policy signature (upstream key)"]);
-        expect(failing(verify(fx, b, [generateKeyPair()])), decision).toEqual(["policy signature (upstream key)"]);
+        expect(failing(verify(fx, b)), decision).toEqual(["policy signature (policy key)"]);
+        expect(failing(verify(fx, b, [generateKeyPair()])), decision).toEqual(["policy signature (policy key)"]);
         expect(formatReport(verify(fx, b))).toMatch(/^policy\s+attested\s+.*\(signature FAILED\)$/m);
+        // an upstream key checks a signed result, never a decision: offered that way, the service's key does not count
+        const asUpstream = verifyBundle(b, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile, upstreamKeys: [k.pub, loadPublicKey(fx.upstreamPub)] });
+        expect(failing(asUpstream), decision).toEqual(["policy signature (policy key)"]);
       }
     } finally {
       await gw.close();
@@ -251,9 +276,17 @@ describe("a gateway that asks an AuthZEN service", () => {
         expect(sealed.checks.find((c) => c.name === "policy signature not checked")?.ok).toBe(true);
         expect(policyCheck(sealed)).toBeUndefined();
         expect(formatReport(sealed)).toMatch(/^policy\s+attested\s+deny \[authzen\] policy \w+ \(signature not checked\)$/m);
-        const opened = verifyBundle(b, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile, upstreamKeys: [k.pub, loadPublicKey(fx.upstreamPub)], captureKey });
+        const keys = { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile, policyKeys: [k.pub] };
+        const opened = verifyBundle(b, { ...keys, captureKey });
         expect(opened.ok, formatReport(opened)).toBe(true);
         expect(policyCheck(opened)).toMatchObject({ ok: true, detail: `keyid ${k.pub.keyid.slice(0, 12)}` });
+        // shown the answer but not the arguments it answered, a reader cannot tie the signature to this call
+        const back = restorePaths(p, p.capture, undefined, captureKey);
+        const at = pathKey(["policy", "authzen"]);
+        const answerOnly = verifyBundle(b, { ...keys, disclosed: { receiptId: p.receiptId, policy: { authzen: { $custody: "disclosed", salt: back.salts.get(at), value: back.values.get(at) } } } });
+        expect(answerOnly.ok, formatReport(answerOnly)).toBe(true);
+        expect(policyCheck(answerOnly)).toBeUndefined();
+        expect(answerOnly.checks.find((c) => c.name === "policy signature not checked")).toMatchObject({ ok: true, detail: expect.stringMatching(/arguments, facts, or grant are withheld/) });
       } finally {
         await gw.close();
       }
@@ -281,10 +314,75 @@ describe("a gateway that asks an AuthZEN service", () => {
       // marked attested with nothing to check, or with a request digest the service did not sign
       expect(check(resigned(fx, allowed, (p) => { delete p.policy!.authzen; }))).toMatchObject({ ok: false, detail: expect.stringMatching(/carries no signed answer/) });
       expect(check(resigned(fx, allowed, (p) => { (p.policy!.authzen as AuthzenEvidence).requestDigest = "0".repeat(64); }))).toMatchObject({ ok: false, detail: "signed content differs from the result in the receipt" });
+      // the service allowed a refund of 5000; the receipt, under the same id and tool, records one of 500000
+      const larger = resigned(fx, allowed, (p, st) => { p.request.args = { ...p.request.args, amount: 500000 }; p.request.argsDigest = digestOf(p.request.args); st.subject[0]!.digest.sha256 = p.request.argsDigest; });
+      expect(check(larger)).toMatchObject({ ok: false, detail: "the signed answer is about another request: its digest is not that of this call's arguments, facts, and grant" });
+      // the leaf in the log is the honest receipt's, so the log check fails too; nothing else does
+      expect(failing(verify(fx, larger, [k.pub]))).toEqual(["policy signature (policy key)", "log inclusion proof"]);
+      // the same for the facts the gateway fetched, and for the grant
+      expect(check(resigned(fx, allowed, (p) => { (p.facts.customer!.value as { verified: boolean }).verified = false; }))?.detail).toMatch(/about another request/);
       // a Cedar-style decision the issuer calls attested
       expect(check(resigned(fx, allowed, (p) => { p.policy = { decision: "allow", reasons: ["policy0"], errors: [], policyDigest: "d".repeat(64), provenance: "attested" }; }))?.ok).toBe(false);
     } finally {
       await gw.close();
+    }
+  });
+
+  it("asks about every agent of a delegation chain: one refused or unanswered denies the call, and the receipt carries that agent's exchange, or the last agent's for an allow", async () => {
+    const fx = fixture({});
+    const k = serviceKey(fx);
+    const svc = await service({ key: k.key });
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    cfg.authzen = { url: svc.url, keyFile: "keys/authzen.pub" };
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    const planner = generateKeyPair();
+    const now = Date.now();
+    const parent = createDelegation(loadPrivateKey(join(fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "planner", scopes: ["stripe.refund", "customer.lookup"], issuedAt: new Date(now - 60_000).toISOString(), expiresAt: new Date(now + 3_600_000).toISOString(), agentKey: publicKeyToPem(planner.publicKey) });
+    const child = delegateFrom(parent, planner, { agent: "refunder", scopes: ["stripe.refund"] });
+    const host = await quietly(() => createGatewayHost(loadConfig(fx.configFile)));
+    try {
+      const session = host.open(child);
+      const call = async () => {
+        const before = svc.seen.length;
+        const b = bundleOf(fx, await quietly(() => session.handleCall(refund())));
+        return { b, p: predicateOf(b), asked: svc.seen.slice(before) };
+      };
+      const above = `the policy does not allow agent "planner", which is above "refunder" in the delegation chain`;
+
+      const allowed = await call();
+      // each agent of the chain, the principal's first, under the one receipt id
+      expect(allowed.asked.map((a) => a.body.subject.id)).toEqual(["planner", "refunder"]);
+      expect(allowed.asked.map((a) => a.headers["x-request-id"])).toEqual([allowed.p.receiptId, allowed.p.receiptId]);
+      expect(allowed.asked[1]!.body.context.grant).toEqual({ principal: "user_456", scopes: ["stripe.refund"], chain: ["planner", "refunder"] });
+      expect(allowed.p.policy).toMatchObject({ decision: "allow", errors: [], provenance: "attested" });
+      expect(evidenceOf(allowed.p).requestDigest).toBe(allowed.asked[1]!.digest);
+      expect(policyCheck(verify(fx, allowed.b, [k.pub]))).toMatchObject({ ok: true });
+
+      // the agent above refused: the call is denied, with the planner's signed refusal as the evidence
+      svc.refuse = { planner: "deny" };
+      const refused = await call();
+      expect(refused.p.execution.status).toBe("denied");
+      expect(refused.p.policy).toMatchObject({ decision: "deny", reasons: ["authzen"], errors: [above], provenance: "attested" });
+      expect(evidenceOf(refused.p)).toMatchObject({ requestDigest: refused.asked[0]!.digest, answer: { decision: false } });
+      expect(verify(fx, refused.b, [k.pub]).ok, formatReport(verify(fx, refused.b, [k.pub]))).toBe(true);
+
+      // the agent above unanswered: denied, with the planner's request and no answer
+      svc.refuse = { planner: "error" };
+      const unanswered = await call();
+      expect(unanswered.p.execution.status).toBe("denied");
+      expect(unanswered.p.policy).toMatchObject({ decision: "deny", reasons: [], errors: ["authzen: the service answered 500", above], provenance: "observed" });
+      expect(evidenceOf(unanswered.p)).toEqual({ url: svc.url, requestDigest: unanswered.asked[0]!.digest });
+      expect(verify(fx, unanswered.b, [k.pub]).ok, formatReport(verify(fx, unanswered.b, [k.pub]))).toBe(true);
+
+      // the acting agent refused: its own exchange
+      svc.refuse = { refunder: "deny" };
+      const own = await call();
+      expect(own.p.policy).toMatchObject({ decision: "deny", reasons: ["authzen"], errors: [], provenance: "attested" });
+      expect(evidenceOf(own.p).requestDigest).toBe(own.asked[1]!.digest);
+      expect(verify(fx, own.b, [k.pub]).ok, formatReport(verify(fx, own.b, [k.pub]))).toBe(true);
+    } finally {
+      svc.refuse = {};
+      await host.close();
     }
   });
 
@@ -305,6 +403,12 @@ describe("a gateway that asks an AuthZEN service", () => {
     }
     await expect(createGateway(loadConfig(fixture({ url: "http://pdp.example.com/access/v1/evaluation" }).configFile))).rejects.toThrow(/authzen: http:\/\/pdp\.example\.com is not https or a loopback address/);
     await expect(createGateway(loadConfig(fixture({ url: svc.url, keyFile: "keys/missing.pub" }).configFile))).rejects.toThrow(/missing\.pub/);
+    // the URL is written into every receipt, so it may carry no credential, and the refusal does not repeat one
+    for (const [url, problem] of [["https://svc:hunter2@pdp.example.com/access/v1/evaluation", /^authzen: pdp\.example\.com: the URL carries a user name or password; give a token with tokenEnv instead$/], ["https://pdp.example.com/access/v1/evaluation?api_key=hunter2", /^authzen: https:\/\/pdp\.example\.com\/access\/v1\/evaluation: the URL carries a query string/]] as const) {
+      const refused = await createGateway(loadConfig(fixture({ url }).configFile)).then(async (g) => { await g.close(); return "started"; }, (e: Error) => e.message);
+      expect(refused).toMatch(problem);
+      expect(refused).not.toContain("hunter2");
+    }
     expect(svc.seen.length).toBe(1);
   });
 
@@ -334,6 +438,8 @@ describe("a gateway that asks an AuthZEN service", () => {
       expect.stringMatching(/missing\.pub/),
       "authzen: the variable TEST_AUTHZEN_UNSET is not set here, and a gateway does not start without it",
     ]));
+    const withCredential = await checkConfig(fixture({ url: "https://svc:hunter2@pdp.example.com/access/v1/evaluation" }).configFile);
+    expect(withCredential.filter((f) => f.level === "error").map((f) => f.message)).toEqual(["authzen: pdp.example.com: the URL carries a user name or password; give a token with tokenEnv instead"]);
     expect(svc.seen).toEqual([]);
   });
 });

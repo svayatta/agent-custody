@@ -14,7 +14,8 @@ import { delegationValidAt, verifyDelegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { hasPermitRule } from "./policy.ts";
 import { compileRego, isRegoFile } from "./policy-rego.ts";
-import { createOpaServerPolicy, opaUrlProblem } from "./opa-server.ts";
+import { authzenUrlProblem } from "./authzen.ts";
+import { createOpaServerPolicy } from "./opa-server.ts";
 import { createGatewayHost } from "./gateway.ts";
 
 export interface CheckFinding {
@@ -358,7 +359,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     }
   } else if (cfg.authzen) {
     // not asked: a question to the service is a decision about a call
-    const problem = opaUrlProblem(cfg.authzen.url);
+    const problem = authzenUrlProblem(cfg.authzen.url);
     add(problem ? "error" : "ok", "policy", problem ? `authzen: ${problem}` : `the AuthZEN service at ${cfg.authzen.url} decides each call; check does not ask it`);
     if (cfg.authzen.keyFile) {
       try {

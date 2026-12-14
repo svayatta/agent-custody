@@ -33,6 +33,7 @@ def test_receipt_vector(case):
         approval=keys(case.get("approvalKeys")),
         upstream=keys(case.get("upstreamKeys")),
         log=keys(case["logKeys"]),
+        policy=keys(case.get("policyKeys")),
         provider_secrets=case.get("providerSecrets") or {},
     )
     report = v.verify_bundle(case["bundle"], trust, log=case["log"], log_id=case.get("logId"), require_strict=bool(case.get("requireStrict")))
@@ -43,7 +44,7 @@ def test_receipt_vector(case):
 # Retention replaces a leaf in the log file by {"pruned": <leaf hash>}. The root of the file is the same.
 def test_a_pruned_log_leaf_counts_as_its_hash():
     case = next(c for c in RECEIPTS["cases"] if c["expected"]["ok"] and c["log"] and all(isinstance(line, str) for line in c["log"]))
-    trust = v.Trust(issuer=keys(case["issuerKeys"]), principal=keys(case["principalKeys"]), approval=keys(case.get("approvalKeys")), upstream=keys(case.get("upstreamKeys")), log=keys(case["logKeys"]), provider_secrets=case.get("providerSecrets") or {})
+    trust = v.Trust(issuer=keys(case["issuerKeys"]), principal=keys(case["principalKeys"]), approval=keys(case.get("approvalKeys")), upstream=keys(case.get("upstreamKeys")), log=keys(case["logKeys"]), policy=keys(case.get("policyKeys")), provider_secrets=case.get("providerSecrets") or {})
     pruned = [{"pruned": v.leaf_hash(line.encode("utf-8")).hex()} for line in case["log"]]
     report = v.verify_bundle(case["bundle"], trust, log=pruned, log_id=case.get("logId"))
     assert report.ok, report.failing

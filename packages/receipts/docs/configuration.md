@@ -202,7 +202,7 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | a key that is not in the schema, at any depth (a typo such as `precomit` or `log.hashonly`), which the gateway refuses at start | **error**, with its path and the key it nearly is; the other checks run once the config loads |
 | the gateway key loads, and is not readable by other users | error, and a warning |
 | every trusted principal key loads | error |
-| the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision; an AuthZEN endpoint is `https` or `http` on a loopback address, and its `keyFile` loads (the service is not asked: a question to it is a decision) | error, and a warning |
+| the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision; an AuthZEN endpoint is `https` or `http` on a loopback address, with no user name, password, or query string, and its `keyFile` loads (the service is not asked: a question to it is a decision) | error, and a warning |
 | every credential variable the config names is set: upstream tokens and headers, the log's token, the capture key, the Splunk token, the OpenTelemetry headers, and the AuthZEN service's token | **error**: the gateway does not start without it |
 | a stdio `command` exists, and a script argument exists | error, and a warning |
 | the receipts, log, revocation, operations database, and approvals paths can be written, and the revocation file is a JSON array | error |

@@ -307,7 +307,7 @@ const ISSUER_NOTE: Record<string, string> = {
 const issuerNote = (issuer: { kind: string; framework?: string }) => (issuer.kind === "door" && issuer.framework === "authz" ? ISSUER_NOTE["door/authz"]! : ISSUER_NOTE[issuer.kind] ?? "unknown issuer kind");
 const short = (s: string) => s.slice(0, 12);
 
-export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
+export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; policyKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
 
 /** Mirrors headKeys in src/verify.ts: a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree head only when no log key is given. */
 const headKeys = (opts: Options) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
@@ -445,20 +445,21 @@ async function attestedFactChecks(p: any, opts: Options, add: Add): Promise<void
   }
 }
 
-/** Mirrors `attestedPolicyCheck` in src/verify.ts: `policy signature (upstream key)` for a decision its AuthZEN service signed. */
+/** Mirrors `attestedPolicyCheck` in src/verify.ts: `policy signature (policy key)` for a decision its AuthZEN service signed, bound to the call the receipt records. */
 async function attestedPolicyCheck(p: any, opts: Options, add: Add): Promise<void> {
   if (p.policy?.provenance !== "attested") return;
-  const label = "policy signature (upstream key)";
+  const label = "policy signature (policy key)";
   const withheld: string[][] = p.capture?.withheld ?? [];
+  const hidden = (path: string[]) => withheld.some((w) => w.slice(0, path.length).every((s, i) => s === path[i]) || path.slice(0, w.length).every((s, i) => s === w[i]));
   const e = p.policy.authzen;
   const env = e?.attestation;
-  const isObj = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
   const wellFormed = isObj(e) && typeof e.requestDigest === "string" && isObj(e.answer) && !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
-  if (withheld.some((w) => w.length >= 2 && w[0] === "policy" && w[1] === "authzen")) add("policy signature not checked", true, "the service's answer is withheld; disclose it with the command-line verifier to check its signature");
+  if (hidden(["policy", "authzen"])) add("policy signature not checked", true, "the service's answer is withheld; disclose it with the command-line verifier to check its signature");
   else if (!wellFormed) add(label, false, "the decision is marked attested and carries no signed answer, and the capture note does not say it is withheld");
-  else if (!opts.upstreamKeys?.length) add(label, false, "the decision is marked attested; give the service's public key to check it");
+  else if (hidden(["request", "args"]) || hidden(["delegation"]) || Object.keys(p.facts ?? {}).some((n) => hidden(["facts", n, "value"]))) add("policy signature not checked", true, "the call's arguments, facts, or grant are withheld; disclose them with the command-line verifier to check the service's answer against the call");
+  else if (!opts.policyKeys?.length) add(label, false, "the decision is marked attested; give the service's public key to check it");
   else {
-    const u = await dsseVerify(env, opts.upstreamKeys);
+    const u = await dsseVerify(env, opts.policyKeys);
     let ok = u.ok && env.payloadType === UPSTREAM_TYPE;
     let detail = u.ok ? (ok ? `keyid ${short(u.keyid)}` : `payload type ${env.payloadType}`) : u.error;
     if (ok && u.ok) {
@@ -466,10 +467,27 @@ async function attestedPolicyCheck(p: any, opts: Options, add: Add): Promise<voi
       if (u.payload.receiptId !== p.receiptId) { ok = false; detail = "signed for a different receipt"; }
       else if (u.payload.tool !== p.tool.name) { ok = false; detail = `signed for tool ${u.payload.tool}`; }
       else if (u.payload.contentDigest !== await digestOf({ request: e.requestDigest, answer: e.answer })) { ok = false; detail = "signed content differs from the result in the receipt"; }
+      else if (!(await askedAbout(p, e.requestDigest))) { ok = false; detail = "the signed answer is about another request: its digest is not that of this call's arguments, facts, and grant"; }
       else if (typeof decision !== "boolean" || decision !== (p.policy.decision === "allow")) { ok = false; detail = `the signed answer's decision is ${JSON.stringify(decision)}, and the receipt says ${p.policy.decision}`; }
     }
     add(label, ok, detail);
   }
+}
+
+/** Mirrors `askedAbout` in src/verify.ts: the request the gateway sends for one agent of the chain (authzenRequest in src/authzen.ts), rebuilt from the receipt; the last agent's for an allow, any agent's for a deny. */
+async function askedAbout(p: any, requestDigest: string): Promise<boolean> {
+  const env = p.delegation?.envelope;
+  const grant = env?.payloadType === DELEGATION_TYPE ? decodeDelegationPayload(env) : null;
+  if (!grant || !isObj(p.request?.args)) return false;
+  const chain: string[] = [];
+  for (let d = grant; d && chain.length <= 4; d = d.parent ? decodeDelegationPayload(d.parent) : null) chain.unshift(d.agent);
+  const facts = Object.fromEntries(Object.entries(p.facts ?? {}).map(([name, f]: [string, any]) => [name, f?.value]));
+  const context = { args: p.request.args, facts, grant: { principal: grant.principal, scopes: grant.scopes, chain } };
+  for (const agentId of p.policy.decision === "allow" ? chain.slice(-1) : chain) {
+    const request = { subject: { type: "agent", id: agentId, properties: { principal: grant.principal } }, action: { name: p.tool.name }, resource: { type: "tool", id: p.tool.name }, context };
+    if (await digestOf(request) === requestDigest) return true;
+  }
+  return false;
 }
 
 /** Mirrors `strictChecks` in src/verify.ts. */
@@ -1055,7 +1073,7 @@ export function formatReport(r: Result): string {
   }
   if (p.reconciliation) row("policy", "-", "(none evaluated: a provider read, not a call)");
   else if (p.policy) {
-    const signed = p.policy.provenance === "attested" ? r.checks.find((c) => c.name === "policy signature (upstream key)") : undefined;
+    const signed = p.policy.provenance === "attested" ? r.checks.find((c) => c.name === "policy signature (policy key)") : undefined;
     const note = p.policy.provenance !== "attested" ? "" : signed ? (signed.ok ? ` (signed by ${signed.detail})` : " (signature FAILED)") : " (signature not checked)";
     row("policy", p.policy.provenance, `${p.policy.decision}${p.policy.enforced === false ? " (observe mode, not enforced)" : ""} [${p.policy.reasons.join(",")}] policy ${short(p.policy.policyDigest)}${note}`);
   } else row("policy", "-", "(none evaluated)");

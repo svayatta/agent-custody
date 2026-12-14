@@ -55,11 +55,9 @@ const refused = await refund("refund of 500000", 500000);
 const asked = service.seen[0]!.body;
 console.log(`   the first request: subject ${JSON.stringify(asked.subject)}, action ${JSON.stringify(asked.action)}, resource ${JSON.stringify(asked.resource)}, context with ${Object.keys(asked.context).join(", ")}`);
 
-step(3, "the receipts verify with the service's key as an upstream key; without it, the attested decision cannot be confirmed");
+step(3, "the receipts verify with the service's key as a policy key; without it, the attested decision cannot be confirmed");
 const keys = { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile };
-// the fixture's upstream signs its results too, so its key goes beside the service's
-const upstreamKeys = [loadPublicKey(servicePub), loadPublicKey(fx.upstreamPub)];
-const withKey = [allowed, refused].map((r) => verifyBundle(r.bundle, { ...keys, upstreamKeys }));
+const withKey = [allowed, refused].map((r) => verifyBundle(r.bundle, { ...keys, policyKeys: [loadPublicKey(servicePub)] }));
 const withoutKey = verifyBundle(allowed.bundle, keys);
 console.log(formatReport(withKey[0]!).split("\n").filter((l) => l.startsWith("policy") || l.startsWith("RESULT")).map((l) => "   " + l).join("\n"));
 console.log(`   without the service's key: ${withoutKey.checks.filter((c) => !c.ok).map((c) => c.name).join(", ")}`);

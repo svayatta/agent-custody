@@ -67,7 +67,6 @@ A running gateway re-reads `policy.cedar` when it changes, so **a saved policy a
 - One token, no per-user accounts, and the audit records the address and not a person.
 - An approval in the audit names the key that signed it. Which person holds that key is the operator's to know, as for `agent-custody approvals approve`.
 - It reads the local receipts directory. With a remote log it verifies receipts against the keys but not the log's inclusion proofs.
-- It holds no upstream key. For a gateway whose [AuthZEN service](policies.md#an-authzen-decision-service) signs its answers (`authzen.keyFile`), the Receipts tab lists each receipt with an attested decision as failing `policy signature (upstream key)`. Verify those receipts with `agent-custody verify --upstream-key <the service's public key>`.
 - A shared gateway has one policy and one key for every agent on it, so the console edits one policy.
 
 ## API

@@ -73,6 +73,14 @@ const depthOf = (value: unknown): number => {
   return max;
 };
 
+/** Why the gateway will not ask this endpoint, or null. The URL is written into every receipt and log line, so it may carry no credential. */
+export function authzenUrlProblem(url: string): string | null {
+  const u = new URL(url);
+  if (u.username || u.password) return `${u.host}: the URL carries a user name or password; give a token with tokenEnv instead`;
+  if (u.search) return `${u.origin}${u.pathname}: the URL carries a query string, and the URL is written into every receipt`;
+  return opaUrlProblem(url);
+}
+
 export function authzenDigest(url: string): string {
   return sha256Hex(url);
 }
@@ -120,7 +128,7 @@ export function checkAuthzenAnswer(body: unknown, key: PublicKeyRef | undefined,
 }
 
 export function createAuthzenPolicy(cfg: AuthzenConfig): AuthzenPolicy {
-  const problem = opaUrlProblem(cfg.url);
+  const problem = authzenUrlProblem(cfg.url);
   if (problem) throw new Error(`authzen: ${problem}`);
   const token = cfg.tokenEnv ? process.env[cfg.tokenEnv] ?? (() => { throw new Error(`authzen: environment variable ${cfg.tokenEnv} is not set`); })() : undefined;
   const key = cfg.keyFile ? loadPublicKey(cfg.keyFile) : undefined;
