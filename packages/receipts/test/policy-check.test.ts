@@ -47,6 +47,40 @@ describe("policy check", () => {
     expect(flagged('permit(principal, action, resource);\n').map((f) => f.message)).toEqual([expect.stringMatching(/permits orders\.refund \(precommit\) with no condition, for every agent/)]);
   });
 
+  it("flags a permit with no condition on each tool the gateway treats as consequential: under strict, precommit *, operations, and in an action list", () => {
+    // the shipped read permit has no condition; it is flagged once every call is precommitted
+    expect(flagged(shipped, { ...cfg, strict: true })).toEqual([{ level: "warn", check: "precommit", message: expect.stringContaining("permits orders.get (strict) with no condition") }]);
+    expect(flagged(shipped, { ...cfg, precommit: ["*"] })).toEqual([{ level: "warn", check: "precommit", message: expect.stringContaining("permits orders.get (precommit *) with no condition") }]);
+    // a financial operation is consequential without precommit
+    const dir = mkdtempSync(join(tmpdir(), "policy-check-ops-"));
+    const json = JSON.parse(readFileSync(join(example, "gateway.json"), "utf8"));
+    json.precommit = [];
+    json.operations = { database: "operations.sqlite", budgets: [{ id: "refunds", currency: "GBP", limit: 100000 }], tools: [{ tool: "orders.refund", budget: "refunds", reconcile: { tool: "orders.get", args: { order_id: "$operation.idempotencyKey" }, statusPath: "status", confirmed: ["refunded"], failed: ["failed"] } }] };
+    writeFileSync(join(dir, "gateway.json"), JSON.stringify(json));
+    const ops = loadConfig(join(dir, "gateway.json"));
+    expect(flagged(shipped, ops)).toEqual([]);
+    expect(flagged(anyAmount, ops)).toEqual([{ level: "warn", check: "precommit", message: expect.stringContaining("permits orders.refund (operations) with no condition") }]);
+    // a list of actions is flagged for the precommitted tool in it, and only that one
+    const listed = flagged(shipped.replace('action == Action::"orders.get"', 'action in [Action::"orders.get", Action::"orders.refund"]'));
+    expect(listed).toEqual([{ level: "warn", check: "precommit", message: expect.stringContaining("permits orders.refund (precommit) with no condition") }]);
+    expect(listed[0]!.message).not.toContain("orders.get");
+  });
+
+  it("under strict or precommit *, flags a permit with no action and no condition for every tool an MCP server offers, even when the check knows none of them", () => {
+    const fx = buildFixture(join(mkdtempSync(join(tmpdir(), "policy-check-unknown-")), "fx"));
+    const named = loadConfig(fx.configFile);
+    // an MCP upstream, and no tool named anywhere in the config: the check knows no tool
+    const bare = { ...named, facts: [], precommit: [] };
+    const everything = "permit(principal, action, resource);\n";
+    const precommitOf = (text: string, c: typeof named) => checkPolicy(text, c).filter((f) => f.check === "precommit");
+    expect(precommitOf(everything, bare)).toEqual([{ level: "ok", check: "precommit", message: "no tool is known to be precommitted" }]);
+    const cases: [typeof named, string][] = [[{ ...bare, strict: true }, "strict"], [{ ...bare, precommit: ["*"] }, "precommit *"], [{ ...named, strict: true }, "strict"]];
+    for (const [c, why] of cases) {
+      expect(precommitOf(everything, c)).toEqual([{ level: "warn", check: "precommit", message: `policy0 (line 1) permits every tool with no condition, for every agent: under ${why} every call is precommitted, and every tool that the upstream offers is allowed with any arguments, whether or not the check knows its name` }]);
+    }
+    expect(precommitOf("permit(principal, action, resource) when { context.args has amount };\n", { ...bare, strict: true })).toEqual([{ level: "ok", check: "precommit", message: "every permit on a precommitted tool has a condition" }]);
+  });
+
   it("fails a draft that reads an argument the tool does not have, at its line and with Cedar's suggestion", () => {
     const misspelt = shipped.replace("context.args.amount > 0", "context.args.amonut > 0");
     // what the draft would do: every refund fails to evaluate, so the gateway denies each one, however small
@@ -67,7 +101,10 @@ describe("policy check", () => {
     const misnamed = shipped.replace('Action::"orders.refund"', 'Action::"orders.refnd"');
     const findings = flagged(misnamed);
     expect(findings).toContainEqual({ level: "error", check: "validation", message: expect.stringContaining('unrecognized action `Action::"orders.refnd"`; did you mean `Action::"orders.refund"`?') });
-    expect(findings).toContainEqual({ level: "warn", check: "reach", message: "no permit rule reaches orders.refund, so every call to it is denied" });
+    expect(findings).toContainEqual({ level: "warn", check: "reach", message: "no permit rule reaches orders.refund, so every call that an agent makes to it is denied" });
+    // orders.get is also the tool of the refund's fact lookup, which the gateway makes itself and the policy does not decide
+    const noRead = shipped.replace('permit(principal, action == Action::"orders.get", resource);', "");
+    expect(flagged(noRead)).toEqual([{ level: "warn", check: "reach", message: "no permit rule reaches orders.get, so every call that an agent makes to it is denied; the gateway's own fact lookup through orders.get is not affected" }]);
   });
 
   it("for an MCP server, which lists its own tools, checks the tools the config and the policy name, and says so", () => {
@@ -76,6 +113,11 @@ describe("policy check", () => {
     const all = checkPolicy(POLICY, mcp);
     expect(all.find((f) => f.check === "schema" && f.message.includes("lists its own tools"))?.level).toBe("ok");
     expect(all.find((f) => f.check === "schema")?.message).toContain("2 tools (customer.lookup, stripe.refund)");
+    // the server's tools come with no inputSchema, so the report does not claim their arguments were checked, and names them
+    expect(all.find((f) => f.check === "schema" && f.message.includes("lists its own tools"))?.message).toContain("cannot catch a misspelt argument");
+    const validated = all.find((f) => f.check === "validation")!;
+    expect([validated.level, validated.message]).toEqual(["ok", expect.stringContaining("the spelling of the arguments of customer.lookup and stripe.refund, and of the fields of facts.customer is not checked")]);
+    expect(validated.message).not.toContain("their arguments");
     expect(flagged(POLICY.replace("context.facts has customer", "context.facts has custmer"), mcp)).toEqual([{ level: "warn", check: "validation", message: expect.stringContaining("policy is impossible") }]);
   });
 
@@ -85,7 +127,7 @@ describe("policy check", () => {
     expect(flagged(text, loadConfig(fx.configFile))).toEqual([]);
   });
 
-  it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego is refused", () => {
+  it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego, or an OPA config with no draft, is refused", () => {
     const dir = mkdtempSync(join(tmpdir(), "policy-check-cli-"));
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, "policy", "check", "--config", join(example, "gateway.json"), ...args], { encoding: "utf8", timeout: 30_000 });
     const clean = run();
@@ -104,6 +146,16 @@ describe("policy check", () => {
     const rego = run("--policy", join(dir, "draft.rego"));
     expect(rego.status).toBe(1);
     expect(rego.stderr).toContain("is Rego");
+    // a config that asks an OPA server has no Cedar file to read, so the command needs a draft
+    const opa = JSON.parse(readFileSync(join(example, "gateway.json"), "utf8"));
+    delete opa.policyFile;
+    opa.opa = { url: "http://127.0.0.1:8181" };
+    writeFileSync(join(dir, "opa.json"), JSON.stringify(opa));
+    const opaRun = (...args: string[]) => spawnSync(process.execPath, [cli, "policy", "check", "--config", join(dir, "opa.json"), ...args], { encoding: "utf8", timeout: 30_000 });
+    const asksOpa = opaRun();
+    expect(asksOpa.status).toBe(1);
+    expect(asksOpa.stderr).toContain("asks an OPA server: give a Cedar draft with --policy");
+    expect(opaRun("--policy", join(example, "policy.cedar")).status).toBe(0);
     const none = spawnSync(process.execPath, [cli, "policy", "check"], { encoding: "utf8", timeout: 30_000 });
     expect(none.status).toBe(1);
     expect(none.stderr).toContain("--config");

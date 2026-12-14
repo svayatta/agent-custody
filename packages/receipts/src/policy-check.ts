@@ -241,7 +241,7 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
   const undescribed = [...factNames.map((n) => `facts.${n}`), ...(open.length ? [`the arguments of ${open.join(", ")}`] : [])];
   const them = undescribed.length === 1 && !open.length ? "it" : "them";
   if (tools.length && undescribed.length) add("ok", "schema", `the config does not describe ${undescribed.join(", ")}, so the check types ${them} from how the rules read ${them}`);
-  for (const s of servers) add("ok", "schema", `${s} lists its own tools, so the check knows only the tool names that the config and the policy use, not every tool the server offers`);
+  for (const s of servers) add("ok", "schema", `${s} lists its own tools, so the check knows only the tool names that the config and the policy use, not every tool the server offers, and without their inputSchema it cannot catch a misspelt argument`);
 
   if (tools.length) {
     const record = (t: CedarType): CedarType => (t.type === "Record" ? t : { type: "Record", attributes: {} });
@@ -270,15 +270,28 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
       for (const r of answer.validationErrors) add("error", "validation", `${where(r)}: ${text(r.error)}`);
       for (const r of answer.validationWarnings) add("warn", "validation", `${where(r)}: ${text(r.error)}`);
       for (const e of answer.otherWarnings) add("warn", "validation", text(e));
-      if (!answer.validationErrors.length && !answer.validationWarnings.length) add("ok", "validation", "every rule validates against the tools, their arguments, the facts, and the grant");
+      const clean = !answer.validationErrors.length && !answer.validationWarnings.length;
+      const and = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")}${xs.length > 2 ? "," : ""} and ${xs.at(-1)}`);
+      const unchecked = [...(open.length ? [`the arguments of ${and(open)}`] : []), ...(factNames.length ? [`the fields of ${and(factNames.map((n) => `facts.${n}`))}`] : [])];
+      const checked = ["the tool names", "the fact names", "the grant", ...(open.length < tools.length ? ["the arguments that the config describes"] : [])];
+      if (clean && !unchecked.length) add("ok", "validation", "every rule validates against the tools, their arguments, the facts, and the grant");
+      else if (clean) add("ok", "validation", `every rule validates against ${and(checked)}; the spelling of ${unchecked.join(", and of ")} is not checked, because the config does not describe them`);
     }
   }
 
   // a permit with no condition allows any arguments, which matters most on a call the gateway precommits
-  const precommitted = (tool: string) => cfg.strict ? "strict" : cfg.precommit.includes("*") ? "precommit *" : cfg.precommit.includes(tool) ? "precommit" : cfg.operations?.tools.some((t) => t.tool === tool) ? "operations" : null;
+  const everyCall = cfg.strict ? "strict" : cfg.precommit.includes("*") ? "precommit *" : null;
+  const precommitted = (tool: string) => everyCall ?? (cfg.precommit.includes(tool) ? "precommit" : cfg.operations?.tools.some((t) => t.tool === tool) ? "operations" : null);
   let broad = 0;
   rules.forEach((r, i) => {
     if (r.effect !== "permit" || r.conditions.length) return;
+    const who = r.principal.op === "All" ? "every agent" : r.principal.entity ? `${r.principal.entity.type}::"${r.principal.entity.id}"` : "the agents its scope names";
+    // the check does not know every tool of an MCP server, and here each one is precommitted
+    if (!r.scope && everyCall && servers.length) {
+      broad++;
+      add("warn", "precommit", `${label(i)} permits every tool with no condition, for ${who}: under ${everyCall} every call is precommitted, and every tool that ${servers.join(" and ")} ${servers.length === 1 ? "offers" : "offer"} is allowed with any arguments, whether or not the check knows its name`);
+      return;
+    }
     const byWhy = new Map<string, string[]>();
     for (const t of r.scope ?? tools) {
       const why = precommitted(t);
@@ -287,15 +300,19 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
     if (!byWhy.size) return;
     broad++;
     const count = [...byWhy.values()].flat().length;
-    const who = r.principal.op === "All" ? "every agent" : r.principal.entity ? `${r.principal.entity.type}::"${r.principal.entity.id}"` : "the agents its scope names";
     add("warn", "precommit", `${label(i)} permits ${[...byWhy].map(([why, ts]) => `${ts.join(", ")} (${why})`).join("; ")} with no condition, for ${who}: ${count === 1 ? "a precommitted call is" : "precommitted calls are"} allowed with any arguments`);
   });
-  if (!broad) add("ok", "precommit", "every permit on a precommitted tool has a condition");
+  if (!(everyCall && servers.length) && !tools.some((t) => precommitted(t))) add("ok", "precommit", "no tool is known to be precommitted");
+  else if (!broad) add("ok", "precommit", "every permit on a precommitted tool has a condition");
 
+  // the gateway's own fact lookups are not decided by the policy
+  const lookups = new Set(cfg.facts.map((f) => f.tool));
   const reached = new Set(rules.filter((r) => r.effect === "permit").flatMap((r) => r.scope ?? tools));
   const unreached = tools.filter((t) => !reached.has(t));
-  if (unreached.length === 1) add("warn", "reach", `no permit rule reaches ${unreached[0]}, so every call to it is denied`);
-  else if (unreached.length) add("warn", "reach", `no permit rule reaches ${unreached.length} tools, so every call to them is denied: ${unreached.join(", ")}`);
+  const looked = unreached.filter((t) => lookups.has(t));
+  const lookupNote = looked.length ? `; the gateway's own fact ${plural(looked.length, "lookup")} through ${looked.join(", ")} ${looked.length === 1 ? "is" : "are"} not affected` : "";
+  if (unreached.length === 1) add("warn", "reach", `no permit rule reaches ${unreached[0]}, so every call that an agent makes to it is denied${lookupNote}`);
+  else if (unreached.length) add("warn", "reach", `no permit rule reaches ${unreached.length} tools, so every call that an agent makes to them is denied: ${unreached.join(", ")}${lookupNote}`);
   else if (tools.length) add("ok", "reach", "a permit rule reaches every tool");
   return out;
 }
