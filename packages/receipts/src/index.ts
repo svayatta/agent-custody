@@ -17,6 +17,10 @@ export type { DraftAgent, DraftDestination, DraftSkip, EgressPolicyDraft } from 
 export type { Destination, EgressEnd, EgressHost, EgressOptions, EgressResult, EgressServerOptions, RunningEgress } from "./egress.ts";
 export { ACS_ERROR, ACS_GUARDIAN_VERSION, ACS_METHODS, ACS_RECEIPT_KEY, ACS_STEP_FACT, ACS_VERSION, acsEntryHash, createAcsGuardian } from "./acs.ts";
 export type { AcsGuardian, AcsMethod, AcsResponse } from "./acs.ts";
+export { AGENTCORE_ERROR_CODE, AGENTCORE_FRAMEWORK, AGENTCORE_VERSION, agentCoreIO, createAgentCoreHandler, createAgentCoreInterceptor } from "./agentcore.ts";
+export type { AgentCoreEnv, AgentCoreHandlerOptions, AgentCoreIO, InterceptorOutput, PendingStore } from "./agentcore.ts";
+export { awsFromEnv, readSecret, s3Store, signV4 } from "./aws.ts";
+export type { AwsCredentials, AwsTarget, S3Store, SignRequest } from "./aws.ts";
 export { formatPerathosReport, PERATHOS_RECEIPT_V1, perathosHead, perathosReceiptHash, verifyPerathosLog } from "./perathos.ts";
 export type { PerathosCheck, PerathosOptions, PerathosReport } from "./perathos.ts";
 export { loadAcsGuardianConfig } from "./config.ts";

@@ -362,3 +362,30 @@ Both run after the receipt is written and never block or fail it; a collector th
 | `splunk: { url, tokenEnv, index?, source?, sourcetype?, host? }` | `POST <url>/services/collector/event` with `Authorization: Splunk <token>`, one event `{ time, source: "agent-custody", sourcetype: "agent-custody:receipt", index?, host?, event: { receipt_id, issuer_kind, issuer_keyid, tool, upstream, agent, agent_provenance, principal, status, reason, policy_decision, policy_digest, policy_reasons, args_digest, log_leaf_index, log_tree_size, authorization_leaf_index, consumed_count, model, session, reconciliation, reconciliation_lookup_tool, operation_status, operation_original_receipt_id } }`; a reconciliation receipt has `status: "reconciled"` and null policy fields |
 
 Programmatically: `otlpExporter(cfg)`, `splunkExporter(cfg)`, `openExporter(config)` (every configured exporter as one), each a `ReceiptExporter` with `exported(predicate, bundle): Promise<void>`; `createGateway(cfg, { exporter })` and `createGatewayHost(cfg, { exporter, log })` accept one for tests.
+
+## As an AgentCore Gateway interceptor
+
+`@agent-custody/receipts/agentcore` is a Lambda handler that Amazon Bedrock AgentCore Gateway invokes at its REQUEST and RESPONSE interception points, for MCP targets; [the guide](/receipts/agentcore) says how to set it up, how the two invocations meet, and its limits. It decides each `tools/call` from the grant in the `X-Agent-Custody-Grant` header and the Cedar policy, as the gateway does, with its I/O from the function's environment:
+
+| variable | kind | meaning |
+| --- | --- | --- |
+| `KEY_SECRET_ID` | Secrets Manager secret id | the signing key, PKCS8 PEM (Ed25519) |
+| `LOG_TOKEN_SECRET_ID` | Secrets Manager secret id, optional | the log token |
+| `POLICY` | variable | the Cedar policy |
+| `TRUSTED_PRINCIPAL_KEYS` | variable | principal keys (SPKI PEM) whose grants are accepted |
+| `REVOKED_GRANTS` | variable, optional | a JSON array of revoked grant digests |
+| `PRECOMMIT` | variable, optional | a JSON array of the tools committed to the log before they are forwarded, by the gateway's names (`<target>___<tool>`); `["*"]` for every tool |
+| `LOG_URL`, `LOG_KEYS` | variables | the log, and its public keys (SPKI PEM), pinned |
+| `LOG_ID`, `LOG_HASH_ONLY` | variables, optional | the log id every tree head must name; `"true"` to send leaf hashes only |
+| `RECEIPTS_BUCKET`, `RECEIPTS_PREFIX` | variables | the S3 bucket, with no dot in its name (it is reached as `<bucket>.s3.<region>.amazonaws.com`), and a key prefix (default none): `<prefix><id>.json`, `<prefix><id>.authorization.json`, `<prefix>outbox/<id>.json`, and `<prefix>pending/<key>.json`, the signed decision of a call that was forwarded and is not yet answered |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | set by Lambda | the region, and the function's credentials for S3 and Secrets Manager |
+
+The receipt's `issuer` is `{ "kind": "gateway", "keyid": "…", "version": "0.1.0", "framework": "agentcore-gateway" }`. `session.id` is the `Mcp-Session-Id` header and `session.toolUseId` the JSON-RPC id, both `claimed`; `facts` is empty and `model.id` is `null`. The policy's view is the gateway's, with an empty `context.facts`. A refusal at REQUEST is the gateway's answer to the agent, HTTP 200, and the target never runs:
+
+```json
+{ "jsonrpc": "2.0", "id": 7, "error": { "code": -32000, "message": "agent-custody: Denied by policy: no permit policy matched (receipt 3d07950b-…)", "data": { "receipt": "3d07950b-…" } } }
+```
+
+At RESPONSE the result gets `_meta["agent-custody/receipt"]`, and `_meta["agent-custody/log-pending"]: true` when the receipt waits in the outbox. An EventBridge `Scheduled Event` appends the outbox and returns the flush's counts.
+
+In code, from `src/agentcore.ts`: `handler`, the function's entry point; `createAgentCoreHandler({ env?, fetch? })`, a handler over the given environment and fetch; `agentCoreIO(env, fetch?)`, which reads the secrets and builds the issuer and the bucket; `createAgentCoreInterceptor(load)`, the two points over any `AgentCoreIO`; `AGENTCORE_FRAMEWORK`, `AGENTCORE_VERSION`, and `AGENTCORE_ERROR_CODE` (`-32000`). From `src/aws.ts`, with no AWS SDK: `s3Store(bucket, { region, credentials, fetch?, timeoutMs? })`, an `ObjectStore` over S3 whose `create(key, text)` writes only where no object is; `readSecret(id, target)`, a secret's `SecretString`; `signV4(request)`, Signature Version 4 headers; `awsFromEnv(env)`, Lambda's region and credentials.
