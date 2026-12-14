@@ -2,18 +2,21 @@
 // policy but nothing else: each sees only the tools its grant names, each receipt carries its own principal and
 // agent, and what one session consumed never leaks into another's receipts. A grant the gateway does not trust, an
 // expired one, or none at all is refused at initialize and nothing is issued for it.
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest, type Server as HttpServer } from "node:http";
+import { Server as NetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { loadConfig } from "../src/config.ts";
-import { generateKeyPair, loadPrivateKey, loadPublicKey } from "../src/crypto.ts";
+import { generateKeyPair, loadPrivateKey, loadPublicKey, type Envelope } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { createGatewayHost, RECEIPT_META_KEY, type GatewayHost } from "../src/gateway.ts";
-import { grantHeader, serveHttp, type RunningHttpGateway } from "../src/gateway-http.ts";
+import { grantHeader, serveHttp, type HttpGatewayOptions, type RunningHttpGateway } from "../src/gateway-http.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
@@ -237,4 +240,211 @@ describe("the HTTP gateway session reaper and pre-initialize errors", () => {
     // The useful property: the server is still up afterwards.
     expect((await fetch(new URL("/health", running.url))).status).toBe(200);
   });
+});
+
+/**
+ * The MCP transport's defence against DNS rebinding. A page on another site whose name has been pointed at this machine
+ * sends its own Origin, and the name it was loaded from as the Host. Each test below has a control that fails on a
+ * gateway with no check, so that none of them passes because nothing is checked.
+ */
+describe("the HTTP gateway's Origin and Host checks", () => {
+  let upstream: HttpServer;
+  let seen: string[] = [];
+  let restHost: GatewayHost;
+  let restPrincipal: ReturnType<typeof loadPrivateKey>;
+  const gateways: RunningHttpGateway[] = [];
+  const cli = join(import.meta.dirname, "..", "src", "cli.ts");
+  const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } } };
+  const lookup = { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "customer.lookup", arguments: { customer_id: "cust_123" } } };
+  const bearer = () => ({ authorization: `Bearer ${grantHeader(grantFor("browser-agent", ["customer.lookup"], restPrincipal))}` });
+
+  beforeAll(async () => {
+    upstream = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "cust_123", verified: true }));
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const rest = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-http-origin-")));
+    restPrincipal = loadPrivateKey(join(rest.dir, "keys", "principal.key"));
+    const raw = JSON.parse(readFileSync(rest.configFile, "utf8")) as Record<string, unknown>;
+    raw.upstream = { rest: { baseUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`, tools: [{ name: "customer.lookup", path: "/customer/{customer_id}" }] } };
+    raw.facts = [];
+    writeFileSync(rest.configFile, JSON.stringify(raw));
+    restHost = await createGatewayHost(loadConfig(rest.configFile));
+  }, 60_000);
+
+  afterEach(async () => {
+    for (const gw of gateways.splice(0)) await gw.close();
+    seen = [];
+  });
+
+  afterAll(async () => {
+    await restHost?.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  });
+
+  const serve = async (opts: Partial<HttpGatewayOptions> = {}) => {
+    const gw = await serveHttp(restHost, { port: 0, log: () => {}, ...opts });
+    gateways.push(gw);
+    return gw;
+  };
+  /** A gateway that takes its bound address to be `address`, as one bound there would, while it listens on loopback only. */
+  const servedAsIfBoundTo = async (address: string, opts: Partial<HttpGatewayOptions> = {}) => {
+    const real = NetServer.prototype.address;
+    const spy = vi.spyOn(NetServer.prototype, "address").mockImplementation(function (this: NetServer) {
+      return { ...(real.call(this) as AddressInfo), address };
+    });
+    try {
+      return await serve(opts);
+    } finally {
+      spy.mockRestore();
+    }
+  };
+  /** One POST to the MCP endpoint, with any Origin and Host; fetch cannot set the Host. */
+  const send = (url: string, headers: Record<string, string>, body: unknown) =>
+    new Promise<{ status: number; text: string; session: string | undefined }>((resolve, reject) => {
+      const u = new URL(url);
+      const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => resolve({ status: res.statusCode!, text, session: res.headers["mcp-session-id"] as string | undefined }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  const connectAt = async (url: string, headers: Record<string, string>) => {
+    const client = new Client({ name: "browser-like", version: "0" });
+    const transport = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { ...bearer(), ...headers } } });
+    await client.connect(transport);
+    return { client, transport };
+  };
+  const refusal = (message: RegExp) => ({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(message) }, id: null });
+
+  it("a client that sends no Origin, as an MCP client that is not a browser, is served, while the default refuses the same client with one", async () => {
+    const gw = await serve();
+    const { client } = await connectAt(gw.url, {});
+    try {
+      const r = (await client.callTool({ name: "customer.lookup", arguments: { customer_id: "cust_123" } })) as CallToolResult;
+      expect(r.isError).toBeFalsy();
+      expect(seen).toEqual(["GET /customer/cust_123"]);
+    } finally {
+      await client.close();
+    }
+    await expect(connectAt(gw.url, { origin: new URL(gw.url).origin })).rejects.toThrow(/may not use this gateway/);
+  });
+
+  it("an Origin in allowedOrigins is served, compared as a URL origin, and the same host under another scheme or port is refused", async () => {
+    const gw = await serve({ allowedOrigins: ["https://App.Example.com:443/"] });
+    const { client } = await connectAt(gw.url, { origin: "https://app.example.com" });
+    try {
+      const r = (await client.callTool({ name: "customer.lookup", arguments: { customer_id: "cust_123" } })) as CallToolResult;
+      expect(r.isError).toBeFalsy();
+      expect(seen).toEqual(["GET /customer/cust_123"]);
+    } finally {
+      await client.close();
+    }
+    for (const other of ["http://app.example.com", "https://app.example.com:8443", "https://app.example.com.evil.example", "null"]) {
+      const r = await send(gw.url, { ...bearer(), origin: other }, initialize);
+      expect(r.status, other).toBe(403);
+    }
+  });
+
+  it("any other Origin gets 403 with a JSON-RPC body before the grant is read, no session opens, and the upstream sees no call", async () => {
+    const gw = await serve({ allowedOrigins: ["https://app.example.com"] });
+    const refused = await send(gw.url, { ...bearer(), origin: "https://evil.example" }, initialize);
+    expect(refused.status).toBe(403);
+    expect(JSON.parse(refused.text)).toEqual(refusal(/^the origin https:\/\/evil\.example may not use this gateway/));
+    expect(refused.session).toBeUndefined();
+    expect(gw.sessions()).toEqual([]);
+    // without a grant the answer is the same: the grant is not read
+    expect(JSON.parse((await send(gw.url, { origin: "https://evil.example" }, initialize)).text)).toEqual(refusal(/^the origin https:\/\/evil\.example/));
+
+    // a session that a client without Origin opened: a call on it that carries the wrong Origin never reaches the upstream
+    const opened = await send(gw.url, bearer(), initialize);
+    expect(opened.status).toBe(200);
+    const session = { "mcp-session-id": opened.session!, "mcp-protocol-version": "2025-03-26" };
+    const call = await send(gw.url, { ...session, origin: "https://evil.example" }, lookup);
+    expect(call.status).toBe(403);
+    expect(JSON.parse(call.text)).toEqual(refusal(/^the origin https:\/\/evil\.example may not use this gateway/));
+    expect(seen).toEqual([]);
+    expect((await send(gw.url, session, lookup)).status).toBe(200);
+    expect(seen).toEqual(["GET /customer/cust_123"]);
+  });
+
+  it("with allowedOrigins unset or empty, a request with any Origin is refused, the gateway's own included", async () => {
+    for (const opts of [{}, { allowedOrigins: [] }]) {
+      const gw = await serve(opts);
+      for (const origin of [new URL(gw.url).origin, "https://app.example.com", "null"]) {
+        const r = await send(gw.url, { ...bearer(), origin }, initialize);
+        expect(r.status, `${JSON.stringify(opts)} ${origin}`).toBe(403);
+        expect(JSON.parse(r.text)).toEqual(refusal(/may not use this gateway/));
+      }
+      expect(gw.sessions()).toEqual([]);
+    }
+  });
+
+  it("bound to loopback, the gateway serves only the loopback names at its port as the Host, and refuses any other with 403", async () => {
+    const gw = await serve();
+    const port = new URL(gw.url).port;
+    for (const name of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`, `LocalHost:${port}`]) {
+      const r = await send(gw.url, { ...bearer(), host: name }, initialize);
+      expect(r.status, name).toBe(200);
+      expect(r.session, name).toEqual(expect.any(String));
+    }
+    for (const name of ["evil.example", `evil.example:${port}`, `127.0.0.1:${Number(port) === 1 ? 2 : 1}`, "localhost"]) {
+      const r = await send(gw.url, { ...bearer(), host: name }, initialize);
+      expect(r.status, name).toBe(403);
+      expect(JSON.parse(r.text)).toEqual(refusal(new RegExp(`^the Host ${name.replace(/[.[\]]/g, "\\$&")} is not a name of this gateway`)));
+    }
+    expect(gw.sessions()).toHaveLength(4);
+  });
+
+  it("bound to a wildcard or other address without allowedHosts, the gateway does not check the Host, as a container's cannot; bound to loopback it does", async () => {
+    // the compose network's name for the gateway, which the agents of the lockdown example use
+    const name = "gateway:8790";
+    for (const address of ["0.0.0.0", "::", "10.0.0.5"]) {
+      const gw = await servedAsIfBoundTo(address);
+      expect((await send(gw.url, { ...bearer(), host: name }, initialize)).status, address).toBe(200);
+    }
+    expect((await send((await serve()).url, { ...bearer(), host: name }, initialize)).status).toBe(403);
+  });
+
+  it("allowedHosts is enforced on any bind: on a wildcard bind only its names are served, and on loopback its names beside the loopback names", async () => {
+    const wide = await servedAsIfBoundTo("0.0.0.0", { allowedHosts: ["Gateway.Example.com", "gateway:8790"] });
+    const port = new URL(wide.url).port;
+    for (const name of ["gateway.example.com", "gateway.example.com:443", "gateway:8790"]) expect((await send(wide.url, { ...bearer(), host: name }, initialize)).status, name).toBe(200);
+    for (const name of [`127.0.0.1:${port}`, `localhost:${port}`, "gateway:8791", "evil.example"]) expect((await send(wide.url, { ...bearer(), host: name }, initialize)).status, name).toBe(403);
+
+    const narrow = await serve({ allowedHosts: ["gateway.example.com"] });
+    const narrowPort = new URL(narrow.url).port;
+    for (const name of ["gateway.example.com", `127.0.0.1:${narrowPort}`, `localhost:${narrowPort}`]) expect((await send(narrow.url, { ...bearer(), host: name }, initialize)).status, name).toBe(200);
+    expect((await send(narrow.url, { ...bearer(), host: "evil.example" }, initialize)).status).toBe(403);
+  });
+
+  it("agent-custody gateway --http takes allowedOrigins and allowedHosts from the config", async () => {
+    const fx = buildFixture(join(mkdtempSync(join(tmpdir(), "agent-custody-http-cli-")), "fx"));
+    const raw = JSON.parse(readFileSync(fx.configFile, "utf8")) as Record<string, unknown>;
+    writeFileSync(fx.configFile, JSON.stringify({ ...raw, allowedOrigins: ["https://app.example.com"], allowedHosts: ["gateway.example.com"] }));
+    const grant = { authorization: `Bearer ${grantHeader(JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8")) as Envelope)}` };
+    const child = spawn(process.execPath, ["--import", "tsx", cli, "gateway", "--config", fx.configFile, "--http", "--port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
+    const ended = new Promise<void>((resolve) => child.on("close", () => resolve()));
+    try {
+      const url = await new Promise<string>((resolve, reject) => {
+        let out = "";
+        child.stderr.on("data", (d: Buffer) => {
+          out += d;
+          const m = /agent-custody gateway: (http:\/\/\S+)/.exec(out);
+          if (m) resolve(m[1]!);
+        });
+        child.on("close", () => reject(new Error(`exited before it was ready:\n${out}`)));
+      });
+      expect((await send(url, { ...grant, origin: "https://app.example.com", host: "gateway.example.com" }, initialize)).status).toBe(200);
+      expect((await send(url, { ...grant, origin: "https://evil.example" }, initialize)).status).toBe(403);
+      expect((await send(url, { ...grant, host: "evil.example" }, initialize)).status).toBe(403);
+    } finally {
+      child.kill("SIGTERM");
+      await ended;
+    }
+  }, 60_000);
 });

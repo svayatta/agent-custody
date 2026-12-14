@@ -34,6 +34,8 @@ A separate process between the agent and its tools. The agent connects to it as 
 | `upstreams` | array of the above, each with `name` | several upstreams behind one gateway; each tool name must belong to exactly one, checked at startup. Exactly one of `upstream` or `upstreams` |
 | `grantFile` | path, *optional* | the signed delegation the stdio gateway serves. Not needed over HTTP, where each connection presents its own |
 | `trustedPrincipalKeys` | paths | public keys of principals whose grants are accepted; matched by keyid |
+| `allowedOrigins` | array of origins, *optional* | over HTTP, the origins of the browser pages the gateway serves, such as `https://app.example.com`: `http` or `https`, a host, and a port when it is not the default, with no path. A request whose `Origin` header names any other origin gets `403`. Unset or empty, every request with an `Origin` gets `403`. A request without `Origin` is served. [Origin and Host](#origin-and-host) |
+| `allowedHosts` | array of `host` or `host:port`, *optional* | over HTTP, the `Host` values the gateway serves, such as `gateway.example.com`. Set, it is enforced on any bind. Unset, the `Host` is checked only on a loopback bind. Not empty when set. [Origin and Host](#origin-and-host) |
 | `policyFile` | path | the policy: Cedar, or Rego when the path ends in `.rego` ([Rego](/receipts/policies#rego)); its SHA-256 is in every receipt. A Rego file is compiled with the `opa` binary on `PATH` when it loads, and a gateway whose Rego file does not compile does not start. A changed Rego file is compiled on the first call after the change, synchronously: the whole gateway waits for `opa build`, typically a few hundred milliseconds, `/health` included. The compile has no deadline, so an `opa` that hangs stalls the gateway until it exits or the process is killed. A changed file that does not compile is compiled once, not again until it changes. Re-read whenever the file changes (and on each call while it is under two seconds old) and applied from the next call, with no restart; a changed file that does not parse or cannot be read is refused and the policy in force stays. Each change and refusal is appended to `<receiptsDir>/policy-reloads.jsonl` with both digests |
 | `opa` | object | instead of `policyFile`: an OPA server that decides each call. `url`; `decision`, the package path under `/v1/data` (default `agentcustody`); `tokenEnv`, a variable holding a bearer token; `timeoutMs` (default 2000), after which the call is denied. The URL must be `https`, or `http` on a loopback address, and a redirect is refused. The receipt's `policyDigest` is the sha256 of the decision URL and the bundle revisions the server reports, each new one recorded in `<receiptsDir>/policy-reloads.jsonl` as `opa-provenance`; a call the server did not answer carries the URL's unanswered digest, recorded with `bundles: null`. The gateway does not start when the server cannot be reached or does not define the package. Exactly one of `policyFile` and `opa` |
 | `facts` | array | lookups the gateway makes itself before deciding: `name` under `context.facts`, the upstream `tool` to call, `args` templates where `"$args.<key>"` copies the agent's argument, `forTools` the intercepted tools that trigger it, `optional` skips the lookup when the template's argument is absent |
@@ -225,7 +227,7 @@ agent-custody gateway --config gateway.json --http --port 8790 --host 127.0.0.1 
 | `GET /mcp`, `DELETE /mcp` | the session's event stream and its termination, per the MCP transport |
 | `GET /health` | `{ "ok": true, "sessions": 2, "keyid": "9d44…", "pendingReceipts": 0, "refusedReceipts": 0 }`; `pendingReceipts` counts the receipts in the outbox that the log has not taken yet, and `refusedReceipts` the receipts set aside because the log refused them ([when the log fails](/receipts/usage#when-the-log-fails)) |
 
-A grant signed by a stranger, an expired one, or none gets `403` with the reason in a JSON-RPC error body, for example `{ "jsonrpc": "2.0", "error": { "code": -32000, "message": "delegation grant rejected: no trusted key matches keyids [19b2…]" }, "id": null }`. Sessions share the upstreams, the policy, the key, and the log; each has its own tools, its own receipts, and its own consumed facts. Idle sessions close after `--idle-minutes`.
+A grant signed by a stranger, an expired one, or none gets `403` with the reason in a JSON-RPC error body, for example `{ "jsonrpc": "2.0", "error": { "code": -32000, "message": "delegation grant rejected: no trusted key matches keyids [19b2…]" }, "id": null }`. Sessions share the upstreams, the policy, the key, and the log; each has its own tools, its own receipts, and its own consumed facts. Idle sessions close after `--idle-minutes`. Before any of this, a request's `Origin` and `Host` are checked: [Origin and Host](#origin-and-host).
 
 From JavaScript:
 
@@ -274,6 +276,22 @@ What the client gets back, in the remote agent's wire format:
 ```
 
 An allowed `GetExtendedAgentCard` answers the extended card with the gateway's address as its endpoint and without its signatures, like the public card. From JavaScript, `serveA2a(host, cfg.a2a, { port, host?, grant?, log? }): Promise<{ url, close() }>` is the same server; `A2A_CARD_PATH`, `A2A_RECEIPT_METADATA_KEY` (`"agent-custody/receipt"`), and `A2A_STREAM_META_KEY` (`"agent-custody/a2a-stream"`) are the constants. Example 25 in the repository runs it in front of a stand-in agent.
+
+### Origin and Host
+
+With `--http`, a request to `/mcp` is checked before its session is looked up and before its grant is read. This is the defence against DNS rebinding that the MCP transport requires. `GET /health` is not checked, so a health probe that reaches the gateway by its address keeps working. The `--a2a` front checks neither header.
+
+- **Origin.** A request without an `Origin` header is served: SDK and command-line MCP clients send none. A request whose `Origin` is in `allowedOrigins` is served; the two are compared as URL origins. Any other `Origin` gets `403`, `null` included. Unset or empty, `allowedOrigins` refuses every request that has an `Origin`. The gateway sends no CORS headers, so a page on another origin also needs a proxy in front of the gateway that answers the browser's preflight.
+- **Host.** On a loopback bind (an address in `127.0.0.0/8`, or `::1`; the default is `127.0.0.1`), the `Host` must be `127.0.0.1`, `localhost`, `[::1]`, or the bound address, at the gateway's port, or a name in `allowedHosts`. On any other bind, such as the image's `0.0.0.0`, the gateway checks the `Host` only when `allowedHosts` is set, and then serves only its names: a container or a reverse proxy reaches such a gateway under names it cannot know. Names are compared without case, and a port of 80 or 443 counts as none.
+
+A refusal is `403` with a JSON-RPC error body:
+
+```json
+{ "jsonrpc": "2.0", "error": { "code": -32000, "message": "the origin https://site.example may not use this gateway: a browser client's origin must be in allowedOrigins in the gateway config" }, "id": null }
+{ "jsonrpc": "2.0", "error": { "code": -32000, "message": "the Host site.example:8790 is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config" }, "id": null }
+```
+
+`agent-custody check` reports both settings, and says when the `Host` check is off. From JavaScript, `serveHttp(host, { port, host?, path?, idleMs?, log?, allowedOrigins?, allowedHosts? })` takes the same two lists, with the same defaults; `gateway --http` passes them from the config.
 
 ## What the agent sees
 
