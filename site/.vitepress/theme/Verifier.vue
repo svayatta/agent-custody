@@ -62,7 +62,7 @@ function load(c: any) {
   principalPem.value = pem(c.principalKeys);
   approvalPem.value = pem(c.approvalKeys ?? []);
   logPem.value = pem(c.logKeys);
-  upstreamPem.value = pem(c.upstreamKeys ?? []);
+  upstreamPem.value = pem([...(c.upstreamKeys ?? []), ...(c.findingsKeys ?? [])]);
   policyPem.value = pem(c.policyKeys ?? []);
   stripeSecret.value = c.providerSecrets?.stripe ?? "";
   githubSecret.value = c.providerSecrets?.github ?? "";
@@ -159,7 +159,7 @@ async function verify() {
         <div><label for="vf-principal">Principal public keys, for gateway receipts</label><textarea id="vf-principal" v-model="principalPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-approval">Approver public keys, for approved actions</label><textarea id="vf-approval" v-model="approvalPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-log">Log public keys, for receipts in a remote log</label><textarea id="vf-log" v-model="logPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
-        <div><label for="vf-upstream">Upstream public keys, when the tool signed its result</label><textarea id="vf-upstream" v-model="upstreamPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
+        <div><label for="vf-upstream">Upstream public keys, when the tool signed its result or a content engine signed its findings (an engine's key goes here)</label><textarea id="vf-upstream" v-model="upstreamPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-policy">Decision service public keys, when an AuthZEN service signed the decision</label><textarea id="vf-policy" v-model="policyPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-stripe">Stripe webhook signing secret, when a Stripe event is attached (stays in your browser)</label><input id="vf-stripe" v-model="stripeSecret" type="password" autocomplete="off" placeholder="whsec_…" /></div>
         <div><label for="vf-github">GitHub webhook secret, when a GitHub delivery is attached (stays in your browser)</label><input id="vf-github" v-model="githubSecret" type="password" autocomplete="off" /></div>

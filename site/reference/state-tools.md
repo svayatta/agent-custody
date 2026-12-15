@@ -12,7 +12,7 @@ agent-custody-memory explain … --out action.json --sign action.key      # the 
 agent-custody-memory explain --verify action.json --key action.pub [--issuer-key …] [--principal-key …] [--log-key …]
 ```
 
-The text output is ten answers, one per line: `WHO`, `WHO AUTHORIZED IT`, `WHAT WAS ALLOWED`, `WHAT THE AGENT SAW`, `WHAT IT DID`, `WHY`, `WHAT EVIDENCE`, `CAN I VERIFY IT`, `DID ANYTHING DEPEND ON THIS`, `WHAT NEEDS REVERSAL`. Without a ledger the last two say so rather than pretending. A control character in a value, a line break too, shows as an escape such as `\u000a`, so a value cannot add a line of its own; the review page and its verification report do the same. `--receipt` takes a receipt id only (letters, digits, and hyphens): explain refuses any other id before it reads a file. The JSON, and the signed pack's payload:
+The text output is ten answers, one per line: `WHO`, `WHO AUTHORIZED IT`, `WHAT WAS ALLOWED`, `WHAT THE AGENT SAW`, `WHAT THE CHECKS FOUND` (only for a receipt with content-check findings; arguments and result), `WHAT IT DID`, `WHY`, `WHAT EVIDENCE`, `CAN I VERIFY IT`, `DID ANYTHING DEPEND ON THIS`, `WHAT NEEDS REVERSAL`. Without a ledger the last two say so rather than pretending. A control character in a value, a line break too, shows as an escape such as `\u000a`, so a value cannot add a line of its own; the review page and its verification report do the same. `--receipt` takes a receipt id only (letters, digits, and hyphens): explain refuses any other id before it reads a file. The JSON, and the signed pack's payload:
 
 ```json
 { "version": "0.1", "generatedAt": "…", "receiptId": "…", "receipt": { "…": "the bundle" },

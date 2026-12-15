@@ -173,12 +173,13 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     }
     // the content engine's key, for its findings only: as an upstream key it would also be asked to check the results that an upstream signed
     const findingsKeys: PublicKeyRef[] = [];
-    const engineKeyFile = cfg.contentChecks?.enabled === false ? undefined : cfg.contentChecks?.engine?.keyFile;
+    // read while the engine is configured, also with the checks off: earlier receipts still carry its findings
+    const engineKeyFile = cfg.contentChecks?.engine?.keyFile;
     if (engineKeyFile) {
       try {
         findingsKeys.push(loadPublicKey(engineKeyFile));
       } catch (e) {
-        problems.push(`${engineKeyFile}: ${e instanceof Error ? e.message : String(e)}`);
+        if (cfg.contentChecks?.enabled !== false) problems.push(`${engineKeyFile}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
     return { issuerKeys, principalKeys, policyKeys, findingsKeys, problems };
@@ -383,6 +384,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
           evaluated: report.evaluated,
           unchanged: report.unchanged,
           reconciliations: report.reconciliations,
+          withoutFindings: report.withoutFindings,
           complete: report.complete,
           changes: report.changes.slice(0, 200).map((c) => ({ receiptId: c.receiptId, tool: c.phase ? `${c.tool} (${c.phase})` : c.tool, from: c.previous.decision, to: c.proposed.decision })),
           changeCount: report.changes.length,

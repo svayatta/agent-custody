@@ -53,6 +53,8 @@ export interface SimulationReport {
   unchanged: number;
   /** Reconciliation receipts. Each is a provider read with no policy decision, so a replay counts it here and not in `evaluated` or `skipped`. */
   reconciliations: number;
+  /** Gateway receipts replayed with no findings to read: made without the content checks, or with the findings withheld while the draft does not name them. A draft rule that reads findings was not tested on them. */
+  withoutFindings: number;
   complete: boolean;
   changes: SimulationChange[];
   skipped: SimulationSkip[];
@@ -152,6 +154,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     evaluated: 0,
     unchanged: 0,
     reconciliations: 0,
+    withoutFindings: 0,
     complete: true,
     changes: [],
     skipped: [...unreplayable],
@@ -209,7 +212,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     if (p.rate !== undefined && !rateCounts(p.rate)) { skip("malformed receipt: the recorded rate counts are malformed"); continue; }
     const context: Record<string, unknown> = {
       args: p.request.args,
-      facts: Object.fromEntries(Object.entries(p.facts).filter(([name]) => name !== ARGS_FINDINGS || !restored.missing.some((w) => w[0] === "facts" && w[1] === name)).map(([name, fact]) => [name, fact.value])),
+      facts: Object.fromEntries(Object.entries(p.facts).filter(([name]) => name !== ARGS_FINDINGS || !restored.missing.some((w) => under(w, ["facts", name, "value"]))).map(([name, fact]) => [name, fact.value])),
       ...(p.rate !== undefined ? { rate: { agent: p.rate.agent, tool: p.rate.tool } } : {}),
     };
     // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it; without a grant,
@@ -247,6 +250,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     };
     const proposed = decide(context);
     report.evaluated++;
+    let unread = p.issuer.kind === "gateway" && !Object.hasOwn(context.facts as object, ARGS_FINDINGS);
     const changes: SimulationChange[] = proposed.decision === previous.decision ? [] : [{ receiptId, tool, previous, proposed }];
     // The decision on the result, on the result the receipt recorded, and on what a redaction left of it. A result
     // withheld from the receipt cannot be replayed without the key or a disclosure, and the report says so.
@@ -282,6 +286,8 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
         }
       }
     }
+    if (decided && !unreplayed && p.issuer.kind === "gateway" && !(decided.facts && !isCommitment(decided.facts) && Object.hasOwn(decided.facts, RESULT_FINDINGS))) unread = true;
+    if (unread) report.withoutFindings++;
     report.changes.push(...changes);
     if (!changes.length && !unreplayed) report.unchanged++;
   }
@@ -327,6 +333,7 @@ export function formatSimulation(report: SimulationReport): string {
       lines.push(`  ${receiptId}: ${change.previous.decision} -> ${change.proposed.decision}`);
     }
   }
+  if (report.withoutFindings) lines.push("", `${report.withoutFindings} receipt(s) had no content-check findings to read (made without the checks, or the findings are withheld and the draft does not name them): a rule that reads findings was not tested on them.`);
   for (const skipped of report.skipped) lines.push(`SKIPPED ${skipped.receiptId} (${skipped.tool}): ${skipped.reason}`);
   lines.push("", report.complete ? "RESULT: COMPLETE" : "RESULT: INCOMPLETE");
   return lines.join("\n");

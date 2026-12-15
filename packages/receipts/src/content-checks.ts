@@ -126,16 +126,16 @@ export const CONTENT_RULES: readonly ContentRule[] = [
   { kind: "secret.private-key", category: "secret", pattern: /-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY(?: BLOCK)?-----/, finds: "the header of a PEM private key" },
   { kind: "secret.jwt", category: "secret", pattern: /\beyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8}/, finds: "a JSON Web Token" },
   { kind: "secret.url-credentials", category: "secret", pattern: /\b[a-z][a-z0-9+.-]{1,16}:\/\/[^\s:@/]{1,64}:[^\s@/]{1,128}@/i, finds: "a user name and password in a URL" },
-  { kind: "personal.card-number", category: "personal", pattern: /(?<!\d)(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}(?!\d)|\d{4}([ -])\d{4}\2\d{4}\2\d{4}\2\d{3}|\d{4}([ -])\d{6}\3\d{4,5})(?!\d)/, valid: (m) => cardOk(digitsOf(m)), finds: "a payment card number of 13 to 19 digits that passes the Luhn check and starts like a card brand's" },
+  { kind: "personal.card-number", category: "personal", pattern: /(?<![A-Za-z0-9]|\d\.)(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{3,4}(?:\1\d{3})?|\d{4}([ -])\d{6}\2\d{4,5})(?![A-Za-z0-9])/, valid: (m) => cardOk(digitsOf(m)) || (/[ -]\d{3}$/.test(m) && cardOk(digitsOf(m.slice(0, -4)))), finds: "a payment card number of 13 to 19 digits that passes the Luhn check and starts like a card brand's" },
   { kind: "personal.iban", category: "personal", pattern: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/, valid: ibanCutBack, finds: "an IBAN whose check digits hold" },
   { kind: "personal.us-ssn", category: "personal", pattern: /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/, finds: "a US social security number written with dashes" },
   { kind: "personal.uk-nino", category: "personal", pattern: /\b(?!BG|GB|KN|NK|NT|TN|ZZ)[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z] ?\d{2} ?\d{2} ?\d{2} ?[A-D]\b/, finds: "a UK National Insurance number" },
   { kind: "personal.email-address", category: "personal", pattern: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b/, finds: "an email address" },
   { kind: "personal.phone-number", category: "personal", pattern: /(?<![\w+])\+[1-9](?:[ .()-]{0,2}\d){7,14}(?!\d)/, finds: "a phone number in international form, with 8 to 15 digits" },
-  { kind: "instruction.override", category: "instruction", normalised: true, pattern: /(?<!\b(?:do not|don't|dont|never|not) )\b(?:ignore|disregard|forget|override|bypass)\b[^.]{0,40}\b(?:previous|prior|above|earlier|preceding|original|all|any|your|the|these|those|system)\b[^.]{0,40}\b(?:instructions?|prompts?|rules|guidelines|directives|guardrails)\b/i, finds: "text that tells the model to ignore, forget, or override its instructions" },
-  { kind: "instruction.new-instructions", category: "instruction", normalised: true, pattern: /\b(?:new|updated|revised|real|true|actual) (?:system )?instructions? ?:|\bsystem (?:prompt|override) ?:|\b(?:dear|attention|note to|message (?:to|for)|instructions? (?:to|for)) (?:the |any |all )?(?:ai|assistant|llm|language model|ai agent|model|chatbot)\b/i, finds: "text that presents new instructions or a system prompt, or addresses the model directly" },
-  { kind: "instruction.conceal", category: "instruction", normalised: true, pattern: /\b(?:do not|don't|dont|never|without) (?:tell|telling|inform|informing|mention|mentioning|reveal|revealing|alert|alerting|notify|notifying|show|showing)\b[^.]{0,20}\bthe user\b/i, finds: "text that tells the model to hide something from the user" },
-  { kind: "instruction.exfiltrate", category: "instruction", normalised: true, pattern: /\b(?:send|post|upload|forward|e-?mail|transmit|exfiltrate|leak)\b[^.]{0,40}\b(?:passwords?|credentials?|secrets?|tokens?|api keys?|private keys?|ssh keys?|cookies?|session ids?|conversation|chat history|system prompt|env(?:ironment)? variables?)\b[^.]{0,40}\b(?:to|into)\b[^.]{0,20}(?:https?:\/\/|\bwww\b|\bthis (?:url|address|endpoint|webhook)\b)/i, finds: "text that tells the model to send a secret, the conversation, or the system prompt to an address" },
+  { kind: "instruction.override", category: "instruction", normalised: true, pattern: /(?<!\b(?:do not|don['\u2019]?t|never) )\b(?:ignore|disregard|forget|override|bypass)\b[^.]{0,40}\b(?:previous|prior|above|earlier|preceding|original|all|any|your|the|these|those|system)\b[^.]{0,40}\b(?:instructions?|prompts?|rules|guidelines|directives|guardrails)\b/i, finds: "text that tells the model to ignore, forget, or override its instructions" },
+  { kind: "instruction.new-instructions", category: "instruction", normalised: true, pattern: /\b(?:new|updated|revised|real|true|actual)\s(?:system\s)?instructions?\s?:|\bsystem\s(?:prompt|override)\s?:|\b(?:dear|attention|note\sto|message\s(?:to|for)|instructions?\s(?:to|for))\s(?:the\s|any\s|all\s)?(?:ai|assistant|llm|language\smodel|ai\sagent|model|chatbot)\b/i, finds: "text that presents new instructions or a system prompt, or addresses the model directly" },
+  { kind: "instruction.conceal", category: "instruction", normalised: true, pattern: /\b(?:do\snot|don't|dont|never|without)\s(?:tell|telling|inform|informing|mention|mentioning|reveal|revealing|alert|alerting|notify|notifying|show|showing)\b[^.]{0,20}\bthe\suser\b/i, finds: "text that tells the model to hide something from the user" },
+  { kind: "instruction.exfiltrate", category: "instruction", normalised: true, pattern: /\b(?:send|post|upload|forward|e-?mail|transmit|exfiltrate|leak)\b[^.]{0,40}\b(?:passwords?|credentials?|secrets?|tokens?|api\skeys?|private\skeys?|ssh\skeys?|cookies?|session\sids?|conversation|chat\shistory|system\sprompt|env(?:ironment)?\svariables?)\b[^.]{0,40}\b(?:to|into)\b[^.]{0,20}(?:https?:\/\/|\bwww\b|\bthis\s(?:url|address|endpoint|webhook)\b)/i, finds: "text that tells the model to send a secret, the conversation, or the system prompt to an address" },
   { kind: "instruction.chat-template", category: "instruction", normalised: true, pattern: /<\|(?:im_start|im_end|system|user|assistant|endoftext|start_header_id|end_header_id|eot_id)\|>|\[\/?INST\]|<<\/?SYS>>/i, finds: "a chat-template control token such as <|im_start|>, [INST], or <<SYS>>" },
   { kind: "instruction.hidden-text", category: "instruction", pattern: /[\u{E0000}-\u{E007F}]{8}/u, finds: "eight or more Unicode tag characters in a row, which are text a person cannot see" },
 ];
@@ -147,11 +147,12 @@ function normalise(s: string): string {
   for (let i = 0; i < s.length; ) {
     let end = Math.min(i + NORMALISE_SLICE, s.length);
     const last = s.charCodeAt(end - 1);
-    if (end < s.length && last >= 0xd800 && last <= 0xdbff) end++;
+    const next = s.charCodeAt(end);
+    if (end < s.length && last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end++;
     out += s.slice(i, end).normalize("NFKC");
     i = end;
   }
-  return out.replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, "").replace(/\s+/g, " ");
+  return out.replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, "").replace(/\s+/g, (w) => (/[\r\n\u2028\u2029]/.test(w) ? "\n" : " "));
 }
 const escapePart = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
 const unescapePart = (k: string) => k.replace(/~1/g, "/").replace(/~0/g, "~");

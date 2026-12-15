@@ -186,14 +186,6 @@ export function formatExplain(pack: ActionPack, verification: VerifyResult | nul
   else if (p.policy) more(`policy ${p.policy.policyDigest.slice(0, 12)} decided ${p.policy.decision}${p.policy.reasons.length ? ` by ${p.policy.reasons.join(", ")}` : ""}${errors.length ? `; errors: ${errors.join("; ")}` : ""}`);
   const facts = Object.entries(p.facts).filter(([k]) => k !== "argsFindings");
   row("WHAT THE AGENT SAW", facts.length ? facts.map(([k, f]) => `${k} = ${JSON.stringify(f.value)} (fetched by the gateway via ${f.tool})`).join("; ") : "no facts fetched for this call");
-  // the content checks' findings are what the gateway found in the arguments, not something it fetched or the agent saw
-  const found = p.facts.argsFindings?.value as { complete?: unknown; kinds?: unknown; findings?: unknown } | undefined;
-  if (found) {
-    if (Array.isArray(found.findings) && Array.isArray(found.kinds)) {
-      const places = (found.findings as { kind: string; at: string }[]).map((f) => `${f.kind} at ${f.at || "(the whole arguments)"}`);
-      row("WHAT THE CHECKS FOUND", `${found.kinds.length ? (places.length ? places.join("; ") : found.kinds.join(", ")) : "nothing found in the arguments"}${found.complete === false ? " (checked in part: a limit stopped the reading or the listing)" : ""}`);
-    } else row("WHAT THE CHECKS FOUND", "withheld under the capture rule");
-  }
   // from the pack, not the receipt: under a capture rule the receipt holds a commitment, and the pack holds what the key opened
   const shown = pack.consumed.facts.length + pack.consumed.unknown.length;
   if (pack.consumedWithheld) more("the beliefs shown before this call are withheld under the capture rule; give the capture key to see them");
@@ -204,6 +196,20 @@ export function formatExplain(pack: ActionPack, verification: VerifyResult | nul
     for (const f of pack.consumed.facts) more(`  ${factLine(f)}`);
     for (const id of pack.consumed.unknown) more(`  ${id.slice(0, 8)} (not in this ledger)`);
   }
+  // the content checks' findings are what the gateway found, not something it fetched or the agent saw
+  const sayFound = (what: string, f: unknown): string => {
+    const v = f as { value?: { complete?: unknown; kinds?: unknown; findings?: unknown } } | undefined;
+    if (!v) return "";
+    const value = v.value;
+    if (!value || typeof value !== "object" || !Array.isArray(value.kinds) || !Array.isArray(value.findings)) return `${what}: withheld under the capture rule`;
+    const places = value.findings.flatMap((x) => (x && typeof x === "object" && typeof (x as { kind?: unknown }).kind === "string" && typeof (x as { at?: unknown }).at === "string" ? [`${(x as { kind: string }).kind} at ${(x as { at: string }).at || "(the whole value)"}`] : []));
+    const list = places.length ? places.join("; ") : value.kinds.filter((x) => typeof x === "string").join(", ");
+    return `${what}: ${list || "nothing found"}${value.complete === false ? " (checked in part: a limit stopped the reading or the listing)" : ""}`;
+  };
+  const rpFacts = (p.resultPolicy as { facts?: Record<string, unknown> } | undefined)?.facts;
+  const resultSide = !rpFacts ? "" : Object.hasOwn(rpFacts, "$custody") ? "result: withheld under the capture rule" : sayFound("result", rpFacts.resultFindings);
+  const sides = [sayFound("arguments", p.facts.argsFindings), resultSide].filter(Boolean);
+  if (sides.length) row("WHAT THE CHECKS FOUND", sides.join("; "));
   if (p.reconciliation) row("WHAT IT DID", `reconciliation: the gateway read ${p.reconciliation.lookup.tool} for ${p.tool.name}; the operation is ${p.operation?.status ?? "unknown"} (the tool did not run again)`);
   else row("WHAT IT DID", `${p.tool.name} ${JSON.stringify(p.request.args)} -> ${p.execution.status}${p.execution.status === "denied" ? `: ${text(p.execution.reason)}` : p.execution.status === "withheld" ? `: ${text(p.execution.reason)}` : p.execution.status === "error" ? `: ${text(p.execution.error)}` : ""}`);
   row("WHY", p.reconciliation ? "no policy was evaluated; the gateway read the provider record to close an earlier call" : p.policy ? (p.policy.decision === "allow" ? `the policy permitted it${p.policy.reasons.length ? ` (${p.policy.reasons.join(", ")})` : ""}` : p.policy.enforced === false ? `the policy would have refused it, and was in observe mode, so the call went through: ${[...p.policy.reasons, ...errors].join("; ") || "no permit matched"}` : `the policy refused it: ${[...p.policy.reasons, ...errors].join("; ") || "no permit matched"}`) : "no policy was evaluated");

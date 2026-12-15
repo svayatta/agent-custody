@@ -563,13 +563,13 @@ class Trust:
     principal: list[PublicKey] = field(default_factory=list)
     approval: list[PublicKey] = field(default_factory=list)
     upstream: list[PublicKey] = field(default_factory=list)
-    # a content engine's key for its findings: the facts argsFindings and resultFindings are checked under these when given, else under upstream
-    findings: list[PublicKey] = field(default_factory=list)
     log: list[PublicKey] = field(default_factory=list)
     policy: list[PublicKey] = field(default_factory=list)
     provider_secrets: dict = field(default_factory=dict)
     # the IdP trusted to attest approvals: {"issuer": ..., "keys": [the JWKs of its JWKS], "clientId": ... (optional, a pin)}
     idp: Optional[dict] = None
+    # a content engine's key for its findings: the facts argsFindings and resultFindings are checked under these when given, else under upstream. Last, so that a call by position keeps its meaning
+    findings: list[PublicKey] = field(default_factory=list)
 
 
 # Structure

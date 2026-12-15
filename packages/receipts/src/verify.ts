@@ -192,7 +192,7 @@ function attestedFactChecks(p: AuthorizationPredicate | ReceiptPredicate, back: 
     if (valueHidden) add(`fact ${name} signature not checked`, true, "the value is withheld; disclose it or give the capture key to check its signature");
     else if (stillWithheld) add(label, false, "the value is in clear but its signature is withheld; disclose it or give the capture key to check it");
     else if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld");
-    else if (!keys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
+    else if (!keys?.length) add(label, false, `the fact is marked attested; give the signer's public key (${name === "argsFindings" || name === "resultFindings" ? "--findings-key" : "--upstream-key"}) to check it`);
     else {
       const u = checkUpstream(env, keys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(restored!.value) });
       add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
@@ -211,7 +211,7 @@ function resultFactChecks(p: ReceiptPredicate, back: Restoration<AuthorizationPr
     const env = f.attestation as Envelope | undefined;
     const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
     if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature");
-    else if (!keys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
+    else if (!keys?.length) add(label, false, `the fact is marked attested; give the signer's public key (${name === "argsFindings" || name === "resultFindings" ? "--findings-key" : "--upstream-key"}) to check it`);
     else {
       const u = checkUpstream(env, keys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(f.value) });
       add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);

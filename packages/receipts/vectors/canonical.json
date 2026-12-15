@@ -53,18 +53,18 @@
     }
   ],
   "keyid": {
-    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAL6AFvZR0gC6lgzXNqBVjMXFl0kmozdzGIvGnDbcWVzM=\n-----END PUBLIC KEY-----\n",
-    "keyid": "7fbe30f757cd618373b9ec537607075a48fc86e9c22d0a59fc5d3318caed10dc"
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtR2hrsi8ZuDL69s8hggrVeFKIAVqvsVGLIsXOW5oWus=\n-----END PUBLIC KEY-----\n",
+    "keyid": "127f8109dd1567f593d7c1b7e2db3c87276b6c2220c99efd2be27261f2255810"
   },
   "dsse": {
-    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAL6AFvZR0gC6lgzXNqBVjMXFl0kmozdzGIvGnDbcWVzM=\n-----END PUBLIC KEY-----\n",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtR2hrsi8ZuDL69s8hggrVeFKIAVqvsVGLIsXOW5oWus=\n-----END PUBLIC KEY-----\n",
     "envelope": {
       "payloadType": "application/vnd.example+json",
       "payload": "eyJoZWxsbyI6IndvcmxkIn0=",
       "signatures": [
         {
-          "keyid": "7fbe30f757cd618373b9ec537607075a48fc86e9c22d0a59fc5d3318caed10dc",
-          "sig": "Kss1DWX1sb+wz7SKarU4Bz+Mt64QCnsPxDAzIUTmwl4xgfgiE0R76ntXQMBe67HslhruYTwXb00Too597dnKDw=="
+          "keyid": "127f8109dd1567f593d7c1b7e2db3c87276b6c2220c99efd2be27261f2255810",
+          "sig": "VzF/EBscRrJl6P11OajfmeW1ryXqPHfuCLTGqJ4TJz0RWouE08XW80eOzHq/H3/ihJcW6fZF9FVO17d7CrkBAw=="
         }
       ]
     },

@@ -34,6 +34,7 @@ def test_receipt_vector(case):
         upstream=keys(case.get("upstreamKeys")),
         log=keys(case["logKeys"]),
         policy=keys(case.get("policyKeys")),
+        findings=keys(case.get("findingsKeys")),
         provider_secrets=case.get("providerSecrets") or {},
         idp={**case["idp"], "keys": [RECEIPTS["idpKeys"][n] for n in case["idp"]["keys"]]} if "idp" in case else None,
     )
@@ -652,3 +653,16 @@ def test_any_v1_signature_in_a_stripe_header_may_verify():
     result = _text({"refund_id": "re_3MtwBw"})
     assert _delivery(dict(att, signature=f"t=1700000000,v1={'0' * 64},v1={good},v0=x"), result)[0] is True
     assert _delivery(dict(att, signature=f"t=1700000000,v1={'0' * 64}"), result)[0] is False
+
+
+# `Trust` is documented by position (issuer, principal, approval, upstream, log, policy, ...). A field added later goes last, so a call
+# by position keeps its meaning: a log key passed fifth is still the log key.
+def test_trust_by_position_keeps_its_documented_meaning():
+    pinned = [c for c in RECEIPTS["cases"] if c["logKeys"] and not c.get("idp")]
+    assert pinned
+    for case in pinned:
+        positional = v.Trust(keys(case["issuerKeys"]), keys(case["principalKeys"]), keys(case.get("approvalKeys")), keys(case.get("upstreamKeys")), keys(case["logKeys"]), keys(case.get("policyKeys")))
+        assert positional.log == keys(case["logKeys"]) and positional.findings == []
+        by_name = v.Trust(issuer=keys(case["issuerKeys"]), principal=keys(case["principalKeys"]), approval=keys(case.get("approvalKeys")), upstream=keys(case.get("upstreamKeys")), log=keys(case["logKeys"]), policy=keys(case.get("policyKeys")))
+        args = dict(log=case["log"], log_id=case.get("logId"), require_strict=bool(case.get("requireStrict")))
+        assert sorted(v.verify_bundle(case["bundle"], positional, **args).failing) == sorted(v.verify_bundle(case["bundle"], by_name, **args).failing)
