@@ -14,6 +14,7 @@ import { checkConfig } from "../src/check.ts";
 import { loadPrivateKey } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { loadConfig } from "../src/config.ts";
+import { openVault } from "../src/vault.ts";
 import { createGatewayHost, type GatewayHost } from "../src/gateway.ts";
 import { serveHttp, type RunningHttpGateway } from "../src/gateway-http.ts";
 import type { Fixture } from "../scripts/fixture.ts";
@@ -332,8 +333,12 @@ describe("a credential per user kept in the vault", () => {
     expect(messages).toContain(`vault: the variable ${OLD_KEY_ENV} is not set here`);
     expect(messages).toContain(`upstream wiki: the variable ${unset} is not set here`);
     edit(made.fx.configFile, (cfg) => { cfg.vault.dir = "receipts/vault"; });
-    expect((await checkConfig(made.fx.configFile)).map((f) => f.message).join("\n")).toContain("vault.dir ");
-    expect((await checkConfig(made.fx.configFile)).map((f) => f.message).join("\n")).toContain("is inside receiptsDir, which reviewers and exports read; keep the vault apart");
+    expect((await checkConfig(made.fx.configFile)).map((f) => f.message).join("\n")).toMatch(/vault: the directory \S+ is inside receiptsDir, which is shared with reviewers and exports; keep the vault apart/);
+    // the other way round says so
+    edit(made.fx.configFile, (cfg) => { cfg.vault.dir = "."; });
+    const reverse = (await checkConfig(made.fx.configFile)).map((f) => f.message).join("\n");
+    expect(reverse).toMatch(/vault: receiptsDir \S+ is inside the vault directory \S+; keep the vault apart/);
+    expect(reverse).not.toContain("the directory");
   }, 60_000);
 
   it("refuses a reconciliation read on an upstream that takes the caller's credential from the vault", async () => {
@@ -348,6 +353,18 @@ describe("a credential per user kept in the vault", () => {
       await fx.close();
     }
   }, 60_000);
+
+  it("rekey reports a copy of an entry under a name that is not its owner's hash, and does not count it", async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "agent-custody-vault-rekey-")), "vault");
+    const [oldKey, newKey] = [key(), key()];
+    const alice = { upstream: "wiki", issuer: as.issuer, subject: "alice" };
+    openVault({ dir, keyEnv: "K" }, { K: oldKey }, () => Date.now()).write(alice, "operator", { accessToken: "tok_alice" });
+    const name = readdirSync(dir).find((f) => /^[0-9a-f]{64}\.json$/.test(f))!;
+    const copy = `${"0".repeat(64)}.json`;
+    copyFileSync(join(dir, name), join(dir, copy));
+    const rotated = openVault({ dir, keyEnv: "K", previousKeyEnvs: ["OLD"] }, { K: newKey, OLD: oldKey }, () => Date.now());
+    expect(await rotated.rekey()).toEqual({ rewritten: 1, current: 0, unreadable: [copy] });
+  });
 
   it("a start that fails after the upstreams are up leaves no stdio upstream running", async () => {
     const echoes = () => {

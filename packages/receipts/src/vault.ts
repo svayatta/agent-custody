@@ -265,6 +265,8 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
       for (const name of files(dir)) {
         try {
           const { owner } = ownerOfFile(name);
+          // a file whose name is not the hash of its owner is not that owner's entry: it is reported, not counted
+          if (fileOf(owner) !== join(dir, name)) throw new VaultEntryUnreadable(name);
           await locked(owner, 10_000, () => {
             const entry = read(owner);
             if (!entry) return;

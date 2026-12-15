@@ -448,7 +448,8 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   if (cfg.vault) {
     const away = relative(cfg.receiptsDir, cfg.vault.dir);
     const back = relative(cfg.vault.dir, cfg.receiptsDir);
-    if (away === "" || !away.startsWith("..") || !back.startsWith("..")) add("error", "paths", `vault.dir ${cfg.vault.dir} is inside receiptsDir, which reviewers and exports read; keep the vault apart`);
+    if (away === "" || !away.startsWith("..")) add("error", "paths", `vault: the directory ${cfg.vault.dir} is inside receiptsDir, which is shared with reviewers and exports; keep the vault apart`);
+    else if (!back.startsWith("..")) add("error", "paths", `vault: receiptsDir ${cfg.receiptsDir} is inside the vault directory ${cfg.vault.dir}; keep the vault apart`);
   }
   if (cfg.revokedGrants && existsSync(cfg.revokedGrants)) {
     try {
