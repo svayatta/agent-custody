@@ -67,7 +67,7 @@ export async function vaultCommand(args: string[]): Promise<number> {
       const until = Date.now() + seconds * 1000;
       const state = vault.beginConsent(owner, verifier, until);
       console.log(authorizationUrlFor(oauth, state, challenge, oauth.resource ?? url));
-      console.error(`send this link to ${owner.subject} only: whoever opens it and signs in at ${owner.upstream} binds that account to ${owner.subject} in this gateway's vault. It works once, until ${new Date(until).toISOString()}.`);
+      console.error(`send this link to ${owner.subject} only, and tell them to open only a link they asked for and never to forward it: whoever opens it and signs in at ${owner.upstream} binds that account to ${owner.subject} in this gateway's vault. It works once, until ${new Date(until).toISOString()}.`);
       return 0;
     }
     case "list": {

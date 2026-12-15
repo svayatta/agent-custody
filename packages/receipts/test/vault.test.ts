@@ -338,10 +338,11 @@ describe("a credential per user kept in the vault", () => {
     const other = await createGatewayHost(loadConfig(s.fx.configFile));
     opened.push(other);
     const refreshes = () => auth.requests.filter((r) => r.form?.grant_type === "refresh_token").length;
+    const already = refreshes();
     const sessions = await Promise.all([s.host, other].map((h) => h.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }))));
     const answers = await Promise.all(sessions.map((gw) => gw.handleCall({ name: "wiki.whoami", arguments: {} })));
     expect(answers.map((r) => !!r.isError)).toEqual([false, false]);
-    expect(refreshes()).toBe(1);
+    expect(refreshes() - already).toBe(1);
     expect(new Set(answers.map((r) => predicateOf(s.fx, r).credentials![0]!.id)).size).toBe(1);
   }, 60_000);
 
