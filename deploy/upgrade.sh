@@ -15,10 +15,6 @@ if [ "$what" != docs ] && ! printf '%s\n' "$what" | grep -Eqx '[0-9]+\.[0-9]+\.[
 fi
 compose() { docker compose --profile public "$@"; }
 
-# git replaces a mounted Caddyfile rather than editing it, and the container keeps the file it was started with, so
-# the container is recreated whenever the Caddyfile changes, going forward and going back. Compose sees any other change
-# of the proxy itself, such as a new image, and recreates the container for it
-before=$(git hash-object Caddyfile)
 old_rev=$(git -C .. rev-parse HEAD)
 if [ "$what" = docs ]; then
   git -C .. checkout -q main
@@ -27,14 +23,26 @@ else
   git -C .. fetch -q origin "refs/tags/v$what:refs/tags/v$what"
   git -C .. checkout -q --detach "v$what"
 fi
-after=$(git hash-object Caddyfile)
 echo "checkout: $(git -C .. rev-parse --short HEAD)"
+
+# a proxy that refuses its files takes every host down, so the new one reads them before it replaces the old one. git
+# replaces a mounted Caddyfile rather than editing it, and the container keeps the file it was started with, so the
+# container is recreated whenever its file is not the checkout's: also when an earlier deploy stopped halfway. Compose
+# sees any other change of the proxy itself, such as a new image, and recreates the container for it
 apply_caddy() {
-  if [ "$after" = "$before" ]; then compose up -d --no-deps caddy; else compose up -d --force-recreate --no-deps caddy; fi
+  compose run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile > /dev/null || return 1
+  if compose exec -T caddy cat /etc/caddy/Caddyfile 2> /dev/null | cmp -s - Caddyfile; then
+    compose up -d --no-deps caddy
+  else
+    compose up -d --force-recreate --no-deps caddy
+  fi
 }
+# up in two looks in a row: a proxy that crashes and is started again is up for a moment, too
 caddy_up() {
-  for _ in $(seq 6); do
-    compose ps --format '{{.Status}}' caddy | grep -q '^Up' && return 0
+  looks=0
+  for _ in $(seq 7); do
+    if compose ps --format '{{.Status}}' caddy | grep -q '^Up'; then looks=$((looks + 1)); else looks=0; fi
+    [ "$looks" = 2 ] && return 0
     sleep 5
   done
   return 1

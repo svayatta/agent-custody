@@ -123,7 +123,7 @@ Verifiers add `--log-url https://log.example.com/ --log-id log.example.com`, whi
 
 **Backups.** `backup.sh`, one nightly cron entry, tars the data volume (the key) and `pg_dump`s the database (leaves, tenants, token hashes, checkpoints, and the portal's tables) into `/var/backups/agent-custody`, keeping thirty days. These local files are not encrypted; the script gives them mode 0600 in a directory of mode 0700. That directory is on the same disk as the data, so the same script then runs `backup-offsite.sh`, which encrypts each file with age to the public key in `BACKUP_AGE_RECIPIENT` and copies only the encrypted files with rclone to the remote named by `BACKUP_REMOTE` in `.env`. The key that decrypts them is never on the VM. The runbook has the setup; restore from it once a quarter the way the runbook describes, since a backup that has never been restored is a hope. Keep at least one signed tree head somewhere the VM cannot touch; that is what an auditor compares against, and the witness does it continuously.
 
-**Upgrades.** Bump `AGENT_CUSTODY_VERSION` in `.env`, then `docker compose --profile public pull && docker compose --profile public up -d`. The log format and the endpoints are stable within a major version; rolling back is the same two commands with the previous version.
+**Upgrades.** Run `./upgrade.sh <version>`, or follow the steps by hand in the [runbook](RUNBOOK.md), "Upgrade". A new `AGENT_CUSTODY_VERSION` in `.env` is not enough: the images of Postgres and Caddy are named in the compose file of the release. The log format and the endpoints are stable within a major version; rolling back is the same with the previous version.
 
 ## Kubernetes
 

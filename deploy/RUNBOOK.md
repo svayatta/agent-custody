@@ -17,14 +17,21 @@ What the pieces hold, so the blast radius of each procedure is clear:
 
 ## Routine
 
-**Upgrade.** Run the `deploy` workflow from the Actions tab with the version once its image is built (`.github/workflows/deploy.yml`, set up in `deploy/README.md`), or `./upgrade.sh <version>` on the host. Either one does: backup, check out the release tag `v<version>` (so the compose file, the Caddyfile, and the scripts are the released ones and not main's), version, pull, restart, health, and the previous version and its checkout back if the new one is not healthy. A release can also bring a new image of Postgres or Caddy, which the compose file pins by digest: that container then restarts in the same deploy. A version deploy leaves the checkout on the tag; `docs` returns it to main. Without the script, bump `AGENT_CUSTODY_VERSION` in `.env`, then:
+**Upgrade.** Run the `deploy` workflow from the Actions tab with the version once its image is built (`.github/workflows/deploy.yml`, set up in `deploy/README.md`), or `./upgrade.sh <version>` on the host. Either one does: backup, check out the release tag `v<version>` (so the compose file, the Caddyfile, and the scripts are the released ones and not main's), version, pull, restart, health, and the previous version and its checkout back if the new one is not healthy. A release can also bring a new image of Postgres or Caddy, which the compose file pins by digest: that container then restarts in the same deploy. A version deploy leaves the checkout on the tag; `docs` returns it to main. Without the script, take the same steps by hand. A new version in `.env` alone is not enough: the compose file of the release names the images of Postgres and Caddy, so check out its tag too.
 
 ```bash
-docker compose --profile public pull && docker compose --profile public up -d
+./backup.sh --local
+git -C .. fetch origin tag v0.8.0 && git -C .. checkout v0.8.0   # the release, here 0.8.0
+sed -i 's/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=0.8.0/' .env
+docker compose --profile public pull
+# the new Caddy reads the Caddyfile and sites.d/ while the old one still runs; go on only if this ends without an error
+docker compose --profile public run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+docker compose --profile public up -d
+docker compose --profile public up -d --force-recreate --no-deps caddy   # only if the release changes the Caddyfile
 docker compose --profile public ps
 ```
 
-`log`, `signer`, and `portal` restart on the new image; Postgres and Caddy do not. Roll back by setting the previous version and running the same two commands. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
+`log`, `signer`, and `portal` restart on the new image; Postgres and Caddy restart only if the release changes them. Roll back by checking out the previous tag, setting the previous version, and running the same commands. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
 
 **Upgrade to a release where `log` cannot read the key.** From this release, the compose file covers `/data/keys` in the `log` container with an empty read-only tmpfs. The key stays where it is, on the `logdata` volume, and the signer keeps it: no key moves, and no new key is made. Before the upgrade, record the key ids that the log publishes:
 
