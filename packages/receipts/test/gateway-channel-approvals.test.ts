@@ -70,6 +70,7 @@ afterEach(async () => {
   slack.updates.length = 0;
   slack.requests.length = 0;
   slack.fail();
+  slack.clock(undefined);
   jira.fail();
   snow.fail();
   jira.created.length = 0;
@@ -264,8 +265,8 @@ describe("the approval observed in a channel, as a verifier reads it", () => {
   it("labels the approval as observed by the gateway, and needs no approval key", async () => {
     const { fx, cfg, gw, receiver } = await fixture({ precommit: true });
     const asked = await refund(gw);
-    // a refusal that nobody has answered yet does not read as an answer
-    expect(formatReport(verifyBundle(bundleOf(fx, asked), keysOf(fx)))).toMatch(/approval +observed +denied; asked in Slack \(C0APPROVE\/\d{10}\.\d{6}\); nobody has answered, observed by the gateway only/);
+    // a refusal with no answer by a listed approver does not read as an answer, and does not say that nobody answered
+    expect(formatReport(verifyBundle(bundleOf(fx, asked), keysOf(fx)))).toMatch(/approval +observed +denied; asked in Slack \(C0APPROVE\/\d{10}\.\d{6}\); no answer by a listed approver is recorded, observed by the gateway only/);
     await press(receiver, cfg);
     const done = await refund(gw);
     expect(done.isError, text(done)).toBeFalsy();
@@ -285,6 +286,16 @@ const requestsDirOf = (cfg: GatewayConfig) => cfg.approvals!.requests!.dir;
 const waiting = (r: Awaited<ReturnType<Gateway["handleCall"]>>) => expect(text(r)).toMatch(/approval required: request [0-9a-f]{64} is waiting for an approver/);
 
 describe("when the gateway asks, and what it does with a refusal", () => {
+  it("refuses to post when Slack's clock is more than five minutes from the gateway's", async () => {
+    const { gw } = await fixture();
+    slack.clock(Math.floor(Date.now() / 1000) - 600);
+    const r = await refund(gw);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("approval rejected: the approver was not asked: Slack's clock is more than five minutes from the gateway's");
+    slack.clock(undefined);
+    waiting(await refund(gw));
+  });
+
   it("posts nothing for a call that the policy denies", async () => {
     const { fx, gw } = await fixture({ policy: "forbid(principal, action, resource);" });
     const r = await refund(gw);
@@ -376,6 +387,10 @@ describe("when the gateway asks, and what it does with a refusal", () => {
     await press(receiver, cfg);
     const partial = await refund(gw);
     waiting(partial);
+    // Alice has answered, and the report does not say that nobody has
+    const partialReport = formatReport(verifyBundle(bundleOf(fx, partial), keysOf(fx)));
+    expect(partialReport).toContain("no answer by a listed approver is recorded");
+    expect(partialReport).not.toContain("nobody has answered");
     // nobody has answered as far as the record goes: Alice's approval alone is not an answer, and the refusal is not hers
     expect(predicateOf(bundleOf(fx, partial)).approval?.channel?.answeredBy).toEqual([]);
     await press(receiver, cfg, { user: BOB });
@@ -479,6 +494,28 @@ describe("approvals asked in Jira", () => {
     expect(r.isError, text(r)).toBeFalsy();
     expect(predicateOf(bundleOf(fx, r)).approval).toMatchObject({ channel: { answeredBy: [JIRA_BOB] } });
   }, 20_000);
+
+  it("denies on a final decision of declined that a listed person who approved does not undo", async () => {
+    const { fx, gw } = await fixture({ vendor: "jira" });
+    await refund(gw);
+    jira.setApproval({ decisions: { [JIRA_ALICE]: "approved" }, finalDecision: "declined" });
+    const r = await refund(gw);
+    expect(text(r)).toMatch(/an approver denied request/);
+    expect(refunds).toBe(0);
+    expect(predicateOf(bundleOf(fx, r)).approval).toMatchObject({ status: "denied", channel: { answeredBy: [] } });
+    // no listed approver denied, so the report does not say that nobody has answered
+    const report = formatReport(verifyBundle(bundleOf(fx, r), keysOf(fx)));
+    expect(report).toContain("no answer by a listed approver is recorded");
+    expect(report).not.toContain("nobody has answered");
+  });
+
+  it("refuses to read an approval whose approvers have no account id, as Data Center gives", async () => {
+    const { gw } = await fixture({ vendor: "jira" });
+    await refund(gw);
+    jira.setApproval({ decisions: { [JIRA_ALICE]: "approved" }, dataCenter: true });
+    expect(text(await refund(gw))).toContain("approval rejected: the answer from Jira could not be read: Jira gave no account id: answer mode needs Jira Cloud");
+    expect(refunds).toBe(0);
+  });
 
   it("takes a declined final decision as a denial receipt", async () => {
     const { fx, gw } = await fixture({ vendor: "jira" });

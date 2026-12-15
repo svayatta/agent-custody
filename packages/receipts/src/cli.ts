@@ -477,7 +477,7 @@ async function main(argv: string[]): Promise<number> {
       if (sub === "show") {
         const r = readApprovalRequest(dir, id);
         if (!r) throw new Error(`no approval request ${id} in ${dir}`);
-        console.log(JSON.stringify(values.json ? r : { requestId: r.requestId, status: r.status, createdAt: r.createdAt, principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, ...(r.binding.fields ? { fields: r.binding.fields } : {}), requiredApprovers: required(r), signedBy: signers(r), ...(channelOf(r) ? { channel: { ...channelOf(r), ...(r.nonce ? { round: channelRound(r.requestId, r.nonce) } : {}) } } : {}), ...(r.reason ? { reason: r.reason } : {}) }, null, 2));
+        console.log(JSON.stringify(values.json ? r : { requestId: r.requestId, status: channelOf(r)?.mode === "answer" ? requestStatusShown(cfg.approvals!.usedDir, r) : r.status, createdAt: r.createdAt, principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, ...(r.binding.fields ? { fields: r.binding.fields } : {}), requiredApprovers: required(r), signedBy: signers(r), ...(channelOf(r) ? { channel: { ...channelOf(r), ...(r.nonce ? { round: channelRound(r.requestId, r.nonce) } : {}) } } : {}), ...(r.reason ? { reason: r.reason } : {}) }, null, 2));
         return 0;
       }
       if (sub === "approve") {

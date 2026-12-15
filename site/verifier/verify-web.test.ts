@@ -45,6 +45,7 @@ describe("browser verifier against the conformance vectors", () => {
       const cli = cliVerifyBundle(c.bundle, { issuerKeys: c.issuerKeys.map(cliKey), principalKeys: c.principalKeys.map(cliKey), logKeys: c.logKeys.map(cliKey) });
       expect(of(web), c.name).toEqual(of(cli));
       expect(row(formatReport(web)), c.name).toBe(row(cliFormatReport(cli)));
+      if (c.name === "gateway-channel-waiting") expect(row(formatReport(web))).toContain("no answer by a listed approver is recorded");
       if (c.name === "gateway-channel-approved") {
         seen++;
         expect(of(cli).find((x) => x.name === "approval answer (observed by the gateway)")?.detail).toMatch(/^answered in Slack by U0ALICE; observed by the gateway only: no approver's or IdP's signature attests it$/);

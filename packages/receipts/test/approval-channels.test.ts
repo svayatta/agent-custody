@@ -194,7 +194,7 @@ describe("the vendors' clients", () => {
     for (let i = 0; i < 100; i++) writeFileSync(join(answers, `${createHash("sha256").update(String(i)).digest("hex")}.json`), "{}");
     expect(readSlackPresses(dir, round)).toEqual([]);
     writeFileSync(join(answers, `${"0".repeat(64)}.json`), "{}");
-    expect(() => readSlackPresses(dir, round)).toThrow(/more stored presses/);
+    expect(() => readSlackPresses(dir, round)).toThrow(/^the round has more stored presses/);
   });
 
   it("reads at most what the config lists, and a vendor that pages its answer is a failure", async () => {

@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { APPROVAL_TYPE, approvalStatement, createApproval, type ApprovalBinding } from "../src/approval.ts";
+import { APPROVAL_TYPE, approvalStatement, consumeApproval, createApproval, type ApprovalBinding } from "../src/approval.ts";
 import { APPROVAL_REQUEST_META_KEY, approvalRequestId, channelRound, pickupChannelRound, approvalRequestPayload, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, pickupApproval, readApprovalRequest, signApprovalRequest } from "../src/approval-requests.ts";
 import { loadConfig, type GatewayConfig } from "../src/config.ts";
 import { digestOf, generateKeyPair, loadPublicKey, pae, writeKeyPair, type Envelope } from "../src/crypto.ts";
@@ -407,5 +407,10 @@ describe("requests asked in a channel: the nonce and the round", () => {
     expect(refused.status).not.toBe(0);
     expect(refused.stderr).toContain(`request ${picked.requestId} is answered in Slack: the gateway takes no signature for it`);
     expect(readApprovalRequest(cfg.approvals!.requests!.dir, picked.requestId)!.status).toBe("pending");
+    // once the gateway has consumed the round, the request is shown as used: not waiting, and not listed as pending
+    consumeApproval(cfg.approvals!.usedDir, picked.round, "r1", new Date().toISOString());
+    expect(JSON.parse(cli("show", picked.requestId, "--config", fx.configFile).stdout).status).toBe("used");
+    expect(cli("list", "--config", fx.configFile).stdout).toContain("no approval requests waiting");
+    expect(cli("list", "--all", "--config", fx.configFile).stdout).toMatch(/used +\d{4}-/);
   });
 });

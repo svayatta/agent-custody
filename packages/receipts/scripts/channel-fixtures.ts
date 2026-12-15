@@ -39,6 +39,8 @@ const closer = (server: Server) => () => new Promise<void>((resolve) => { server
 const json = (res: ServerResponse, value: unknown) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
 
 export interface SlackStandin extends Standin {
+  /** the time of the message that chat.postMessage answers with, in epoch seconds, in place of now; undefined clears it */
+  clock(epochSeconds: number | undefined): void;
   /** the bodies of chat.postMessage and chat.update, parsed */
   posts: Record<string, any>[];
   updates: Record<string, any>[];
@@ -48,6 +50,7 @@ export interface SlackStandin extends Standin {
 export async function startSlackApi(): Promise<SlackStandin> {
   const state: { requests: Recorded[]; failure?: Failure } = { requests: [] };
   let n = 0;
+  let clockAt: number | undefined;
   const posts: Record<string, any>[] = [];
   const updates: Record<string, any>[] = [];
   const { server, url } = await listen((req, res, body) => {
@@ -55,7 +58,7 @@ export async function startSlackApi(): Promise<SlackStandin> {
     if (req.url === "/api/chat.postMessage") {
       posts.push(parsed);
       if (state.failure === "not-ok") return json(res, { ok: false, error: "channel_not_found" });
-      return json(res, { ok: true, channel: parsed.channel, ts: `${Math.floor(Date.now() / 1000)}.${String(++n).padStart(6, "0")}` });
+      return json(res, { ok: true, channel: parsed.channel, ts: `${clockAt ?? Math.floor(Date.now() / 1000)}.${String(++n).padStart(6, "0")}` });
     }
     if (req.url === "/api/chat.update") {
       updates.push(parsed);
@@ -63,7 +66,7 @@ export async function startSlackApi(): Promise<SlackStandin> {
     }
     res.writeHead(404).end();
   }, state);
-  return { url: `${url}/api`, requests: state.requests, posts, updates, fail: (mode) => { state.failure = mode; }, close: closer(server) };
+  return { url: `${url}/api`, requests: state.requests, posts, updates, fail: (mode) => { state.failure = mode; }, clock: (at) => { clockAt = at; }, close: closer(server) };
 }
 
 /** A press of Slack's button, signed as Slack signs it. */
@@ -85,7 +88,7 @@ export interface JiraStandin extends Standin {
   /** the bodies of the requests the gateway created */
   created: Record<string, any>[];
   /** what the approval of the last request answers: each approver's decision, and the final one */
-  setApproval(o: { decisions?: Record<string, "approved" | "declined" | "pending">; finalDecision?: string; isLastPage?: boolean }): void;
+  setApproval(o: { decisions?: Record<string, "approved" | "declined" | "pending">; finalDecision?: string; isLastPage?: boolean; dataCenter?: boolean }): void;
   /** the epoch milliseconds that the created request carries; default now */
   clock(epochMillis: number | undefined): void;
 }
@@ -103,7 +106,7 @@ export async function startJira(): Promise<JiraStandin> {
     }
     const m = /^\/rest\/servicedeskapi\/request\/([A-Z0-9-]+)\/approval$/.exec(req.url ?? "");
     if (req.method === "GET" && m) {
-      const approvers = Object.entries(approval.decisions ?? {}).map(([accountId, approverDecision]) => ({ approver: { accountId }, approverDecision }));
+      const approvers = Object.entries(approval.decisions ?? {}).map(([accountId, approverDecision]) => ({ approver: approval.dataCenter ? { name: accountId, key: accountId } : { accountId }, approverDecision }));
       return json(res, { values: [{ finalDecision: approval.finalDecision ?? "pending", approvers }], isLastPage: approval.isLastPage ?? true });
     }
     res.writeHead(404).end();

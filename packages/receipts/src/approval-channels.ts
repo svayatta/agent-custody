@@ -192,7 +192,7 @@ export function readSlackPresses(requestsDir: string, round: string): SlackPress
     return [];
   }
   // a round with more presses than listed people can have is not read in part: a denial could be left out
-  if (names.length > MAX_PRESSES) throw new ChannelError("approval rejected: the round has more stored presses than the gateway reads");
+  if (names.length > MAX_PRESSES) throw new ChannelError("the round has more stored presses than the gateway reads");
   const presses: SlackPress[] = [];
   for (const name of names) {
     try {
@@ -408,6 +408,7 @@ function jiraVendor(rule: NonNullable<ChannelRule["jira"]>, cfg: NonNullable<Non
         for (const entry of (approval.approvers ?? []) as unknown[]) {
           const e = obj(entry);
           const id = obj(e?.approver)?.accountId;
+          if (e?.approver !== undefined && id === undefined) throw new ChannelError("Jira gave no account id: answer mode needs Jira Cloud");
           if (typeof id !== "string" || !listed.has(id) || approverIsCaller(id, undefined, binding)) continue;
           const into = e?.approverDecision === "approved" ? out.approvedBy : e?.approverDecision === "declined" ? out.deniedBy : undefined;
           if (into && !into.includes(id)) into.push(id);
