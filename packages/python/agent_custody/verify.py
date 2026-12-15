@@ -1457,6 +1457,8 @@ def _authzen_asked_about(p: dict, request_digest: str) -> bool:
         link = dsse_payload(parent) if _is_envelope(parent) else None
     facts = {name: fact["value"] for name, fact in p["facts"].items() if isinstance(fact, dict) and "value" in fact}
     context = {"args": args, "facts": facts, "grant": {"principal": grant["principal"], "scopes": grant["scopes"], "chain": chain}}
+    if isinstance(p.get("rate"), dict):
+        context["rate"] = {key: p["rate"][key] for key in ("agent", "tool") if key in p["rate"]}
     tool = p["tool"]["name"]
     agents = chain[-1:] if p["policy"].get("decision") == "allow" else chain
     return any(

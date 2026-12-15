@@ -551,8 +551,8 @@ addCase({ name: "gateway-rego-denied-private", description: "A refund that a Reg
   delete base.policyFile;
   // three gateways over one log and one receipts directory, one after another: a service that does not sign; one that
   // signs, with its key in the config; and the same under a rule that withholds the arguments
-  const run = async (authzen: Record<string, unknown>, calls: { amount: number; mode?: "answer" | "error" }[], capture?: unknown) => {
-    writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen, ...(capture ? { capture } : {}) }));
+  const run = async (authzen: Record<string, unknown>, calls: { amount: number; mode?: "answer" | "error" }[], capture?: unknown, more: Record<string, unknown> = {}) => {
+    writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen, ...(capture ? { capture } : {}), ...more }));
     const g = await createGateway(loadConfig(zfx.configFile));
     const bundles: ReceiptBundle[] = [];
     for (const c of calls) {
@@ -565,6 +565,7 @@ addCase({ name: "gateway-rego-denied-private", description: "A refund that a Reg
   const [observed, unanswered] = await run({ url: plain.url }, [{ amount: 5000 }, { amount: 5000, mode: "error" }]);
   const [attested, attestedOther, attestedDenied] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }, { amount: 7000 }, { amount: 500000 }]);
   const [attestedPrivate] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }], { "*": { args: { mode: "digest" } } });
+  const [, attestedRate] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }, { amount: 5000 }], undefined, { rateLimits: { agent: { minute: 10 } } });
   // a sub-agent under a chain (principal -> planner -> refunder): the service is asked about each agent under one receipt id
   writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen: { url: signing.url, keyFile: "keys/authzen.pub" } }));
   const zPrincipal = loadPrivateKey(join(zfx.dir, "keys", "principal.key"));
@@ -598,6 +599,8 @@ addCase({ name: "gateway-rego-denied-private", description: "A refund that a Reg
   addCase({ name: "gateway-authzen-wrong-key", description: "The attested receipt with the principal's key offered in place of the service's: `policy signature (policy key)` fails; everything else passes.", bundle: attested!, ...Z, policyKeys: ["authzen-principal"] });
   addCase({ name: "gateway-authzen-upstream-keys-only", description: "The attested receipt with the service's key offered as an upstream key, beside the key of the upstream that signed the result. An upstream key checks a signed result only: the result's signature passes, and `policy signature (policy key)` fails, since no policy key was given.", bundle: attested!, ...Z, upstreamKeys: ["authzen-service", "authzen-upstream"] });
   addCase({ name: "gateway-authzen-attested-private", description: "An attested decision under a rule that withholds the arguments (digest). `policy.authzen` is withheld whole: the answer is the service's text and the request digest is over the arguments. The policy row stays in clear, and `policy signature not checked` passes with the service's key given.", bundle: attestedPrivate!, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-rate-limits", description: "A gateway with `rateLimits`: the service read the call counts as `context.rate`, beside the arguments, facts, and grant, and signed its allow over that request. The receipt carries the counts as `rate`, and every verifier rebuilds them into the request, so `policy signature (policy key)` passes.", bundle: attestedRate!, ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-rate-changed", description: "The receipt with rate limits re-signed with the gateway's key and other counts in `rate`. The signed request had the counts the gateway saw, so `policy signature (policy key)` fails (and the log inclusion of the changed leaf).", bundle: resigned(attestedRate!, zKey, (st) => { st.predicate.rate = { ...st.predicate.rate!, agent: { burst: 1, minute: 1, day: 1 } }; }), ...Z, ...keyed });
   addCase({ name: "gateway-authzen-chain-attested", description: "A refund by a sub-agent under a delegation chain (principal -> planner -> refunder). The gateway asked the service about each agent, the planner first, under one receipt id, and records the last agent's exchange for an allow: `requestDigest` is the digest of the request whose subject is the refunder, rebuilt from the receipt with the chain in `context.grant.chain`.", bundle: chainAllowed.bundle, ...Z, ...keyed });
   addCase({ name: "gateway-authzen-chain-refused", description: "The same chain with the service refusing the planner. One refusal denies the call, and the receipt records the refusing agent's exchange: the signed `decision: false` to the request whose subject is the planner. `policy.errors` says the planner, above the refunder in the chain, is not allowed.", bundle: chainRefused.bundle, ...Z, ...keyed });
   addCase({ name: "resigned-authzen-moved", description: "The signed answer of one allowed refund pasted into another allowed refund's receipt, re-signed with the gateway's key. The signature binds the receipt it was made for, so `policy signature (policy key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(attestedOther!, zKey, (st) => { st.predicate.policy = decode(attested!).predicate.policy; }), ...Z, ...keyed });

@@ -488,7 +488,8 @@ async function askedAbout(p: any, requestDigest: string): Promise<boolean> {
   const chain: string[] = [];
   for (let d = grant; d && chain.length <= 4; d = d.parent ? decodeDelegationPayload(d.parent) : null) chain.unshift(d.agent);
   const facts = Object.fromEntries(Object.entries(p.facts ?? {}).map(([name, f]: [string, any]) => [name, f?.value]));
-  const context = { args: p.request.args, facts, grant: { principal: grant.principal, scopes: grant.scopes, chain } };
+  const rate = isObj(p.rate) ? { rate: { agent: p.rate.agent, tool: p.rate.tool } } : {};
+  const context = { args: p.request.args, facts, grant: { principal: grant.principal, scopes: grant.scopes, chain }, ...rate };
   for (const agentId of p.policy.decision === "allow" ? chain.slice(-1) : chain) {
     const request = { subject: { type: "agent", id: agentId, properties: { principal: grant.principal } }, action: { name: p.tool.name }, resource: { type: "tool", id: p.tool.name }, context };
     if (await digestOf(request) === requestDigest) return true;

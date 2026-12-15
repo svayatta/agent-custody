@@ -386,6 +386,33 @@ describe("a gateway that asks an AuthZEN service", () => {
     }
   });
 
+  it("with rate limits, the service reads the call counts as context.rate, and the verifier rebuilds them from the receipt", async () => {
+    const fx = fixture({});
+    const k = serviceKey(fx);
+    const svc = await service({ key: k.key });
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    cfg.authzen = { url: svc.url, keyFile: "keys/authzen.pub" };
+    cfg.rateLimits = { agent: { minute: 10 } };
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    const gw = await quietly(() => createGateway(loadConfig(fx.configFile)));
+    try {
+      await gw.handleCall(refund());
+      const b = bundleOf(fx, await gw.handleCall(refund()));
+      const p = predicateOf(b);
+      const asked = svc.seen.at(-1)!;
+      // the second call: the counts include it, as a Cedar policy reads them
+      expect(asked.body.context.rate).toEqual({ agent: { burst: 2, minute: 2, day: 2 }, tool: { burst: 2, minute: 2, day: 2 } });
+      expect(p.rate).toEqual({ ...asked.body.context.rate, provenance: "observed" });
+      expect(p.policy).toMatchObject({ decision: "allow", provenance: "attested" });
+      expect(policyCheck(verify(fx, b, [k.pub]))).toMatchObject({ ok: true });
+      // the counts are part of the request the service signed for: other counts are another request
+      const other = resigned(fx, b, (q) => { q.rate = { ...q.rate!, agent: { burst: 1, minute: 1, day: 1 } }; });
+      expect(policyCheck(verify(fx, other, [k.pub]))).toMatchObject({ ok: false, detail: expect.stringMatching(/about another request/) });
+    } finally {
+      await gw.close();
+    }
+  });
+
   it("sends the bearer token from the environment; does not start without the variable, with an endpoint that is not https or loopback, or with a key that does not load", async () => {
     const svc = await service();
     const variable = `TEST_AUTHZEN_TOKEN_${process.pid}`;

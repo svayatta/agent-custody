@@ -218,7 +218,8 @@ function askedAbout(r: AuthorizationPredicate | ReceiptPredicate, requestDigest:
   const grant = env?.payloadType === DELEGATION_TYPE ? decodeDelegation(env) : null;
   if (!env || !grant || !isObject(r.request?.args)) return false;
   const chain = grantChainAgents(env);
-  const context = { args: r.request.args, facts: Object.fromEntries(Object.entries(r.facts).map(([name, f]) => [name, f.value])), grant: { principal: grant.principal, scopes: grant.scopes, chain } };
+  const rate = isObject(r.rate) ? { rate: { agent: r.rate.agent, tool: r.rate.tool } } : {};
+  const context = { args: r.request.args, facts: Object.fromEntries(Object.entries(r.facts).map(([name, f]) => [name, f.value])), grant: { principal: grant.principal, scopes: grant.scopes, chain }, ...rate };
   return (r.policy?.decision === "allow" ? chain.slice(-1) : chain).some((agentId) => digestOf(authzenRequest({ agentId, tool: r.tool.name, context })) === requestDigest);
 }
 
