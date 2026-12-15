@@ -271,6 +271,7 @@ describe("a credential per user kept in the vault", () => {
         expect(html).not.toContain("<script");
         expect(html).toContain("wiki");
         expect(html).toContain("Go on only if you are");
+        expect(html).toContain("Sign in in this same browser. The link works once.");
         expect(html).toContain("Never open a link you did not ask for, and never forward this one");
         expect(html).toContain('<form method="post" action="/vault/wiki">');
       }
@@ -353,6 +354,7 @@ describe("a credential per user kept in the vault", () => {
       expect(text).toContain("did not start in this browser");
       expect(text).toContain("nothing was stored");
       expect(text).toContain("can no longer be used");
+      expect(text).toContain("That browser must accept cookies from this site.");
       expect(text).not.toContain("mallory");
       expect(redeemed()).toBe(before);
       expect(entries(s)).toEqual([]);
@@ -405,6 +407,7 @@ describe("a credential per user kept in the vault", () => {
       const denied = await consent(s, "bob", undefined);
       const deniedAnswer = await denied.callback();
       expect(deniedAnswer.status).toBe(400);
+      expect(await deniedAnswer.clone().text()).toContain("Ask for a new link if you want to try again.");
       cleared(deniedAnswer);
       const broken = await consent(s, "carol", "carol@wiki");
       auth.answer = () => ({ status: 500, body: "{}" });
@@ -436,7 +439,19 @@ describe("a credential per user kept in the vault", () => {
       expect(entries(s)).toEqual([]);
     }, 60_000);
 
-    it("a callback at the redirect path of another upstream is refused and spends nothing", async () => {
+    it("a pair inside another cookie's quoted value, as WebKit sends it, is not read; a quoted cookie beside it does no harm", async () => {
+      const s = await setup();
+      await serve(s);
+      for (const planted of [(c: string) => `x="1; ${c}; y"`, (c: string) => `x='; ${c}; '`, (c: string) => `w="1; x="2; ${c}; z"`]) {
+        const c = await consent(s, "mallory", "alice@wiki");
+        expect((await fetch(c.back, { headers: { cookie: planted(c.cookie) } })).status).toBe(400);
+        expect(entries(s)).toEqual([]);
+      }
+      const c = await consent(s, "alice", "alice@wiki");
+      expect((await fetch(c.back, { headers: { cookie: `sid="abc="; p={"a":1}; ${c.cookie}` } })).status).toBe(200);
+    }, 60_000);
+
+    it("a callback at the redirect path of another upstream is refused, and the link is spent, as its address holds a live code", async () => {
       const second = (cfg: Record<string, any>) => {
         const other = structuredClone(cfg.upstreams[0]);
         other.name = "wiki2";
@@ -448,9 +463,13 @@ describe("a credential per user kept in the vault", () => {
       await serve(s);
       const c = await consent(s, "alice", "alice@wiki");
       const elsewhere = c.back.replace("/vault/wiki?", "/vault/wiki2?");
+      const before = auth.requests.filter((r) => r.form?.grant_type === "authorization_code").length;
       expect((await fetch(elsewhere, { headers: { cookie: c.cookie } })).status).toBe(400);
-      expect(pending(s)).toBe(1);
-      expect((await c.callback()).status).toBe(200);
+      expect(pending(s)).toBe(0);
+      expect(auth.requests.filter((r) => r.form?.grant_type === "authorization_code").length).toBe(before);
+      // the address that the refusal came from does nothing at the right path either
+      expect((await c.callback()).status).toBe(400);
+      expect(entries(s)).toEqual([]);
     }, 60_000);
 
     it("the cookie is a MAC of the state under the vault key, and only on https is it Secure and __Host-", () => {
@@ -488,8 +507,8 @@ describe("a credential per user kept in the vault", () => {
       expect(c.status, c.stderr).toBe(0);
       expect(c.stderr).toContain(`names ${name} (auth0|66f1c8a2e4b0)`);
       const html = await (await fetch(c.stdout.trim())).text();
-      expect(html).toContain("<strong>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</strong> (<code>auth0|66f1c8a2e4b0</code>)");
-      expect(html).toContain("<h1>Give the AI agents of Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co (auth0|66f1c8a2e4b0) access to your account at wiki?</h1>");
+      expect(html).toContain("<strong><bdi>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</bdi></strong> (<code><bdi>auth0|66f1c8a2e4b0</bdi></code>)");
+      expect(html).toContain("<h1>Give the AI agents of <bdi>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</bdi> (<bdi>auth0|66f1c8a2e4b0</bdi>) access to your account at wiki?</h1>");
       expect(html).toContain("If you do not recognise this name or ID as yours, stop.");
       expect(html).not.toContain("<b>");
       for (const dir of readdirSync(join(s.vaultDir, "pending"))) expect(readFileSync(join(s.vaultDir, "pending", dir), "utf8")).not.toContain("Mallory");
@@ -506,7 +525,7 @@ describe("a credential per user kept in the vault", () => {
       expect(sinhala.status, sinhala.stderr).toBe(0);
       expect(await (await fetch(sinhala.stdout.trim())).text()).toContain("ශ්\u200dරී ලංකා");
       // no name: the ID stands alone
-      expect(await (await fetch(connect(s, "alice"))).text()).toContain("<h1>Give the AI agents of alice access to your account at wiki?</h1>");
+      expect(await (await fetch(connect(s, "alice"))).text()).toContain("<h1>Give the AI agents of <bdi>alice</bdi> access to your account at wiki?</h1>");
     }, 60_000);
 
     it("a link opened at the redirect path of another upstream shows no page", async () => {
