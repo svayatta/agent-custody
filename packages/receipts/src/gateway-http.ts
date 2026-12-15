@@ -82,6 +82,9 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     // only a serialised origin, as browsers send it: no path, query, fragment, or default port
     return URL.canParse(o) && new URL(o).origin === o && origins.has(o);
   };
+  /** why a request's Host is refused, or null when the Host is a name of this gateway or is not checked */
+  const hostRefusal = (name: string | undefined) =>
+    hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config` : null;
   const oauth = host.oauth;
   const discovery = oauth ? resourceMetadata(oauth, []) : undefined;
 
@@ -151,13 +154,17 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) return json(res, 400, { error: "the request target is not a path" });
     if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, sessions: sessions.size, keyid: host.keyid, pendingReceipts: host.pendingReceipts(), refusedReceipts: host.refusedReceipts() });
-    if (oauth && discovery && req.method === "GET" && url.pathname === discovery.path) return json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
+    if (oauth && discovery && req.method === "GET" && url.pathname === discovery.path) {
+      // a page on another origin may read the metadata, so its Origin is not checked; its Host is, against DNS rebinding
+      const refused = hostRefusal(req.headers.host);
+      return refused ? json(res, 403, { error: refused }) : json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
+    }
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {
       const origin = req.headers.origin;
       if (origin !== undefined && !originAllowed(origin)) return rpcError(res, 403, `the origin ${origin} may not use this gateway: a browser client's origin must be in allowedOrigins in the gateway config`);
-      const name = req.headers.host;
-      if (hosts && (name === undefined || !hosts.has(normalizeAuthority(name)))) return rpcError(res, 403, `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config`);
+      const refused = hostRefusal(req.headers.host);
+      if (refused) return rpcError(res, 403, refused);
       const sid = req.headers["mcp-session-id"];
       const existing = typeof sid === "string" ? sessions.get(sid) : undefined;
       if (existing) {

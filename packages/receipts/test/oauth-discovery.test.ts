@@ -4,7 +4,7 @@
 // changes: a refusal stays 403 with no challenge, and nothing is served at the metadata's path. The authorisation
 // server is a stand-in on a loopback port with keys of its own.
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,6 +158,33 @@ describe("an MCP client at a gateway with oauth", () => {
       const res = await fetch(`${base}${target}`, { method });
       expect(res.status, `${method} ${target}`).toBe(404);
     }
+  });
+
+  it("checks the Host of a request for the metadata, against DNS rebinding, and not its Origin: a page on another origin may read it", async () => {
+    // fetch cannot set the Host
+    const get = (url: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const u = new URL(url);
+        const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, headers }, (res) => {
+          let text = "";
+          res.on("data", (chunk) => (text += chunk));
+          res.on("end", () => resolve({ status: res.statusCode!, text }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+    const port = new URL(metadataUrl).port;
+    for (const name of ["evil.example", `evil.example:${port}`, "localhost"]) {
+      const refused = await get(metadataUrl, { host: name });
+      expect(refused.status, name).toBe(403);
+      expect(JSON.parse(refused.text)).toEqual({ error: expect.stringMatching(/^the Host \S+ is not a name of this gateway/) });
+    }
+    for (const name of [`127.0.0.1:${port}`, `localhost:${port}`]) expect((await get(metadataUrl, { host: name })).status, name).toBe(200);
+    const page = await get(metadataUrl, { origin: "https://app.example.com" });
+    expect(page.status).toBe(200);
+    expect(JSON.parse(page.text)).toMatchObject({ resource });
+    // while the same Origin may not use the gateway itself
+    expect((await get(running.url, { origin: "https://app.example.com" })).status).toBe(403);
   });
 
   it("keeps a plain 403 when the authorisation server cannot be read: another token would fail the same way", async () => {
