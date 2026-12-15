@@ -37,7 +37,7 @@ import { grantHeader, serveHttp } from "../src/gateway-http.ts";
 import { startIssuer } from "../scripts/oauth-issuer.ts";
 import { startTokenApi } from "../scripts/token-api.ts";
 import { startUpstreamAuth, startUserMcpServer } from "../scripts/user-upstreams.ts";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { freePort } from "./helpers-credentials.ts";
 
 const CANARY = `CANARY_${randomBytes(8).toString("hex")}`;
@@ -899,17 +899,22 @@ describe("the canary", () => {
     const host = await createGatewayHost(loadConfig(fx.configFile), { exporter: exports.exporter });
     const logs: string[] = [];
     const running = await serveHttp(host, { port, idleMs: 60_000, log: (m) => logs.push(m) });
-    const cli = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "..", "src", "cli.ts"), "vault", ...args, "--config", fx.configFile], { encoding: "utf8", timeout: 30_000, env: { ...process.env } });
+    // the command runs beside the servers of this process, which must keep answering while it does
+    const cli = (...args: string[]) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+        execFile(process.execPath, ["--import", "tsx", join(import.meta.dirname, "..", "src", "cli.ts"), "vault", ...args, "--config", fx.configFile], { encoding: "utf8", timeout: 30_000, env: { ...process.env } }, (error, stdout, stderr) =>
+          done({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout, stderr }));
+      });
     type Result = { _meta?: Record<string, unknown>; isError?: boolean };
     try {
       const results: { name: string; result: Result }[] = [];
       const bobGw = await host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "bob" } }));
-      const put = cli("put", "--upstream", "wiki", "--subject", "bob", "--value-env", "CANARY_VAULT_PUT");
+      const put = await cli("put", "--upstream", "wiki", "--subject", "bob", "--value-env", "CANARY_VAULT_PUT");
       expect(put.status, put.stderr).toBe(0);
       results.push({ name: "operator", result: await bobGw.handleCall({ name: "wiki.whoami", arguments: {} }) });
       auth.accessSeconds = 1;
       auth.signedIn = "alice@wiki";
-      const connect = cli("connect", "--upstream", "wiki", "--subject", "alice");
+      const connect = await cli("connect", "--upstream", "wiki", "--subject", "alice");
       expect(connect.status, connect.stderr).toBe(0);
       const link = connect.stdout.trim();
       const at = new URL(link);
@@ -953,7 +958,7 @@ describe("the canary", () => {
         "the HTTP gateway's log": logs.join("\n"),
         "the agent": JSON.stringify(results),
         "a file of the vault": vaultFiles,
-        "what the vault command printed": [put.stdout, put.stderr, cli("list").stdout, cli("list", "--json").stdout].join("\n"),
+        "what the vault command printed": [put.stdout, put.stderr, (await cli("list")).stdout, (await cli("list", "--json")).stdout].join("\n"),
       };
       for (const [where, text] of Object.entries(places)) for (const secret of secrets) expect(text, `${where} carries a secret`).not.toContain(secret);
       // the control: the upstream was sent the tokens and echoed them, and the token endpoint was sent the code, the refresh tokens, and the secret

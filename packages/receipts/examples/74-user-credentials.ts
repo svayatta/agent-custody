@@ -6,7 +6,7 @@
 // itself. The `wiki` server has an OAuth of its own and trusts nobody else, so its tokens are kept in the gateway's
 // vault, encrypted, one per user: an operator puts bob's, and alice consents to the wiki through a single-use link. A
 // call with no credential sends nothing and is refused with a receipt. No receipt holds a token.
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -77,10 +77,14 @@ for (const sub of ["alice", "bob"]) {
 }
 
 step(2, "the wiki takes its own tokens only: an operator puts bob's in the vault, and alice has none yet");
-const cli = (args: string[], env: Record<string, string> = {}) => spawnSync(process.execPath, [resolve(import.meta.dirname, "..", "src", "cli.ts"), "vault", ...args, "--config", fx.configFile], { encoding: "utf8", env: { ...process.env, ...env } });
+// the command runs beside the servers of this process, which must keep answering while it does
+const cli = (args: string[], env: Record<string, string> = {}) =>
+  new Promise<{ stdout: string; stderr: string }>((done) => {
+    execFile(process.execPath, [resolve(import.meta.dirname, "..", "src", "cli.ts"), "vault", ...args, "--config", fx.configFile], { encoding: "utf8", env: { ...process.env, ...env } }, (_error, stdout, stderr) => done({ stdout, stderr }));
+  });
 const bobsToken = `op_${randomBytes(12).toString("hex")}`;
 operatorTokens.set(bobsToken, "bob@wiki");
-const put = cli(["put", "--upstream", "wiki", "--subject", "bob", "--value-env", "EXAMPLE_BOB_WIKI"], { EXAMPLE_BOB_WIKI: bobsToken });
+const put = await cli(["put", "--upstream", "wiki", "--subject", "bob", "--value-env", "EXAMPLE_BOB_WIKI"], { EXAMPLE_BOB_WIKI: bobsToken });
 console.log(`   ${put.stdout.trim()}`);
 const bob = await ask("bob", "wiki.whoami");
 const alice = await ask("alice", "wiki.whoami");
@@ -89,7 +93,7 @@ console.log(`   alice: ${alice.p.execution.status}: ${alice.p.execution.status =
 
 step(3, "alice consents at the wiki through the single-use link that the operator mints for her");
 auth.signedIn = "alice@wiki";
-const connect = cli(["connect", "--upstream", "wiki", "--subject", "alice"]);
+const connect = await cli(["connect", "--upstream", "wiki", "--subject", "alice"]);
 console.log(`   ${connect.stderr.trim()}`);
 const link = new URL(connect.stdout.trim());
 const page = await fetch(link);

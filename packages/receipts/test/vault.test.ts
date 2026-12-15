@@ -7,7 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { request } from "node:http";
 import net from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -40,11 +40,13 @@ describe("a credential per user kept in the vault", () => {
   let as: FixtureIssuer;
   let auth: UpstreamAuth;
   let wiki: UserMcpServer;
+  let keptKey = "";
   const operator = new Map<string, string>();
   const opened: { close(): Promise<void> }[] = [];
 
   beforeAll(async () => {
-    process.env[KEY_ENV] = key();
+    keptKey = key();
+    process.env[KEY_ENV] = keptKey;
     process.env[CLIENT_SECRET_ENV] = "unset";
     as = await startIssuer("https://tools.example/mcp");
     auth = await startUpstreamAuth();
@@ -59,6 +61,8 @@ describe("a credential per user kept in the vault", () => {
     for (const k of [KEY_ENV, OLD_KEY_ENV, CLIENT_SECRET_ENV]) delete process.env[k];
   });
   afterEach(() => {
+    process.env[KEY_ENV] = keptKey;
+    delete process.env[OLD_KEY_ENV];
     auth.answer = undefined;
     auth.signedIn = undefined;
     auth.accessSeconds = 3600;
@@ -83,16 +87,20 @@ describe("a credential per user kept in the vault", () => {
     return { fx, host, port, vaultDir: join(fx.dir, "vault") };
   }
 
+  /** the command runs beside the servers of this process, which must keep answering while it does */
   const cli = (s: { fx: Fixture }, args: string[], env: Record<string, string> = {}) =>
-    spawnSync(process.execPath, ["--import", "tsx", CLI, "vault", ...args, "--config", s.fx.configFile], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } });
-  const put = (s: Setup, subject: string, account: string) => {
+    new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
+      execFile(process.execPath, ["--import", "tsx", CLI, "vault", ...args, "--config", s.fx.configFile], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } }, (error, stdout, stderr) =>
+        done({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout, stderr }));
+    });
+  const put = async (s: Setup, subject: string, account: string) => {
     const token = `op_${randomBytes(12).toString("hex")}`;
     operator.set(token, account);
-    const r = cli(s, ["put", "--upstream", "wiki", "--subject", subject, "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
+    const r = await cli(s, ["put", "--upstream", "wiki", "--subject", subject, "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
     return { r, token };
   };
-  const remove = (s: Setup, subject: string) => cli(s, ["remove", "--upstream", "wiki", "--subject", subject]).status;
-  const entries = (s: Setup) => JSON.parse(cli(s, ["list", "--json"]).stdout) as { id: string; source: string; subject: string; opens: boolean }[];
+  const remove = async (s: Setup, subject: string) => (await cli(s, ["remove", "--upstream", "wiki", "--subject", subject])).status;
+  const entries = async (s: Setup) => JSON.parse((await cli(s, ["list", "--json"])).stdout) as { id: string; source: string; subject: string; opens: boolean }[];
   const call = async (s: Setup, subject: string, tool = "wiki.whoami") => (await s.host.openToken(as.mint({ scope: tool, claims: { sub: subject } }))).handleCall({ name: tool, arguments: {} });
   const tokenOf = (r: CallToolResult) => JSON.parse(textOf(r)) as { subject: string };
   const grantCall = (s: Setup) => s.host.open(createDelegation(loadPrivateKey(join(s.fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "support-agent", scopes: ["wiki.whoami"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() })).handleCall({ name: "wiki.whoami", arguments: {} });
@@ -109,7 +117,7 @@ describe("a credential per user kept in the vault", () => {
   const cookieOf = (r: Response) => (r.headers.getSetCookie()[0] ?? "").split(";")[0]!;
   const consent = async (s: Setup, subject: string, account: string | undefined, extra: string[] = []) => {
     auth.signedIn = account;
-    const c = cli(s, ["connect", "--upstream", "wiki", "--subject", subject, ...extra]);
+    const c = await cli(s, ["connect", "--upstream", "wiki", "--subject", subject, ...extra]);
     expect(c.status, c.stderr).toBe(0);
     const link = c.stdout.trim();
     const confirmed = await confirmLink(link);
@@ -128,7 +136,7 @@ describe("a credential per user kept in the vault", () => {
 
   it("a credential an operator puts in the vault reaches the upstream for its user only, and the receipts name the entry", async () => {
     const s = await setup();
-    const { r: stored, token } = put(s, "alice", "alice@wiki");
+    const { r: stored, token } = await put(s, "alice", "alice@wiki");
     expect(stored.status, stored.stderr).toBe(0);
     expect(stored.stdout).toMatch(/^stored a credential for upstream wiki, subject alice \(entry [0-9a-f-]{36}, put by an operator\); the value is not printed/);
     expect(stored.stdout + stored.stderr).not.toContain(token);
@@ -150,10 +158,10 @@ describe("a credential per user kept in the vault", () => {
     expect(predicateOf(s.fx, granted).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("takes the caller's own credential from the vault, and this call has no access token that names the caller") });
     expect(predicateOf(s.fx, granted).credentials).toBeUndefined();
     for (const r of [alice, bob, granted]) await expectVerifies(s.fx, receiptOf(s.fx, r));
-    const listed = cli(s, ["list"]);
+    const listed = await cli(s, ["list"]);
     expect(listed.stdout).toContain(id);
-    expect(listed.stdout + cli(s, ["list", "--json"]).stdout).not.toContain(token);
-    expect(entries(s)).toMatchObject([{ id, source: "operator", subject: "alice", opens: true }]);
+    expect(listed.stdout + (await cli(s, ["list", "--json"])).stdout).not.toContain(token);
+    expect(await entries(s)).toMatchObject([{ id, source: "operator", subject: "alice", opens: true }]);
   }, 60_000);
 
   it("the content checks read the arguments of a call on a vaulted upstream, also when the vault holds nothing for the caller and the call is withheld, and a finding holds no credential", async () => {
@@ -204,7 +212,7 @@ describe("a credential per user kept in the vault", () => {
     const current = process.env[KEY_ENV]!;
     process.env[KEY_ENV] = oldKey;
     const s = await setup();
-    put(s, "alice", "alice@wiki");
+    await put(s, "alice", "alice@wiki");
     // the host that wrote it has read its key already, and the CLI below runs with the new key
     process.env[KEY_ENV] = current;
     expect(tokenOf(await call(s, "alice")).subject).toBe("alice@wiki");
@@ -229,11 +237,11 @@ describe("a credential per user kept in the vault", () => {
     const rotating = await createGatewayHost(loadConfig(s.fx.configFile));
     opened.push(rotating);
     expect(tokenOf(await (await rotating.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }))).handleCall({ name: "wiki.whoami", arguments: {} })).subject).toBe("alice@wiki");
-    const rekeyed = cli(s, ["rekey"]);
+    const rekeyed = await cli(s, ["rekey"]);
     expect(rekeyed.status, rekeyed.stderr).toBe(1);
     expect(rekeyed.stdout).toContain("rewrote 1 entry");
     rmSync(fileFor(s, "bob"));
-    expect(cli(s, ["rekey"]).stdout).toContain("rewrote 0 entries under the current key; 1 already were");
+    expect((await cli(s, ["rekey"])).stdout).toContain("rewrote 0 entries under the current key; 1 already were");
     edit(s.fx.configFile, (c) => { delete c.vault.previousKeyEnvs; });
     const last = await createGatewayHost(loadConfig(s.fx.configFile));
     opened.push(last);
@@ -262,7 +270,7 @@ describe("a credential per user kept in the vault", () => {
     expect(redeemed.form!.code_verifier && createHash("sha256").update(redeemed.form!.code_verifier).digest("base64url")).toBe(url.searchParams.get("code_challenge"));
     expect(redeemed.form!.redirect_uri).toBe(`http://127.0.0.1:${s.port}/vault/wiki`);
     expect(redeemed.authorization).toMatch(/^Basic /);
-    const first = entries(s);
+    const first = await entries(s);
     expect(first).toMatchObject([{ source: "consent", subject: "alice", opens: true }]);
     const alice = await call(s, "alice");
     expect(tokenOf(alice).subject).toBe("alice@wiki");
@@ -270,7 +278,7 @@ describe("a credential per user kept in the vault", () => {
     await expectVerifies(s.fx, receiptOf(s.fx, alice));
     // the link works once
     expect((await callback()).status).toBe(400);
-    expect(entries(s)[0]!.id).toBe(first[0]!.id);
+    expect((await entries(s))[0]!.id).toBe(first[0]!.id);
     const code = new URL(back).searchParams.get("code")!;
     const state = new URL(back).searchParams.get("state")!;
     const logged = logs.join("\n");
@@ -279,18 +287,18 @@ describe("a credential per user kept in the vault", () => {
   }, 60_000);
 
   describe("the page a consent link opens", () => {
-    const connect = (s: Setup, subject: string) => {
-      const c = cli(s, ["connect", "--upstream", "wiki", "--subject", subject]);
+    const connect = async (s: Setup, subject: string) => {
+      const c = await cli(s, ["connect", "--upstream", "wiki", "--subject", subject]);
       expect(c.status, c.stderr).toBe(0);
       return c.stdout.trim();
     };
-    const pending = (s: Setup) => Number(/(\d+) consent link/.exec(cli(s, ["list", "--json"]).stderr)![1]);
+    const pending = async (s: Setup) => Number(/(\d+) consent link/.exec((await cli(s, ["list", "--json"])).stderr)![1]);
 
     it("names the upstream and the subject, escaped, asks for a confirmation, and neither redirects nor spends the link", async () => {
       const s = await setup();
       await serve(s);
       const hostile = `<script>alert(1)</script>"&'`;
-      const link = connect(s, hostile);
+      const link = await connect(s, hostile);
       const upstreamRequests = auth.requests.length;
       // a mail or chat tool that fetches the link to preview it
       for (let i = 0; i < 3; i++) {
@@ -315,11 +323,12 @@ describe("a credential per user kept in the vault", () => {
         expect(html).not.toContain("<script");
         expect(html).toContain("wiki");
         expect(html).toContain("Go on only if you are");
+        expect(html).toContain("Sign in in this same browser. The link works once.");
         expect(html).toContain("Never open a link you did not ask for, and never forward this one");
         expect(html).toContain('<form method="post" action="/vault/wiki">');
       }
       expect(auth.requests.length).toBe(upstreamRequests);
-      expect(pending(s)).toBe(1);
+      expect(await pending(s)).toBe(1);
       // the link still works, once, after it was shown
       auth.signedIn = "alice@wiki";
       const confirmed = await confirmLink(link);
@@ -329,17 +338,17 @@ describe("a credential per user kept in the vault", () => {
       expect(confirmed.headers.get("referrer-policy")).toBe("no-referrer");
       const toUpstream = new URL(confirmed.headers.get("location")!);
       expect(toUpstream.origin + toUpstream.pathname).toBe(auth.authorizationEndpoint);
-      expect(pending(s)).toBe(1);
+      expect(await pending(s)).toBe(1);
       const back = (await fetch(toUpstream, { redirect: "manual" })).headers.get("location")!;
       expect((await fetch(back, { headers: { cookie } })).status).toBe(200);
-      expect(pending(s)).toBe(0);
-      expect(entries(s)).toMatchObject([{ subject: hostile, source: "consent", opens: true }]);
+      expect(await pending(s)).toBe(0);
+      expect(await entries(s)).toMatchObject([{ subject: hostile, source: "consent", opens: true }]);
     }, 60_000);
 
     it("starts nothing unless the page's own button is pressed: a post from elsewhere, or not a form, is refused and spends nothing", async () => {
       const s = await setup();
       await serve(s);
-      const link = connect(s, "alice");
+      const link = await connect(s, "alice");
       const upstreamRequests = auth.requests.length;
       const noOrigin = await fetch(new URL(link).origin + new URL(link).pathname, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ link: new URL(link).searchParams.get("link")! }) });
       expect(noOrigin.status).toBe(403);
@@ -351,14 +360,14 @@ describe("a credential per user kept in the vault", () => {
       // the link in the address, as a GET, only shows the page
       expect((await fetch(link, { redirect: "manual" })).headers.get("location")).toBeNull();
       expect(auth.requests.length).toBe(upstreamRequests);
-      expect(pending(s)).toBe(1);
+      expect(await pending(s)).toBe(1);
       expect((await confirmLink(link)).status).toBe(303);
     }, 60_000);
 
     it("the post of the button carries the origin of the page: a policy that hides it would get the button refused", async () => {
       const s = await setup();
       await serve(s);
-      const link = connect(s, "alice");
+      const link = await connect(s, "alice");
       const page = await fetch(link);
       expect(page.headers.get("referrer-policy")).not.toBe("no-referrer");
       // what a browser sends with a form post under no-referrer
@@ -370,7 +379,7 @@ describe("a credential per user kept in the vault", () => {
       const s = await setup();
       const running = await serveHttp(s.host, { port: s.port, idleMs: 60_000, log: () => {}, allowedHosts: ["gateway.example"] });
       opened.push(running);
-      const link = new URL(connect(s, "alice"));
+      const link = new URL(await connect(s, "alice"));
       const post = (origin: string) => new Promise<number>((done, fail) => {
         const body = new URLSearchParams({ link: link.searchParams.get("link")! }).toString();
         const req = request({ host: "127.0.0.1", port: s.port, method: "POST", path: link.pathname, headers: { host: "gateway.example", origin, "content-type": "application/x-www-form-urlencoded", "content-length": String(body.length) } }, (res) => { res.resume(); done(res.statusCode!); });
@@ -397,23 +406,24 @@ describe("a credential per user kept in the vault", () => {
       expect(text).toContain("did not start in this browser");
       expect(text).toContain("nothing was stored");
       expect(text).toContain("can no longer be used");
+      expect(text).toContain("That browser must accept cookies from this site.");
       expect(text).not.toContain("mallory");
       expect(redeemed()).toBe(before);
-      expect(entries(s)).toEqual([]);
-      expect(pending(s)).toBe(1);
+      expect(await entries(s)).toEqual([]);
+      expect(await pending(s)).toBe(1);
       // the link is spent by the refusal: the address opened in the browser that has the cookie is refused too
       const handed = await fetch(alice.back, { headers: { cookie: alice.cookie } });
       expect(handed.status).toBe(400);
       expect(await handed.text()).toContain("This link is not valid, was used already, or has expired");
       expect(redeemed()).toBe(before);
-      expect(entries(s)).toEqual([]);
+      expect(await entries(s)).toEqual([]);
       // another link's cookie, and a wrong value, are no better
       const carol = await consent(s, "carol", "carol@wiki");
       expect((await fetch(carol.back, { headers: { cookie: bob.cookie } })).status).toBe(400);
       const dave = await consent(s, "dave", "dave@wiki");
       expect((await fetch(dave.back, { headers: { cookie: `${dave.cookie.split("=")[0]}=${"A".repeat(43)}` } })).status).toBe(400);
       expect(redeemed()).toBe(before);
-      expect(entries(s)).toEqual([]);
+      expect(await entries(s)).toEqual([]);
       // one browser holds the cookies of two links
       const jar = `${bob.cookie}; ${alice.cookie}`;
       const done = await fetch(bob.back, { headers: { cookie: jar } });
@@ -421,13 +431,13 @@ describe("a credential per user kept in the vault", () => {
       expect(done.headers.getSetCookie()[0]).toMatch(/^vault-consent-[0-9a-f]{16}=; .*Max-Age=0/);
       const erin = await consent(s, "erin", "erin@wiki");
       expect((await fetch(erin.back, { headers: { cookie: `${erin.cookie}; ${bob.cookie}` } })).status).toBe(200);
-      expect(entries(s).map((e) => e.subject).sort()).toEqual(["bob", "erin"]);
+      expect((await entries(s)).map((e) => e.subject).sort()).toEqual(["bob", "erin"]);
     }, 60_000);
 
     it("the cookie is for the browser only, lasts no longer than the link, and is removed when the link ends, however it ends", async () => {
       const s = await setup();
       await serve(s);
-      const link = connect(s, "alice");
+      const link = await connect(s, "alice");
       const confirmed = await confirmLink(link);
       const attributes = confirmed.headers.getSetCookie()[0]!;
       expect(attributes).toMatch(/; HttpOnly/);
@@ -449,6 +459,7 @@ describe("a credential per user kept in the vault", () => {
       const denied = await consent(s, "bob", undefined);
       const deniedAnswer = await denied.callback();
       expect(deniedAnswer.status).toBe(400);
+      expect(await deniedAnswer.clone().text()).toContain("Ask for a new link if you want to try again.");
       cleared(deniedAnswer);
       const broken = await consent(s, "carol", "carol@wiki");
       auth.answer = () => ({ status: 500, body: "{}" });
@@ -460,7 +471,7 @@ describe("a credential per user kept in the vault", () => {
       const fineAnswer = await fine.callback();
       expect(fineAnswer.status).toBe(200);
       cleared(fineAnswer);
-      expect(entries(s).map((e) => e.subject)).toEqual(["dave"]);
+      expect((await entries(s)).map((e) => e.subject)).toEqual(["dave"]);
     }, 60_000);
 
     it("a cookie that a sibling host could plant, hidden by a raw 0xA0 byte before its name, is not read", async () => {
@@ -477,10 +488,22 @@ describe("a credential per user kept in the vault", () => {
       });
       const hidden = await raw(Buffer.concat([Buffer.from([0xa0]), Buffer.from(c.cookie)]));
       expect(hidden).toBe(400);
-      expect(entries(s)).toEqual([]);
+      expect(await entries(s)).toEqual([]);
     }, 60_000);
 
-    it("a callback at the redirect path of another upstream is refused and spends nothing", async () => {
+    it("a pair inside another cookie's quoted value, as WebKit sends it, is not read; a quoted cookie beside it does no harm", async () => {
+      const s = await setup();
+      await serve(s);
+      for (const planted of [(c: string) => `x="1; ${c}; y"`, (c: string) => `x='; ${c}; '`, (c: string) => `w="1; x="2; ${c}; z"`]) {
+        const c = await consent(s, "mallory", "alice@wiki");
+        expect((await fetch(c.back, { headers: { cookie: planted(c.cookie) } })).status).toBe(400);
+        expect(await entries(s)).toEqual([]);
+      }
+      const c = await consent(s, "alice", "alice@wiki");
+      expect((await fetch(c.back, { headers: { cookie: `sid="abc="; p={"a":1}; ${c.cookie}` } })).status).toBe(200);
+    }, 60_000);
+
+    it("a callback at the redirect path of another upstream is refused, and the link is spent, as its address holds a live code", async () => {
       const second = (cfg: Record<string, any>) => {
         const other = structuredClone(cfg.upstreams[0]);
         other.name = "wiki2";
@@ -492,9 +515,13 @@ describe("a credential per user kept in the vault", () => {
       await serve(s);
       const c = await consent(s, "alice", "alice@wiki");
       const elsewhere = c.back.replace("/vault/wiki?", "/vault/wiki2?");
+      const before = auth.requests.filter((r) => r.form?.grant_type === "authorization_code").length;
       expect((await fetch(elsewhere, { headers: { cookie: c.cookie } })).status).toBe(400);
-      expect(pending(s)).toBe(1);
-      expect((await c.callback()).status).toBe(200);
+      expect(await pending(s)).toBe(0);
+      expect(auth.requests.filter((r) => r.form?.grant_type === "authorization_code").length).toBe(before);
+      // the address that the refusal came from does nothing at the right path either
+      expect((await c.callback()).status).toBe(400);
+      expect(await entries(s)).toEqual([]);
     }, 60_000);
 
     it("the cookie is a MAC of the state under the vault key, and only on https is it Secure and __Host-", () => {
@@ -528,29 +555,29 @@ describe("a credential per user kept in the vault", () => {
       const s = await setup();
       await serve(s);
       const name = `Mallory <b>"Smith"</b> & Co`;
-      const c = cli(s, ["connect", "--upstream", "wiki", "--subject", "auth0|66f1c8a2e4b0", "--name", name]);
+      const c = await cli(s, ["connect", "--upstream", "wiki", "--subject", "auth0|66f1c8a2e4b0", "--name", name]);
       expect(c.status, c.stderr).toBe(0);
       expect(c.stderr).toContain(`names ${name} (auth0|66f1c8a2e4b0)`);
       const html = await (await fetch(c.stdout.trim())).text();
-      expect(html).toContain("<strong>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</strong> (<code>auth0|66f1c8a2e4b0</code>)");
-      expect(html).toContain("<h1>Give the AI agents of Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co (auth0|66f1c8a2e4b0) access to your account at wiki?</h1>");
+      expect(html).toContain("<strong><bdi>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</bdi></strong> (<code><bdi>auth0|66f1c8a2e4b0</bdi></code>)");
+      expect(html).toContain("<h1>Give the AI agents of <bdi>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</bdi> (<bdi>auth0|66f1c8a2e4b0</bdi>) access to your account at wiki?</h1>");
       expect(html).toContain("If you do not recognise this name or ID as yours, stop.");
       expect(html).not.toContain("<b>");
       for (const dir of readdirSync(join(s.vaultDir, "pending"))) expect(readFileSync(join(s.vaultDir, "pending", dir), "utf8")).not.toContain("Mallory");
-      const long = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(101)]);
+      const long = await cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(101)]);
       expect(long.status).not.toBe(0);
       expect(long.stderr).toContain("--name is at most 100 characters");
-      expect(cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(100)]).status).toBe(0);
-      const control = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "Al\u202eex\nDoe"]);
+      expect((await cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(100)])).status).toBe(0);
+      const control = await cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "Al\u202eex\nDoe"]);
       expect(control.status).not.toBe(0);
       expect(control.stderr).toContain("--name is not empty, and has no control, text-direction, or zero-width-space characters");
-      for (const bad of ["a\u200bb", "a\u2060b", "\ufeffab", "a\u200fb"]) expect(cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", bad]).status).not.toBe(0);
+      for (const bad of ["a\u200bb", "a\u2060b", "\ufeffab", "a\u200fb"]) expect((await cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", bad])).status).not.toBe(0);
       // a name that needs a zero-width joiner is a name
-      const sinhala = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "ශ්\u200dරී ලංකා"]);
+      const sinhala = await cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "ශ්\u200dරී ලංකා"]);
       expect(sinhala.status, sinhala.stderr).toBe(0);
       expect(await (await fetch(sinhala.stdout.trim())).text()).toContain("ශ්\u200dරී ලංකා");
       // no name: the ID stands alone
-      expect(await (await fetch(connect(s, "alice"))).text()).toContain("<h1>Give the AI agents of alice access to your account at wiki?</h1>");
+      expect(await (await fetch(await connect(s, "alice"))).text()).toContain("<h1>Give the AI agents of <bdi>alice</bdi> access to your account at wiki?</h1>");
     }, 60_000);
 
     it("a link opened at the redirect path of another upstream shows no page", async () => {
@@ -563,13 +590,13 @@ describe("a credential per user kept in the vault", () => {
       };
       const s = await setup({ extra: second });
       await serve(s);
-      const link = new URL(connect(s, "alice"));
+      const link = new URL(await connect(s, "alice"));
       const elsewhere = `${link.origin}/vault/wiki2?link=${link.searchParams.get("link")}`;
       const page = await fetch(elsewhere);
       expect(page.status).toBe(400);
       expect(await page.text()).not.toContain("<form");
       expect((await confirmLink(elsewhere, { origin: link.origin })).status).toBe(400);
-      expect(pending(s)).toBe(1);
+      expect(await pending(s)).toBe(1);
       expect((await fetch(link)).status).toBe(200);
     }, 60_000);
 
@@ -608,7 +635,7 @@ describe("a credential per user kept in the vault", () => {
     const broken = await consent(s, "alice", "alice@wiki");
     expect((await broken.callback()).status).toBe(502);
     auth.answer = undefined;
-    expect(entries(s)).toEqual([]);
+    expect(await entries(s)).toEqual([]);
     const r = await call(s, "alice");
     expect(predicateOf(s.fx, r).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the vault holds none") });
     await expectVerifies(s.fx, receiptOf(s.fx, r));
@@ -631,7 +658,7 @@ describe("a credential per user kept in the vault", () => {
     expect(redeemed()).toBe(before);
     // the link was not spent by the refused request
     expect((await first.callback()).status).toBe(200);
-    expect(entries(s)).toMatchObject([{ subject: "alice", opens: true }]);
+    expect(await entries(s)).toMatchObject([{ subject: "alice", opens: true }]);
     expect(await remove(s, "alice")).toBe(0);
 
     const second = await consent(s, "alice", "alice@wiki");
@@ -640,10 +667,10 @@ describe("a credential per user kept in the vault", () => {
     const mixed = redeemed();
     expect((await fetch(both, { headers: { cookie: second.cookie } })).status).toBe(400);
     expect(redeemed()).toBe(mixed);
-    expect(entries(s)).toEqual([]);
+    expect(await entries(s)).toEqual([]);
     // the refused link is spent as well: asking again with only the code does not redeem it
     expect((await second.callback()).status).toBe(400);
-    expect(entries(s)).toEqual([]);
+    expect(await entries(s)).toEqual([]);
   }, 60_000);
 
   it("a refresh keeps the entry, stores the rotated refresh token, and runs once for calls at the same time", async () => {
@@ -662,7 +689,7 @@ describe("a credential per user kept in the vault", () => {
     expect(refreshes()).toBe(2);
     const ids = [...both, third].map((r) => predicateOf(s.fx, r).credentials![0]!.id);
     expect(new Set(ids).size).toBe(1);
-    expect(entries(s)[0]!.id).toBe(ids[0]);
+    expect((await entries(s))[0]!.id).toBe(ids[0]);
   }, 60_000);
 
   it("a failed refresh is a refused call with a receipt, and the stale token is not sent", async () => {
@@ -687,11 +714,11 @@ describe("a credential per user kept in the vault", () => {
 
   it("vault remove takes effect on the next call, without a restart", async () => {
     const s = await setup();
-    put(s, "alice", "alice@wiki");
+    await put(s, "alice", "alice@wiki");
     const gw = await s.host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }));
     const first = await gw.handleCall({ name: "wiki.whoami", arguments: {} });
     expect(textOf(first)).toContain("alice@wiki");
-    const removed = cli(s, ["remove", "--upstream", "wiki", "--subject", "alice"]);
+    const removed = await cli(s, ["remove", "--upstream", "wiki", "--subject", "alice"]);
     expect(removed.status, removed.stderr).toBe(0);
     const calls = wiki.calls.length;
     const after = await gw.handleCall({ name: "wiki.whoami", arguments: {} });
@@ -843,7 +870,7 @@ describe("a credential per user kept in the vault", () => {
     for (const upstream of ["crm", "helpdesk"]) {
       const token = `op_${randomBytes(12).toString("hex")}`;
       operator.set(token, `alice@${upstream}`);
-      const r = cli(s, ["put", "--upstream", upstream, "--subject", "alice", "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
+      const r = await cli(s, ["put", "--upstream", upstream, "--subject", "alice", "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
       expect(r.status, r.stderr).toBe(0);
     }
     const scopes = "crm.me helpdesk.send";

@@ -162,13 +162,16 @@ const escapeHtml = (v: string) => v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", 
 /** the confirmation page: no script, nothing from outside, and every value escaped */
 function confirmationPage(upstream: string, subject: string, name: string | undefined, action: string, link: string): string {
   const u = escapeHtml(upstream);
-  const who = name === undefined ? `<strong>${escapeHtml(subject)}</strong>` : `<strong>${escapeHtml(name)}</strong> (<code>${escapeHtml(subject)}</code>)`;
-  const heading = escapeHtml(name === undefined ? subject : `${name} (${subject})`);
+  // <bdi>: a name that runs right to left must not change the order of the ID beside it
+  const own = (v: string) => `<bdi>${escapeHtml(v)}</bdi>`;
+  const who = name === undefined ? `<strong>${own(subject)}</strong>` : `<strong>${own(name)}</strong> (<code>${own(subject)}</code>)`;
+  const heading = name === undefined ? own(subject) : `${own(name)} (${own(subject)})`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>Give access to your account at ${u}</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.warn{border-left:4px solid #b45309;padding:.5rem 1rem;background:#fef3c7;color:#1c1917}h1{overflow-wrap:anywhere}button{font:inherit;padding:.6rem 1.2rem}</style></head><body>
 <h1>Give the AI agents of ${heading} access to your account at ${u}?</h1>
 <p>This link was made for ${who}. If you go on and sign in at ${u}, the AI agents that act for ${who} through this gateway will be able to use the account you sign in with.</p>
 <p>Go on only if you are ${who} and you asked for this link. If you do not recognise this name or ID as yours, stop.</p>
+<p>Sign in in this same browser. The link works once.</p>
 <p class="warn">Never open a link you did not ask for, and never forward this one. Someone who sends you a link may want their agents to act as you.</p>
 <form method="post" action="${escapeHtml(action)}"><input type="hidden" name="link" value="${escapeHtml(link)}"><button type="submit">Continue to ${u}</button></form>
 </body></html>
@@ -195,14 +198,18 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
     return { found, client, state };
   };
   const secureOf = (c: UpstreamOAuth) => c.pageOrigin.startsWith("https:");
-  /** one cookie for each link, so that two links confirmed in one browser do not meet. On https the browser keeps a sibling host from setting a name with the `__Host-` prefix, and the header is read as the browser wrote it: split on `; ` only, because `\s` would also match a raw 0xA0 byte that hides the prefix from the browser */
+  /** one cookie for each link, so that two links confirmed in one browser do not meet. On https the browser keeps a sibling host from setting a name with the `__Host-` prefix, and the header is read as the browser wrote it: a pair starts after `; ` only, because `\s` would also match a raw 0xA0 byte that hides the prefix from the browser (see `sameBrowser` for quotes) */
   const cookieNameOf = (c: UpstreamOAuth, state: string) => `${secureOf(c) ? "__Host-" : ""}vault-consent-${createHash("sha256").update(state).digest("hex").slice(0, 16)}`;
   const cookie = (c: UpstreamOAuth, state: string, value: string, seconds: number) => `${cookieNameOf(c, state)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${secureOf(c) ? "; Secure" : ""}`;
+  // The cookie counts only as a whole `; `-separated pair that the browser wrote. WebKit keeps a value in quotes whole, `; ` included, so a sibling host can set a cookie whose
+  // value holds a pair like ours: it is refused when the same quote mark stands before and after the pair. A parser that follows the quotes is fooled; this rule is not.
   const sameBrowser = (c: UpstreamOAuth, state: string, cookies: string | undefined) => {
-    const name = cookieNameOf(c, state);
-    const sent = cookies?.split(/; */).map((kv) => kv.split(/=(.*)/s)).find(([k]) => k === name)?.[1];
+    const found = new RegExp(`(?:^|; *)${cookieNameOf(c, state)}=([^;]*)`).exec(cookies ?? "");
+    // WebKit keeps a value in quotes whole, `; ` included: a pair between two quote marks can be part of another cookie, which a sibling host may set
+    const [before, after] = found ? [cookies!.slice(0, found.index), cookies!.slice(found.index + found[0].length)] : ["", ""];
+    if (['"', "'"].some((q) => before.includes(q) && after.includes(q))) return false;
     const want = Buffer.from(vault.consentProof(state));
-    const got = Buffer.from(sent ?? "");
+    const got = Buffer.from(found?.[1] ?? "");
     return got.length === want.length && timingSafeEqual(got, want);
   };
   return {
@@ -224,21 +231,18 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
       const code = query.get("code");
       const error = query.get("error");
       if (!state || !STATE.test(state) || (code === null && error === null)) return { status: 400, text: "This link is not valid. Ask for a new one.", log: "vault consent refused: the request has no valid state" };
-      // the browser that comes back must be the one that pressed the button on the page, or the page could be skipped
-      const pending = vault.peekConsent(state);
-      const via = pending.ok ? clients.get(pending.owner.upstream) : undefined;
-      if (pending.ok && (!via || via.redirectPath !== path)) return refused(invalid, `vault consent refused: the link is for upstream ${pending.owner.upstream}, whose redirect is another path`);
-      const stray = pending.ok && via && !sameBrowser(via, state, cookies);
-      // the link is spent in either case: the address of this page holds a live code, and it must not be opened again elsewhere
+      // every callback spends the link: its address holds a live code, and it must not be opened again elsewhere
       const taken = vault.takeConsent(state);
       if (!taken.ok) return refused(invalid, `vault consent refused: the link is ${taken.why}`);
       const { owner, verifier } = taken;
       const who = `upstream ${owner.upstream}, subject ${owner.subject}`;
-      const client = via!;
+      const client = clients.get(owner.upstream);
+      if (!client || client.redirectPath !== path) return refused(invalid, `vault consent refused: the link is for upstream ${owner.upstream}, whose redirect is another path; the link is spent`);
       // the link is spent: the cookie that tied it to this browser goes too
       const end = (a: ConsentAnswer): ConsentAnswer => ({ ...a, setCookie: cookie(client, state, "", 0) });
-      if (stray) return end({ status: 400, text: "This sign-in did not start in this browser, so nothing was stored, and this link can no longer be used. Ask for a new link, and finish it in the one browser where you press its button.", log: `vault consent refused: the browser that came back did not confirm the link for ${who}; the link is spent` });
-      if (error !== null || code === null) return end({ status: 400, text: "Consent was not given, so nothing was stored.", log: `vault consent for ${who}: the authorisation server answered ${error !== null && OAUTH_ERRORS.has(error) ? error : "an error"}` });
+      // the browser that comes back must be the one that pressed the button on the page, or the page could be skipped
+      if (!sameBrowser(client, state, cookies)) return end({ status: 400, text: "This sign-in did not start in this browser, so nothing was stored, and this link can no longer be used. Ask for a new link, and finish it in the one browser where you press its button. That browser must accept cookies from this site.", log: `vault consent refused: the browser that came back did not confirm the link for ${who}; the link is spent` });
+      if (error !== null || code === null) return end({ status: 400, text: "Consent was not given, so nothing was stored. Ask for a new link if you want to try again.", log: `vault consent for ${who}: the authorisation server answered ${error !== null && OAUTH_ERRORS.has(error) ? error : "an error"}` });
       let secret: VaultSecret;
       try {
         secret = await client.redeem(code, verifier);
