@@ -94,21 +94,26 @@ describe("a credential per user kept in the vault", () => {
   const grantCall = (s: Setup) => s.host.open(createDelegation(loadPrivateKey(join(s.fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "support-agent", scopes: ["wiki.whoami"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() })).handleCall({ name: "wiki.whoami", arguments: {} });
   const files = (dir: string) => readdirSync(dir).filter((f) => /^[0-9a-f]{64}\.json$/.test(f));
   const fileFor = (s: Setup, subject: string) => join(s.vaultDir, `${createHash("sha256").update(JSON.stringify(["wiki", as.issuer, subject])).digest("hex")}.json`);
-  /** what the page's own button does: a form post from the gateway's origin, with the link in the body */
-  const confirmLink = (link: string, headers: Record<string, string> = {}) => {
+  /** what a browser does with the page's button: it reads the page's referrer policy, sends the origin that policy allows, and keeps the cookie */
+  const confirmLink = async (link: string, headers: Record<string, string> = {}) => {
     const url = new URL(link);
-    return fetch(url.origin + url.pathname, { method: "POST", redirect: "manual", headers: { origin: url.origin, "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams({ link: url.searchParams.get("link") ?? "" }) });
+    const page = await fetch(link);
+    await page.text();
+    const origin = page.headers.get("referrer-policy") === "no-referrer" ? "null" : url.origin;
+    return fetch(url.origin + url.pathname, { method: "POST", redirect: "manual", headers: { origin, "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams({ link: url.searchParams.get("link") ?? "" }) });
   };
+  const cookieOf = (r: Response) => (r.headers.getSetCookie()[0] ?? "").split(";")[0]!;
   const consent = async (s: Setup, subject: string, account: string | undefined, extra: string[] = []) => {
     auth.signedIn = account;
     const c = cli(s, ["connect", "--upstream", "wiki", "--subject", subject, ...extra]);
     expect(c.status, c.stderr).toBe(0);
     const link = c.stdout.trim();
     const confirmed = await confirmLink(link);
+    const cookie = cookieOf(confirmed);
     const toUpstream = confirmed.headers.get("location")!;
     const toGateway = await fetch(toUpstream, { redirect: "manual" });
     const back = toGateway.headers.get("location")!;
-    return { link, toUpstream, back, stderr: c.stderr, callback: () => fetch(back) };
+    return { link, toUpstream, back, cookie, stderr: c.stderr, callback: () => fetch(back, { headers: { cookie } }) };
   };
   const serve = async (s: Setup) => {
     const logs: string[] = [];
@@ -248,15 +253,17 @@ describe("a credential per user kept in the vault", () => {
         expect(page.headers.get("location")).toBeNull();
         expect(page.headers.get("content-type")).toMatch(/^text\/html/);
         expect(page.headers.get("cache-control")).toBe("no-store");
-        expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(page.headers.get("referrer-policy")).toBe("strict-origin");
         expect(page.headers.get("x-frame-options")).toBe("DENY");
         expect(page.headers.get("x-content-type-options")).toBe("nosniff");
         const csp = page.headers.get("content-security-policy")!;
         expect(csp).toContain("default-src 'none'");
         expect(csp).toContain("frame-ancestors 'none'");
-        expect(csp).toContain(`form-action 'self' ${new URL(auth.authorizationEndpoint).origin}`);
+        // a form-action would stop the post at an authorisation endpoint that redirects to another origin
+        expect(csp).not.toContain("form-action");
         expect(csp).not.toMatch(/script-src/);
         const html = await page.text();
+        expect(html).toContain('<meta name="referrer" content="strict-origin">');
         expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;&#39;");
         expect(html).not.toContain("<script");
         expect(html).toContain("wiki");
@@ -269,6 +276,7 @@ describe("a credential per user kept in the vault", () => {
       // the link still works, once, after it was shown
       auth.signedIn = "alice@wiki";
       const confirmed = await confirmLink(link);
+      const cookie = cookieOf(confirmed);
       expect(confirmed.status).toBe(303);
       expect(confirmed.headers.get("cache-control")).toBe("no-store");
       expect(confirmed.headers.get("referrer-policy")).toBe("no-referrer");
@@ -276,7 +284,7 @@ describe("a credential per user kept in the vault", () => {
       expect(toUpstream.origin + toUpstream.pathname).toBe(auth.authorizationEndpoint);
       expect(pending(s)).toBe(1);
       const back = (await fetch(toUpstream, { redirect: "manual" })).headers.get("location")!;
-      expect((await fetch(back)).status).toBe(200);
+      expect((await fetch(back, { headers: { cookie } })).status).toBe(200);
       expect(pending(s)).toBe(0);
       expect(entries(s)).toMatchObject([{ subject: hostile, source: "consent", opens: true }]);
     }, 60_000);
@@ -300,6 +308,125 @@ describe("a credential per user kept in the vault", () => {
       expect((await confirmLink(link)).status).toBe(303);
     }, 60_000);
 
+    it("the post of the button carries the origin of the page: a policy that hides it would get the button refused", async () => {
+      const s = await setup();
+      await serve(s);
+      const link = connect(s, "alice");
+      const page = await fetch(link);
+      expect(page.headers.get("referrer-policy")).not.toBe("no-referrer");
+      // what a browser sends with a form post under no-referrer
+      expect((await confirmLink(link, { origin: "null" })).status).toBe(403);
+      expect((await confirmLink(link)).status).toBe(303);
+    }, 60_000);
+
+    it("takes the origin of the redirect URI, not the Host, so that a proxy that rewrites the Host does not break the button", async () => {
+      const s = await setup();
+      const running = await serveHttp(s.host, { port: s.port, idleMs: 60_000, log: () => {}, allowedHosts: ["gateway.example"] });
+      opened.push(running);
+      const link = new URL(connect(s, "alice"));
+      const post = (origin: string) => new Promise<number>((done, fail) => {
+        const body = new URLSearchParams({ link: link.searchParams.get("link")! }).toString();
+        const req = request({ host: "127.0.0.1", port: s.port, method: "POST", path: link.pathname, headers: { host: "gateway.example", origin, "content-type": "application/x-www-form-urlencoded", "content-length": String(body.length) } }, (res) => { res.resume(); done(res.statusCode!); });
+        req.on("error", fail);
+        req.end(body);
+      });
+      expect(await post("http://gateway.example")).toBe(403);
+      expect(await post(link.origin)).toBe(303);
+    }, 60_000);
+
+    it("a callback is stored only from the browser that pressed the button: no cookie, another link's cookie, and the right one; two links in one browser", async () => {
+      const s = await setup();
+      await serve(s);
+      const redeemed = () => auth.requests.filter((r) => r.form?.grant_type === "authorization_code").length;
+      const alice = await consent(s, "alice", "alice@wiki");
+      const bob = await consent(s, "bob", "bob@wiki");
+      expect(alice.cookie).toMatch(/^vault-consent-[0-9a-f]{16}=[A-Za-z0-9_-]+$/);
+      expect(alice.cookie.split("=")[0]).not.toBe(bob.cookie.split("=")[0]);
+      const before = redeemed();
+      // Mallory presses the button on her link and sends the address that it leads to to Alice, who has no cookie for it
+      const without = await fetch(alice.back);
+      expect(without.status).toBe(400);
+      expect(await without.text()).toContain("did not start in this browser");
+      expect((await fetch(alice.back, { headers: { cookie: bob.cookie } })).status).toBe(400);
+      expect((await fetch(alice.back, { headers: { cookie: `${alice.cookie.split("=")[0]}=${"A".repeat(43)}` } })).status).toBe(400);
+      expect(redeemed()).toBe(before);
+      expect(entries(s)).toEqual([]);
+      expect(pending(s)).toBe(2);
+      // one browser holds both cookies
+      const jar = `${alice.cookie}; ${bob.cookie}`;
+      const done = await fetch(alice.back, { headers: { cookie: jar } });
+      expect(done.status).toBe(200);
+      expect(done.headers.getSetCookie()[0]).toMatch(/^vault-consent-[0-9a-f]{16}=; .*Max-Age=0/);
+      expect((await fetch(bob.back, { headers: { cookie: jar } })).status).toBe(200);
+      expect(entries(s).map((e) => e.subject).sort()).toEqual(["alice", "bob"]);
+      expect(pending(s)).toBe(0);
+    }, 60_000);
+
+    it("the cookie is for the browser only, lasts no longer than the link, and a link refused for its cookie can still be completed", async () => {
+      const s = await setup();
+      await serve(s);
+      const link = connect(s, "alice");
+      const confirmed = await confirmLink(link);
+      const attributes = confirmed.headers.getSetCookie()[0]!;
+      expect(attributes).toMatch(/; HttpOnly/);
+      expect(attributes).toMatch(/; SameSite=Lax/);
+      expect(attributes).toMatch(/; Path=\//);
+      const age = Number(/Max-Age=(\d+)/.exec(attributes)![1]);
+      expect(age).toBeGreaterThan(800);
+      expect(age).toBeLessThanOrEqual(900);
+      expect(attributes).not.toContain("Secure");
+      auth.signedIn = "alice@wiki";
+      const back = (await fetch(confirmed.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
+      expect((await fetch(back)).status).toBe(400);
+      expect((await fetch(back, { headers: { cookie: cookieOf(confirmed) } })).status).toBe(200);
+      // the link is spent: the same cookie does nothing a second time
+      expect((await fetch(back, { headers: { cookie: cookieOf(confirmed) } })).status).toBe(400);
+    }, 60_000);
+
+    it("shows the name that the operator gave beside the ID, escaped, and refuses a name that is too long or has a control character", async () => {
+      const s = await setup();
+      await serve(s);
+      const name = `Mallory <b>"Smith"</b> & Co`;
+      const c = cli(s, ["connect", "--upstream", "wiki", "--subject", "auth0|66f1c8a2e4b0", "--name", name]);
+      expect(c.status, c.stderr).toBe(0);
+      expect(c.stderr).toContain(`names ${name} (auth0|66f1c8a2e4b0)`);
+      const html = await (await fetch(c.stdout.trim())).text();
+      expect(html).toContain("<strong>Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co</strong> (<code>auth0|66f1c8a2e4b0</code>)");
+      expect(html).toContain("<h1>Give the AI agents of Mallory &lt;b&gt;&quot;Smith&quot;&lt;/b&gt; &amp; Co (auth0|66f1c8a2e4b0) access to your account at wiki?</h1>");
+      expect(html).toContain("If you do not recognise this name or ID as yours, stop.");
+      expect(html).not.toContain("<b>");
+      for (const dir of readdirSync(join(s.vaultDir, "pending"))) expect(readFileSync(join(s.vaultDir, "pending", dir), "utf8")).not.toContain("Mallory");
+      const long = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(101)]);
+      expect(long.status).not.toBe(0);
+      expect(long.stderr).toContain("--name is at most 100 characters");
+      expect(cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(100)]).status).toBe(0);
+      const control = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "Al\u202eex\nDoe"]);
+      expect(control.status).not.toBe(0);
+      expect(control.stderr).toContain("--name is not empty and has no control characters");
+      // no name: the ID stands alone
+      expect(await (await fetch(connect(s, "alice"))).text()).toContain("<h1>Give the AI agents of alice access to your account at wiki?</h1>");
+    }, 60_000);
+
+    it("a link opened at the redirect path of another upstream shows no page", async () => {
+      const second = (c: Record<string, any>) => {
+        const other = structuredClone(c.upstreams[0]);
+        other.name = "wiki2";
+        other.tools = [{ name: "wiki2.whoami" }];
+        other.credential.vault.oauth.redirectUri = other.credential.vault.oauth.redirectUri.replace("/vault/wiki", "/vault/wiki2");
+        c.upstreams.push(other);
+      };
+      const s = await setup({ extra: second });
+      await serve(s);
+      const link = new URL(connect(s, "alice"));
+      const elsewhere = `${link.origin}/vault/wiki2?link=${link.searchParams.get("link")}`;
+      const page = await fetch(elsewhere);
+      expect(page.status).toBe(400);
+      expect(await page.text()).not.toContain("<form");
+      expect((await confirmLink(elsewhere, { origin: link.origin })).status).toBe(400);
+      expect(pending(s)).toBe(1);
+      expect((await fetch(link)).status).toBe(200);
+    }, 60_000);
+
     it("shows no confirmation for a link that is spent, expired, made up, or for another path", async () => {
       const s = await setup();
       await serve(s);
@@ -313,7 +440,7 @@ describe("a credential per user kept in the vault", () => {
         const page = await fetch(target);
         expect(page.status).toBe(400);
         expect(await page.text()).not.toContain("<form");
-        expect((await confirmLink(target)).status).toBe(400);
+        expect((await confirmLink(target, { origin: new URL(target).origin })).status).toBe(400);
       }
     }, 60_000);
   });
@@ -365,7 +492,7 @@ describe("a credential per user kept in the vault", () => {
     const both = new URL(second.back);
     both.searchParams.set("error", "access_denied");
     const mixed = redeemed();
-    expect((await fetch(both)).status).toBe(400);
+    expect((await fetch(both, { headers: { cookie: second.cookie } })).status).toBe(400);
     expect(redeemed()).toBe(mixed);
     expect(entries(s)).toEqual([]);
     // the refused link is spent as well: asking again with only the code does not redeem it

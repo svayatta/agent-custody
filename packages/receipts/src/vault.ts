@@ -3,7 +3,7 @@
 // subject) and the entry's id and source bound in as additional data, so a file copied to another owner's name does not
 // open. Files are 0600 in a 0700 directory, written whole and renamed into place. No network: the credentials come in
 // through vault-oauth.ts and the CLI, and go out through vault-oauth.ts.
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { VaultConfig } from "./config.ts";
@@ -22,7 +22,8 @@ export class VaultEntryUnreadable extends Error {}
 /** The entry's lock stayed with another holder for the whole wait. */
 export class VaultBusy extends Error {}
 
-export type ConsentTaken = { ok: true; owner: VaultOwner; verifier: string } | { ok: false; why: "unknown or used" | "expired" | "unreadable" };
+/** `name` is what the operator called the person; `expiresAt` is the link's end, in ms */
+export type ConsentTaken = { ok: true; owner: VaultOwner; verifier: string; name?: string; expiresAt: number } | { ok: false; why: "unknown or used" | "expired" | "unreadable" };
 
 export interface Vault {
   /** the entry for `owner`, or null when there is none; throws VaultEntryUnreadable for one that does not open */
@@ -37,7 +38,9 @@ export interface Vault {
   /** rewrites every entry that is not under the current key; `unreadable` names the files that do not open */
   rekey(): Promise<{ rewritten: number; current: number; unreadable: string[] }>;
   /** stores one consent link for `owner`; returns its state, of which only the hash is kept */
-  beginConsent(owner: VaultOwner, verifier: string, expiresAt: number): string;
+  beginConsent(owner: VaultOwner, verifier: string, expiresAt: number, label?: string): string;
+  /** what the browser that confirmed a link shows at the callback: a MAC of the state under the vault's current key */
+  consentProof(state: string): string;
   /** spends a consent link: the second use of a state finds nothing */
   takeConsent(state: string): ConsentTaken;
   /** the same answer as takeConsent, and the link stays as it is: a page may be read before anyone consents */
@@ -240,7 +243,7 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
       p = undefined;
     }
     if (!isObject(p) || !["upstream", "issuer", "subject", "verifier"].every((k) => isString(p[k]))) return { ok: false, why: "unreadable" };
-    return { ok: true, owner: { upstream: p.upstream as string, issuer: p.issuer as string, subject: p.subject as string }, verifier: p.verifier as string };
+    return { ok: true, owner: { upstream: p.upstream as string, issuer: p.issuer as string, subject: p.subject as string }, verifier: p.verifier as string, ...(isString(p.name) ? { name: p.name } : {}), expiresAt: Date.parse(sealed.expiresAt) };
   };
 
   const files = (d: string) => readdirSync(d).filter((n) => ENTRY_NAME.test(n));
@@ -303,7 +306,7 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
       }
       return { rewritten, current: currentCount, unreadable };
     },
-    beginConsent(owner, verifier, expiresAt) {
+    beginConsent(owner, verifier, expiresAt, label) {
       for (const name of files(pendingDir)) {
         try {
           const h = JSON.parse(readFileSync(join(pendingDir, name), "utf8")) as { expiresAt?: unknown };
@@ -315,7 +318,7 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
       const state = randomBytes(32).toString("base64url");
       const name = sha256hex(state);
       const at = new Date(expiresAt).toISOString();
-      const sealed = seal(JSON.stringify({ ...owner, verifier }), consentAad(name, at));
+      const sealed = seal(JSON.stringify({ ...owner, verifier, ...(label !== undefined ? { name: label } : {}) }), consentAad(name, at));
       const fd = openSync(join(pendingDir, `${name}.json`), "wx", 0o600);
       try {
         writeSync(fd, JSON.stringify({ v: 1, expiresAt: at, ...sealed }));
@@ -355,6 +358,9 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
         return { ok: false, why: "unknown or used" };
       }
       return openPending(name, text);
+    },
+    consentProof(state) {
+      return createHmac("sha256", keys.get(currentId)!).update("agent-custody vault consent browser\n").update(state).digest("base64url");
     },
     pending() {
       return files(pendingDir).length;

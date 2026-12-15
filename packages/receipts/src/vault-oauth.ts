@@ -1,7 +1,7 @@
 // A user's consent at an upstream's own authorisation server (authorization code with PKCE) into the vault, and the
 // use of a vaulted credential: read on every call, refreshed shortly before it expires. Every request to a token
 // endpoint goes through `postTokenForm`: a timeout, no redirect, a capped answer, and only fixed reasons in an error.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { VaultOAuthConfig } from "./config.ts";
 import { BEARER, EARLY_MS, OAUTH_ERRORS, formEncoded, postTokenForm, type CredentialRecord } from "./token-exchange.ts";
 import { VaultBusy, VaultEntryUnreadable, type Vault, type VaultOwner, type VaultSecret } from "./vault.ts";
@@ -13,8 +13,8 @@ export interface UpstreamOAuth {
   upstream: string;
   /** the path of the redirect URI, where the gateway over HTTP serves the callback */
   redirectPath: string;
-  /** the origin of the authorisation endpoint, where the confirm button sends the browser */
-  authorizationOrigin: string;
+  /** the origin of the redirect URI: the origin of the gateway as the browser knows it, and of the page's form post */
+  pageOrigin: string;
   /** the URL at the authorisation endpoint that a confirmed link goes to */
   authorizationUrl(state: string, verifier: string): string;
   timeoutMs: number;
@@ -44,8 +44,8 @@ export function upstreamOAuth(upstream: string, cfg: VaultOAuthConfig, resource:
   return {
     upstream,
     redirectPath: new URL(cfg.redirectUri).pathname,
-    authorizationOrigin: new URL(cfg.authorizationEndpoint).origin,
-    authorizationUrl: (state, verifier) => authorizationUrlFor(cfg, state, createHash("sha256").update(verifier).digest("base64url"), resource),
+    pageOrigin: new URL(cfg.redirectUri).origin,
+    authorizationUrl: (state, verifier) => authorizationUrlFor(cfg, state, challengeOf(verifier), resource),
     timeoutMs: cfg.timeoutMs,
     redeem: (code, verifier) => ask({ grant_type: "authorization_code", code, redirect_uri: cfg.redirectUri, code_verifier: verifier }),
     refresh: (refreshToken) => ask({ grant_type: "refresh_token", refresh_token: refreshToken }),
@@ -67,10 +67,8 @@ export function authorizationUrlFor(cfg: VaultOAuthConfig, state: string, challe
   return url.toString();
 }
 
-export function pkcePair(): { verifier: string; challenge: string } {
-  const verifier = randomBytes(32).toString("base64url");
-  return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") };
-}
+export const newVerifier = (): string => randomBytes(32).toString("base64url");
+const challengeOf = (verifier: string): string => createHash("sha256").update(verifier).digest("base64url");
 
 /** What the vault gives a call: the caller's own token for an upstream, or an error whose message is a fixed text. */
 export function createVaultCredentials(vault: Vault, clients: ReadonlyMap<string, UpstreamOAuth>, now: () => number = () => Date.now()) {
@@ -140,33 +138,37 @@ export interface ConsentAnswer {
   /** a line for the operator; it holds nothing of the query or the form */
   log: string;
   html?: true;
-  /** the origin that the page's form may send the browser to, for its content-security-policy */
-  formOrigin?: string;
   /** where a confirmed link sends the browser */
   location?: string;
+  /** a Set-Cookie value: the one that ties the callback to the browser that confirmed, or its removal */
+  setCookie?: string;
 }
 
 export interface VaultConsent {
   /** the paths of the callbacks: one for each upstream that takes a user's consent */
   paths: ReadonlySet<string>;
-  /** the page that a link opens: it names the upstream and the subject and asks for a confirmation, and spends nothing; never throws */
+  /** the origin that a confirmation of this path must come from: the origin of that upstream's redirect URI */
+  originOf(path: string): string | undefined;
+  /** the page that a link opens: it names the upstream and the person and asks for a confirmation, and spends nothing; never throws */
   page(path: string, query: URLSearchParams): ConsentAnswer;
   /** the confirmation: sends the browser to the upstream's authorisation server, and spends nothing either; never throws */
   confirm(path: string, form: URLSearchParams): ConsentAnswer;
-  /** completes a consent link; never throws. `text` is the page, `log` a line for the operator, and neither holds anything of the query */
-  complete(path: string, query: URLSearchParams): Promise<ConsentAnswer>;
+  /** completes a consent link, for the browser that sent `cookies` (the Cookie header); never throws. `text` is the page, `log` a line for the operator, and neither holds anything of the query */
+  complete(path: string, query: URLSearchParams, cookies: string | undefined): Promise<ConsentAnswer>;
 }
 
 const escapeHtml = (v: string) => v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 /** the confirmation page: no script, nothing from outside, and every value escaped */
-function confirmationPage(upstream: string, subject: string, action: string, link: string): string {
-  const [u, who] = [escapeHtml(upstream), escapeHtml(subject)];
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Connect your account at ${u}</title>
+function confirmationPage(upstream: string, subject: string, name: string | undefined, action: string, link: string): string {
+  const u = escapeHtml(upstream);
+  const who = name === undefined ? `<strong>${escapeHtml(subject)}</strong>` : `<strong>${escapeHtml(name)}</strong> (<code>${escapeHtml(subject)}</code>)`;
+  const heading = escapeHtml(name === undefined ? subject : `${name} (${subject})`);
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>Give access to your account at ${u}</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.warn{border-left:4px solid #b45309;padding:.5rem 1rem;background:#fef3c7;color:#1c1917}button{font:inherit;padding:.6rem 1.2rem}</style></head><body>
-<h1>Connect your account at ${u}</h1>
-<p>This link was made for <strong>${who}</strong>. If you go on and sign in at ${u}, the AI agents that act for <strong>${who}</strong> through this gateway will be able to use the account you sign in with.</p>
-<p>Go on only if you are <strong>${who}</strong> and you asked for this link.</p>
+<h1>Give the AI agents of ${heading} access to your account at ${u}?</h1>
+<p>This link was made for ${who}. If you go on and sign in at ${u}, the AI agents that act for ${who} through this gateway will be able to use the account you sign in with.</p>
+<p>Go on only if you are ${who} and you asked for this link. If you do not recognise this name or ID as yours, stop.</p>
 <p class="warn">Never open a link you did not ask for, and never forward this one. Someone who sends you a link may want their agents to act as you.</p>
 <form method="post" action="${escapeHtml(action)}"><input type="hidden" name="link" value="${escapeHtml(link)}"><button type="submit">Continue to ${u}</button></form>
 </body></html>
@@ -192,41 +194,60 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
     if (!client || client.redirectPath !== path) return refused(invalid, `vault consent refused: the link is for upstream ${found.owner.upstream}, whose redirect is another path`);
     return { found, client, state };
   };
+  const secureOf = (c: UpstreamOAuth) => c.pageOrigin.startsWith("https:");
+  /** one cookie for each link, so that two links confirmed in one browser do not meet; `__Host-` on https keeps a sibling host from planting it */
+  const cookieNameOf = (c: UpstreamOAuth, state: string) => `${secureOf(c) ? "__Host-" : ""}vault-consent-${createHash("sha256").update(state).digest("hex").slice(0, 16)}`;
+  const cookie = (c: UpstreamOAuth, state: string, value: string, seconds: number) => `${cookieNameOf(c, state)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${secureOf(c) ? "; Secure" : ""}`;
+  const sameBrowser = (c: UpstreamOAuth, state: string, cookies: string | undefined) => {
+    const name = cookieNameOf(c, state);
+    const sent = cookies?.split(/;\s*/).map((kv) => kv.split(/=(.*)/s)).find(([k]) => k === name)?.[1];
+    const want = Buffer.from(vault.consentProof(state));
+    const got = Buffer.from(sent ?? "");
+    return got.length === want.length && timingSafeEqual(got, want);
+  };
   return {
     paths,
+    originOf: (path) => [...clients.values()].find((c) => c.redirectPath === path)?.pageOrigin,
     page(path, query) {
       const l = linkFor(path, query.get("link"));
       if ("status" in l) return l;
-      return { status: 200, html: true, text: confirmationPage(l.found.owner.upstream, l.found.owner.subject, path, l.state), formOrigin: l.client.authorizationOrigin, log: `vault consent: showed the page for upstream ${l.found.owner.upstream}, subject ${l.found.owner.subject}` };
+      return { status: 200, html: true, text: confirmationPage(l.found.owner.upstream, l.found.owner.subject, l.found.name, path, l.state), log: `vault consent: showed the page for upstream ${l.found.owner.upstream}, subject ${l.found.owner.subject}` };
     },
     confirm(path, form) {
       const l = linkFor(path, form.get("link"));
       if ("status" in l) return l;
-      return { status: 303, text: "", location: l.client.authorizationUrl(l.state, l.found.verifier), log: `vault consent: upstream ${l.found.owner.upstream}, subject ${l.found.owner.subject} confirmed, sent to the authorisation server` };
+      const seconds = Math.max(1, Math.ceil((l.found.expiresAt - Date.now()) / 1000));
+      return { status: 303, text: "", location: l.client.authorizationUrl(l.state, l.found.verifier), setCookie: cookie(l.client, l.state, vault.consentProof(l.state), seconds), log: `vault consent: upstream ${l.found.owner.upstream}, subject ${l.found.owner.subject} confirmed, sent to the authorisation server` };
     },
-    async complete(path, query) {
+    async complete(path, query, cookies) {
       const state = query.get("state");
       const code = query.get("code");
       const error = query.get("error");
       if (!state || !STATE.test(state) || (code === null && error === null)) return { status: 400, text: "This link is not valid. Ask for a new one.", log: "vault consent refused: the request has no valid state" };
+      // the browser that comes back must be the one that pressed the button on the page, or the page could be skipped
+      const pending = vault.peekConsent(state);
+      const via = pending.ok ? clients.get(pending.owner.upstream) : undefined;
+      if (pending.ok && (!via || via.redirectPath !== path)) return refused(invalid, `vault consent refused: the link is for upstream ${pending.owner.upstream}, whose redirect is another path`);
+      if (pending.ok && via && !sameBrowser(via, state, cookies)) return refused("This sign-in did not start in this browser, so nothing was stored. Open your own link in this browser and press the button there.", `vault consent refused: the browser that came back did not confirm the link for upstream ${pending.owner.upstream}, subject ${pending.owner.subject}`);
       const taken = vault.takeConsent(state);
-      if (!taken.ok) return { status: 400, text: invalid, log: `vault consent refused: the link is ${taken.why}` };
+      if (!taken.ok) return refused(invalid, `vault consent refused: the link is ${taken.why}`);
       const { owner, verifier } = taken;
       const who = `upstream ${owner.upstream}, subject ${owner.subject}`;
-      const client = clients.get(owner.upstream);
-      if (!client || client.redirectPath !== path) return { status: 400, text: invalid, log: `vault consent refused: the link is for upstream ${owner.upstream}, whose redirect is another path` };
-      if (error !== null || code === null) return { status: 400, text: "Consent was not given, so nothing was stored.", log: `vault consent for ${who}: the authorisation server answered ${error !== null && OAUTH_ERRORS.has(error) ? error : "an error"}` };
+      const client = via!;
+      // the link is spent: the cookie that tied it to this browser goes too
+      const end = (a: ConsentAnswer): ConsentAnswer => ({ ...a, setCookie: cookie(client, state, "", 0) });
+      if (error !== null || code === null) return end({ status: 400, text: "Consent was not given, so nothing was stored.", log: `vault consent for ${who}: the authorisation server answered ${error !== null && OAUTH_ERRORS.has(error) ? error : "an error"}` });
       let secret: VaultSecret;
       try {
         secret = await client.redeem(code, verifier);
       } catch (e) {
-        return { status: 502, text: "The upstream did not issue a credential, so nothing was stored. Ask for a new link.", log: `vault consent for ${who} failed: ${e instanceof TokenFailure ? e.message : "an error"}` };
+        return end({ status: 502, text: "The upstream did not issue a credential, so nothing was stored. Ask for a new link.", log: `vault consent for ${who} failed: ${e instanceof TokenFailure ? e.message : "an error"}` });
       }
       try {
         const entry = await vault.locked(owner, 10_000, () => vault.write(owner, "consent", secret));
-        return { status: 200, text: `Done. Your credential for ${owner.upstream} is stored for ${owner.subject}. You can close this page.`, log: `vault: stored a credential for ${who}, by consent (entry ${entry.id})` };
+        return end({ status: 200, text: `Done. Your credential for ${owner.upstream} is stored for ${owner.subject}. You can close this page.`, log: `vault: stored a credential for ${who}, by consent (entry ${entry.id})` });
       } catch {
-        return { status: 500, text: "The credential could not be stored. Ask for a new link.", log: `vault consent for ${who} failed: the entry could not be written` };
+        return end({ status: 500, text: "The credential could not be stored. Ask for a new link.", log: `vault consent for ${who} failed: the entry could not be written` });
       }
     },
   };

@@ -5,15 +5,17 @@ import { parseArgs } from "node:util";
 import { loadConfig, type GatewayConfig, type VaultOAuthConfig } from "./config.ts";
 import { BEARER } from "./token-exchange.ts";
 import { openVault, type VaultOwner } from "./vault.ts";
-import { pkcePair } from "./vault-oauth.ts";
+import { newVerifier } from "./vault-oauth.ts";
 
 export const VAULT_USAGE = `usage: agent-custody vault <command> --config <gateway.json>
   put     --upstream <name> --subject <sub> --value-env NAME   store the token in that environment variable for the user
-  connect --upstream <name> --subject <sub> [--expires 15m]    print a single-use link for the user's consent at the upstream
+  connect --upstream <name> --subject <sub> [--name "Alex Doe"] [--expires 15m]
+                                                               print a single-use link for the user's consent at the upstream
   list    [--json]                                             the entries: owners, sources, times; never a value
   remove  --upstream <name> --subject <sub>                    delete the user's entry
   rekey                                                        rewrite every entry under the current key`;
 
+const MAX_NAME_LENGTH = 100;
 const DEFAULT_LINK_SECONDS = 15 * 60;
 const MAX_LINK_SECONDS = 24 * 3600;
 
@@ -23,6 +25,12 @@ function linkSeconds(text: string): number {
   const seconds = Number(m[1]) * { s: 1, m: 60, h: 3600 }[m[2] as "s" | "m" | "h"];
   if (seconds > MAX_LINK_SECONDS) throw new Error("--expires is at most 24h");
   return seconds;
+}
+
+function linkName(text: string): string {
+  if ([...text].length > MAX_NAME_LENGTH) throw new Error(`--name is at most ${MAX_NAME_LENGTH} characters`);
+  if (!text.trim() || /[\p{C}\p{Zl}\p{Zp}]/u.test(text)) throw new Error("--name is not empty and has no control characters");
+  return text;
 }
 
 /** the upstream named, with its vault block, and whose credential it is */
@@ -41,7 +49,7 @@ export async function vaultCommand(args: string[]): Promise<number> {
     console.error(VAULT_USAGE);
     return 2;
   }
-  const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, upstream: { type: "string" }, subject: { type: "string" }, "value-env": { type: "string" }, expires: { type: "string" }, json: { type: "boolean" } } });
+  const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, upstream: { type: "string" }, subject: { type: "string" }, "value-env": { type: "string" }, expires: { type: "string" }, name: { type: "string" }, json: { type: "boolean" } } });
   const need = (...flags: string[]) => {
     if (!flags.every((f) => (values as Record<string, unknown>)[f])) throw new Error(`vault ${sub} needs ${flags.map((f) => `--${f}`).join(", ").replace(/, ([^,]*)$/, ", and $1")}`);
   };
@@ -63,13 +71,13 @@ export async function vaultCommand(args: string[]): Promise<number> {
       const { owner, oauth } = vaultedUpstream(cfg, values.upstream!, values.subject!);
       if (!oauth) throw new Error(`upstream ${owner.upstream} has no credential.vault.oauth in the config, so a user cannot consent to it; use vault put`);
       const seconds = values.expires ? linkSeconds(values.expires) : DEFAULT_LINK_SECONDS;
-      const { verifier } = pkcePair();
+      const verifier = newVerifier();
       const until = Date.now() + seconds * 1000;
-      const state = vault.beginConsent(owner, verifier, until);
+      const state = vault.beginConsent(owner, verifier, until, values.name === undefined ? undefined : linkName(values.name));
       const link = new URL(oauth.redirectUri);
       link.searchParams.set("link", state);
       console.log(link.toString());
-      console.error(`send this link to ${owner.subject} only, and tell them to open only a link they asked for and never to forward it: the page it opens names ${owner.subject} and asks for a confirmation, and whoever confirms and signs in at ${owner.upstream} binds that account to ${owner.subject} in this gateway's vault. It works once, until ${new Date(until).toISOString()}.`);
+      console.error(`send this link to ${owner.subject} only, and tell them to open only a link they asked for and never to forward it: the page it opens names ${values.name === undefined ? owner.subject : `${values.name} (${owner.subject})`} and asks for a confirmation, and whoever confirms and signs in at ${owner.upstream} binds that account to ${owner.subject} in this gateway's vault. It works once, until ${new Date(until).toISOString()}.`);
       return 0;
     }
     case "list": {
