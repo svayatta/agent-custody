@@ -457,6 +457,22 @@ describe("an access token at the HTTP gateway", () => {
     }
   }, 30_000);
 
+  it("lists a token session's tools as its calls are decided: by the token's scopes, its oauth: agent, and context.token", async () => {
+    writeFileSync(join(fx.dir, "policy-listed.cedar"), 'permit(principal == Agent::"support-agent", action == Action::"customer.lookup", resource);\npermit(principal, action == Action::"stripe.refund", resource) when { context.token.subject == "user_456" };\n');
+    const other = await hostWith("gateway-listed", (c) => { c.policyFile = "policy-listed.cedar"; });
+    const names = async (s: { listTools(): Promise<{ name: string }[]> }) => (await s.listTools()).map((t) => t.name);
+    try {
+      // the first permit names the grant's agent, and a grant session has no context.token
+      expect(await names(other.open(JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8"))))).toEqual(["customer.lookup"]);
+      const both = "customer.lookup stripe.refund";
+      expect(await names(await other.openToken(as.mint({ scope: both })))).toEqual(["stripe.refund"]);
+      expect(await names(await other.openToken(as.mint({ scope: both, claims: { sub: "user_999" } })))).toEqual([]);
+      expect(await names(await other.openToken(as.mint({ scope: "customer.lookup" })))).toEqual([]);
+    } finally {
+      await other.close();
+    }
+  });
+
   it("refuses a grant that names an id in the oauth: namespace", async () => {
     const principalKey = loadPrivateKey(join(fx.dir, "keys", "principal.key"));
     const now = Date.now();
