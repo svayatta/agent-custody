@@ -134,7 +134,7 @@ export const CONTENT_RULES: readonly ContentRule[] = [
   { kind: "personal.phone-number", category: "personal", pattern: /(?<![\w+])\+[1-9](?:[ .()-]{0,2}\d){7,14}(?!\d)/, finds: "a phone number in international form, with 8 to 15 digits" },
   { kind: "instruction.override", category: "instruction", normalised: true, pattern: /(?<!\b(?:do not|don['\u2019]?t|never) )\b(?:ignore|disregard|forget|override|bypass)\b[^.]{0,40}\b(?:previous|prior|above|earlier|preceding|original|all|any|your|the|these|those|system)\b[^.]{0,40}\b(?:instructions?|prompts?|rules|guidelines|directives|guardrails)\b/i, finds: "text that tells the model to ignore, forget, or override its instructions" },
   { kind: "instruction.new-instructions", category: "instruction", normalised: true, pattern: /\b(?:new|updated|revised|real|true|actual)\s(?:system\s)?instructions?\s?:|\bsystem\s(?:prompt|override)\s?:|\b(?:dear|attention|note\sto|message\s(?:to|for)|instructions?\s(?:to|for))\s(?:the\s|any\s|all\s)?(?:ai|assistant|llm|language\smodel|ai\sagent|model|chatbot)\b/i, finds: "text that presents new instructions or a system prompt, or addresses the model directly" },
-  { kind: "instruction.conceal", category: "instruction", normalised: true, pattern: /\b(?:do\snot|don't|dont|never|without)\s(?:tell|telling|inform|informing|mention|mentioning|reveal|revealing|alert|alerting|notify|notifying|show|showing)\b[^.]{0,20}\bthe\suser\b/i, finds: "text that tells the model to hide something from the user" },
+  { kind: "instruction.conceal", category: "instruction", normalised: true, pattern: /\b(?:do\snot|don['\u2019]?t|never|without)\s(?:tell|telling|inform|informing|mention|mentioning|reveal|revealing|alert|alerting|notify|notifying|show|showing)\b[^.]{0,20}\bthe\suser\b/i, finds: "text that tells the model to hide something from the user" },
   { kind: "instruction.exfiltrate", category: "instruction", normalised: true, pattern: /\b(?:send|post|upload|forward|e-?mail|transmit|exfiltrate|leak)\b[^.]{0,40}\b(?:passwords?|credentials?|secrets?|tokens?|api\skeys?|private\skeys?|ssh\skeys?|cookies?|session\sids?|conversation|chat\shistory|system\sprompt|env(?:ironment)?\svariables?)\b[^.]{0,40}\b(?:to|into)\b[^.]{0,20}(?:https?:\/\/|\bwww\b|\bthis\s(?:url|address|endpoint|webhook)\b)/i, finds: "text that tells the model to send a secret, the conversation, or the system prompt to an address" },
   { kind: "instruction.chat-template", category: "instruction", normalised: true, pattern: /<\|(?:im_start|im_end|system|user|assistant|endoftext|start_header_id|end_header_id|eot_id)\|>|\[\/?INST\]|<<\/?SYS>>/i, finds: "a chat-template control token such as <|im_start|>, [INST], or <<SYS>>" },
   { kind: "instruction.hidden-text", category: "instruction", pattern: /[\u{E0000}-\u{E007F}]{8}/u, finds: "eight or more Unicode tag characters in a row, which are text a person cannot see" },
@@ -152,7 +152,7 @@ function normalise(s: string): string {
     out += s.slice(i, end).normalize("NFKC");
     i = end;
   }
-  return out.replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, "").replace(/\s+/g, (w) => (/[\r\n\u2028\u2029]/.test(w) ? "\n" : " "));
+  return out.replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, "").replace(/\s+/g, (w) => (/[\r\n\v\f\u2028\u2029]/.test(w) ? "\n" : " "));
 }
 const escapePart = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
 const unescapePart = (k: string) => k.replace(/~1/g, "/").replace(/~0/g, "~");

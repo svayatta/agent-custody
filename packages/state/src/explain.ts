@@ -201,9 +201,16 @@ export function formatExplain(pack: ActionPack, verification: VerifyResult | nul
     const v = f as { value?: { complete?: unknown; kinds?: unknown; findings?: unknown } } | undefined;
     if (!v) return "";
     const value = v.value;
-    if (!value || typeof value !== "object" || !Array.isArray(value.kinds) || !Array.isArray(value.findings)) return `${what}: withheld under the capture rule`;
+    if (Object.hasOwn(v, "$custody") || (value && typeof value === "object" && Object.hasOwn(value, "$custody"))) return `${what}: withheld under the capture rule`;
+    if (!value || typeof value !== "object") return `${what}: cannot be read`;
+    if (!Array.isArray(value.kinds) || !Array.isArray(value.findings)) return `${what}: cannot be read`;
     const places = value.findings.flatMap((x) => (x && typeof x === "object" && typeof (x as { kind?: unknown }).kind === "string" && typeof (x as { at?: unknown }).at === "string" ? [`${(x as { kind: string }).kind} at ${(x as { at: string }).at || "(the whole value)"}`] : []));
-    const list = places.length ? places.join("; ") : value.kinds.filter((x) => typeof x === "string").join(", ");
+    // a kind that the listing leaves out (past the limit) is still said
+    const listed = new Set(value.findings.map((x) => (x as { kind?: unknown } | null)?.kind));
+    const unplaced = value.kinds.filter((x) => typeof x === "string" && !listed.has(x));
+    const odd = value.kinds.length > 0 && value.kinds.every((x) => typeof x !== "string");
+    const list = [...places, ...unplaced].join("; ");
+    if (!list && odd) return `${what}: cannot be read`;
     return `${what}: ${list || "nothing found"}${value.complete === false ? " (checked in part: a limit stopped the reading or the listing)" : ""}`;
   };
   const rpFacts = (p.resultPolicy as { facts?: Record<string, unknown> } | undefined)?.facts;

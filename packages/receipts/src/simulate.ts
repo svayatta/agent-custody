@@ -333,7 +333,7 @@ export function formatSimulation(report: SimulationReport): string {
       lines.push(`  ${receiptId}: ${change.previous.decision} -> ${change.proposed.decision}`);
     }
   }
-  if (report.withoutFindings) lines.push("", `${report.withoutFindings} receipt(s) had no content-check findings to read (made without the checks, or the findings are withheld and the draft does not name them): a rule that reads findings was not tested on them.`);
+  if (report.withoutFindings) lines.push("", `${report.withoutFindings} receipt(s) had no content-check findings to read (made without the checks, made when an engine gave no verdict, or the findings are withheld and the draft does not name them): a rule that reads findings was not tested on them.`);
   for (const skipped of report.skipped) lines.push(`SKIPPED ${skipped.receiptId} (${skipped.tool}): ${skipped.reason}`);
   lines.push("", report.complete ? "RESULT: COMPLETE" : "RESULT: INCOMPLETE");
   return lines.join("\n");

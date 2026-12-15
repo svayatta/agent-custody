@@ -68,6 +68,16 @@ describe("explain a receipt", () => {
     st2.predicate.resultPolicy = { decision: "allow", reasons: [], errors: [], policyDigest: "0".repeat(64), provenance: "observed", outcome: "delivered", facts: { resultFindings: { tool: "gateway.content-checks", args: {}, value: { complete: true, kinds: ["secret.jwt"], findings: [{ kind: "secret.jwt", at: "/token" }, null, 7, { kind: 1 }] }, provenance: "observed" } } };
     onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
     expect(formatExplain(onResult, null, true)).toMatch(/WHAT THE CHECKS FOUND\s+arguments: personal.email-address at \/value; result: secret.jwt at \/token/);
+    // a kind that has no listed place is still said, and a value that cannot be read says so and does not say "nothing found"
+    st2.predicate.resultPolicy.facts.resultFindings.value = { complete: false, kinds: ["personal.email-address", "secret.jwt"], findings: [{ kind: "personal.email-address", at: "/a" }] };
+    onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+    expect(formatExplain(onResult, null, true)).toMatch(/result: personal.email-address at \/a; secret.jwt \(checked in part/);
+    for (const bad of [{ kinds: [null], findings: [] }, { kinds: "x" }, "text"]) {
+      st2.predicate.resultPolicy.facts.resultFindings.value = bad;
+      onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+      const line = formatExplain(onResult, null, true).match(/result: [^\n]*/)?.[0];
+      expect(line, JSON.stringify(bad)).toBe("result: cannot be read");
+    }
     st2.predicate.resultPolicy.facts = { $custody: "withheld", sha256: "0".repeat(64) };
     onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
     expect(formatExplain(onResult, null, true)).toMatch(/result: withheld under the capture rule/);

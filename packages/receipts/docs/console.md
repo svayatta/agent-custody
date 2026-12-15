@@ -79,7 +79,7 @@ Every route except `GET /` (the page) and `GET /healthz` needs `Authorization: B
 | `POST /api/check` `{ connect? }` | the check; `connect` starts the upstreams |
 | `GET /api/policy` | the policy text, its digest, and the earlier versions kept |
 | `POST /api/policy/validate` `{ text }` | does Cedar parse it, which things need confirming (`issues`), and the policy check's findings against the configured tools (`check`, as `{ level, check, message }`); `409` for a gateway that asks an AuthZEN service, as for reading and saving the policy |
-| `POST /api/policy/simulate` `{ text }` | replay up to 1,000 verified receipts against it; the report counts reconciliation receipts (provider reads, no policy decision) in `reconciliations`, apart from `evaluated` |
+| `POST /api/policy/simulate` `{ text }` | replay up to 1,000 verified receipts against it; the report counts reconciliation receipts (provider reads, no policy decision) in `reconciliations`, apart from `evaluated`, and `withoutFindings` counts the receipts that had no content-check findings to read (made without the checks, made when an engine gave no verdict, or with the findings withheld while the draft does not name them); the page says that a rule that reads findings was not tested on them |
 | `PUT /api/policy` `{ text, expectDigest, confirm? }` | save it; `400` unless `confirm` is true when the policy has an issue, or a `check` finding that is an error or a warning, that the validate route reported; the audit entry's `confirmed` lists them; `409` if the file changed |
 | `POST /api/grants/inspect` `{ grant }` | status, agent, scopes, window, digest |
 | `POST /api/grants/revoke` `{ grant }` | add its digest to the revocation file |
