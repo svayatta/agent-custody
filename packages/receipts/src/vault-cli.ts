@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { loadConfig, type GatewayConfig, type VaultOAuthConfig } from "./config.ts";
 import { BEARER } from "./token-exchange.ts";
 import { openVault, type VaultOwner } from "./vault.ts";
-import { authorizationUrlFor, pkcePair } from "./vault-oauth.ts";
+import { pkcePair } from "./vault-oauth.ts";
 
 export const VAULT_USAGE = `usage: agent-custody vault <command> --config <gateway.json>
   put     --upstream <name> --subject <sub> --value-env NAME   store the token in that environment variable for the user
@@ -26,13 +26,13 @@ function linkSeconds(text: string): number {
 }
 
 /** the upstream named, with its vault block, and whose credential it is */
-function vaultedUpstream(cfg: GatewayConfig, name: string, subject: string): { owner: VaultOwner; oauth: VaultOAuthConfig | undefined; url: string | undefined } {
+function vaultedUpstream(cfg: GatewayConfig, name: string, subject: string): { owner: VaultOwner; oauth: VaultOAuthConfig | undefined } {
   const list = cfg.upstreams ?? (cfg.upstream ? [{ name: "upstream", ...cfg.upstream }] : []);
   const u = list.find((x) => ("name" in x ? x.name : "upstream") === name);
   if (!u) throw new Error(`the config has no upstream named ${name}`);
   const credential = "rest" in u ? u.rest.credential : "a2a" in u ? u.a2a.credential : "url" in u ? u.credential : undefined;
   if (!credential?.vault) throw new Error(`upstream ${name} has no credential.vault in the config`);
-  return { owner: { upstream: name, issuer: cfg.oauth!.issuer, subject }, oauth: credential.vault.oauth, url: "url" in u ? u.url : undefined };
+  return { owner: { upstream: name, issuer: cfg.oauth!.issuer, subject }, oauth: credential.vault.oauth };
 }
 
 export async function vaultCommand(args: string[]): Promise<number> {
@@ -60,14 +60,16 @@ export async function vaultCommand(args: string[]): Promise<number> {
       return 0;
     }
     case "connect": {
-      const { owner, oauth, url } = vaultedUpstream(cfg, values.upstream!, values.subject!);
+      const { owner, oauth } = vaultedUpstream(cfg, values.upstream!, values.subject!);
       if (!oauth) throw new Error(`upstream ${owner.upstream} has no credential.vault.oauth in the config, so a user cannot consent to it; use vault put`);
       const seconds = values.expires ? linkSeconds(values.expires) : DEFAULT_LINK_SECONDS;
-      const { verifier, challenge } = pkcePair();
+      const { verifier } = pkcePair();
       const until = Date.now() + seconds * 1000;
       const state = vault.beginConsent(owner, verifier, until);
-      console.log(authorizationUrlFor(oauth, state, challenge, oauth.resource ?? url));
-      console.error(`send this link to ${owner.subject} only, and tell them to open only a link they asked for and never to forward it: whoever opens it and signs in at ${owner.upstream} binds that account to ${owner.subject} in this gateway's vault. It works once, until ${new Date(until).toISOString()}.`);
+      const link = new URL(oauth.redirectUri);
+      link.searchParams.set("link", state);
+      console.log(link.toString());
+      console.error(`send this link to ${owner.subject} only, and tell them to open only a link they asked for and never to forward it: the page it opens names ${owner.subject} and asks for a confirmation, and whoever confirms and signs in at ${owner.upstream} binds that account to ${owner.subject} in this gateway's vault. It works once, until ${new Date(until).toISOString()}.`);
       return 0;
     }
     case "list": {

@@ -13,6 +13,10 @@ export interface UpstreamOAuth {
   upstream: string;
   /** the path of the redirect URI, where the gateway over HTTP serves the callback */
   redirectPath: string;
+  /** the origin of the authorisation endpoint, where the confirm button sends the browser */
+  authorizationOrigin: string;
+  /** the URL at the authorisation endpoint that a confirmed link goes to */
+  authorizationUrl(state: string, verifier: string): string;
   timeoutMs: number;
   redeem(code: string, verifier: string): Promise<VaultSecret>;
   refresh(refreshToken: string): Promise<VaultSecret>;
@@ -40,6 +44,8 @@ export function upstreamOAuth(upstream: string, cfg: VaultOAuthConfig, resource:
   return {
     upstream,
     redirectPath: new URL(cfg.redirectUri).pathname,
+    authorizationOrigin: new URL(cfg.authorizationEndpoint).origin,
+    authorizationUrl: (state, verifier) => authorizationUrlFor(cfg, state, createHash("sha256").update(verifier).digest("base64url"), resource),
     timeoutMs: cfg.timeoutMs,
     redeem: (code, verifier) => ask({ grant_type: "authorization_code", code, redirect_uri: cfg.redirectUri, code_verifier: verifier }),
     refresh: (refreshToken) => ask({ grant_type: "refresh_token", refresh_token: refreshToken }),
@@ -127,11 +133,44 @@ export function createVaultCredentials(vault: Vault, clients: ReadonlyMap<string
   };
 }
 
+export interface ConsentAnswer {
+  status: number;
+  /** the page: HTML when `html` is set, plain text otherwise */
+  text: string;
+  /** a line for the operator; it holds nothing of the query or the form */
+  log: string;
+  html?: true;
+  /** the origin that the page's form may send the browser to, for its content-security-policy */
+  formOrigin?: string;
+  /** where a confirmed link sends the browser */
+  location?: string;
+}
+
 export interface VaultConsent {
   /** the paths of the callbacks: one for each upstream that takes a user's consent */
   paths: ReadonlySet<string>;
+  /** the page that a link opens: it names the upstream and the subject and asks for a confirmation, and spends nothing; never throws */
+  page(path: string, query: URLSearchParams): ConsentAnswer;
+  /** the confirmation: sends the browser to the upstream's authorisation server, and spends nothing either; never throws */
+  confirm(path: string, form: URLSearchParams): ConsentAnswer;
   /** completes a consent link; never throws. `text` is the page, `log` a line for the operator, and neither holds anything of the query */
-  complete(path: string, query: URLSearchParams): Promise<{ status: number; text: string; log: string }>;
+  complete(path: string, query: URLSearchParams): Promise<ConsentAnswer>;
+}
+
+const escapeHtml = (v: string) => v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/** the confirmation page: no script, nothing from outside, and every value escaped */
+function confirmationPage(upstream: string, subject: string, action: string, link: string): string {
+  const [u, who] = [escapeHtml(upstream), escapeHtml(subject)];
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Connect your account at ${u}</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.warn{border-left:4px solid #b45309;padding:.5rem 1rem;background:#fef3c7;color:#1c1917}button{font:inherit;padding:.6rem 1.2rem}</style></head><body>
+<h1>Connect your account at ${u}</h1>
+<p>This link was made for <strong>${who}</strong>. If you go on and sign in at ${u}, the AI agents that act for <strong>${who}</strong> through this gateway will be able to use the account you sign in with.</p>
+<p>Go on only if you are <strong>${who}</strong> and you asked for this link.</p>
+<p class="warn">Never open a link you did not ask for, and never forward this one. Someone who sends you a link may want their agents to act as you.</p>
+<form method="post" action="${escapeHtml(action)}"><input type="hidden" name="link" value="${escapeHtml(link)}"><button type="submit">Continue to ${u}</button></form>
+</body></html>
+`;
 }
 
 const STATE = /^[A-Za-z0-9_-]{43}$/;
@@ -143,8 +182,28 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
     paths.add(c.redirectPath);
   }
   const invalid = "This link is not valid, was used already, or has expired. Ask for a new one.";
+  const refused = (text: string, log: string): ConsentAnswer => ({ status: 400, text, log });
+  /** the pending link that a request names, for an upstream whose redirect is this path */
+  const linkFor = (path: string, state: string | null) => {
+    if (!state || !STATE.test(state)) return refused("This link is not valid. Ask for a new one.", "vault consent refused: the request has no valid link");
+    const found = vault.peekConsent(state);
+    if (!found.ok) return refused(invalid, `vault consent refused: the link is ${found.why}`);
+    const client = clients.get(found.owner.upstream);
+    if (!client || client.redirectPath !== path) return refused(invalid, `vault consent refused: the link is for upstream ${found.owner.upstream}, whose redirect is another path`);
+    return { found, client, state };
+  };
   return {
     paths,
+    page(path, query) {
+      const l = linkFor(path, query.get("link"));
+      if ("status" in l) return l;
+      return { status: 200, html: true, text: confirmationPage(l.found.owner.upstream, l.found.owner.subject, path, l.state), formOrigin: l.client.authorizationOrigin, log: `vault consent: showed the page for upstream ${l.found.owner.upstream}, subject ${l.found.owner.subject}` };
+    },
+    confirm(path, form) {
+      const l = linkFor(path, form.get("link"));
+      if ("status" in l) return l;
+      return { status: 303, text: "", location: l.client.authorizationUrl(l.state, l.found.verifier), log: `vault consent: upstream ${l.found.owner.upstream}, subject ${l.found.owner.subject} confirmed, sent to the authorisation server` };
+    },
     async complete(path, query) {
       const state = query.get("state");
       const code = query.get("code");

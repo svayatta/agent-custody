@@ -782,7 +782,9 @@ describe("the canary", () => {
       const connect = cli("connect", "--upstream", "wiki", "--subject", "alice");
       expect(connect.status, connect.stderr).toBe(0);
       const link = connect.stdout.trim();
-      const back = (await fetch(link, { redirect: "manual" })).headers.get("location")!;
+      const at = new URL(link);
+      const confirmed = await fetch(at.origin + at.pathname, { method: "POST", redirect: "manual", headers: { origin: at.origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ link: at.searchParams.get("link")! }) });
+      const back = (await fetch(confirmed.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
       expect((await fetch(back)).status).toBe(200);
       const alice = await host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }));
       results.push({ name: "consent", result: await alice.handleCall({ name: "wiki.whoami", arguments: {} }) });

@@ -91,7 +91,11 @@ step(3, "alice consents at the wiki through the single-use link that the operato
 auth.signedIn = "alice@wiki";
 const connect = cli(["connect", "--upstream", "wiki", "--subject", "alice"]);
 console.log(`   ${connect.stderr.trim()}`);
-const back = (await fetch(connect.stdout.trim(), { redirect: "manual" })).headers.get("location")!;
+const link = new URL(connect.stdout.trim());
+const page = await fetch(link);
+console.log(`   the link opens a page that names alice and asks for a confirmation: ${page.status}, and spends nothing`);
+const confirmed = await fetch(link.origin + link.pathname, { method: "POST", redirect: "manual", headers: { origin: link.origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ link: link.searchParams.get("link")! }) });
+const back = (await fetch(confirmed.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
 const done = await fetch(back);
 console.log(`   the gateway answered the browser: ${done.status} ${(await done.text()).trim()}`);
 const again = await fetch(back);

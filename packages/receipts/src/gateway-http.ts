@@ -23,6 +23,7 @@ import { inRange } from "./addresses.ts";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
 import { normalizeAuthority } from "./web-bot-auth.ts";
+import type { ConsentAnswer } from "./vault-oauth.ts";
 import { accessTokenIssuer, bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
@@ -161,14 +162,50 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       const refused = hostRefusal(req.headers.host);
       return refused ? json(res, 403, { error: refused }) : json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
     }
-    if (consent && req.method === "GET" && consent.paths.has(url.pathname)) {
-      // a browser navigation from the upstream's authorisation server: no Origin, so only the Host is checked, against DNS rebinding
+    if (consent && (req.method === "GET" || req.method === "POST") && consent.paths.has(url.pathname)) {
+      // a browser navigation, or the form of the confirmation page: only the Host is checked, against DNS rebinding
       const refused = hostRefusal(req.headers.host);
       if (refused) return json(res, 403, { error: refused });
-      const done = await consent.complete(url.pathname, url.searchParams);
+      const plain = (status: number, text: string, extra: Record<string, string> = {}) => {
+        res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff", ...extra });
+        res.end(text);
+      };
+      let done: ConsentAnswer;
+      if (req.method === "POST") {
+        // the confirmation comes from the page this gateway served: a browser sends the Origin of the page with a form post
+        const from = req.headers.origin;
+        const sameOrigin = typeof from === "string" && URL.canParse(from) && /^https?:$/.test(new URL(from).protocol) && new URL(from).host.toLowerCase() === req.headers.host?.toLowerCase();
+        const site = req.headers["sec-fetch-site"];
+        if (!sameOrigin || (site !== undefined && site !== "same-origin")) {
+          log("agent-custody gateway: vault consent refused: the confirmation did not come from the gateway's own page");
+          return plain(403, "This confirmation did not come from the page. Open your link again.");
+        }
+        if (!/^application\/x-www-form-urlencoded\s*(;|$)/i.test(req.headers["content-type"] ?? "")) return plain(415, "This confirmation is not a form.");
+        let text = "";
+        for await (const chunk of req) {
+          text += chunk;
+          if (text.length > 4096) return plain(413, "This confirmation is too large.");
+        }
+        done = consent.confirm(url.pathname, new URLSearchParams(text));
+      } else if (url.searchParams.has("link") && !url.searchParams.has("state")) {
+        done = consent.page(url.pathname, url.searchParams);
+      } else {
+        done = await consent.complete(url.pathname, url.searchParams);
+      }
       log(`agent-custody gateway: ${done.log}`);
-      res.writeHead(done.status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" });
-      return void res.end(done.text);
+      if (done.location) return plain(done.status, "", { location: done.location });
+      if (done.html) {
+        res.writeHead(done.status, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'${done.formOrigin ? ` ${done.formOrigin}` : ""}`,
+        });
+        return void res.end(done.text);
+      }
+      return plain(done.status, done.text);
     }
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {

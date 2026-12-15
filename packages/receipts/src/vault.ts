@@ -40,6 +40,8 @@ export interface Vault {
   beginConsent(owner: VaultOwner, verifier: string, expiresAt: number): string;
   /** spends a consent link: the second use of a state finds nothing */
   takeConsent(state: string): ConsentTaken;
+  /** the same answer as takeConsent, and the link stays as it is: a page may be read before anyone consents */
+  peekConsent(state: string): ConsentTaken;
   /** the consent links not yet used */
   pending(): number;
 }
@@ -220,6 +222,27 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
     }
   };
 
+  const openPending = (name: string, text: string): ConsentTaken => {
+    let h: unknown;
+    try {
+      h = JSON.parse(text);
+    } catch {
+      return { ok: false, why: "unreadable" };
+    }
+    if (!isObject(h) || h.v !== 1 || !["expiresAt", "keyid", "iv", "ciphertext", "tag"].every((k) => isString(h[k]))) return { ok: false, why: "unreadable" };
+    const sealed = h as { expiresAt: string; keyid: string; iv: string; ciphertext: string; tag: string };
+    if (Date.parse(sealed.expiresAt) <= now()) return { ok: false, why: "expired" };
+    const plain = unseal(sealed, consentAad(name, sealed.expiresAt));
+    let p: unknown;
+    try {
+      p = plain === null ? undefined : JSON.parse(plain);
+    } catch {
+      p = undefined;
+    }
+    if (!isObject(p) || !["upstream", "issuer", "subject", "verifier"].every((k) => isString(p[k]))) return { ok: false, why: "unreadable" };
+    return { ok: true, owner: { upstream: p.upstream as string, issuer: p.issuer as string, subject: p.subject as string }, verifier: p.verifier as string };
+  };
+
   const files = (d: string) => readdirSync(d).filter((n) => ENTRY_NAME.test(n));
   const ownerOfFile = (name: string) => {
     const h = header(readFileSync(join(dir, name), "utf8"));
@@ -321,24 +344,17 @@ export function openVault(cfg: VaultConfig, env: Record<string, string | undefin
       } finally {
         rmSync(taken, { force: true });
       }
-      let h: unknown;
+      return openPending(name, text);
+    },
+    peekConsent(state) {
+      const name = sha256hex(state);
+      let text: string;
       try {
-        h = JSON.parse(text);
+        text = readFileSync(join(pendingDir, `${name}.json`), "utf8");
       } catch {
-        return { ok: false, why: "unreadable" };
+        return { ok: false, why: "unknown or used" };
       }
-      if (!isObject(h) || h.v !== 1 || !["expiresAt", "keyid", "iv", "ciphertext", "tag"].every((k) => isString(h[k]))) return { ok: false, why: "unreadable" };
-      const sealed = h as { expiresAt: string; keyid: string; iv: string; ciphertext: string; tag: string };
-      if (Date.parse(sealed.expiresAt) <= now()) return { ok: false, why: "expired" };
-      const plain = unseal(sealed, consentAad(name, sealed.expiresAt));
-      let p: unknown;
-      try {
-        p = plain === null ? undefined : JSON.parse(plain);
-      } catch {
-        p = undefined;
-      }
-      if (!isObject(p) || !["upstream", "issuer", "subject", "verifier"].every((k) => isString(p[k]))) return { ok: false, why: "unreadable" };
-      return { ok: true, owner: { upstream: p.upstream as string, issuer: p.issuer as string, subject: p.subject as string }, verifier: p.verifier as string };
+      return openPending(name, text);
     },
     pending() {
       return files(pendingDir).length;

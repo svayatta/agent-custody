@@ -94,14 +94,21 @@ describe("a credential per user kept in the vault", () => {
   const grantCall = (s: Setup) => s.host.open(createDelegation(loadPrivateKey(join(s.fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "support-agent", scopes: ["wiki.whoami"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() })).handleCall({ name: "wiki.whoami", arguments: {} });
   const files = (dir: string) => readdirSync(dir).filter((f) => /^[0-9a-f]{64}\.json$/.test(f));
   const fileFor = (s: Setup, subject: string) => join(s.vaultDir, `${createHash("sha256").update(JSON.stringify(["wiki", as.issuer, subject])).digest("hex")}.json`);
+  /** what the page's own button does: a form post from the gateway's origin, with the link in the body */
+  const confirmLink = (link: string, headers: Record<string, string> = {}) => {
+    const url = new URL(link);
+    return fetch(url.origin + url.pathname, { method: "POST", redirect: "manual", headers: { origin: url.origin, "content-type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams({ link: url.searchParams.get("link") ?? "" }) });
+  };
   const consent = async (s: Setup, subject: string, account: string | undefined, extra: string[] = []) => {
     auth.signedIn = account;
     const c = cli(s, ["connect", "--upstream", "wiki", "--subject", subject, ...extra]);
     expect(c.status, c.stderr).toBe(0);
     const link = c.stdout.trim();
-    const toGateway = await fetch(link, { redirect: "manual" });
+    const confirmed = await confirmLink(link);
+    const toUpstream = confirmed.headers.get("location")!;
+    const toGateway = await fetch(toUpstream, { redirect: "manual" });
     const back = toGateway.headers.get("location")!;
-    return { link, back, stderr: c.stderr, callback: () => fetch(back) };
+    return { link, toUpstream, back, stderr: c.stderr, callback: () => fetch(back) };
   };
   const serve = async (s: Setup) => {
     const logs: string[] = [];
@@ -186,8 +193,9 @@ describe("a credential per user kept in the vault", () => {
   it("a user's consent at the upstream fills the vault once, for the subject that the link names", async () => {
     const s = await setup();
     const logs = await serve(s);
-    const { link, back, stderr, callback } = await consent(s, "alice", "alice@wiki");
-    const url = new URL(link);
+    const { link, toUpstream, back, stderr, callback } = await consent(s, "alice", "alice@wiki");
+    expect(new URL(link).origin + new URL(link).pathname).toBe(`http://127.0.0.1:${s.port}/vault/wiki`);
+    const url = new URL(toUpstream);
     expect(url.origin + url.pathname).toBe(auth.authorizationEndpoint);
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
     expect(url.searchParams.get("resource")).toBe(wiki.url);
@@ -218,6 +226,97 @@ describe("a credential per user kept in the vault", () => {
     expect(logged).toContain("upstream wiki, subject alice");
     for (const secret of [code, state, auth.requests.at(-1)?.authorization ?? "-"]) expect(logged).not.toContain(secret);
   }, 60_000);
+
+  describe("the page a consent link opens", () => {
+    const connect = (s: Setup, subject: string) => {
+      const c = cli(s, ["connect", "--upstream", "wiki", "--subject", subject]);
+      expect(c.status, c.stderr).toBe(0);
+      return c.stdout.trim();
+    };
+    const pending = (s: Setup) => Number(/(\d+) consent link/.exec(cli(s, ["list", "--json"]).stderr)![1]);
+
+    it("names the upstream and the subject, escaped, asks for a confirmation, and neither redirects nor spends the link", async () => {
+      const s = await setup();
+      await serve(s);
+      const hostile = `<script>alert(1)</script>"&'`;
+      const link = connect(s, hostile);
+      const upstreamRequests = auth.requests.length;
+      // a mail or chat tool that fetches the link to preview it
+      for (let i = 0; i < 3; i++) {
+        const page = await fetch(link, { redirect: "manual" });
+        expect(page.status).toBe(200);
+        expect(page.headers.get("location")).toBeNull();
+        expect(page.headers.get("content-type")).toMatch(/^text\/html/);
+        expect(page.headers.get("cache-control")).toBe("no-store");
+        expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+        expect(page.headers.get("x-frame-options")).toBe("DENY");
+        expect(page.headers.get("x-content-type-options")).toBe("nosniff");
+        const csp = page.headers.get("content-security-policy")!;
+        expect(csp).toContain("default-src 'none'");
+        expect(csp).toContain("frame-ancestors 'none'");
+        expect(csp).toContain(`form-action 'self' ${new URL(auth.authorizationEndpoint).origin}`);
+        expect(csp).not.toMatch(/script-src/);
+        const html = await page.text();
+        expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;&#39;");
+        expect(html).not.toContain("<script");
+        expect(html).toContain("wiki");
+        expect(html).toContain("Go on only if you are");
+        expect(html).toContain("Never open a link you did not ask for, and never forward this one");
+        expect(html).toContain('<form method="post" action="/vault/wiki">');
+      }
+      expect(auth.requests.length).toBe(upstreamRequests);
+      expect(pending(s)).toBe(1);
+      // the link still works, once, after it was shown
+      auth.signedIn = "alice@wiki";
+      const confirmed = await confirmLink(link);
+      expect(confirmed.status).toBe(303);
+      expect(confirmed.headers.get("cache-control")).toBe("no-store");
+      expect(confirmed.headers.get("referrer-policy")).toBe("no-referrer");
+      const toUpstream = new URL(confirmed.headers.get("location")!);
+      expect(toUpstream.origin + toUpstream.pathname).toBe(auth.authorizationEndpoint);
+      expect(pending(s)).toBe(1);
+      const back = (await fetch(toUpstream, { redirect: "manual" })).headers.get("location")!;
+      expect((await fetch(back)).status).toBe(200);
+      expect(pending(s)).toBe(0);
+      expect(entries(s)).toMatchObject([{ subject: hostile, source: "consent", opens: true }]);
+    }, 60_000);
+
+    it("starts nothing unless the page's own button is pressed: a post from elsewhere, or not a form, is refused and spends nothing", async () => {
+      const s = await setup();
+      await serve(s);
+      const link = connect(s, "alice");
+      const upstreamRequests = auth.requests.length;
+      const noOrigin = await fetch(new URL(link).origin + new URL(link).pathname, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ link: new URL(link).searchParams.get("link")! }) });
+      expect(noOrigin.status).toBe(403);
+      expect(noOrigin.headers.get("location")).toBeNull();
+      expect((await confirmLink(link, { origin: "https://attacker.example" })).status).toBe(403);
+      expect((await confirmLink(link, { origin: "null" })).status).toBe(403);
+      expect((await confirmLink(link, { "sec-fetch-site": "cross-site" })).status).toBe(403);
+      expect((await confirmLink(link, { "content-type": "application/json" })).status).toBe(415);
+      // the link in the address, as a GET, only shows the page
+      expect((await fetch(link, { redirect: "manual" })).headers.get("location")).toBeNull();
+      expect(auth.requests.length).toBe(upstreamRequests);
+      expect(pending(s)).toBe(1);
+      expect((await confirmLink(link)).status).toBe(303);
+    }, 60_000);
+
+    it("shows no confirmation for a link that is spent, expired, made up, or for another path", async () => {
+      const s = await setup();
+      await serve(s);
+      const base = `http://127.0.0.1:${s.port}/vault/wiki`;
+      auth.signedIn = "alice@wiki";
+      const used = await consent(s, "alice", "alice@wiki");
+      expect((await used.callback()).status).toBe(200);
+      const short = await consent(s, "bob", "bob@wiki", ["--expires", "1s"]);
+      await new Promise((r) => setTimeout(r, 1300));
+      for (const target of [used.link, short.link, `${base}?link=${randomBytes(32).toString("base64url")}`, `${base}?link=short`]) {
+        const page = await fetch(target);
+        expect(page.status).toBe(400);
+        expect(await page.text()).not.toContain("<form");
+        expect((await confirmLink(target)).status).toBe(400);
+      }
+    }, 60_000);
+  });
 
   it("a consent that is refused, expired, made up, or not redeemed stores nothing, and the next call is refused with a receipt", async () => {
     const s = await setup();
