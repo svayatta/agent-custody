@@ -201,12 +201,14 @@ export function formatExplain(pack: ActionPack, verification: VerifyResult | nul
     const v = f as { value?: { complete?: unknown; kinds?: unknown; findings?: unknown } } | undefined;
     if (!v) return "";
     const value = v.value;
-    if (Object.hasOwn(v, "$custody") || (value && typeof value === "object" && Object.hasOwn(value, "$custody"))) return `${what}: withheld under the capture rule`;
+    // a capture rule withholds the fact whole, or its value beside `$rest`
+    if ([v, value].some((x) => x && typeof x === "object" && (Object.hasOwn(x, "$custody") || Object.hasOwn(x, "$rest")))) return `${what}: withheld under the capture rule`;
     if (!value || typeof value !== "object") return `${what}: cannot be read`;
     if (!Array.isArray(value.kinds) || !Array.isArray(value.findings)) return `${what}: cannot be read`;
-    const places = value.findings.flatMap((x) => (x && typeof x === "object" && typeof (x as { kind?: unknown }).kind === "string" && typeof (x as { at?: unknown }).at === "string" ? [`${(x as { kind: string }).kind} at ${(x as { at: string }).at || "(the whole value)"}`] : []));
+    const placed = value.findings.filter((x): x is { kind: string; at: string } => !!x && typeof x === "object" && typeof x.kind === "string" && typeof x.at === "string");
+    const places = placed.map((x) => `${x.kind} at ${x.at || "(the whole value)"}`);
     // a kind that the listing leaves out (past the limit) is still said
-    const listed = new Set(value.findings.map((x) => (x as { kind?: unknown } | null)?.kind));
+    const listed = new Set<unknown>(placed.map((x) => x.kind));
     const unplaced = value.kinds.filter((x) => typeof x === "string" && !listed.has(x));
     const odd = value.kinds.length > 0 && value.kinds.every((x) => typeof x !== "string");
     const list = [...places, ...unplaced].join("; ");

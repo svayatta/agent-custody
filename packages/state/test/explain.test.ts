@@ -81,6 +81,10 @@ describe("explain a receipt", () => {
     st2.predicate.resultPolicy.facts = { $custody: "withheld", sha256: "0".repeat(64) };
     onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
     expect(formatExplain(onResult, null, true)).toMatch(/result: withheld under the capture rule/);
+    // findings on withheld arguments are one commitment at `$rest`, as a capture rule writes them
+    st2.predicate.facts.argsFindings.value = { $rest: { $custody: "withheld", sha256: "0".repeat(64) } };
+    onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+    expect(formatExplain(onResult, null, true)).toMatch(/WHAT THE CHECKS FOUND\s+arguments: withheld under the capture rule; result: withheld under the capture rule/);
     expect(text).toMatch(/authorization committed as leaf \d+, before the call was forwarded/);
     expect(text).toMatch(/CAN I VERIFY IT\s+VERIFIED, \d+ checks/);
     expect(text).toMatch(/DID ANYTHING DEPEND ON THIS\s+1 belief\(s\) written in this call, 1 later call\(s\) made after seeing them, 1 belief\(s\) derived/);

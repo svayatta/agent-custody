@@ -40,7 +40,7 @@ The fact's provenance is `observed` for the built-in rule set, and `attested` fo
 | --- | --- |
 | the fact, `kinds: []`, `complete: true` | checked, nothing found |
 | the fact, `complete: false` | checked in part: a limit stopped the reading or the listing |
-| no fact | not checked: the checks were off; an engine gave no verdict (under `onFailure: "deny"` the receipt also says why, in `execution.reason` or `resultPolicy.errors`); a gate refused the call before the policy ran (grant, scope, rate limit, approval); for a result, the tool has no decision on the result, the result could not be read, or the upstream threw |
+| no fact | not checked: the checks were off; an engine gave no verdict (under `onFailure: "deny"` the receipt also says why, in `execution.reason` or `resultPolicy.errors`); a gate refused the call before the policy ran (grant, scope, rate limit, approval); a fact lookup failed, which also ends the call before the arguments are checked; for a result, the tool has no decision on the result, the result could not be read, or the upstream threw |
 
 A rule that reads the fact tests `context.facts has argsFindings` first, because the fact is absent when the checks are off.
 
