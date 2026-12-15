@@ -23,6 +23,7 @@ import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "../src/r
 import { simulatePolicy } from "../src/simulate.ts";
 import { verifyBundle } from "../src/verify.ts";
 import { buildFixture, POLICY, type Fixture } from "../scripts/fixture.ts";
+import { startIssuer } from "../scripts/oauth-issuer.ts";
 
 /** A stand-in for an API with a quota: it answers every request and counts it, so a test sees what reached it. */
 function quotaApi(): Promise<{ server: Server; url: string; hits: string[] }> {
@@ -253,6 +254,50 @@ describe("gateway rate limits", () => {
       expect(g.api.hits).toHaveLength(2);
     } finally {
       await g.close();
+    }
+  });
+
+  it("a session opened with an access token counts as oauth:<client_id>: the client's users share one count, apart from a grant's agent of the same name", async () => {
+    const audience = "https://tools.example/mcp";
+    const as = await startIssuer(audience);
+    const g = await rateGateway((cfg) => { cfg.rateLimits = { agent: { minute: 2 } }; cfg.oauth = { issuer: as.issuer, audience }; });
+    const tokenFor = (sub: string) => g.host.openToken(as.mint({ scope: "customer.lookup", claims: { sub } }));
+    try {
+      const alice = await tokenFor("user_456");
+      const bob = await tokenFor("user_789");
+      expect(g.receipt(await alice.handleCall(lookup)).rate).toMatchObject({ agent: { minute: 1 }, provenance: "observed" });
+      const second = g.receipt(await bob.handleCall(lookup));
+      expect([second.agent.id, second.principal.id, second.rate!.agent.minute]).toEqual(["oauth:support-agent", "oauth:user_789", 2]);
+      // a grant cannot name an oauth: agent, so the grant's support-agent is another count
+      expect(g.receipt(await g.host.open(g.grant).handleCall(lookup)).rate!.agent.minute).toBe(1);
+      const refused = await alice.handleCall(lookup);
+      expect(refused.isError).toBe(true);
+      expect(g.receipt(refused).policy!.errors).toEqual(['rate limit rateLimits.agent.minute is 2: 2 calls by agent "oauth:support-agent" in the last 60 seconds']);
+      expect(g.api.hits).toHaveLength(3);
+    } finally {
+      await g.close();
+      await as.close();
+    }
+  });
+
+  it("a Cedar rule reads a token session's counts as context.rate, beside context.token", async () => {
+    const audience = "https://tools.example/mcp";
+    const as = await startIssuer(audience);
+    const paced = `${POLICY}\nforbid(principal, action == Action::"customer.lookup", resource)\nwhen { context has token && context.rate.agent.minute > 1 };\n`;
+    const g = await rateGateway((cfg) => { cfg.rateLimits = {}; cfg.oauth = { issuer: as.issuer, audience }; }, paced);
+    try {
+      const session = await g.host.openToken(as.mint({ scope: "customer.lookup" }));
+      expect(g.receipt(await session.handleCall(lookup)).policy!.decision).toBe("allow");
+      const second = await session.handleCall(lookup);
+      expect(second.isError).toBe(true);
+      expect(g.receipt(second)).toMatchObject({ policy: { decision: "deny", errors: [] }, rate: { agent: { minute: 2 } } });
+      // the rule names the token, so a grant's calls go on
+      const grantSession = g.host.open(g.grant);
+      for (let i = 0; i < 2; i++) expect(g.receipt(await grantSession.handleCall(lookup)).policy!.decision).toBe("allow");
+      expect(g.api.hits).toHaveLength(3);
+    } finally {
+      await g.close();
+      await as.close();
     }
   });
 

@@ -236,7 +236,7 @@ Here each agent may make 60 calls a minute, and `stripe.refund` takes at most 2 
 
 A call counts once it is past the limits, whatever happens to it next. That includes a call the policy denies, one the upstream fails, one the log withholds, and one that waits for a human approval: its retry, once approved, counts again. Set the limits with room for these.
 
-The agent count is kept by the agent id that the grant names, the first agent's for a delegated grant. Two principals that grant the same agent id share one count. A limit on a tool counts the calls of every agent to it, whatever their ids, so it is the backstop.
+The agent count is kept by the agent id that the grant names, the first agent's for a delegated grant. Two principals that grant the same agent id share one count. A session opened with an [access token](configuration.md#an-oauth-access-token-instead-of-a-grant) counts as `oauth:<client_id>`, so every user of one client shares its count. A grant cannot name an `oauth:` agent, so a grant's `support-agent` and a token's `oauth:support-agent` are two counts. A limit on a tool counts the calls of every agent to it, whatever their ids, so it is the backstop.
 
 The counts also go to the policy as `context.rate`, so a Cedar rule can decide by them, and observe mode can try such a rule before it becomes a limit. `{}` turns the counts on with no limit.
 
