@@ -1,5 +1,5 @@
 // Aspect: checking a draft policy against the configured tools before it is saved. Source: src/policy-check.ts, src/cli.ts
-// Run:    node examples/66-policy-check.ts
+// Run:    node examples/72-policy-check.ts
 //
 // The gateway config shipped in deploy/gateway/example describes two REST tools with an inputSchema, a fact lookup, and
 // a precommitted refund tool. `policy check` builds a Cedar schema from them and runs Cedar's own validator on a policy.
@@ -12,7 +12,7 @@ import { loadConfig } from "../src/config.ts";
 import { checkPolicy } from "../src/policy-check.ts";
 import { out, step } from "./_out.ts";
 
-const dir = out("66-policy-check");
+const dir = out("72-policy-check");
 const configFile = resolve(import.meta.dirname, "..", "..", "..", "deploy", "gateway", "example", "config", "gateway.json");
 const shipped = readFileSync(join(dirname(configFile), "policy.cedar"), "utf8");
 const check = (...args: string[]) => spawnSync(process.execPath, [resolve(import.meta.dirname, "..", "src", "cli.ts"), "policy", "check", "--config", configFile, ...args], { encoding: "utf8" });
