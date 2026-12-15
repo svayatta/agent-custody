@@ -188,6 +188,7 @@ Web pages and the hosted log:
 - Tests use `node:http` stand-ins, or real client packages against fake endpoints. Set `MEM0_TELEMETRY=false` so that the Mem0 client stays offline.
 - `packages/state/test/pgvector.test.ts` runs against the `pgvector/pgvector:pg16` image in Docker, and skips visibly when no daemon runs. PGlite 0.5.8 has no pgvector. The two-process Postgres races of `packages/state/test/ledger-processes.test.ts` use the same image and skip the same way; PGlite has one session, so there the race is between two Ledger objects on one store.
 - A test that runs a language client synchronously must not host the sidecar in-process, or the client hangs. A missing toolchain skips its language visibly.
+- In `packages/receipts`, a test that runs an example sets `EXAMPLES_OUT` to a temporary folder of its own. Test files run at the same time, and an example deletes and rewrites its output folder.
 
 - `bun run coverage` runs the receipts and state tests with v8 coverage and the Python tests with `pytest-cov`, then prints a summary (`.github/scripts/coverage-summary.mts`). The HTML reports land in each package's `coverage/`. The `coverage` job in the test workflow runs the same command on every pull request and on main, writes the summary to the job summary, and uploads the reports as the `coverage` artifact. It is not a required check. Coverage counts only code that runs in the test process: a test that runs the CLI with `spawnSync` exercises `cli.ts` without coverage seeing it, and the site's tests exercise `packages/state/src/verify-web.ts`.
 
