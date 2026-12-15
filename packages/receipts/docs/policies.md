@@ -14,13 +14,16 @@ For an intercepted call to tool `T` by the agent named in the grant:
 | `context.args` | the call's arguments, exactly as the agent sent them. **Provenance: claimed.** |
 | `context.facts` | results of the gateway's own upstream lookups configured in `facts`. In Cedar, a `null` field is left out, because Cedar has no null, so `context.facts.payment has description` is false when Stripe returned `"description": null`; a `null` inside a list denies the call, because leaving it out would move the elements after it. The receipt keeps the result as returned, and Rego and OPA policies see it unchanged. **Provenance: observed.** |
 | `context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` holds the agent id of each grant in the chain, and has one id for a grant that the principal signed. **Provenance: attested**; in `chain`, the principal attests only the first id. |
+| `context.rate` | only when the gateway config has [`rateLimits`](usage.md#rate-limits): `{ agent: { burst, minute, day }, tool: { burst, minute, day } }`, the calls in the last 10 seconds, 60 seconds, and 24 hours by this agent (the first of a delegated chain) and to this tool by every agent, this call included. `day` is counted by the minute. `context has rate` is false without `rateLimits`. **Provenance: observed.** |
+| `context.result` | only when the policy decides a second time, on what the upstream answered, for a tool the config names in `resultPolicy`: `{ isError, value }`. See [Deciding on the result](#deciding-on-the-result). **Provenance: observed.** |
 
 No entity hierarchy or schema is loaded yet, so policies reason about `context` and the three identifiers above.
 
-Two things happen before Cedar runs and cannot be overridden by policy:
+Three things happen before Cedar runs and cannot be overridden by policy:
 
 1. If `T` is not in the grant's scopes, the call is denied. No facts are fetched.
-2. Each configured fact for `T` is fetched from upstream. If any lookup fails, the call is denied.
+2. If the call would take a count past a limit in `rateLimits`, it is denied, in observe mode too. No facts are fetched.
+3. Each configured fact for `T` is fetched from upstream. If any lookup fails, the call is denied.
 
 ## The rules Cedar applies
 
@@ -184,13 +187,14 @@ The input is the Cedar request with plain strings for the three identifiers:
 | `input.context.args` | the call's arguments. **Provenance: claimed.** |
 | `input.context.facts` | the gateway's own upstream lookups. **Provenance: observed.** |
 | `input.context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` is the list of agent ids in the chain, root first. **Provenance: attested**; in `chain`, the principal attests only the first id. |
+| `input.context.rate` | with `rateLimits` only: the gateway's call counts, as for Cedar. **Provenance: observed.** |
 
 The policy declares `package agentcustody` and defines two rules:
 
 - **`allow`**, a boolean. **Default deny:** the call is permitted only when `allow` is exactly `true`.
 - **`deny`**, a set of strings. Any entry wins over `allow`, as a Cedar `forbid` wins over a `permit`. The receipt's `reasons` name the rule, `data.agentcustody.deny`, as Cedar's policy ids do. The strings are in the receipt's `errors` and in the message the agent gets. A string can quote the arguments or the facts, so a private [capture rule](usage.md) withholds `errors`; it never withholds `reasons`.
 - **Errors deny.** A policy that fails while it evaluates, or whose `allow` is not a boolean or whose `deny` is not a set of strings, denies the call. The receipt records the error.
-- **The scope check and the fact lookups run first**, exactly as for Cedar, and no policy can override them.
+- **The scope check, the rate limits, and the fact lookups run first**, exactly as for Cedar, and no policy can override them.
 
 The fixture policy from the top of this page, in Rego:
 
@@ -357,7 +361,7 @@ Write one case per branch of every `when` clause, plus one for the missing-attri
 
 ## Simulating a policy against recorded history
 
-Use `policy simulate` before enforcing a tighter policy. It verifies local receipt bundles with your public keys, then evaluates the proposed Cedar text against the arguments and fact values each receipt recorded at call time. Gateway receipts also supply the principal and scopes from their signed delegation as `context.grant`; SDK receipts keep their original context of `args` and `facts: {}`. Replay runs offline, without fetching new facts or executing tools.
+Use `policy simulate` before enforcing a tighter policy. It verifies local receipt bundles with your public keys, then evaluates the proposed Cedar text against the arguments and fact values each receipt recorded at call time. Gateway receipts also supply the principal and scopes from their signed delegation as `context.grant`, and the call counts they recorded as `context.rate`; SDK receipts keep their original context of `args` and `facts: {}`. Replay runs offline, without fetching new facts or executing tools.
 
 ```bash
 agent-custody policy simulate --policy proposed.cedar --receipts receipts \
@@ -373,9 +377,9 @@ The command also checks that each `<id>.json` holds receipt `<id>`. A receipt un
 
 A receipt under a capture rule needs its withheld arguments and fact values to replay. Give `--capture-key-env NAME` to decrypt the values that mode `encrypted` withheld, as `verify` does. Give `--disclose <file>`, which you can repeat, for the values that mode `digest` withheld. Each file is a disclosure as `reveal` writes it, and it applies only to the receipt that its `receiptId` names. A key or a disclosure that does not match a commitment skips that receipt as malformed. The key comes from the environment, never from a flag value.
 
-The report lists every call whose `allow` or `deny` decision changes, grouped by tool and the proposed decision's policy ids or evaluation errors, with the receipt ids and both decisions. A call executed in observe mode may already have a recorded deny: replay compares that recorded decision, not whether the tool ran. Calls with the same decision stay unchanged even when different policy ids match. Cedar evaluation errors remain denials.
+The report lists every call whose `allow` or `deny` decision changes, grouped by tool and the proposed decision's policy ids or evaluation errors, with the receipt ids and both decisions. A call executed in observe mode may already have a recorded deny: replay compares that recorded decision, not whether the tool ran. Calls with the same decision stay unchanged even when different policy ids match. Cedar evaluation errors remain denials. A receipt with a [decision on the result](#deciding-on-the-result) is replayed twice: once for the call, and once with its result, and a change in the second is listed as phase `result`. When the recorded result was redacted and the proposed policy agrees on the result, the redacted result is replayed too, as phase `redacted result`. A change on the result gives the policy ids of both decisions, what the agent got as `outcome`, and the names of the fields a redaction removed as `redacted`. It never gives a value the agent did not get, even when the key opens it, nor an evaluation error, which can quote the result: like the agent, the report says that the policy could not decide.
 
-Every run records a `runId`, `timestamp`, the proposed text's sha256 as `policyDigest`, and the original digests as `previousPolicyDigests`. `--out` saves the full JSON report, and `--json` prints it to stdout. Changes alone exit 0. A report that cannot replay every call says `INCOMPLETE` and exits 1: `skipped` names each receipt and why. This includes record-only receipts with no policy baseline, withheld arguments or fact values, calls whose receipt is missing, and calls stopped before Cedar could evaluate. Grant failures cannot become permits through a policy change, and neither can an approval refusal: the gateway checks the approval before Cedar runs, so the call is skipped as a non-policy gate. The approval record says so even under a private rule. Withheld results alone do not prevent replay. A reconciliation receipt is a provider read, so no policy decision exists to replay. The report counts it in `reconciliations`, not in `evaluated` or `skipped`, and it does not make the report incomplete. A reconciliation whose original receipt is missing is the exception: the call that it settles cannot be replayed, so the report skips that call and says `INCOMPLETE`. The library trusts a reconciliation receipt only after `verifyBundle` accepts it; the CLI and the console verify first.
+Every run records a `runId`, `timestamp`, the proposed text's sha256 as `policyDigest`, and the original digests as `previousPolicyDigests`. `--out` saves the full JSON report, and `--json` prints it to stdout. Changes alone exit 0. A report that cannot replay every call says `INCOMPLETE` and exits 1: `skipped` names each receipt and why. This includes record-only receipts with no policy baseline, withheld arguments or fact values, calls whose receipt is missing, and calls stopped before Cedar could evaluate. Grant failures cannot become permits through a policy change, and neither can an approval refusal or a rate limit refusal: the gateway checks both before Cedar runs, so the call is skipped as a non-policy gate. A receipt whose `rate` a private rule withholds is skipped too. The approval record says so even under a private rule. Withheld results alone do not prevent replay, except where the receipt has a decision on the result: that decision is skipped, and the report is `INCOMPLETE`, until the key or a disclosure gives the result back. A result the gateway kept from the agent is always withheld in its receipt. A reconciliation receipt is a provider read, so no policy decision exists to replay. The report counts it in `reconciliations`, not in `evaluated` or `skipped`, and it does not make the report incomplete. A reconciliation whose original receipt is missing is the exception: the call that it settles cannot be replayed, so the report skips that call and says `INCOMPLETE`. The library trusts a reconciliation receipt only after `verifyBundle` accepts it; the CLI and the console verify first.
 
 The report is an analysis of the supplied receipt directory; it does not prove that the directory contains the whole history. Keep the report beside the proposed policy and review the changed receipt ids before switching from observe mode to enforcement. [Tutorial 28](../examples/28-policy-simulation.ts) records three refunds, stops the gateway, and replays them against a lower limit.
 
@@ -426,3 +430,20 @@ Two more rules apply to a delegated grant at the gateway:
 
 - A tool under an [approval rule](approvals.md) is denied. An approval names one agent, and the approver reads that id. Give the agent a grant that the principal signs.
 - A delegated grant that names its agent by a did:key gets no session, because the gateway cannot check that the caller holds the key. The [door](door.md#a-did-key-agent) accepts such a grant only on a request that the key signed.
+
+## Deciding on the result
+
+A decision before the call cannot know what the upstream will answer: a customer lookup that returns an email the agent must not see, or an export with a field it may not hold. For a tool named in the gateway's [`resultPolicy`](../../../site/reference/gateway.md#a-decision-on-the-result), the same policy decides a second time, after the upstream answers and before the agent gets the answer, with the answer in `context.result`: `isError`, and `value`, the answer's one text item parsed as JSON when it parses, or its structured content. On a deny the agent gets an error; with `redact`, it gets the answer without the named fields, when the policy allows what is left.
+
+```cedar
+permit(principal, action == Action::"customer.lookup", resource);
+
+forbid(principal, action == Action::"customer.lookup", resource)
+when { context has result && context.result.value has email };
+```
+
+The call is decided without `context.result`, so a rule on the result tests `context has result` first: without it, the call itself is an error and denied. The `permit` decides both times, so a tool whose call is allowed is allowed its result unless a `forbid` on the result matches. A value that is not an object makes `has` an error, which denies: a lookup that answers plain text is withheld under this policy. Cedar reads the result as it reads a fact, so a `null` field is left out, and a `null` inside a list, a float, or a reserved form such as `__entity` denies. A float denies because results and facts are both values an upstream answered the gateway, and a fact already denies one. The gateway's front door reads floats the other way: its `cedarArgs` turns a float in the agent's arguments into a string, a second pattern still to be reconciled. To pass on a result with a float the policy need not read, `redact` that field: the first deny runs the redact path, and the policy decides on what is left. A Rego or OPA policy reads `input.context.result` unchanged.
+
+The policy must read the value the agent gets. JSON text with a key twice in one object, where JSON keeps the last, is an answer the policy cannot read, and denies. So is a number that is not finite once read, such as `1e400`; one above 2^53 − 1 in magnitude, integer or not, since its integer part may have been rounded; and one with a non-zero digit before its exponent that reads as `0`, such as `1e-400`, since a rule such as `value > 0` would answer otherwise than the text. The rule compares values, not text: `12.50`, `1.0`, `1e2` and `-0` are read as the values they write.
+
+A tool that a fact looks up cannot also have a decision on its result. A fact's answers reach the receipts of the calls it is for as `facts.<name>`, where no decision on the result sees them; give those calls a capture rule on `facts` to keep them out of receipts in clear.

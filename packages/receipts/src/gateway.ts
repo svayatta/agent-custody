@@ -9,11 +9,13 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { strictRefusals, type FactConfig, type GatewayConfig, type UpstreamConfig } from "./config.ts";
+import { strictRefusals, type FactConfig, type GatewayConfig, type RateLimitConfig, type UpstreamConfig } from "./config.ts";
 import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, type Envelope } from "./crypto.ts";
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
-import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, consumeApproval, verifyApproval, verifyApprovalStatement } from "./approval.ts";
+import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "./door-core.ts";
+import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, approvalActionDigest, consumeApproval, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
+import { approverIsCaller, createIdpClient, verifyIdpApproval, type IdpKey } from "./approval-idp.ts";
 import { APPROVAL_REQUEST_META_KEY, pickupApproval, type ApprovalPickup } from "./approval-requests.ts";
 import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } from "./issue.ts";
 import { refusedLines } from "./receipt-pending.ts";
@@ -23,11 +25,11 @@ import { upstreamEvidenceOf } from "./upstream.ts";
 import { RestRequestRefused, restUpstream, type UpstreamClient } from "./rest.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
-import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import { createAuthzenPolicy } from "./authzen.ts";
-import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
+import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, RateEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
 export { revokeGrant, writeRevokedGrants } from "./revocation.ts";
 import { OPERATION_META_KEY, OperationClosed, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
@@ -106,6 +108,63 @@ function providerField(result: CallToolResult, path: string): unknown {
   return path.split(".").reduce<unknown>((value, part) => value && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, part) ? (value as Record<string, unknown>)[part] : undefined, extractValue(result));
 }
 
+const RATE_WINDOWS = { burst: `${RATE_BURST_MS / 1000} seconds`, minute: `${RATE_MINUTE_MS / 1000} seconds`, day: "24 hours" } as const;
+
+/** Each window of `limit` that `counts`, the call itself included, would take past it, as the refusal names it. */
+function passedLimits(limit: RateLimitConfig | undefined, counts: RateEvidence["agent"], path: string, calls: string): string[] {
+  return (Object.keys(RATE_WINDOWS) as (keyof typeof RATE_WINDOWS)[]).flatMap((w) => {
+    const most = limit?.[w];
+    const before = counts[w] - 1;
+    return most !== undefined && counts[w] > most ? [`rate limit ${path}.${w} is ${most}: ${before} call${before === 1 ? "" : "s"} ${calls} in the last ${RATE_WINDOWS[w]}`] : [];
+  });
+}
+
+const DAY_MINUTES = 24 * 60;
+/**
+ * Calls by source over the last 24 hours, kept as one count for each minute, so a source holds at most 1441 counts
+ * however many calls it makes. A minute's count goes once the whole minute is more than 24 hours old: a call is counted
+ * for at least 24 hours and for less than 24 hours and a minute, never for less than a day.
+ */
+function createDayCounter(now: () => number): { count(source: string): number; hit(source: string): void } {
+  const seen = new Map<string, { minutes: number[]; counts: number[]; total: number }>();
+  let last = -Infinity;
+  let swept = -Infinity;
+  const minuteNow = () => Math.floor((last = Math.max(last, now())) / RATE_MINUTE_MS);
+  const advance = (s: { minutes: number[]; counts: number[]; total: number }, m: number) => {
+    while (s.minutes.length && s.minutes[0]! < m - DAY_MINUTES) {
+      s.minutes.shift();
+      s.total -= s.counts.shift()!;
+    }
+  };
+  return {
+    count(source) {
+      const s = seen.get(source);
+      if (!s) return 0;
+      advance(s, minuteNow());
+      return s.total;
+    },
+    hit(source) {
+      const m = minuteNow();
+      if (m !== swept) {
+        swept = m;
+        for (const [k, s] of seen) {
+          advance(s, m);
+          if (!s.total) seen.delete(k);
+        }
+      }
+      const s = seen.get(source) ?? { minutes: [], counts: [], total: 0 };
+      advance(s, m);
+      if (s.minutes.at(-1) === m) s.counts[s.counts.length - 1]! += 1;
+      else {
+        s.minutes.push(m);
+        s.counts.push(1);
+      }
+      s.total += 1;
+      seen.set(source, s);
+    },
+  };
+}
+
 /**
  * The environment a stdio upstream is started with: what a child process needs to run, plus what the config names.
  * Never the gateway's own environment, which holds the tokens other upstreams and the log are given. An explicit
@@ -132,6 +191,8 @@ export interface GatewayOptions {
    * a host too, and must not append to the log or touch the outbox of a gateway that runs.
    */
   autoFlush?: boolean;
+  /** the clock that `rateLimits` counts by, in monotonic milliseconds; `performance.now` by default. For tests */
+  now?: () => number;
 }
 
 /**
@@ -167,6 +228,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const trusted = cfg.trustedPrincipalKeys.map(loadPublicKey);
   const approvalKeys = cfg.approvals?.trustedKeys.map(loadPublicKey) ?? [];
   const approvalRule = (tool: string) => cfg.approvals?.tools.find((rule) => rule.tool === tool) ?? cfg.approvals?.tools.find((rule) => rule.tool === "*");
+  // A call held for an approver is let go when the host closes.
+  const closing = new AbortController();
+  const idpSettings = cfg.approvals?.idp;
+  const idpSecret = idpSettings ? process.env[idpSettings.clientSecretEnv] : undefined;
+  if (idpSettings && !idpSecret) throw new Error(`approvals.idp: environment variable ${idpSettings.clientSecretEnv} is not set`);
+  const idpClient = idpSettings && idpSecret ? createIdpClient(idpSettings, idpSecret, { signal: closing.signal }) : undefined;
   // The policy file, Cedar or Rego, re-read whenever the file changes, like the revocation list. A Rego file is compiled
   // with the opa binary each time it changes, and a compile failure is refused like a Cedar file that does not parse.
   // A call is evaluated under the policy in force when it starts, and its receipt names that policy's digest. A changed
@@ -298,6 +365,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const issuedBy = { kind: "gateway" as const, keyid: issuer.keyid, version: GATEWAY_VERSION, ...(cfg.strict ? { strict: true } : {}) };
   const precommit = new Set(cfg.precommit);
   const operationRule = (tool: string) => cfg.operations?.tools.find((rule) => rule.tool === tool);
+  const resultRule = (tool: string) => (cfg.resultPolicy && Object.hasOwn(cfg.resultPolicy, tool) ? cfg.resultPolicy[tool] : undefined);
   const consequential = (tool: string) => !!cfg.strict || !!operationRule(tool) || precommit.has("*") || precommit.has(tool);
   // A fact lookup runs before the policy can decide, because the policy decides on it. It is therefore a read the
   // gateway makes on the agent's request, never a consequential call: a fact tool named in precommit is a config error.
@@ -360,6 +428,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         advertised.push(t);
       }
     }
+    for (const name of Object.keys(cfg.rateLimits?.tools ?? {})) if (name !== "*" && !owner.has(name)) throw new Error(`rateLimits.tools names "${name}", which no upstream offers, so its limit would limit nothing`);
+    // a name no upstream offers protects nothing: the tool it was meant for would answer with no decision on its result
+    const unoffered = Object.keys(cfg.resultPolicy ?? {}).filter((tool) => !owner.has(tool));
+    if (unoffered.length) throw new Error(`resultPolicy names ${unoffered.map((t) => `"${t}"`).join(", ")}, which no upstream offers`);
   } catch (e) {
     // an upstream that was started stays running unless it is closed here: a failed or cancelled start leaves nothing behind
     for (const c of upstreams.values()) await c.close().catch(() => {});
@@ -453,6 +525,35 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     return { facts, templates, results };
   }
 
+  // Calls in the last 10 seconds, 60 seconds, and day, by agent and by tool, in this process's memory. A key is an agent
+  // a principal signed a grant for, or a tool in a grant's scopes, so the keys are bounded and none is forgotten while
+  // calls go on.
+  const rates = cfg.rateLimits ? createRateTracker(options.now, { maxSources: Infinity }) : undefined;
+  const days = cfg.rateLimits ? createDayCounter(options.now ?? (() => performance.now())) : undefined;
+  /**
+   * The counts a call makes, this call included, and the limits it would take a count past. A call that passes no limit
+   * is counted. One that would pass a limit is not, so that an agent refused at its own limit takes no share of a tool's.
+   */
+  const admit = (agent: string, tool: string): { counts: Omit<RateEvidence, "provenance">; over: string[] } => {
+    const limits = cfg.rateLimits!;
+    const named = limits.tools && Object.hasOwn(limits.tools, tool) ? tool : "*";
+    const toolLimit = limits.tools && Object.hasOwn(limits.tools, named) ? limits.tools[named] : undefined;
+    const keys = { agent: `agent:${agent}`, tool: `tool:${tool}` };
+    const next = (key: string) => {
+      const c = rates!.count(key);
+      return { burst: c.burst + 1, minute: c.minute + 1, day: days!.count(key) + 1 };
+    };
+    const counts = { agent: next(keys.agent), tool: next(keys.tool) };
+    const over = [...passedLimits(limits.agent, counts.agent, "rateLimits.agent", `by agent ${JSON.stringify(agent)}`), ...passedLimits(toolLimit, counts.tool, `rateLimits.tools[${JSON.stringify(named)}]`, `to tool ${JSON.stringify(tool)}`)];
+    if (!over.length) {
+      for (const key of [keys.agent, keys.tool]) {
+        rates!.hit(key);
+        days!.hit(key);
+      }
+    }
+    return { counts, over };
+  };
+
   function open(grantEnvelope: Envelope): Gateway {
     const grant = verifyDelegation(grantEnvelope, trusted);
     if (!grant.ok) throw new Error(`delegation grant rejected: ${grant.error}`);
@@ -517,13 +618,34 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let authorization: AuthorizationBundle | undefined;
       let approval: ApprovalRecord | undefined;
       let approvedWindow: { issuedAt: number; expiresAt: number } | undefined;
+      const problem = grantProblem(timestamp);
+      const inScope = delegation.scopes.includes(tool);
+      // Only a call the grant allows is counted. One over a rate limit is refused before it can open an approval request
+      // or start a fact lookup. The principal attests only the first agent of a chain, so the agents below count as it.
+      const rate = rates && !problem && inScope ? admit(chainAgents[0]!, tool) : undefined;
       const rule = approvalRule(tool);
       const approvalBinding = { principal: delegation.principal, agent: delegation.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
+      // Under an approval through the IdP, only the IdP's answer to the gateway's own request counts.
+      if (rule?.idp) approvalEnvelope = undefined;
       // Human in the loop: a protected call without an approval either takes the envelope an approver signed for
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
-      // Only for a call the grant allows: nobody is asked to approve a call that would be refused regardless.
-      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !grantProblem(timestamp) && delegation.scopes.includes(tool)) {
+      // Only for a call the grant and the rate limits allow: nobody is asked to approve a call that would be refused regardless.
+      const askable = !delegated && !problem && inScope && !rate?.over.length;
+      // Through the IdP, the call is held while the configured approver is asked, once the grant and the policy allow it.
+      let idp: { record?: IdpApprovalRecord; keys: IdpKey[]; problem?: string } | undefined;
+      const idpRule = rule?.idp;
+      const askIdp = idpRule && idpClient && idpSettings && askable ? async () => {
+        try {
+          const record: IdpApprovalRecord = { attestedBy: "idp-key", issuer: idpSettings.issuer, clientId: idpSettings.clientId, approver: idpRule.approver, ...(idpRule.subject !== undefined ? { subject: idpRule.subject } : {}), binding: idpSettings.binding, actionDigest: approvalActionDigest(approvalBinding) };
+          // the caller is never asked to approve its own call
+          const answer = approverIsCaller(idpRule.approver, undefined, approvalBinding) ? { approved: false as const, reason: "the approver is the caller" } : await idpClient.ask(idpRule.approver, approvalBinding);
+          idp = answer.approved ? { record: { ...record, token: answer.token }, keys: answer.keys } : { record, keys: [], problem: answer.reason };
+        } catch (e) {
+          idp = { keys: [], problem: `the approver was not asked: ${e instanceof Error ? e.message : String(e)}` };
+        }
+      } : undefined;
+      if (rule && !rule.idp && cfg.approvals?.requests && approvalEnvelope === undefined && askable) {
         try {
           const maxLifetimeSeconds = cfg.approvals.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
           const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }));
@@ -548,11 +670,14 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         // above it, not from the principal, so no approval can count for it.
         const checked = delegated
           ? { ok: false as const, error: "the grant is delegated, and a tool under an approval rule needs a grant that the principal signed" }
-          : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
-        approval = { ...(envelope ? { envelope } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
+          : rule.idp
+            ? idp?.problem !== undefined ? { ok: false as const, error: idp.problem } : idp ? verifyIdpApproval(idp.record, idp.keys, approvalBinding, at) : { ok: false as const, error: "the approver was not asked: the call is denied" }
+            : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
+        approval = { ...(envelope ? { envelope } : {}), ...(idp?.record ? { idp: idp.record } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated || rule.idp ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
         return checked;
       };
-      const initialApproval = checkApproval(timestamp);
+      // an approval through the IdP is checked below, after the policy
+      const initialApproval = askIdp ? undefined : checkApproval(timestamp);
       const approvalProblem = !initialApproval || initialApproval.ok ? undefined
         : requested?.status === "denied" ? `an approver denied request ${requested.requestId}`
         : requested ? `approval required: request ${requested.requestId} is waiting for an approver${requested.previous ? ` (the last approval for this call ${requested.previous})` : ""}; send the same call again once it is approved`
@@ -562,20 +687,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let attemptedOperation = false;
 
       // The grant is enforced in every mode: a call outside its scopes, or after it expired or was revoked, is denied
-      // and never forwarded, observe mode or not. Observe mode suspends the Cedar policy, nothing else.
-      const problem = grantProblem(timestamp);
-      const inScope = delegation.scopes.includes(tool);
+      // and never forwarded, observe mode or not. So are the rate limits. Observe mode suspends the Cedar policy, nothing else.
       if (problem) {
         policy = { decision: "deny", reasons: [], errors: [`delegation grant ${problem}`], policyDigest: pDigest };
       } else if (!inScope) {
         policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the delegation scopes`], policyDigest: pDigest };
+      } else if (rate?.over.length) {
+        policy = { decision: "deny", reasons: [], errors: rate.over, policyDigest: pDigest };
       } else if (approvalProblem) {
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
         try {
           ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
-          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents } };
+          const context = { args, facts: factValues, grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, ...(rate ? { rate: rate.counts } : {}) };
           const decisions: PolicyDecision[] = [];
           for (const agentId of chainAgents) {
             const request = { agentId, tool, context };
@@ -588,8 +713,19 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
       // Observe mode: the decision is recorded, never enforced. The receipt says so on every call, so a verifier can
       // tell a policy that was being tested from one that was in force.
-      if (cfg.mode === "observe" && !problem && inScope && !approvalProblem) policy = { ...policy, enforced: false };
-      const forward = policy.decision === "allow" || policy.enforced === false;
+      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !approvalProblem) policy = { ...policy, enforced: false };
+      let forward = policy.decision === "allow" || policy.enforced === false;
+      if (askIdp) {
+        // Nobody is asked to approve a call that the policy denies. The facts and the decision are the ones from before the hold.
+        if (forward) await askIdp();
+        else idp = { keys: [], problem: "the approver was not asked: the call is denied" };
+        // a held call is checked when the approver has answered, inside the token's window
+        const checked = checkApproval(new Date().toISOString())!;
+        if (!checked.ok && forward) {
+          policy = { decision: "deny", reasons: [], errors: [`approval rejected: ${checked.error}`], policyDigest: pDigest };
+          forward = false;
+        }
+      }
       // attested only when the AuthZEN service signed its answer for this call, and the signature held under authzen.keyFile
       const recordedPolicy = { ...policy, provenance: policy.authzen?.attestation ? "attested" as const : "observed" as const };
 
@@ -614,6 +750,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         request: { args, argsDigest: digestOf(args), provenance: "claimed" as const },
         facts,
         consumed: { factIds: consumedNow, provenance: "observed" as const },
+        ...(rate ? { rate: { ...rate.counts, provenance: "observed" as const } } : {}),
         ...(approval ? { approval } : {}),
         operation: undefined as OperationEvidence | undefined,
       };
@@ -726,7 +863,6 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             const evidence = upstreamEvidenceOf(result);
             forwarded = result;
             execution = { status: result.isError ? "failed" : "executed", result, resultDigest: digestOf(result), provenance: "observed", ...(evidence ? { upstream: evidence } : {}) };
-            noteServedFacts(result);
             if (operation) operation = operations!.update(operation.id, { status: outcome(operation, result), result });
           }
         } catch (e) {
@@ -742,6 +878,78 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       } else {
         execution = { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" };
       }
+
+      // The decision on the result, for a tool the config names: the same policy decides again, for every agent of the
+      // chain, with the upstream's answer in the context, before the agent gets any of it. A deny withholds the result,
+      // or, with redact, delivers it without those fields once the policy allows what is left.
+      let resultPolicy: ReceiptPredicate["resultPolicy"];
+      /** what the agent gets in place of the upstream's answer */
+      let answer: CallToolResult | undefined;
+      let withheldBecause: string | undefined;
+      const onResult = resultRule(tool);
+      if (onResult && forwarded) {
+        const upstreamAnswer = forwarded;
+        const denied = (e: unknown): PolicyDecision => ({ decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest });
+        const decideOn = async (result: { isError: boolean; value: unknown }): Promise<PolicyDecision> => {
+          try {
+            // the call's context, the same counts included, so that a rule on the call reads the same on the result
+            const context = { args, facts: Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, ...(rate ? { rate: rate.counts } : {}), result };
+            const decisions: PolicyDecision[] = [];
+            for (const agentId of chainAgents) {
+              const request = { agentId, tool, context };
+              decisions.push(opaServer ? await opaServer.decide(request) : regoPolicy ? evaluateRego(regoPolicy, pDigest, request) : evaluate(policyText, request));
+            }
+            return chainDecision(chainAgents, decisions);
+          } catch (e) {
+            return denied(e);
+          }
+        };
+        let decision: PolicyDecision;
+        let outcome: "delivered" | "withheld" | "redacted" = "withheld";
+        let redaction: NonNullable<ReceiptPredicate["resultPolicy"]>["redaction"];
+        // an answer the policy cannot read, or a step that throws, is a deny
+        try {
+          const read = resultInput(upstreamAnswer);
+          decision = "error" in read ? denied(read.error) : await decideOn(read);
+          if (!("error" in read) && cfg.mode !== "observe") {
+            // what the policy read and nothing else: the text, the structured content, and the error flag, never the upstream's _meta
+            const first = Array.isArray(upstreamAnswer.content) ? upstreamAnswer.content[0] : undefined;
+            const text = first?.type === "text" ? first.text : undefined;
+            const rebuilt = (value: unknown, body: string | undefined): CallToolResult => ({ content: body === undefined ? [] : [{ type: "text", text: body }], ...(upstreamAnswer.structuredContent !== undefined ? { structuredContent: value as Record<string, unknown> } : {}), ...(upstreamAnswer.isError ? { isError: true } : {}) });
+            if (decision.decision === "allow") {
+              outcome = "delivered";
+              answer = rebuilt(read.value, text);
+            } else if (onResult.redact) {
+              const cut = redactFields(read.value, onResult.redact);
+              const again = Object.keys(cut.removed).length ? await decideOn({ isError: read.isError, value: cut.value }) : undefined;
+              if (again?.decision === "allow") {
+                outcome = "redacted";
+                redaction = { fields: cut.removed, decision: "allow", reasons: again.reasons, policyDigest: again.policyDigest };
+                // no number in the text was rounded (resultInput), so writing it again changes no value, only how one is written
+                answer = rebuilt(cut.value, text === undefined ? undefined : JSON.stringify(cut.value));
+              }
+            }
+          }
+        } catch (e) {
+          decision = denied(e);
+          outcome = "withheld";
+          answer = undefined;
+          redaction = undefined;
+        }
+        if (cfg.mode === "observe") {
+          decision = { ...decision, enforced: false };
+          outcome = "delivered";
+        }
+        // the policy ids only: an error message can quote the result the agent does not get
+        if (outcome === "withheld") withheldBecause = decision.reasons.join("; ") || (decision.errors.length ? "the policy could not decide on the result" : "no permit policy matched");
+        resultPolicy = { ...decision, provenance: "observed", outcome, ...(redaction ? { redaction } : {}) };
+      }
+      // the facts an upstream says it served reach the agent with the result: none with a withheld result, and none with
+      // a redacted one, since the gateway cannot tell which of them the redaction removed
+      if (forwarded && (!resultPolicy || resultPolicy.outcome === "delivered")) noteServedFacts(forwarded);
+      // an upstream error stands in for the result, and can carry what a decision on the result would keep from the agent
+      const errorKept = execution.status === "error" && !!onResult && cfg.mode !== "observe";
+      const receiptCtx = errorKept ? { ...captureCtx, errorKept: true } : captureCtx;
 
       // Only a call known never to have been forwarded may release a reservation without a provider record, and only
       // after its receipt is in the log. That receipt is kept as the operation's closing intent first, so that
@@ -761,6 +969,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy: recordedPolicy,
         ...(authorization ? { authorization } : {}),
         execution,
+        ...(resultPolicy ? { resultPolicy } : {}),
       };
       try {
         if (unsent) {
@@ -768,15 +977,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           // so that `reconcile` appends exactly this receipt when the append below fails.
           const earlier = (operations!.get(unsent.id)!.reconciliation as OperationClosing | undefined)?.bundle;
           try {
-            issued = earlier ?? await issuer.issue(predicate, captureCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
+            issued = earlier ?? await issuer.issue(predicate, receiptCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
             finishOperation(unsent.id, issued);
           } catch (e) {
             if (!(e instanceof OperationClosed)) throw e;
             issued = e.bundle as ReceiptBundle;
           }
-        } else issued = await issuer.issue(predicate, captureCtx, undefined, { deferLog: !operation && !cfg.strict });
+        } else issued = await issuer.issue(predicate, receiptCtx, undefined, { deferLog: !operation && !cfg.strict });
       } catch (e) {
-        if (!(e instanceof ReceiptPending)) throw e;
+        if (!(e instanceof ReceiptPending)) {
+          // an agent told only that the gateway failed would send again a call that went upstream
+          const sent = execution.status === "executed" || execution.status === "failed" ? "the call ran" : execution.status === "error" ? "the call was sent upstream" : undefined;
+          if (sent) throw new Error(`${sent}, and its receipt could not be issued: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+          throw e;
+        }
         console.error(`agent-custody gateway: ${e.message}`);
         logPending = true;
       }
@@ -785,16 +999,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const meta = { [RECEIPT_META_KEY]: receiptId, ...(head.operation ? { [OPERATION_META_KEY]: head.operation } : {}), ...(logPending ? { [LOG_PENDING_META_KEY]: true } : {}), ...(requested ? { [APPROVAL_REQUEST_META_KEY]: { requestId: requested.requestId, status: requested.status } } : {}) };
       const refuse = (text: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: `${text} (receipt ${receiptId})` }], _meta: meta });
       switch (execution.status) {
-        // the agent gets the real result, the real reason, and the real error: what is withheld is withheld from the receipt
+        // the agent gets the real result, the real reason, and the real error, but for what a decision on the result keeps
+        // from it: what a capture rule withholds is withheld from the receipt only
         case "denied":
           return refuse(`Denied by policy: ${execution.reason as string}`);
         case "error":
+          if (errorKept) return refuse("Upstream error: see the receipt");
           return refuse(`Upstream error: ${execution.error as string}`);
         case "withheld":
           if (cached) return { ...cached, _meta: { ...cached._meta, [OPERATION_META_KEY]: head.operation, [RETRY_RECEIPT_META_KEY]: receiptId } };
           return refuse(`Not executed: ${execution.reason as string}`);
         default: {
-          const result = forwarded ?? (execution.result as CallToolResult);
+          // the call ran: the agent is told so, so that it does not send it again
+          if (withheldBecause !== undefined) return refuse(`Denied by policy: the call ran, and its result is withheld: ${withheldBecause}`);
+          const result = answer ?? forwarded ?? (execution.result as CallToolResult);
           return { ...result, _meta: { ...result._meta, ...meta } };
         }
       }
@@ -897,7 +1115,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     pendingReceipts: () => issuer.pending(),
     refusedReceipts: () => issuer.refused(),
     async close() {
+      closing.abort();
       if (outboxTimer) clearInterval(outboxTimer);
+      rates?.close();
       await flushing?.catch(() => {});
       for (const c of upstreams.values()) await c.close();
       operations?.close();

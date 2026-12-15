@@ -361,6 +361,55 @@ A site that already pays for bot detection (Cloudflare Bot Management, HUMAN, Da
 
 What the verdict means, and what it does not, is in [door signals](door-signals.md#the-partner-verdict). Tutorial: [52-door-partner-verdict.ts](../examples/52-door-partner-verdict.ts).
 
+### PingOne Protect
+
+A site that runs Ping can give the door the judgement of PingOne Protect. `scripts/pingone-protect.ts` is the adapter. It runs beside the door and holds the engine key. For each question from the door it asks Protect's risk evaluation API about the arrival, and it signs Protect's answer for the receipt and route that the door named.
+
+```bash
+export PINGONE_CLIENT_ID=<id> PINGONE_CLIENT_SECRET=<secret>
+node scripts/pingone-protect.ts --key keys/engine.key --environment <environment id> --region eu
+```
+
+```json
+"trustProxy": true,
+"partner": { "engine": "pingone-protect", "url": "http://127.0.0.1:8790/verdict", "keyFile": "keys/engine.pub", "routes": ["api"] }
+```
+
+**Setup.** The credentials are those of a PingOne worker application, read from the environment only. Its role must grant `risk:create:evaluation`, and its token endpoint authentication method must be client secret basic. `--region` is the top-level domain of the environment's hosts: `com` (the default), `ca`, `eu`, `com.au`, `sg`, or `asia`. The adapter gets a token from `https://auth.pingone.<region>/<environment>/as/token`. It keeps the token until a minute before it expires, and drops it when Protect refuses it. It listens on 127.0.0.1 only, on `--port` (8790 by default), and reads at most 64 KiB of a question. It follows no redirect, and gives each call to Ping 1.5 seconds. The first arrival, and the first once the token is due for renewal, wait for two calls to Ping, so set the door's `partner.timeoutMs` with that in mind.
+
+**The address must be the client's.** Protect judges the address that the door saw. Behind a proxy or a load balancer, that is the proxy's address unless the door has `"trustProxy": true`, as in the sample above, and takes the client's address from the last entry of `X-Forwarded-For`. Without it, every arrival reaches Protect as the proxy's address, Protect judges the proxy, and the signed verdicts mean nothing about the arrivals. Set `trustProxy` only when a proxy you run sits in front of the door and appends the client's address: with no proxy, a client writes that header itself.
+
+**What Protect is told.** The adapter posts `/v1/environments/<environment>/riskEvaluations` with this event, built from the door's question. Nothing else leaves the adapter: not the path, the method, the class, the receipt id, or the other headers. The request names no risk policy set, so the environment's default set judges the arrival.
+
+| Protect field | value |
+| --- | --- |
+| `event.ip` | the arrival's address, `remote` |
+| `event.user.id`, `event.user.name` | the arrival's address as well. Protect requires a user, and the door names none, so to Protect each address is one user |
+| `event.user.type` | `EXTERNAL` |
+| `event.targetResource.name` | the route |
+| `event.flow.type` | `ACCESS`, Ping's type for a check in front of an application |
+| `event.browser.userAgent` | the `User-Agent`, when the arrival sent one |
+
+Each arrival's IP address and user agent are personal data, and the adapter sends them to Ping, a third party. The address also goes as the Protect user's `id` and `name`. Ping records the evaluations and keeps them under its own retention terms. `--region` decides which of Ping's regions receives them. The site needs its own basis for sending them.
+
+**How the answer becomes the verdict.** A policy reads it as `context.facts has partner && context.facts.partner.verdict == "LOW"`.
+
+| verdict field | from Protect |
+| --- | --- |
+| `engine` | nothing: `--engine`, `pingone-protect` by default, which must equal `partner.engine` |
+| `verdict` | `result.level`, as Ping writes it: `LOW`, `MEDIUM`, or `HIGH` |
+| `score` | `result.score`, rounded up to a whole number, since Cedar has no floats. A higher score is the riskier, so the rounded score is never less risky than Ping's. Ping's [risk policies reference](https://developer.pingidentity.com/pingone-api/protect/risk-policies/index.html) puts a score-based policy's thresholds between 0 and 1000, so the adapter takes a score in that range only |
+
+`result.recommendedAction`, `result.mitigations`, `result.source`, `result.type`, `details`, and the evaluation's `id` are not carried. A level other than those three, a missing score, a score that is not a number from 0 to 1000, an error status, a redirect, a refused token, or no answer in time gives no verdict. The adapter then answers 502, and the door follows `onFailure`.
+
+**What the verdict is.** It is Ping's claim about the arrival, checked only by its signature. The signature is the adapter's. It shows that the holder of the engine key signed this verdict for this receipt and route, and that nobody has changed it or moved it to another receipt since. It does not show that Ping said it: Protect's evaluation, as Ping documents it, carries no signature of Ping's, and whoever runs the adapter holds the key. Nor does it show that Ping is right. The error rate is Ping's.
+
+**What Protect cannot judge from here.** Through this adapter, Protect does not detect agents. It judges the address and the user agent. Ping's Bot Detection predictor detects agentic AI automation and computer-using agents, and it reads HTTP message signatures. Ping's [predictors page](https://docs.pingidentity.com/pingone/threat_protection_using_pingone_protect/p1_protect_risk_predictors.html) says it needs the PingOne Signals (Protect) SDK, whose data an evaluation carries in `event.sdk.signals.data`. The door's question carries no body, cookie, or SDK data, so the adapter sends none, and that predictor has nothing to read. The level comes from the predictors that work from what Protect is told, such as IP reputation and anonymous network detection. The adapter does not tell Protect how the arrival ended (`completionStatus` stays `IN_PROGRESS`), so the predictors that compare an arrival with the user's last successful transaction have none.
+
+**The recorded answer.** `scripts/pingone-protect-standin.ts` stands in for Protect's token and risk evaluation endpoints on loopback. It answers with an evaluation built from the example response in Ping's [Create Risk Evaluation](https://developer.pingidentity.com/pingone-api/protect/risk-evaluations/create-risk-evaluation.html) reference, and each field names the page it comes from. The tests, tutorial 66, and the Python verifier's test run the adapter against it, and none of them calls Ping. No run against a live PingOne environment has been recorded yet.
+
+Tutorial: [66-door-pingone-protect.ts](../examples/66-door-pingone-protect.ts).
+
 ## Behaviour and fingerprint signals
 
 The door can add its own signals to the arrival fact: what the request looks like, and how its source acts over time. They are off until the config has a `behaviour` object:

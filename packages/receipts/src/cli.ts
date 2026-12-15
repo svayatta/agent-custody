@@ -11,6 +11,7 @@ import { loadAcsGuardianConfig, loadConfig, loadDoorConfig, loadEgressConfig, lo
 import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, writeKeyPair } from "./crypto.ts";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
+import type { IdpKey } from "./approval-idp.ts";
 import { approvalRequestExpiresAt, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest } from "./approval-requests.ts";
 import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
@@ -129,6 +130,13 @@ function secretFrom(envName: string): string {
   return v;
 }
 
+/** The keys of an IdP's JWKS file, as its `jwks_uri` serves it. */
+function loadIdpKeys(path: string): IdpKey[] {
+  const keys = (JSON.parse(readFileSync(path, "utf8")) as { keys?: unknown } | null)?.keys;
+  if (!Array.isArray(keys)) throw new Error(`${path} is not a JWKS: it has no keys array`);
+  return keys as IdpKey[];
+}
+
 const USAGE = `agent-custody <command>
 
   keygen  --dir <dir> --name <name>
@@ -216,7 +224,7 @@ const USAGE = `agent-custody <command>
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
   log     --file <log.jsonl> --key <log.key> [--port 8787] [--host 127.0.0.1] [--token-env <NAME>]   reference log server
-  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
+  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
           verify --markdown <dir|bundle.json>... --issuer-key <pub>   one Markdown table for a directory of bundles; exit 1 when one does not verify or none exists
   verify-perathos <session.jsonl> [--key <hex>]... [--allow-unsigned] [--head <session.head.json>] [--json]
           check another project's record format, a Perathos session log (perathos.receipt/v1), against its spec; exit 1 when it is not valid
@@ -498,8 +506,9 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       if (values.http) {
-        const host = await createGatewayHost(loadConfig(values.config), { autoFlush: true });
-        const running = await serveHttp(host, { port: Number(values.port), host: values.host, idleMs: Number(values["idle-minutes"]) * 60_000 });
+        const cfg = loadConfig(values.config);
+        const host = await createGatewayHost(cfg, { autoFlush: true });
+        const running = await serveHttp(host, { port: Number(values.port), host: values.host, idleMs: Number(values["idle-minutes"]) * 60_000, allowedOrigins: cfg.allowedOrigins, allowedHosts: cfg.allowedHosts });
         console.error(`agent-custody gateway: ${running.url} keyid=${host.keyid} one session per grant; GET /health`);
         await untilStopped();
         await running.close();
@@ -1060,6 +1069,9 @@ async function main(argv: string[]): Promise<number> {
           "gateway-key": { type: "string", multiple: true },
           "principal-key": { type: "string", multiple: true },
           "approval-key": { type: "string", multiple: true },
+          "idp-keys": { type: "string", multiple: true },
+          "idp-issuer": { type: "string" },
+          "idp-client": { type: "string" },
           "log-key": { type: "string", multiple: true },
           "log-url": { type: "string" },
           "log-id": { type: "string" },
@@ -1079,6 +1091,7 @@ async function main(argv: string[]): Promise<number> {
       const issuerKeyFiles = [...(values["issuer-key"] ?? []), ...(values["gateway-key"] ?? [])];
       if (!file || issuerKeyFiles.length === 0) throw new Error("verify needs <bundle> --issuer-key (alias --gateway-key)");
       if (values.markdown && (values.json || values.disclose)) throw new Error("verify --markdown does not combine with --json or --disclose");
+      if (!values["idp-keys"] !== !values["idp-issuer"] || (values["idp-client"] && !values["idp-issuer"])) throw new Error("verify --idp-keys needs --idp-issuer, the IdP the keys belong to, and --idp-issuer and --idp-client need --idp-keys");
       const captureKey = values["capture-key-env"] ? captureKeyFrom(secretFrom(values["capture-key-env"])) : undefined;
       const disclosed = values.disclose ? (JSON.parse(readFileSync(values.disclose, "utf8")) as Record<string, unknown>) : undefined;
       const fetchedLogKeys = values["log-url"] ? (await fetchLogKeys(values["log-url"])).keys : [];
@@ -1087,6 +1100,7 @@ async function main(argv: string[]): Promise<number> {
         issuerKeys: issuerKeyFiles.map(loadPublicKey),
         principalKeys: (values["principal-key"] ?? []).map(loadPublicKey),
         ...(values["approval-key"] ? { approvalKeys: values["approval-key"].map(loadPublicKey) } : {}),
+        ...(values["idp-keys"] && values["idp-issuer"] ? { idp: { issuer: values["idp-issuer"], keys: values["idp-keys"].flatMap(loadIdpKeys), ...(values["idp-client"] ? { clientId: values["idp-client"] } : {}) } } : {}),
         ...(logKeys.length ? { logKeys } : {}),
         ...(values["log-id"] ? { logId: values["log-id"] } : {}),
         ...(values["require-strict"] ? { requireStrict: true } : {}),

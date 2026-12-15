@@ -6,7 +6,7 @@ import { canonicalize, dsseVerify, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, DELEGATION_TYPE, delegationValidAt, grantChainAgents } from "./delegation.ts";
 import { ARRIVAL_FACT, type Arrival } from "./door-core.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
-import { chainDecision, evaluate, policyDigest, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, policyDigest, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego } from "./policy-rego.ts";
 import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
 import { structuralProblem } from "./verify.ts";
@@ -14,9 +14,17 @@ import { structuralProblem } from "./verify.ts";
 export interface SimulationChange {
   receiptId: string;
   tool: string;
-  /** The recorded Cedar decision, including observe-mode and provenance information. */
+  /** Absent for the decision on the call. "result": the decision on the result; "redacted result": on what a redaction left of it. */
+  phase?: "result" | "redacted result";
+  /**
+   * The recorded Cedar decision, including observe-mode and provenance information. For a phase on the result, as
+   * `proposed` is: the policy ids, and in place of any error text, which can quote the result, the text the agent got.
+   */
   previous: NonNullable<ReceiptPredicate["policy"]>;
   proposed: PolicyDecision;
+  /** For a phase on the result: what the agent got, and the names of the fields a redaction removed, never their values. */
+  outcome?: "delivered" | "withheld" | "redacted";
+  redacted?: string[];
 }
 
 export interface SimulationSkip {
@@ -27,6 +35,7 @@ export interface SimulationSkip {
 
 export interface SimulationGroup {
   tool: string;
+  phase?: SimulationChange["phase"];
   /** The proposed policy's determining policy ids and evaluation errors. */
   reason: string;
   receiptIds: string[];
@@ -62,6 +71,9 @@ export interface SimulationOptions {
 
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+const windows = (v: unknown) => !!v && typeof v === "object" && ["burst", "minute", "day"].every((w) => Number.isSafeInteger((v as Record<string, unknown>)[w]));
+/** The gateway's counts, as it gave them to the policy as `context.rate`. */
+const rateCounts = (v: unknown) => !!v && typeof v === "object" && windows((v as { agent?: unknown }).agent) && windows((v as { tool?: unknown }).tool);
 
 /** A gateway can deny before Cedar runs. Such a denial cannot be changed by replacing Cedar text. */
 function gateProblem(p: ReceiptPredicate): string | null {
@@ -83,6 +95,7 @@ function gateProblem(p: ReceiptPredicate): string | null {
   const messages = Array.isArray(p.policy?.errors) ? p.policy.errors : [];
   const gate = messages.find((s) => /^delegation grant /s.test(s)
     || /^tool ".*" is not in the delegation scopes$/s.test(s)
+    || /^rate limit rateLimits\./s.test(s)
     || /^fact argument ".*" needs call argument ".*", which is missing$/s.test(s)
     || /^fact ".*" lookup via .* failed:/s.test(s));
   return gate ? `non-policy gate: ${gate}` : null;
@@ -178,7 +191,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     if (restored.problems.length) {
       skip(`malformed capture: ${restored.problems.map((p) => p.error).join("; ")}`); continue;
     }
-    const missing = restored.missing.filter((p) => under(p, ["request", "args"]) || (p[0] === "facts" && p[2] === "value"));
+    const missing = restored.missing.filter((p) => under(p, ["request", "args"]) || (p[0] === "facts" && p[2] === "value") || under(p, ["rate"]));
     if (missing.length) { skip(`required policy inputs are withheld: ${missing.map(pathText).join(", ")}`); continue; }
     const p = restored.predicate;
     if (tool === "(unknown tool)" && p.issuer.kind === "gateway" && p.capture) {
@@ -189,9 +202,11 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     }
     const gate = gateProblem(p);
     if (gate) { skip(gate); continue; }
+    if (p.rate !== undefined && !rateCounts(p.rate)) { skip("malformed receipt: the recorded rate counts are malformed"); continue; }
     const context: Record<string, unknown> = {
       args: p.request.args,
       facts: Object.fromEntries(Object.entries(p.facts).map(([name, fact]) => [name, fact.value])),
+      ...(p.rate !== undefined ? { rate: { agent: p.rate.agent, tool: p.rate.tool } } : {}),
     };
     // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it; without a grant,
     // the door decides as "unknown" unless it verified the arrival's agent, so a claimed name never satisfies a permit
@@ -209,19 +224,46 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       agents = grantChainAgents(envelope!);
       context.grant = { principal: grant.principal, scopes: grant.scopes, chain: agents };
     }
-    let proposed: PolicyDecision;
-    try {
-      proposed = chainDecision(agents, agents.map((agentId) => {
-        const request = { agentId, tool, context };
-        return rego?.policy ? evaluateRego(rego.policy, report.policyDigest, request) : evaluate(policyText, request);
-      }));
-    } catch (e) {
-      // An evaluator exception is a deny, just as at the gateway; it must never become an allow in a replay.
-      proposed = { decision: "deny", reasons: [], errors: [e instanceof Error ? e.message : String(e)], policyDigest: report.policyDigest };
-    }
+    const decide = (inputs: Record<string, unknown>): PolicyDecision => {
+      try {
+        return chainDecision(agents, agents.map((agentId) => {
+          const request = { agentId, tool, context: inputs };
+          return rego?.policy ? evaluateRego(rego.policy, report.policyDigest, request) : evaluate(policyText, request);
+        }));
+      } catch (e) {
+        // An evaluator exception is a deny, just as at the gateway; it must never become an allow in a replay.
+        return { decision: "deny", reasons: [], errors: [e instanceof Error ? e.message : String(e)], policyDigest: report.policyDigest };
+      }
+    };
+    const proposed = decide(context);
     report.evaluated++;
-    if (proposed.decision === previous.decision) report.unchanged++;
-    else report.changes.push({ receiptId, tool, previous, proposed });
+    const changes: SimulationChange[] = proposed.decision === previous.decision ? [] : [{ receiptId, tool, previous, proposed }];
+    // The decision on the result, on the result the receipt recorded, and on what a redaction left of it. A result
+    // withheld from the receipt cannot be replayed without the key or a disclosure, and the report says so.
+    const decided = p.resultPolicy;
+    let unreplayed = false;
+    if (decided) {
+      digests.add(decided.policyDigest);
+      const hidden = restored.missing.filter((w) => under(w, ["execution", "result"]) && !under(w, ["execution", "result", "_meta"]));
+      if (hidden.length) {
+        skip(`the decision on the result cannot be replayed: the result is withheld: ${hidden.map(pathText).join(", ")}`);
+        unreplayed = true;
+      } else {
+        const read = resultInput((p.execution as { result?: { content?: unknown } }).result ?? {});
+        const onResult = "error" in read ? { decision: "deny" as const, reasons: [], errors: [read.error], policyDigest: report.policyDigest } : decide({ ...context, result: read });
+        const recorded = { outcome: decided.outcome, ...(decided.redaction ? { redacted: Object.keys(decided.redaction.fields) } : {}) };
+        if (onResult.decision !== decided.decision) {
+          const hadErrors = isCommitment(decided.errors) || (Array.isArray(decided.errors) && decided.errors.length > 0);
+          const previous = { decision: decided.decision, reasons: decided.reasons, errors: decided.reasons.length || !hadErrors ? [] : [UNDECIDED], policyDigest: decided.policyDigest, ...(decided.enforced === false ? { enforced: false } : {}), provenance: "observed" as const };
+          changes.push({ receiptId, tool, phase: "result", previous, proposed: asTheAgentHearsIt(onResult), ...recorded });
+        } else if (decided.redaction && !("error" in read)) {
+          const rest = decide({ ...context, result: { isError: read.isError, value: redactFields(read.value, Object.keys(decided.redaction.fields)).value } });
+          if (rest.decision !== "allow") changes.push({ receiptId, tool, phase: "redacted result", previous: { decision: "allow", reasons: decided.redaction.reasons, errors: [], policyDigest: decided.redaction.policyDigest, provenance: "observed" }, proposed: asTheAgentHearsIt(rest), ...recorded });
+        }
+      }
+    }
+    report.changes.push(...changes);
+    if (!changes.length && !unreplayed) report.unchanged++;
   }
   for (const lost of reconciled) {
     if (seen.has(lost.receiptId)) continue;
@@ -233,18 +275,24 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
   const groups = new Map<string, SimulationGroup>();
   for (const change of report.changes) {
     const reason = [...new Set([...change.proposed.reasons, ...change.proposed.errors])].sort(order).join("; ") || "no permit policy matched";
-    const key = JSON.stringify([change.tool, reason]);
-    const group = groups.get(key) ?? { tool: change.tool, reason, receiptIds: [] };
+    const key = JSON.stringify([change.tool, change.phase ?? "", reason]);
+    const group = groups.get(key) ?? { tool: change.tool, ...(change.phase ? { phase: change.phase } : {}), reason, receiptIds: [] };
     group.receiptIds.push(change.receiptId);
     groups.set(key, group);
   }
-  report.groups = [...groups.values()].sort((a, b) => order(a.tool, b.tool) || order(a.reason, b.reason));
+  report.groups = [...groups.values()].sort((a, b) => order(a.tool, b.tool) || order(a.phase ?? "", b.phase ?? "") || order(a.reason, b.reason));
   for (const group of report.groups) group.receiptIds.sort(order);
   return report;
 }
 
+const UNDECIDED = "the policy could not decide on the result";
+/** A decision on the result with its policy ids and no error text, which can quote the result: as the gateway tells the agent. */
+function asTheAgentHearsIt(d: PolicyDecision): PolicyDecision {
+  return { ...d, errors: d.reasons.length || !d.errors.length ? [] : [UNDECIDED] };
+}
+
 export function formatSimulation(report: SimulationReport): string {
-  const changes = new Map(report.changes.map((c) => [JSON.stringify([c.tool, c.receiptId]), c]));
+  const changes = new Map(report.changes.map((c) => [JSON.stringify([c.tool, c.phase ?? "", c.receiptId]), c]));
   const lines = [
     `Policy simulation ${report.runId}`,
     `Timestamp: ${report.timestamp}`,
@@ -253,9 +301,9 @@ export function formatSimulation(report: SimulationReport): string {
     `Receipts: ${report.total}; evaluated: ${report.evaluated}; unchanged: ${report.unchanged}; reconciliations: ${report.reconciliations}; changed: ${report.changes.length}; skipped: ${report.skipped.length}`,
   ];
   for (const group of report.groups) {
-    lines.push("", `${group.tool}: ${group.reason}`);
+    lines.push("", `${group.tool}${group.phase ? ` (${group.phase})` : ""}: ${group.reason}`);
     for (const receiptId of group.receiptIds) {
-      const change = changes.get(JSON.stringify([group.tool, receiptId]))!;
+      const change = changes.get(JSON.stringify([group.tool, group.phase ?? "", receiptId]))!;
       lines.push(`  ${receiptId}: ${change.previous.decision} -> ${change.proposed.decision}`);
     }
   }

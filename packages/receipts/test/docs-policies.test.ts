@@ -19,7 +19,7 @@ const decide = (i: number, r: ReturnType<typeof req>) => evaluate(blocks[i]!, r)
 
 describe("docs/policies.md examples", () => {
   it("contains the expected number of examples", () => {
-    expect(blocks.length).toBe(18);
+    expect(blocks.length).toBe(19);
   });
 
   it("every block parses as a Cedar policy set", () => {
@@ -148,6 +148,17 @@ describe("docs/policies.md examples", () => {
     expect(under(["support-agent", "intern-agent"], 1001)).toMatchObject({ decision: "deny", reasons: ["policy2"], errors: [] });
     expect(under(["contractor-agent", "support-agent"], 1).decision).toBe("deny");
     expect(under(["support-agent", "contractor-agent", "helper"], 1).decision).toBe("deny");
+  });
+
+  it("18: a rule on the result: the call is allowed, a result with an email is denied, one without it is allowed, and a text result is an error hence deny", () => {
+    const lookup = req("customer.lookup", { customer_id: "cust_123" });
+    const onResult = (value: unknown) => evaluate(blocks[18]!, { ...lookup, context: { ...lookup.context, result: { isError: false, value } } });
+    // the call is decided without a result: the forbid must not read one that is not there
+    expect(decide(18, lookup)).toBe("allow");
+    expect(onResult({ id: "cust_123", email: "alex@example.com", verified: true })).toMatchObject({ decision: "deny", reasons: ["policy1"] });
+    expect(onResult({ id: "cust_123", verified: true }).decision).toBe("allow");
+    expect(onResult({ id: "cust_123", email: null }).decision).toBe("allow");
+    expect(onResult("cust_123: alex@example.com")).toMatchObject({ decision: "deny", errors: [expect.any(String)] });
   });
 
   it("the Rego example compiles and keeps the promises its prose makes", () => {

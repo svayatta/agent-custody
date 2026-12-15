@@ -35,6 +35,7 @@ def test_receipt_vector(case):
         log=keys(case["logKeys"]),
         policy=keys(case.get("policyKeys")),
         provider_secrets=case.get("providerSecrets") or {},
+        idp={**case["idp"], "keys": [RECEIPTS["idpKeys"][n] for n in case["idp"]["keys"]]} if "idp" in case else None,
     )
     report = v.verify_bundle(case["bundle"], trust, log=case["log"], log_id=case.get("logId"), require_strict=bool(case.get("requireStrict")))
     assert sorted(report.failing) == sorted(case["expected"]["failing"]), [(c.name, c.ok, c.detail) for c in report.checks]
@@ -179,6 +180,29 @@ def test_cli_reads_provider_secrets_from_the_environment(tmp_path, monkeypatch, 
     args = [str(tmp_path / "bundle.json"), "--issuer-key", str(tmp_path / "gateway-2.pub"), "--principal-key", str(tmp_path / "principal-2.pub")]
     assert v.main(args + ["--provider-secret-env", "stripe=STRIPE_SECRET_FOR_TEST"]) == 0
     assert "PASS  upstream signature (provider secret)" in capsys.readouterr().out
+
+
+def test_cli_trusts_an_idp_by_its_issuer_and_key_set(tmp_path, capsys):
+    case = next(c for c in RECEIPTS["cases"] if c["name"] == "gateway-idp-approved")
+    (tmp_path / "bundle.json").write_text(json.dumps(case["bundle"]))
+    (tmp_path / "jwks.json").write_text(json.dumps({"keys": [RECEIPTS["idpKeys"][n] for n in case["idp"]["keys"]]}))
+    for name in case["issuerKeys"] + case["principalKeys"]:
+        (tmp_path / f"{name}.pub").write_text(RECEIPTS["keys"][name]["publicKeyPem"])
+    args = [str(tmp_path / "bundle.json"), "--issuer-key", str(tmp_path / f"{case['issuerKeys'][0]}.pub"), "--principal-key", str(tmp_path / f"{case['principalKeys'][0]}.pub"), "--idp-keys", str(tmp_path / "jwks.json")]
+    issuer = case["idp"]["issuer"]
+    assert v.main(args + ["--idp-issuer", issuer, "--idp-client", case["idp"]["clientId"]]) == 0
+    assert "PASS  approval signature (IdP key)" in capsys.readouterr().out
+    # the same keys trusted for another issuer, as an IdP that shares its keys across tenants has them, approve nothing
+    assert v.main(args + ["--idp-issuer", f"{issuer}/another-tenant"]) == 1
+    assert "FAIL  approval signature (IdP key)  (the approval names another IdP than the trusted one)" in capsys.readouterr().out
+    assert v.main(args + ["--idp-issuer", issuer, "--idp-client", "another-gateway"]) == 1
+    capsys.readouterr()
+    # keys without the issuer they belong to are refused
+    with pytest.raises(SystemExit):
+        v.main(args)
+    (tmp_path / "jwks.json").write_text('{"keys": [], "keys": []}')
+    with pytest.raises(SystemExit, match="is not a JWKS: it is not JSON"):
+        v.main(args + ["--idp-issuer", issuer])
 
 
 # Beyond the vectors: a receipt the sidecar issues now, and an edit of it, get the same verdict from both verifiers.

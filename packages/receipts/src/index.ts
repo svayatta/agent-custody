@@ -17,6 +17,10 @@ export type { DraftAgent, DraftDestination, DraftSkip, EgressPolicyDraft } from 
 export type { Destination, EgressEnd, EgressHost, EgressOptions, EgressResult, EgressServerOptions, RunningEgress } from "./egress.ts";
 export { ACS_ERROR, ACS_GUARDIAN_VERSION, ACS_METHODS, ACS_RECEIPT_KEY, ACS_STEP_FACT, ACS_VERSION, acsEntryHash, createAcsGuardian } from "./acs.ts";
 export type { AcsGuardian, AcsMethod, AcsResponse } from "./acs.ts";
+export { AGENTCORE_ERROR_CODE, AGENTCORE_FRAMEWORK, AGENTCORE_VERSION, agentCoreIO, createAgentCoreHandler, createAgentCoreInterceptor, PENDING_MAX_AGE_SECONDS } from "./agentcore.ts";
+export type { AgentCoreEnv, AgentCoreHandlerOptions, AgentCoreIO, InterceptorOutput, PendingStore } from "./agentcore.ts";
+export { awsFromEnv, readSecret, s3Store, signV4 } from "./aws.ts";
+export type { AwsCredentials, AwsTarget, S3Store, SignRequest } from "./aws.ts";
 export { formatPerathosReport, PERATHOS_RECEIPT_V1, perathosHead, perathosReceiptHash, verifyPerathosLog } from "./perathos.ts";
 export type { PerathosCheck, PerathosOptions, PerathosReport } from "./perathos.ts";
 export { loadAcsGuardianConfig } from "./config.ts";
@@ -81,6 +85,7 @@ export { createErc8004Resolver, decodeAbiString, ERC8004_REGISTRATION_TYPE, ERC8
 export type { Erc8004Check, Erc8004Checked, Erc8004Link, Erc8004Resolver, Erc8004ResolverOptions } from "./erc8004.ts";
 export * from "./approval.ts";
 export * from "./approval-requests.ts";
+export * from "./approval-idp.ts";
 export * from "./gateway.ts";
 export * from "./issue.ts";
 export * from "./log.ts";

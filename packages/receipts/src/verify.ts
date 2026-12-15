@@ -1,7 +1,8 @@
 // Independent verification of a receipt bundle. Needs only public keys, and optionally a copy of the log.
 import { internalAddress, isAddressLiteral, sameAddress } from "./addresses.ts";
 import { canonicalize, digestOf, dsseVerifiers, dsseVerify, type Envelope, type PublicKeyRef } from "./crypto.ts";
-import { isApprovalTime, verifyApproval, verifyApprovalStatement } from "./approval.ts";
+import { approvalActionDigest, isApprovalTime, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
+import { approverIsCaller, idpTokenBinding, verifyIdpToken, type IdpKey, type IdpTokenCheck } from "./approval-idp.ts";
 import { digestSaltFor, getAt, isCommitment, pathKey, pathText, restorePaths, under, type How, type Restoration } from "./capture.ts";
 import { authzenRequest } from "./authzen.ts";
 import { decodeDelegation, DELEGATION_TYPE, delegationHasParent, delegationValidAt, describeChain, grantChainAgents, verifyDelegation } from "./delegation.ts";
@@ -21,6 +22,12 @@ export interface VerifyOptions {
   principalKeys: PublicKeyRef[];
   /** Human approval keys, trusted independently of receipt issuers and delegation principals. Required for an approved action. */
   approvalKeys?: PublicKeyRef[];
+  /**
+   * The IdP trusted to attest approvals: its issuer, its public keys (the `keys` of its JWKS), and, to pin it, the
+   * gateway's client id there. A token is checked under these keys only, and both its `iss` and the receipt's issuer
+   * must be this issuer. Required for an approved action that the IdP attested.
+   */
+  idp?: { issuer: string; keys: IdpKey[]; clientId?: string };
   /** keys of logs run by someone other than the issuer; with any given, every tree head is checked against these only, never against the issuer keys */
   logKeys?: PublicKeyRef[];
   /** keys of upstreams that sign their results; with one given, an execution carrying an upstream signature is checked and becomes attested */
@@ -87,12 +94,59 @@ type Add = (name: string, ok: boolean, detail?: string) => unknown;
 const APPROVAL_VALID_DETAIL = "the precommit must record an approved statement with trusted signer observations and a check inside its validity window";
 const APPROVAL_SEALED_DETAIL = "the envelope is withheld, so only the recorded status, times, and signer count are checked; disclose it or give the capture key to check the signatures";
 
+type IdpApproval = ApprovalRecord & { idp: IdpApprovalRecord };
+/**
+ * The token of an approval that the IdP attested, checked under the trusted IdP's keys, for its issuer and the pinned
+ * client or the record's; whether its subject is the one the record requires and its approver is not the caller, and
+ * whether `times` fall inside its window.
+ */
+function idpApprovalToken(a: IdpApproval, caller: { principal: string | null; agent: string }, times: string[], opts: VerifyOptions) {
+  const pin = opts.idp;
+  const t: IdpTokenCheck = !pin ? { ok: false, error: "no IdP is trusted; give its issuer and public keys (--idp-issuer, --idp-keys) to check it" }
+    : a.idp.issuer !== pin.issuer ? { ok: false, error: "the approval names another IdP than the trusted one" }
+    : pin.clientId !== undefined && a.idp.clientId !== pin.clientId ? { ok: false, error: "the approval names another client than the trusted one" }
+    : verifyIdpToken(a.idp.token, pin.keys, { issuer: pin.issuer, clientId: pin.clientId ?? a.idp.clientId });
+  const isCaller = t.ok && approverIsCaller(a.idp.approver, t.claims.sub, { principal: caller.principal ?? "", agent: caller.agent });
+  const otherSubject = t.ok && a.idp.subject !== undefined && t.claims.sub !== a.idp.subject;
+  const inWindow = t.ok && times.every((time) => Date.parse(time) >= Date.parse(t.issuedAt) && Date.parse(time) < Date.parse(t.expiresAt));
+  const detail = !t.ok ? t.error : isCaller ? "the approver is the caller" : otherSubject ? "the IdP's token names another subject than the rule's"
+    : `attested by the IdP's key${t.kid ? ` ${t.kid}` : ""} at ${a.idp.issuer}, not by the approver's own key; ${String(t.claims.sub)} approved`;
+  return { token: t, signed: t.ok && !isCaller && !otherSubject, inWindow, detail };
+}
+
+/**
+ * `approval payload binding` for an approval that the IdP attested: the record names the action of this call, and the
+ * token carries it, or under binding_message names no other. Under binding_message a token carries no action digest,
+ * so it cannot prove what was approved: that check is `approval payload binding not checked`.
+ */
+function idpBinding(a: IdpApproval, claims: Record<string, unknown>, call: { principal: string | null; agent: string; tool: string; args: Record<string, unknown> }): { name: string; ok: boolean; detail: string } {
+  const name = "approval payload binding";
+  let digest: string | undefined;
+  try {
+    digest = approvalActionDigest({ principal: call.principal ?? "", agent: call.agent, tool: call.tool, args: call.args, ...(a.fields ? { fields: a.fields } : {}) });
+  } catch {
+    digest = undefined;
+  }
+  if (digest === undefined || digest !== a.idp.actionDigest) return { name, ok: false, detail: "the IdP approval is for another action" };
+  const shown = idpTokenBinding(claims, digest);
+  if (shown === "carried") return { name, ok: true, detail: "the IdP's token carries the action digest: principal, agent, tool, full arguments, amount, currency, and beneficiary match" };
+  if (shown === "other") return { name, ok: false, detail: "the IdP's token names another action" };
+  if (a.idp.binding === "authorization_details") return { name, ok: false, detail: "the IdP's token does not carry the action digest that the gateway asked about in authorization_details" };
+  return { name: `${name} not checked`, ok: true, detail: "under binding_message the IdP's token does not carry the action digest, so it cannot prove what was approved; only the gateway's record names this call's action" };
+}
+
 /**
  * `authorization approval was valid`: the precommit records an approved statement, checked at or after `from` and at or
  * before `until`, inside the statement's validity window, by the trusted signers it names. An envelope withheld beside
  * arguments in clear is not a private receipt (see "approval signatures (human keys)").
  */
-function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, envelopeWithheld: boolean, argsWithheld: boolean, from: string, until: string, opts: VerifyOptions) {
+function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, envelopeWithheld: boolean, argsWithheld: boolean, from: string, until: string, opts: VerifyOptions, caller: { principal: string | null; agent: string }) {
+  if (ac?.idp) {
+    const { signed, inWindow } = idpApprovalToken(ac as IdpApproval, caller, [ac.checkedAt], opts);
+    const valid = ac.status === "approved" && ac.provenance === "observed" && isApprovalTime(ac.checkedAt) && signed && inWindow &&
+      Date.parse(ac.checkedAt) >= Date.parse(from) && Date.parse(ac.checkedAt) <= Date.parse(until) && Array.isArray(ac.approverKeyids) && ac.approverKeyids.length === 0;
+    return { valid, sealed: false, signed: null };
+  }
   // a commitment counts as a withheld envelope only where the capture note declares it and nothing restored it
   const sealed = envelopeWithheld && isCommitment(envelope) && argsWithheld;
   const signed = ac && !sealed ? verifyApprovalStatement(envelope, opts.approvalKeys ?? [], ac.requiredApprovers) : null;
@@ -213,9 +267,15 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
     const argsWithheld = (p.capture?.withheld ?? []).some((w) => under(w, ["request", "args"]));
     const envelope = (back.predicate.approval as { envelope?: unknown } | undefined)?.envelope;
     const envelopeWithheld = back.missing.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
-    const { valid, sealed, signed } = precommitApproval(p.approval, envelope, envelopeWithheld, argsWithheld, p.timestamp, p.approval.checkedAt, opts);
+    const { valid, sealed, signed } = precommitApproval(p.approval, envelope, envelopeWithheld, argsWithheld, p.timestamp, p.approval.checkedAt, opts, { principal: p.principal.id, agent: p.agent.id });
     add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
-    if (signed?.ok) {
+    if (p.approval.idp) {
+      const { token } = idpApprovalToken(p.approval as IdpApproval, { principal: p.principal.id, agent: p.agent.id }, [p.approval.checkedAt], opts);
+      if (token.ok) {
+        const binding = missingArgs ? { name: "approval payload binding", ok: false, detail: "the arguments are withheld, so the action digest cannot be recomputed" } : idpBinding(p.approval as IdpApproval, token.claims, { principal: p.principal.id, agent: p.agent.id, tool: p.tool.name, args: back.predicate.request.args });
+        add(binding.name, binding.ok, binding.detail);
+      }
+    } else if (signed?.ok) {
       if (missingArgs) {
         // the arguments stay committed, but the approval must still name this principal, agent, and tool, and be valid at the check
         const a = signed.approval;
@@ -247,7 +307,7 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
 /** The parts of a statement a capture note may never name: what a verifier reads to run its checks. A note naming one, or a commitment sitting there, is not a private receipt but a broken one. */
 const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "tool", "authorization", "capture"]);
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
-const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]) };
+const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]), resultPolicy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"]) };
 /** Why a capture note is malformed or names a structural part, or null. */
 function noteProblem(note: unknown): string | null {
   if (!isObject(note) || (note.mode !== "digest" && note.mode !== "encrypted") || !Array.isArray(note.withheld)) return "the capture note is malformed";
@@ -258,7 +318,7 @@ function noteProblem(note: unknown): string | null {
     if (note.withheld.some((o) => Array.isArray(o) && o.length > path.length && path.every((s, i) => o[i] === s))) return "the capture note names a path inside another";
     const head = path[0]!;
     // a structural part, the object above it, or a path inside it; the Python verifier applies the same rule
-    const named = STRUCTURAL_TOP.has(head) || (Object.hasOwn(STRUCTURAL_IN, head) && (path.length === 1 || STRUCTURAL_IN[head]!.has(path[1]!))) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path[1] === "upstream" && (path.length === 2 || path[2] === "provider")) || (head === "execution" && path[1] === "result" && path[2] === "isError");
+    const named = STRUCTURAL_TOP.has(head) || (Object.hasOwn(STRUCTURAL_IN, head) && (path.length === 1 || STRUCTURAL_IN[head]!.has(path[1]!))) || head === "facts" && (path.length <= 2 || path[2] === "tool" || path[2] === "provenance") || (head === "execution" && path[1] === "upstream" && (path.length === 2 || path[2] === "provider")) || (head === "execution" && path[1] === "result" && path[2] === "isError") || (head === "resultPolicy" && path[1] === "redaction" && !(path[2] === "fields" && path.length >= 4));
     if (named) return `the capture note names a structural part: ${pathText(path)}`;
   }
   return null;
@@ -295,6 +355,12 @@ export function structuralProblem(p: unknown): string | null {
     if (!isObject(a) || typeof a.status !== "string" || !["approved", "denied"].includes(a.status) || (a.requiredApprovers !== 1 && a.requiredApprovers !== 2) || !isApprovalTime(a.checkedAt) || !Array.isArray(a.approverKeyids) || !a.approverKeyids.every((k) => typeof k === "string") || a.provenance !== "observed") return "approval is not an approval record";
     if (a.consumedAt !== undefined && !isApprovalTime(a.consumedAt)) return "approval consumption time is not a timestamp";
     if (a.fields !== undefined && (!isObject(a.fields) || Object.entries(a.fields).some(([k, v]) => !["amount", "currency", "beneficiary"].includes(k) || typeof v !== "string" || !v.length))) return "approval field mapping is malformed";
+    if (a.idp !== undefined) {
+      const i = a.idp;
+      const nonempty = (v: unknown) => typeof v === "string" && v.length > 0;
+      if (!isObject(i) || i.attestedBy !== "idp-key" || !nonempty(i.issuer) || !nonempty(i.clientId) || !nonempty(i.approver) || (i.subject !== undefined && !nonempty(i.subject)) || (i.binding !== "authorization_details" && i.binding !== "binding_message") || !hex64(i.actionDigest) || (i.token !== undefined && typeof i.token !== "string")) return "approval idp is not an IdP approval record";
+      if (a.envelope !== undefined) return "an approval the IdP attested carries no approval envelope";
+    }
   }
   if (p.operation !== undefined) {
     const problem = operationProblem(p.operation);
@@ -309,6 +375,12 @@ export function structuralProblem(p: unknown): string | null {
     if (typeof l.tool !== "string" || !l.tool.length || !isObject(l.args) || !path(l.statusPath) || !path(l.identityPath) || !statuses(l.confirmed) || !statuses(l.failed) || (l.confirmed as string[]).some((s) => (l.failed as string[]).includes(s))) return "reconciliation lookup is malformed or its terminal statuses overlap";
   }
   if (isObject(p.execution.upstream) && typeof p.execution.upstream.provider !== "undefined" && typeof p.execution.upstream.provider !== "string") return "execution.upstream.provider is not a string";
+  if (p.resultPolicy !== undefined) {
+    const r = p.resultPolicy;
+    if (!isObject(r) || (r.decision !== "allow" && r.decision !== "deny") || !Array.isArray(r.reasons) || typeof r.policyDigest !== "string" || (r.enforced !== undefined && typeof r.enforced !== "boolean") || r.provenance !== "observed" || !["delivered", "withheld", "redacted"].includes(r.outcome as string)) return "resultPolicy is not a decision on the result";
+    const x = r.redaction;
+    if (x !== undefined && (!isObject(x) || !isObject(x.fields) || x.decision !== "allow" || !Array.isArray(x.reasons) || typeof x.policyDigest !== "string")) return "resultPolicy.redaction is not a redaction";
+  }
   return null;
 }
 
@@ -450,12 +522,25 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   if (p.approval) {
     const a = p.approval;
     const consumed = a.consumedAt !== undefined && Date.parse(a.consumedAt) >= Date.parse(a.checkedAt) && Date.parse(a.checkedAt) >= Date.parse(p.timestamp);
-    // each approver key id counts once, as in the Python verifier
-    const distinct = Array.isArray(a.approverKeyids) && new Set(a.approverKeyids).size === a.approverKeyids.length && a.approverKeyids.length >= a.requiredApprovers;
+    // each approver key id counts once, as in the Python verifier; an IdP's token is signed by no approver key
+    const distinct = Array.isArray(a.approverKeyids) && (a.idp ? a.approverKeyids.length === 0 && typeof a.idp.token === "string" : new Set(a.approverKeyids).size === a.approverKeyids.length && a.approverKeyids.length >= a.requiredApprovers);
     add("approval consistent with execution", !forwarded || (a.status === "approved" && consumed && distinct), a.status === "denied" ? `approval refused: ${typeof a.reason === "string" ? a.reason : "not approved"}` : "single use is enforced by the gateway's persistent store; one receipt cannot prove absence of reuse elsewhere");
     // Only a forwarded call must rest on a valid approval. A refusal is an authentic record whatever its approval was:
     // missing, expired, forged, already used, or valid for a call that the policy or the grant then refused.
-    if (forwarded && a.status === "approved") {
+    if (forwarded && a.status === "approved" && a.idp) {
+      const at = a.consumedAt ?? a.checkedAt;
+      const { token, signed, inWindow, detail } = idpApprovalToken(a as IdpApproval, { principal: p.principal.id, agent: p.agent.id }, [a.checkedAt, at], opts);
+      add("approval signature (IdP key)", signed, detail);
+      if (token.ok) {
+        add("approval valid at forward time", inWindow, `${token.issuedAt} .. ${token.expiresAt}; checked at ${at}`);
+        if (args.problem) add("approval payload binding", false, args.problem);
+        else if (args.missing.length) add("approval payload binding", false, "the arguments are withheld, so the action digest cannot be recomputed");
+        else {
+          const binding = idpBinding(a as IdpApproval, token.claims, { principal: p.principal.id, agent: p.agent.id, tool: p.tool.name, args: full.request.args });
+          add(binding.name, binding.ok, binding.detail);
+        }
+      }
+    } else if (forwarded && a.status === "approved") {
       // The envelope is withheld under a private rule: it carries the action fields and a digest of the arguments.
       const sealed = region(["approval", "envelope"]);
       if (sealed.problem) add("approval signatures (human keys)", false, sealed.problem);
@@ -559,6 +644,31 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
     const errors = isCommitment(p.policy.errors) || (Array.isArray(p.policy.errors) && p.policy.errors.length > 0);
     add("no policy errors on an allow", !(p.policy.decision === "allow" && errors));
   }
+  if (p.resultPolicy) {
+    // A result is decided on only once the call ran. The agent got the result on an allow, or on a deny that observe
+    // mode did not enforce; an enforced deny withheld it, or removed at least one field before the policy allowed the rest.
+    const r = p.resultPolicy;
+    const errors = isCommitment(r.errors) || (Array.isArray(r.errors) && r.errors.length > 0);
+    const removed = r.redaction ? Object.keys(r.redaction.fields).length : 0;
+    const consistent = executedOrFailed && (r.outcome === "delivered" ? !r.redaction && (r.decision === "allow" ? !errors : r.enforced === false) : r.decision === "deny" && r.enforced !== false && (r.outcome === "withheld" ? !r.redaction : removed > 0));
+    add("result decision consistent with outcome", consistent, `${r.decision}${r.enforced === false ? " (observe mode, not enforced)" : ""} -> ${r.outcome}${removed ? ` without ${removed} field(s)` : ""}, ${p.execution.status}`);
+
+    // What the agent did not get is a commitment the note names, never in clear: the result but for its error flag, what
+    // the upstream wrote beside it but for the provider's name, the decision's error text, and each removed field.
+    if (r.outcome === "withheld" || r.outcome === "redacted") {
+      const named = new Set((note?.withheld ?? []).map(pathKey));
+      const committed = (path: string[]) => named.has(pathKey(path)) && isCommitment(getAt(p, path));
+      const res = (p.execution as { result?: unknown }).result;
+      const upstream = (p.execution as { upstream?: unknown }).upstream;
+      const inClear = [
+        ...(committed(["execution", "result"]) ? [] : isObject(res) ? Object.entries(res).filter(([k, v]) => (k === "isError" ? typeof v !== "boolean" : !committed(["execution", "result", k]))).map(([k]) => `execution.result.${k}`) : ["execution.result"]),
+        ...(isObject(upstream) ? Object.keys(upstream).filter((k) => k !== "provider" && !committed(["execution", "upstream", k])).map((k) => `execution.upstream.${k}`) : []),
+        ...(Array.isArray(r.errors) && r.errors.length === 0 || committed(["resultPolicy", "errors"]) ? [] : ["resultPolicy.errors"]),
+        ...(r.redaction ? Object.keys(r.redaction.fields).filter((f) => !committed(["resultPolicy", "redaction", "fields", f])).map((f) => `resultPolicy.redaction.fields.${f}`) : []),
+      ];
+      add("result kept from the agent is withheld", inClear.length === 0, inClear.length ? `in clear: ${inClear.join(", ")}` : `the result${removed ? ` and ${removed} removed field(s)` : ""} committed`);
+    }
+  }
 
   if (p.reconciliation) {
     const r = p.reconciliation;
@@ -619,9 +729,9 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
       const same = ap.receiptId === p.receiptId && ap.tool.name === p.tool.name && ap.request.argsDigest === p.request.argsDigest && ap.agent.id === p.agent.id && ap.principal.id === p.principal.id && (ap.policy?.decision === "allow" || ap.policy?.decision === "deny" && ap.policy.enforced === false);
       add("authorization names this call", same, same ? `${ap.tool.name} for receipt ${short(ap.receiptId)}` : "committed for a different receipt, tool, arguments, agent, or decision");
       if (ap.approval || p.approval) {
-        const stable = (approval: typeof p.approval) => approval ? { envelope: approval.envelope, requiredApprovers: approval.requiredApprovers, fields: approval.fields } : null;
+        const stable = (approval: typeof p.approval) => approval ? { envelope: approval.envelope, idp: approval.idp, requiredApprovers: approval.requiredApprovers, fields: approval.fields } : null;
         const carries = canonicalize(stable(ap.approval)) === canonicalize(stable(p.approval));
-        add("authorization carries this approval", carries, "approval envelope, signer requirement, and argument mapping must match the precommit");
+        add("authorization carries this approval", carries, "approval envelope or IdP token, signer requirement, and argument mapping must match the precommit");
         // A refusal needs no human keys, so the precommit's approval is checked for a forwarded call only.
         if (forwarded) {
           const ac = ap.approval;
@@ -630,7 +740,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
           // both read from the authorization's own note, as the Python verifier does; a malformed note names nothing
           const named = notePaths(ap);
           const envelopeWithheld = named.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
-          const { valid, sealed } = precommitApproval(ac, envelope, envelopeWithheld, named.some((w) => under(w, ["request", "args"])), p.timestamp, p.approval?.checkedAt ?? "", opts);
+          const { valid, sealed } = precommitApproval(ac, envelope, envelopeWithheld, named.some((w) => under(w, ["request", "args"])), p.timestamp, p.approval?.checkedAt ?? "", opts, { principal: p.principal.id, agent: p.agent.id });
           add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
         }
       }
@@ -777,7 +887,13 @@ export function formatReport(r: VerifyResult): string {
     const committed = r.checks.filter((c) => c.name.startsWith("authorization ")).every((c) => c.ok);
     row("authorization", "observed", committed ? `committed to the log as leaf ${p.authorization.inclusion.leafIndex}, before the call was forwarded` : "carried, but its checks FAILED");
   } else if (p.execution.status === "withheld" && p.issuer.kind !== "guardian" && !(p.issuer.kind === "door" && p.issuer.framework === "authz")) row("authorization", "observed", "the log would not commit it; the call was not forwarded");
-  if (p.approval) row("approval", p.approval.provenance, `${p.approval.status}; ${p.approval.requiredApprovers} approver(s) required${p.approval.consumedAt ? `; consumed ${p.approval.consumedAt}` : ""}${typeof p.approval.reason === "string" ? `; ${p.approval.reason}` : ""}`);
+  if (p.approval) {
+    const a = p.approval;
+    // an approval through the IdP says whose key attests it, and what its token can show of the action
+    const shown = a.idp ? r.checks.find((c) => c.name.startsWith("approval payload binding"))?.detail : undefined;
+    const who = a.idp ? `through the IdP ${a.idp.issuer}, attested by the IdP's key, not the approver's own; ${a.idp.approver} was asked${shown ? `; ${shown}` : ""}` : `${a.requiredApprovers} approver(s) required`;
+    row("approval", a.provenance, `${a.status}; ${who}${a.consumedAt ? `; consumed ${a.consumedAt}` : ""}${typeof a.reason === "string" ? `; ${a.reason}` : ""}`);
+  }
   const upstreamCheck = r.checks.find((c) => c.name === "upstream signature (upstream key)" || c.name === "upstream signature (provider secret)");
   const hasUpstream = (p.execution.status === "executed" || p.execution.status === "failed") && !!p.execution.upstream;
   const byProvider = hasUpstream && isProviderAttestation((p.execution as { upstream?: unknown }).upstream);
@@ -787,5 +903,6 @@ export function formatReport(r: VerifyResult): string {
   const reason = "reason" in p.execution ? p.execution.reason : undefined;
   const why = reason === undefined ? "" : typeof reason === "string" ? `: ${reason}` : ": (reason withheld under the capture rule)";
   row("execution", attestedAs, `${p.reconciliation ? "provider read, " : ""}${p.execution.status}${why}${note}`);
+  if (p.resultPolicy) row("result policy", p.resultPolicy.provenance, `${p.resultPolicy.decision}${p.resultPolicy.enforced === false ? " (observe mode, not enforced)" : ""} [${p.resultPolicy.reasons.join(",")}] -> ${p.resultPolicy.outcome}${p.resultPolicy.redaction ? ` without ${Object.keys(p.resultPolicy.redaction.fields).join(", ")}` : ""}`);
   return lines.join("\n");
 }
