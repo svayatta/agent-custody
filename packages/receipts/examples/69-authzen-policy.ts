@@ -1,5 +1,5 @@
 // Aspect: an outside decision service, asked over the OpenID AuthZEN Authorization API, decides each call, and its answer is in the receipt. Source: src/authzen.ts, src/gateway.ts
-// Run:    node examples/66-authzen-policy.ts
+// Run:    node examples/69-authzen-policy.ts
 //
 // A firm whose rules live in a decision service (PingOne Authorize, or any service behind the AuthZEN API) keeps them
 // there. The gateway asks the service about each call: the agent and its principal, the tool, and the arguments and
@@ -22,7 +22,7 @@ import { out, step } from "./_out.ts";
 step(1, "the service's signing key, a stub AuthZEN service, and a gateway that asks it instead of reading a policy file");
 const serviceKey = generateKeyPair();
 const service = await startAuthzen({ key: serviceKey, slowMs: 2_000 });
-const fx = buildFixture(out("66-authzen-policy"));
+const fx = buildFixture(out("69-authzen-policy"));
 const servicePub = writeKeyPair(serviceKey, join(fx.dir, "keys"), "authzen").pubFile;
 const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
 delete cfg.policyFile;
