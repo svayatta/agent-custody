@@ -6,6 +6,7 @@
 // holds the token. The tokens come from a stand-in authorisation server on a loopback port with keys of its own.
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspect } from "node:util";
@@ -273,6 +274,42 @@ describe("an access token at the HTTP gateway", () => {
       for (const text of [readFileSync(join(fx.receiptsDir, `${id}.json`), "utf8"), readFileSync(fx.logFile, "utf8"), logs.join("\n"), inspect(running.sessions(), { depth: 10 })]) expect(text).not.toContain(secretOf(token));
     } finally {
       await client.close();
+    }
+  });
+
+  it("checks the Origin and the Host before it reads the token: a refused request never reaches the issuer", async () => {
+    const fresh = await startIssuer(AUDIENCE);
+    const other = await hostWith("origin-host", (c) => { c.oauth = { issuer: fresh.issuer, audience: AUDIENCE }; });
+    const served = await serveHttp(other, { port: 0, idleMs: 60_000, log: () => {}, allowedOrigins: ["https://app.example.com"] });
+    // fetch cannot set the Host
+    const send = (headers: Record<string, string>) => new Promise<{ status: number; text: string }>((done, fail) => {
+      const u = new URL(served.url);
+      const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => done({ status: res.statusCode!, text }));
+      });
+      req.on("error", fail);
+      req.end(JSON.stringify(initialize));
+    });
+    try {
+      const token = fresh.mint({ scope: "customer.lookup" });
+      const badOrigin = await send({ ...bearer(token), origin: "https://evil.example" });
+      expect(badOrigin.status).toBe(403);
+      expect(badOrigin.text).toMatch(/the origin https:\/\/evil\.example may not use this gateway/);
+      const badHost = await send({ ...bearer(token), host: "rebound.example" });
+      expect(badHost.status).toBe(403);
+      expect(badHost.text).toMatch(/the Host rebound\.example is not a name of this gateway/);
+      for (const r of [badOrigin, badHost]) expect(r.text).not.toContain(secretOf(token));
+      expect(fresh.requests).toEqual([]);
+      // the same token from the allowed origin is checked, and admitted
+      expect((await send({ ...bearer(token), origin: "https://app.example.com" })).status).toBe(200);
+      expect(fresh.requests.length).toBeGreaterThan(0);
+      expect(served.sessions().map((x) => x.agent)).toEqual(["oauth:support-agent"]);
+    } finally {
+      await served.close();
+      await other.close();
+      await fresh.close();
     }
   });
 
