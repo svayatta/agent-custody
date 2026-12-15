@@ -68,10 +68,28 @@ export interface IdpApprovalRecord {
   token?: string;
 }
 
+/**
+ * An approval answered in Slack, Jira, or ServiceNow, as the gateway observed it. No approver's key and no IdP's key
+ * attests it: the gateway read the answer and says so. It holds the config's names, the vendor's id for the message or
+ * ticket, the people the config lists who answered, and times, and nothing from the call.
+ */
+export interface ChannelApprovalRecord {
+  observedBy: "gateway";
+  via: "slack" | "jira" | "servicenow";
+  /** Slack `<channel>/<ts>`, a Jira issue key, or a ServiceNow sys_id */
+  ref: string;
+  /** the listed approvers who approved; the ones who denied once it is denied; none while it waits */
+  answeredBy: string[];
+  /** when the vendor says the message or ticket was made */
+  askedAt: string;
+  expiresAt: string;
+}
+
 /** The gateway's observation of its approval check, embedded in the authorization and the receipt. */
 export interface ApprovalRecord {
   envelope?: Envelope;
   idp?: IdpApprovalRecord;
+  channel?: ChannelApprovalRecord;
   /** Effective argument names used for the action fields. */
   fields?: ApprovalBinding["fields"];
   requiredApprovers: 1 | 2;

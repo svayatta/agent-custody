@@ -181,7 +181,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 const errorOf = (answer: { status: number; body: Record<string, unknown> }) => typeof answer.body.error === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(answer.body.error) ? answer.body.error : `HTTP ${answer.status}`;
 
 /** An amount in minor units, in the currency's major units when it is an ISO 4217 code. */
-function major(amount: number, currency: string | undefined): string {
+export function majorUnits(amount: number, currency: string | undefined): string {
   let digits = 0;
   try {
     if (currency !== undefined) digits = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 0;
@@ -200,7 +200,7 @@ function major(amount: number, currency: string | undefined): string {
  */
 export function bindingMessage(binding: ApprovalBinding): string {
   const a = approvalAction(binding);
-  const amount = a.amount !== undefined ? `${major(a.amount, a.currency)}${a.currency !== undefined ? ` ${a.currency}` : ""}` : a.currency;
+  const amount = a.amount !== undefined ? `${majorUnits(a.amount, a.currency)}${a.currency !== undefined ? ` ${a.currency}` : ""}` : a.currency;
   const summary = [a.tool, amount, a.beneficiary !== undefined ? `to ${a.beneficiary}` : undefined].filter((x) => x !== undefined).join(" ").replace(/[^A-Za-z0-9 +\-_.,:]/g, "_");
   const tail = ` #${approvalActionDigest(binding).slice(0, 8)}`;
   return summary.slice(0, BINDING_MESSAGE_MAX - tail.length) + tail;

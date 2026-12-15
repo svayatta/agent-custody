@@ -166,6 +166,12 @@ function sideRule(rule: CaptureRule, side: "args" | "result" | "facts"): { mode:
   if (mode === "clear" || s?.mode === "clear") return { mode: "clear", clear: null };
   return { mode: s?.mode ?? mode, clear: s?.clear ?? [] };
 }
+/** The arguments the rule keeps in clear: null when it keeps all of them. */
+export function argsInClear(rule: CaptureRule | undefined): Set<string> | null {
+  if (!rule) return null;
+  const side = sideRule(rule, "args");
+  return side.clear === null ? null : new Set(side.clear);
+}
 /**
  * The rule for a call: the tool's own, else the wildcard. For a name no upstream offers, which is text the agent
  * chose, both together, side by side: the more private mode, and only the fields both keep in clear, so that a rule
@@ -300,9 +306,10 @@ const CLEAR_IN = {
   /**
    * The gateway's own observations of its approval check: the status, the times, the signers' key ids, and the config's
    * argument mapping. The envelope is not here: the agent supplied it, and it carries the action fields and an unsalted
-   * digest of the arguments. The reason is not here either: it can quote the statement.
+   * digest of the arguments. The reason is not here either: it can quote the statement. The channel record is: it holds
+   * the config's names, the vendor's id for the message, the people the config lists, and times, and nothing from the call.
    */
-  approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]),
+  approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "channel", "provenance"]),
   /** the host's correlation ids are supplied by the agent's process or its call: values, withheld; the provenance stays */
   session: new Set(["provenance"]),
   model: new Set(["provenance"]),
