@@ -290,6 +290,7 @@ describe("an A2A upstream that takes the caller's exchanged credential", () => {
         answers.push(textOf(r));
         const card = await gw.handleCall({ name: "helpdesk.card", arguments: {} });
         expect(card.isError).toBeFalsy();
+        await expectVerifies(made.fx, receiptOf(made.fx, card));
         expect(predicateOf(made.fx, r).credentials).toEqual([{ upstream: "helpdesk", kind: "exchange", issuer: as.issuer, audience: HELPDESK, subject: sub, provenance: "observed" }]);
         await expectVerifies(made.fx, receiptOf(made.fx, r));
         await gw.close();
@@ -298,8 +299,7 @@ describe("an A2A upstream that takes the caller's exchanged credential", () => {
       expect(answers[1]).toContain("you are bob");
       // the card read again carried the caller's token
       const rereads = agent.requests.slice(1).filter((r) => r.method === "GET");
-      expect(rereads.length).toBe(2);
-      expect(rereads.every((r) => !!r.authorization)).toBe(true);
+      expect(rereads.map((r) => r.subject)).toEqual(["alice", "bob"]);
       const before = agent.requests.length;
       const granted = await host.open(grantFor(made.fx, "helpdesk.send")).handleCall({ name: "helpdesk.send", arguments: { text: "hello" } });
       expect(granted.isError).toBe(true);
@@ -343,6 +343,26 @@ describe("the config of a credential per user", () => {
     ["a stdio upstream with credential", [{ name: "t", command: "x", credential: exchange(TICKETS) }], 'unknown key "credential"'],
   ])("refuses %s, and says why", (_what, upstreams, message) => {
     expect(refused(upstreams as Record<string, unknown>[])).toContain(message);
+  });
+
+  const oauth = { authorizationEndpoint: "https://wiki.example/authorize", tokenEndpoint: "https://wiki.example/token", clientId: CLIENT, clientSecretEnv: SECRET_ENV, redirectUri: "https://gateway.example/vault/wiki" };
+  const vaulted = (over: Record<string, unknown> = {}) => ({ name: "t", url, tools, credential: { vault: { oauth: { ...oauth, ...over } } } });
+  const withVault = (c: Record<string, any>) => { c.vault = { dir: "vault", keyEnv: SECRET_ENV }; };
+
+  it("accepts the vault credential these refusals are measured against", () => {
+    expect(refused([vaulted()], withVault)).toBe("");
+  });
+
+  it.each([
+    ["no vault block", [vaulted()], () => {}, "an upstream's credential.vault needs vault"],
+    ["no oauth", [vaulted()], (c: Record<string, any>) => { withVault(c); delete c.oauth; }, "an upstream's credential.vault needs oauth"],
+    ["a redirect URI with a query", [vaulted({ redirectUri: "https://gateway.example/vault/wiki?x=1" })], withVault, "the redirect URI has no query or fragment"],
+    ["a token endpoint over http to another host", [vaulted({ tokenEndpoint: "http://wiki.example/token" })], withVault, "an https URL, or http to a loopback address, with no user name or password"],
+    ["a redirect URI over http to another host", [vaulted({ redirectUri: "http://gateway.example/vault/wiki" })], withVault, "an https URL, or http to a loopback address, with no user name or password"],
+    ["a REST upstream with an Authorization header", [{ name: "t", rest: { baseUrl: "https://api.example", headers: { Authorization: "x" }, tools: [{ name: "t.one", path: "/x" }], credential: { vault: {} } } }], withVault, "with credential, the caller's token from the vault goes in Authorization: headers and headerEnv cannot set it"],
+    ["an A2A upstream with an Authorization header", [{ name: "t", a2a: { url, headerEnv: { Authorization: "X" }, credential: { vault: {} } } }], withVault, "with credential, the caller's token from the vault goes in Authorization: headers and headerEnv cannot set it"],
+  ])("refuses a vault credential with %s, and says why", (_what, upstreams, change, message) => {
+    expect(refused(upstreams as Record<string, unknown>[], change as (c: Record<string, any>) => void)).toContain(message);
   });
 
   it("refuses an exchange on an MCP server without oauth", () => {

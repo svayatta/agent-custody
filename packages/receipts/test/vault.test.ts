@@ -8,6 +8,7 @@ import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { request } from "node:http";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { checkConfig } from "../src/check.ts";
@@ -86,6 +87,7 @@ describe("a credential per user kept in the vault", () => {
     const r = cli(s, ["put", "--upstream", "wiki", "--subject", subject, "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
     return { r, token };
   };
+  const remove = (s: Setup, subject: string) => cli(s, ["remove", "--upstream", "wiki", "--subject", subject]).status;
   const entries = (s: Setup) => JSON.parse(cli(s, ["list", "--json"]).stdout) as { id: string; source: string; subject: string; opens: boolean }[];
   const call = async (s: Setup, subject: string, tool = "wiki.whoami") => (await s.host.openToken(as.mint({ scope: tool, claims: { sub: subject } }))).handleCall({ name: tool, arguments: {} });
   const tokenOf = (r: CallToolResult) => JSON.parse(textOf(r)) as { subject: string };
@@ -240,6 +242,38 @@ describe("a credential per user kept in the vault", () => {
     await expectVerifies(s.fx, receiptOf(s.fx, r));
   }, 60_000);
 
+  it("a callback to a foreign Host is refused before the link is spent, and one that carries both an error and a code stores nothing", async () => {
+    const s = await setup();
+    await serve(s);
+    const get = (target: string, host: string) => new Promise<number>((done, fail) => {
+      const req = request({ host: "127.0.0.1", port: s.port, path: target, headers: { host } }, (res) => { res.resume(); done(res.statusCode!); });
+      req.on("error", fail);
+      req.end();
+    });
+    const redeemed = () => auth.requests.filter((r) => r.form?.grant_type === "authorization_code").length;
+
+    const first = await consent(s, "alice", "alice@wiki");
+    const target = new URL(first.back).pathname + new URL(first.back).search;
+    const before = redeemed();
+    expect(await get(target, "attacker.example")).toBe(403);
+    expect(redeemed()).toBe(before);
+    // the link was not spent by the refused request
+    expect((await first.callback()).status).toBe(200);
+    expect(entries(s)).toMatchObject([{ subject: "alice", opens: true }]);
+    expect(await remove(s, "alice")).toBe(0);
+
+    const second = await consent(s, "alice", "alice@wiki");
+    const both = new URL(second.back);
+    both.searchParams.set("error", "access_denied");
+    const mixed = redeemed();
+    expect((await fetch(both)).status).toBe(400);
+    expect(redeemed()).toBe(mixed);
+    expect(entries(s)).toEqual([]);
+    // the refused link is spent as well: asking again with only the code does not redeem it
+    expect((await second.callback()).status).toBe(400);
+    expect(entries(s)).toEqual([]);
+  }, 60_000);
+
   it("a refresh keeps the entry, stores the rotated refresh token, and runs once for calls at the same time", async () => {
     const s = await setup();
     await serve(s);
@@ -292,6 +326,23 @@ describe("a credential per user kept in the vault", () => {
     expect(after.isError).toBe(true);
     expect(predicateOf(s.fx, after).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the vault holds none") });
     expect(wiki.calls.length).toBe(calls);
+  }, 60_000);
+
+  it("two gateways on one vault refresh a token once between them, and both use the new one", async () => {
+    const s = await setup();
+    await serve(s);
+    auth.accessSeconds = 1;
+    expect((await (await consent(s, "alice", "alice@wiki")).callback()).status).toBe(200);
+    // what the refresh issues lasts, so a second refresh could only be a reuse of the rotated token
+    auth.accessSeconds = 3600;
+    const other = await createGatewayHost(loadConfig(s.fx.configFile));
+    opened.push(other);
+    const refreshes = () => auth.requests.filter((r) => r.form?.grant_type === "refresh_token").length;
+    const sessions = await Promise.all([s.host, other].map((h) => h.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }))));
+    const answers = await Promise.all(sessions.map((gw) => gw.handleCall({ name: "wiki.whoami", arguments: {} })));
+    expect(answers.map((r) => !!r.isError)).toEqual([false, false]);
+    expect(refreshes()).toBe(1);
+    expect(new Set(answers.map((r) => predicateOf(s.fx, r).credentials![0]!.id)).size).toBe(1);
   }, 60_000);
 
   it("the gateway does not start with a vault it cannot use, and check says so first", async () => {
