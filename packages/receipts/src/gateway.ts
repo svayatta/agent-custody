@@ -1185,8 +1185,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         const problem = grantProblem();
         if (problem) throw new Error(`${a.name} ${problem}`);
         const inScope = advertised.filter((t) => a.scopes.includes(t.name));
-        // Rego and an OPA server cannot be evaluated with the arguments unknown here, and observe mode forwards what the policy denies.
-        if (rego || opaServer || cfg.mode === "observe") return inScope;
+        // Rego, an OPA server, and an AuthZEN service cannot decide with the arguments unknown, and observe mode forwards what the policy denies.
+        if (rego || opaServer || authzen || cfg.mode === "observe") return inScope;
         const { text } = currentPolicy();
         return inScope.filter((t) => chainAgents.every((agentId) => couldAllow(text, { agentId, tool: t.name, context: a.context })));
       },

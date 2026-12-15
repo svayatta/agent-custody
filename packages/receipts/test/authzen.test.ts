@@ -513,4 +513,20 @@ describe("a gateway that asks an AuthZEN service", () => {
     expect(withCredential.filter((f) => f.level === "error").map((f) => f.message)).toEqual(["authzen: pdp.example.com: the URL carries a user name or password; give a token with tokenEnv instead"]);
     expect(svc.seen).toEqual([]);
   });
+
+  it("lists every tool in the session's scopes and asks the service nothing for a listing, since it decides only with the call's arguments", async () => {
+    const svc = await service();
+    const fx = fixture({ url: svc.url });
+    const gw = await quietly(() => createGateway(loadConfig(fx.configFile)));
+    try {
+      svc.refuse["support-agent"] = "deny";
+      expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+      expect(svc.seen).toEqual([]);
+      // the service still decides each call
+      expect((await quietly(() => gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } }))).isError).toBe(true);
+      expect(svc.seen.map((s) => s.body.action.name)).toEqual(["customer.lookup"]);
+    } finally {
+      await gw.close();
+    }
+  });
 });
