@@ -135,6 +135,25 @@ describe("the decision on the result", () => {
     expect(check(v, "result decision consistent with outcome")?.detail).toBe("deny (observe mode, not enforced) -> delivered, executed");
   });
 
+  it("lists a tool by the decision on the call, where the context has no result: a rule that withholds every result hides nothing, and one that reads the result without `has` denies every call", async () => {
+    const withholdAll = `${POLICY}\nforbid(principal, action == Action::"customer.lookup", resource)\nwhen { context has result };\n`;
+    const listed = await gatewayWith({}, withholdAll);
+    try {
+      expect((await listed.gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+      expect(text(await listed.gw.handleCall(lookup))).toMatch(/^Denied by policy: the call ran, and its result is withheld/);
+    } finally {
+      await listed.gw.close();
+    }
+    const unguarded = `${POLICY}\nforbid(principal, action == Action::"customer.lookup", resource)\nwhen { context.result.value has email };\n`;
+    const hidden = await gatewayWith({}, unguarded);
+    try {
+      expect((await hidden.gw.listTools()).map((t) => t.name)).toEqual(["stripe.refund"]);
+      expect(predicateOf(bundleOf(hidden.fx, await hidden.gw.handleCall(lookup))).execution.status).toBe("denied");
+    } finally {
+      await hidden.gw.close();
+    }
+  });
+
   it("withholds the result when the policy still denies what a redaction leaves", async () => {
     const { fx, gw } = await gatewayWith({ redact: ["email"] }, `${FORBID_EMAIL}
 forbid(principal, action == Action::"customer.lookup", resource)
