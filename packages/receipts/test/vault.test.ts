@@ -166,7 +166,7 @@ describe("a credential per user kept in the vault", () => {
 
   it("the content checks read the arguments of a call on a vaulted upstream, also when the vault holds nothing for the caller and the call is withheld, and a finding holds no credential", async () => {
     const s = await setup();
-    const { token } = put(s, "alice", "alice@wiki");
+    const { token } = await put(s, "alice", "alice@wiki");
     const said = async (subject: string) => (await s.host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: subject } }))).handleCall({ name: "wiki.whoami", arguments: { note: "write to carol@example.com" } });
     const alice = await said("alice");
     const bob = await said("bob");
@@ -192,7 +192,7 @@ describe("a credential per user kept in the vault", () => {
     const engine = await startContentEngine(engineKey);
     try {
       const s = await setup({ extra: (c) => { c.upstreams[0].url = echoing.url; c.resultPolicy = { "wiki.whoami": {} }; c.contentChecks = { engine: { name: "stand-in-engine", url: engine.url, keyFile: files.pubFile } }; } });
-      const { token } = put(s, "alice", "alice@wiki");
+      const { token } = await put(s, "alice", "alice@wiki");
       const alice = await call(s, "alice");
       expect(echoing.requests.some((r) => r.authorization?.includes(token))).toBe(true);
       expect(predicateOf(s.fx, alice).execution.status).toBe("executed");
