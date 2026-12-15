@@ -401,8 +401,9 @@ describe("a gateway that asks an AuthZEN service", () => {
       const p = predicateOf(b);
       const asked = svc.seen.at(-1)!;
       // the second call: the counts include it, as a Cedar policy reads them
-      expect(asked.body.context.rate).toEqual({ agent: { burst: 2, minute: 2, day: 2 }, tool: { burst: 2, minute: 2, day: 2 } });
-      expect(p.rate).toEqual({ ...asked.body.context.rate, provenance: "observed" });
+      const counts = { agent: { burst: 2, minute: 2, day: 2 }, tool: { burst: 2, minute: 2, day: 2 } };
+      expect(asked.body.context.rate).toEqual(counts);
+      expect(p.rate).toEqual({ ...counts, provenance: "observed" });
       expect(p.policy).toMatchObject({ decision: "allow", provenance: "attested" });
       expect(policyCheck(verify(fx, b, [k.pub]))).toMatchObject({ ok: true });
       // the counts are part of the request the service signed for: other counts are another request
