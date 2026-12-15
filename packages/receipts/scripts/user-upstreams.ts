@@ -58,7 +58,7 @@ export interface UserMcpServer {
  * header in each answer, as a careless server might. `refuse` names a tool that answers with a JSON-RPC error, `slow` one that
  * answers after `ms`, and `forget` one whose call ends the MCP session and is answered with 404 and the Authorization header.
  */
-export async function startUserMcpServer(opts: { resolve: Resolve; tools?: string[]; echo?: boolean; refuse?: string; slow?: { tool: string; ms: number }; forget?: string }): Promise<UserMcpServer> {
+export async function startUserMcpServer(opts: { resolve: Resolve; tools?: string[]; echo?: boolean; refuse?: string; slow?: { tool: string; ms: number }; forget?: string; forgetStatus?: number; hangup?: string }): Promise<UserMcpServer> {
   const tools = opts.tools ?? ["tickets.whoami"];
   const requests: UserMcpServer["requests"] = [];
   const calls: UserMcpServer["calls"] = [];
@@ -78,9 +78,10 @@ export async function startUserMcpServer(opts: { resolve: Resolve; tools?: strin
       if (!known) return send(res, 404, { error: "unknown session" });
       if (known.subject !== subject) return send(res, 403, { error: "this session belongs to another subject" });
       known.authorization.current = authorization;
+      if (opts.hangup && body?.method === "tools/call" && body.params?.name === opts.hangup) return void req.socket.destroy();
       if (opts.forget && body?.method === "tools/call" && body.params?.name === opts.forget) {
         sessions.delete(sid);
-        return send(res, 404, { error: `session ended, you sent ${authorization}` });
+        return send(res, opts.forgetStatus ?? 404, { error: `session ended, you sent ${authorization}` });
       }
       return void (await known.transport.handleRequest(req, res, body));
     }

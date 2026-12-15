@@ -50,8 +50,9 @@ export function mcpCallerUpstream(name: string, url: string, opts: { version: st
     return client;
   };
 
-  // the session is gone, or the connection is: a refusal by the server leaves it usable for the calls still in flight
-  const sessionLost = (e: unknown) => (e instanceof StreamableHTTPError ? e.code === 404 : e instanceof McpError ? e.code === ErrorCode.ConnectionClosed || e.code === ErrorCode.RequestTimeout : true);
+  // a JSON-RPC error is the server's answer to this call and leaves the connection alone. Anything else (an HTTP error, a closed
+  // connection, a timeout) may mean the server lost the session, as a restarted server does, and the next call opens a new one
+  const sessionLost = (e: unknown) => !(e instanceof McpError) || e.code === ErrorCode.ConnectionClosed || e.code === ErrorCode.RequestTimeout;
 
   const drop = async (lost?: Promise<Client>, now = false): Promise<void> => {
     if (lost && connection !== lost) return;

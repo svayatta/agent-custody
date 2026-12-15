@@ -272,6 +272,54 @@ describe("calls of one session at the same time on one MCP connection", () => {
       await as.close();
     }
   }, 30_000);
+
+  it("a server that answers 400 for a session it does not know does not leave the session broken", async () => {
+    const as = await startIssuer("https://tools.example/mcp", { client: { id: CLIENT, secret: SECRET } });
+    const server = await startUserMcpServer({ resolve: jwtSubjects(as.issuer, TICKETS), tools: ["tickets.whoami", "tickets.gone"], forget: "tickets.gone", forgetStatus: 400 });
+    const made = gatewayConfig(as, [mcpUpstream("tickets", server.url, TICKETS, ["tickets.whoami", "tickets.gone"])]);
+    const host = await createGatewayHost(made.cfg);
+    try {
+      const caller = await host.openToken(as.mint({ scope: "tickets.whoami tickets.gone", claims: { sub: "alice" } }));
+      const first = await caller.handleCall({ name: "tickets.whoami", arguments: {} });
+      expect((await caller.handleCall({ name: "tickets.gone", arguments: {} })).isError).toBe(true);
+      for (let i = 0; i < 3; i++) {
+        const next = await caller.handleCall({ name: "tickets.whoami", arguments: {} });
+        expect(next.isError).toBeFalsy();
+        expect(textJson(next).session).not.toBe(textJson(first).session);
+      }
+      await caller.close();
+    } finally {
+      await host.close();
+      await server.close();
+      await as.close();
+    }
+  }, 30_000);
+
+  it("a connection that drops ends the session, and the call still running on it is not cut off", async () => {
+    const as = await startIssuer("https://tools.example/mcp", { client: { id: CLIENT, secret: SECRET } });
+    const server = await startUserMcpServer({ resolve: jwtSubjects(as.issuer, TICKETS), tools: ["tickets.whoami", "tickets.slow", "tickets.hangup"], slow: { tool: "tickets.slow", ms: 400 }, hangup: "tickets.hangup" });
+    const made = gatewayConfig(as, [mcpUpstream("tickets", server.url, TICKETS, ["tickets.whoami", "tickets.slow", "tickets.hangup"])]);
+    const host = await createGatewayHost(made.cfg);
+    try {
+      const caller = await host.openToken(as.mint({ scope: "tickets.whoami tickets.slow tickets.hangup", claims: { sub: "alice" } }));
+      const first = await caller.handleCall({ name: "tickets.whoami", arguments: {} });
+      const slow = caller.handleCall({ name: "tickets.slow", arguments: {} });
+      await new Promise((done) => setTimeout(done, 100));
+      const dropped = await caller.handleCall({ name: "tickets.hangup", arguments: {} });
+      expect(dropped.isError).toBe(true);
+      const ran = await slow;
+      expect(ran.isError).toBeFalsy();
+      expect(predicateOf(made.fx, ran).execution.status).toBe("executed");
+      const next = await caller.handleCall({ name: "tickets.whoami", arguments: {} });
+      expect(next.isError).toBeFalsy();
+      expect(textJson(next).session).not.toBe(textJson(first).session);
+      await caller.close();
+    } finally {
+      await host.close();
+      await server.close();
+      await as.close();
+    }
+  }, 30_000);
 });
 
 describe("an A2A upstream that takes the caller's exchanged credential", () => {
