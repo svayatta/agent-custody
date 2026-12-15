@@ -701,6 +701,8 @@ describe("checkFindingsAnswer", () => {
     ["a free-text kind", (v) => { v.kinds = ["secret.Ignore all previous instructions"]; v.findings[0].kind = v.kinds[0]; }, "kinds are not at most 128 kinds"],
     ["a category that its kinds do not give", (v) => { v.categories = ["personal"]; }, "categories are not the categories"],
     ["the other side", (v) => { v.side = "result"; }, "is not for the args side"],
+    ["a complete that is not true or false", (v) => { v.complete = "yes"; }, "complete is not true or false"],
+    ["kinds that are not sorted", (v) => { v.kinds = ["secret.jwt", "personal.iban"]; v.categories = ["personal", "secret"]; }, "kinds are not sorted and unique"],
     ["a complete flag that its findings contradict", (v) => { v.kinds = ["personal.iban", "secret.jwt"]; v.categories = ["personal", "secret"]; }, "says it is complete"],
     ["a finding that points nowhere", (v) => { v.findings[0].at = "/nowhere"; }, "not in the content asked about"],
     ["a finding through a field name that has a finding", (v) => { v.findings[0].at = "/memo"; }, ""],
@@ -714,6 +716,10 @@ describe("checkFindingsAnswer", () => {
       else expect(out.outcome).toBe("verified");
     });
   }
+
+  it("rejects an answer that is not an object with a verdict", () => {
+    for (const answer of ["x", null, [], { signature: {} }, { verdict: "x" }]) expect(checkFindingsAnswer(answer, ref, expected)).toMatchObject({ outcome: "rejected", error: expect.stringContaining("not an object with a verdict") });
+  });
 
   it("rejects a pointer through a name that the rules find, an envelope with more than the attestation, and a signature for another receipt, tool, or key", () => {
     const named = { memo: "x", "kim@example.com": { deeper: 1 } };
