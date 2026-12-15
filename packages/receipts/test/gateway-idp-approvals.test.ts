@@ -17,6 +17,7 @@ import { fileLog, type LogSink } from "../src/log-sink.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { startAuthzen } from "../scripts/fake-authzen.ts";
+import { startIssuer, type FixtureIssuer } from "../scripts/oauth-issuer.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
 
 const CLIENT_ID = "gateway-client";
@@ -622,6 +623,55 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     const es = `${h}.${body}.${sign("sha256", Buffer.from(`${h}.${body}`), { key: ec.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
     expect(verifyIdpToken(es, [ecJwk], expect_)).toMatchObject({ ok: true, kid: "ec-1" });
     expect(verifyIdpToken(es, [{ ...ecJwk, crv: "P-384" }], expect_).ok).toBe(false);
+  });
+});
+
+describe("approvals through the IdP for a session opened with an access token", () => {
+  // The session's principal and agent are oauth:<sub> and oauth:<client_id>. An IdP that also issues the access tokens
+  // knows the same person by the same sub, so an approver or an IdP subject equal to what those names carry is the caller.
+  const AUDIENCE = "https://tools.example/mcp";
+  let as: FixtureIssuer;
+  beforeAll(async () => { as = await startIssuer(AUDIENCE); });
+  afterAll(() => as.close());
+  const tokenSession = async (sub: string) => {
+    const { fx } = await fixture({ precommit: true, change: (raw) => { raw.oauth = { issuer: as.issuer, audience: AUDIENCE }; } });
+    const gw = await hosts.at(-1)!.openToken(as.mint({ scope: "stripe.refund customer.lookup", claims: { sub } }));
+    return { fx, gw, call: () => gw.handleCall({ name: "stripe.refund", arguments: args() }) };
+  };
+
+  it("never asks the session's own subject: an approver who is the access token's sub is refused before the IdP is asked", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    for (const sub of [APPROVER, APPROVER.toUpperCase()]) {
+      const { fx, call } = await tokenSession(sub);
+      const result = await call();
+      expect(text(result)).toContain("approval rejected: the approver is the caller");
+      expect(predicateOf(bundleOf(fx, result)).principal.id).toBe(`oauth:${sub}`);
+    }
+    expect(asked).toHaveLength(0);
+    expect(refunds).toBe(0);
+  });
+
+  it("takes no approval whose IdP subject is the access token's sub, and the refusal verifies", async () => {
+    behaviour = { answer: "approve", echoDetails: true, claims: (c) => ({ ...c, sub: "user_456" }) };
+    const { fx, call } = await tokenSession("user_456");
+    const result = await call();
+    expect(asked).toHaveLength(1);
+    expect(text(result)).toContain("approval rejected: the approver is the caller");
+    expect(refunds).toBe(0);
+    const bundle = bundleOf(fx, result);
+    expect(predicateOf(bundle).approval).toMatchObject({ status: "denied", idp: { approver: APPROVER } });
+    expect(verifyBundle(bundle, keysOf(fx, trusted())).ok).toBe(true);
+  });
+
+  it("forwards a token session's call that another person approved, and its receipt verifies", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { fx, call } = await tokenSession("user_456");
+    const result = await call();
+    expect(result.isError, text(result)).toBeFalsy();
+    expect(refunds).toBe(1);
+    const bundle = bundleOf(fx, result);
+    expect(predicateOf(bundle)).toMatchObject({ principal: { id: "oauth:user_456" }, agent: { id: "oauth:support-agent" }, approval: { status: "approved", idp: { approver: APPROVER } } });
+    expect(verifyBundle(bundle, keysOf(fx, trusted())).checks.filter((c) => !c.ok)).toEqual([]);
   });
 });
 

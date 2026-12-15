@@ -790,7 +790,7 @@ async function idpApprovalToken(a: any, p: any, times: string[], opts: Options) 
     : a.idp.issuer !== pin.issuer ? { ok: false as const, error: "the approval names another IdP than the trusted one" }
     : pin.clientId !== undefined && a.idp.clientId !== pin.clientId ? { ok: false as const, error: "the approval names another client than the trusted one" }
     : await verifyIdpToken(a.idp.token, pin.keys, { issuer: pin.issuer, clientId: pin.clientId ?? a.idp.clientId });
-  const names = [p.principal.id ?? "", p.agent.id].map((x: string) => x.toLowerCase());
+  const names = [p.principal.id ?? "", p.agent.id].flatMap((x: string) => (x.startsWith("oauth:") ? [x, x.slice("oauth:".length)] : [x])).map((x: string) => x.toLowerCase());
   const isCaller = t.ok && [a.idp.approver, t.claims.sub].some((x) => typeof x === "string" && names.includes(x.toLowerCase()));
   const otherSubject = t.ok && a.idp.subject !== undefined && t.claims.sub !== a.idp.subject;
   const inWindow = t.ok && times.every((time) => Date.parse(time) >= Date.parse(t.issuedAt) && Date.parse(time) < Date.parse(t.expiresAt));

@@ -433,6 +433,23 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   };
   const rar = await run("rar", "authorization_details");
   const message = await run("message", "binding_message");
+  // a session opened with an access token for user_456: someone else approves its refund through the IdP
+  const tokenAudience = "https://tools.example/mcp";
+  const as = await startIssuer(tokenAudience);
+  const tokenRun = await (async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-idp-token-")));
+    key("idp-token-gateway", fx.gatewayPub);
+    const cfg = loadConfig(fx.configFile);
+    cfg.oauth = { issuer: as.issuer, audience: tokenAudience, algorithms: ["RS256"], clockSkewSeconds: 60, timeoutMs: 3000, cacheSeconds: 300, scopePrefix: "" };
+    cfg.approvals = { trustedKeys: [], usedDir: join(fx.dir, "used-approvals"), idp: { issuer, backchannelEndpoint: `${base}/bc-authorize`, tokenEndpoint: `${base}/token`, jwksUri: `${base}/jwks`, clientId, clientSecretEnv: "AGENT_CUSTODY_VECTORS_CIBA_SECRET", binding: "authorization_details" }, tools: [{ tool: "stripe.refund", minApprovers: 1, idp: { approver: "alice@example.com" } }] };
+    cfg.precommit = ["stripe.refund"];
+    const host = await createGatewayHost(cfg);
+    refuse = false;
+    const call = await (await host.openToken(as.mint({ scope: "stripe.refund customer.lookup" }))).handleCall({ name: "stripe.refund", arguments: aargs });
+    await host.close();
+    return { ids: { issuerKeys: ["idp-token-gateway"], principalKeys: [] as string[], logKeys: [] as string[], log: logLines(fx.logFile) }, gatewayKey: loadPrivateKey(join(fx.dir, "keys", "gateway.key")), approved: bundleFile(fx.receiptsDir, String(call._meta?.[RECEIPT_META_KEY])) };
+  })();
+  await as.close();
   idp.close();
   // the trusted IdP: its issuer and key set, and the gateway's client id there, pinned
   const trusted = { issuer, keys: ["idp"], clientId };
@@ -444,12 +461,13 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   addCase({ name: "gateway-idp-approved-binding-message", description: "The gateway sent a short summary and a digest prefix in binding_message, and the IdP's token does not carry the digest. The approval verifies under the IdP's keys, with no client pinned. The token cannot prove what was approved, so `approval payload binding not checked` passes in place of `approval payload binding`, and says so.", bundle: message.approved, ...message.ids, idp: { issuer, keys: ["idp"] } });
   addCase({ name: "gateway-idp-refused", description: "The approver refused at the IdP (access_denied). The call is denied, the receipt records the refusal and no token, and it verifies with no IdP trusted.", bundle: rar.refused, ...rar.ids });
   // a re-signed receipt whose approval, in the receipt and in its precommit, is changed by `edit`
-  const both = (edit: (idp: NonNullable<NonNullable<ReceiptStatement["predicate"]["approval"]>["idp"]>, a: NonNullable<ReceiptStatement["predicate"]["approval"]>) => void) => resigned(rar.approved, rar.gatewayKey, (st) => {
+  const bothOf = (r: { approved: ReceiptBundle; gatewayKey: KeyPair }) => (edit: (idp: NonNullable<NonNullable<ReceiptStatement["predicate"]["approval"]>["idp"]>, a: NonNullable<ReceiptStatement["predicate"]["approval"]>) => void) => resigned(r.approved, r.gatewayKey, (st) => {
     const authorization = st.predicate.authorization!;
     const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString()) as AuthorizationStatement;
     for (const a of [st.predicate.approval!, original.predicate.approval!]) edit(a.idp!, a);
-    authorization.envelope = dsseSign(RECEIPT_TYPE, original, rar.gatewayKey);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, r.gatewayKey);
   });
+  const both = bothOf(rar);
   const withToken = (token: string) => both((i) => { i.token = token; });
   const claims = claimsOf(decode(rar.approved).predicate.approval!.idp!.token!);
   const strangerToken = mint(claims, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey);
@@ -461,6 +479,9 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   addCase({ name: "resigned-idp-token-another-action", description: "The token is replaced by one the IdP signed for another action: its authorization_details carry another digest. `approval payload binding` fails.", bundle: withToken(otherActionToken), ...I });
   addCase({ name: "resigned-idp-token-without-digest", description: "The token is replaced by one the IdP signed without authorization_details. The gateway asked in authorization_details, so the token must carry the digest in its signed claims: `approval payload binding` fails.", bundle: withToken(noDigestToken), ...I });
   addCase({ name: "resigned-idp-approver-is-caller", description: "The token is replaced by one the IdP signed for the principal of the call. The approver is never the caller: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: withToken(callerToken), ...I });
+  const T = { ...tokenRun.ids, idp: trusted };
+  addCase({ name: "gateway-token-idp-approved", description: "A refund by a session opened with an access token for user_456, held for the approver the config names and approved through the IdP by approver-7. The approval binds the session's principal and agent, `oauth:user_456` and `oauth:support-agent`, and verifies as one under a grant does.", bundle: tokenRun.approved, ...T });
+  addCase({ name: "resigned-idp-approver-is-token-subject", description: "The IdP's token is replaced by one it signed for user_456, the access token's subject. The principal is `oauth:user_456`, and an `oauth:` name counts as the subject it carries: the approver is the caller, so `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: bothOf(tokenRun)((i) => { i.token = mint({ ...claimsOf(i.token!), sub: "user_456" }); }), ...T });
   addCase({ name: "resigned-idp-subject-another", description: "The record requires another subject than the token's. Only the subject the rule names approves: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.subject = "approver-8"; }), ...I });
   addCase({ name: "resigned-idp-record-another-action", description: "The record's action digest is changed beside a token that carries no digest. The record no longer names this call: `approval payload binding` fails.", bundle: both((i) => { i.actionDigest = "1".repeat(64); i.token = noDigestToken; }), ...I });
   addCase({ name: "resigned-idp-envelope-beside-token", description: "The approval carries a human approval envelope beside the IdP's record. An approval is one or the other: `structural parts in clear` fails.", bundle: both((_i, a) => { a.envelope = { payloadType: APPROVAL_TYPE, payload: "e30=", signatures: [] }; }), ...I });

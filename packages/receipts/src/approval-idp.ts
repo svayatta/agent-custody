@@ -5,6 +5,7 @@
 // prefix in binding_message, which no token carries. The access token is never kept, because it is a credential and
 // receipts are read by others.
 import { createPublicKey, verify as cryptoVerify, type JsonWebKeyInput } from "node:crypto";
+import { OAUTH_ID_PREFIX } from "./access-token.ts";
 import { approvalAction, approvalActionDigest, type ApprovalBinding, type IdpApprovalRecord } from "./approval.ts";
 import { sha256Hex } from "./crypto.ts";
 import { readCapped } from "./web-bot-auth.ts";
@@ -119,9 +120,13 @@ export function idpTokenBinding(claims: Record<string, unknown>, actionDigest: s
   return carriesDigest(claims.authorization_details, actionDigest) ? "carried" : "other";
 }
 
-/** The approver is never the caller: neither whom the gateway asked nor the token's subject is the call's principal or agent. */
+/**
+ * The approver is never the caller: neither whom the gateway asked nor the token's subject is the call's principal or
+ * agent. An access token's `oauth:` names count as the subject and the client they carry, whatever the issuer: one
+ * directory can stand behind several issuers, and give one person the same `sub` at each.
+ */
 export function approverIsCaller(approver: unknown, subject: unknown, caller: { principal: string; agent: string }): boolean {
-  const names = [caller.principal, caller.agent].map((x) => x.toLowerCase());
+  const names = [caller.principal, caller.agent].flatMap((x) => (x.startsWith(OAUTH_ID_PREFIX) ? [x, x.slice(OAUTH_ID_PREFIX.length)] : [x])).map((x) => x.toLowerCase());
   return [approver, subject].some((x) => typeof x === "string" && names.includes(x.toLowerCase()));
 }
 

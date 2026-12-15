@@ -1311,8 +1311,10 @@ def _idp_token(record: dict, pin: Optional[dict]) -> tuple[Optional[dict], str, 
 
 
 def _approver_is_caller(record: dict, claims: dict, p: dict) -> bool:
-    """The approver is never the caller: neither whom the gateway asked nor the token's subject is the principal or the agent."""
-    names = {str(p["principal"].get("id") or "").lower(), str(p["agent"]["id"]).lower()}
+    """The approver is never the caller: neither whom the gateway asked nor the token's subject is the principal or the
+    agent. An access token's oauth: names count as the subject and the client they carry. Mirrors approverIsCaller."""
+    ids = [str(p["principal"].get("id") or ""), str(p["agent"]["id"])]
+    names = {n.lower() for x in ids for n in ((x, x[len("oauth:"):]) if x.startswith("oauth:") else (x,))}
     return any(_is_str(x) and x.lower() in names for x in (record.get("approver"), claims.get("sub")))
 
 
