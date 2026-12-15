@@ -16,6 +16,7 @@ import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost } f
 import { fileLog, type LogSink } from "../src/log-sink.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
+import { startAuthzen } from "../scripts/fake-authzen.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
 
 const CLIENT_ID = "gateway-client";
@@ -373,6 +374,47 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(predicateOf(bundle).policy?.decision).toBe("deny");
     expect(predicateOf(bundle).approval).toMatchObject({ status: "denied", reason: "the approver was not asked: the call is denied" });
     expect(verifyBundle(bundle, keysOf(fx)).ok).toBe(true);
+  });
+
+  it("under an AuthZEN service, asks the approver only after the service allows: its signed allow stands beside the IdP's approval, and an approver's refusal is the gateway's own deny", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const service = generateKeyPair();
+    const svc = await startAuthzen({ key: service });
+    try {
+      const { fx, gw } = await fixture({ change: (raw, dir) => { delete raw.policyFile; raw.authzen = { url: svc.url, keyFile: writeKeyPair(service, join(dir, "keys"), "authzen").pubFile }; } });
+      svc.refuse = { "support-agent": "deny" };
+      const refused = await refund(gw);
+      expect(refused.isError).toBe(true);
+      expect(svc.seen).toHaveLength(1);
+      expect(asked).toHaveLength(0);
+      const denied = predicateOf(bundleOf(fx, refused));
+      expect(denied.policy).toMatchObject({ decision: "deny", reasons: ["authzen"], provenance: "attested" });
+      expect(denied.approval).toMatchObject({ status: "denied", reason: "the approver was not asked: the call is denied" });
+
+      svc.refuse = {};
+      const result = await refund(gw);
+      expect(result.isError, text(result)).toBeFalsy();
+      expect(svc.seen).toHaveLength(2);
+      expect(asked).toHaveLength(1);
+      const bundle = bundleOf(fx, result);
+      const p = predicateOf(bundle);
+      expect(p.policy).toMatchObject({ decision: "allow", provenance: "attested" });
+      expect(p.approval).toMatchObject({ status: "approved", idp: { approver: APPROVER } });
+      const r = verifyBundle(bundle, { ...keysOf(fx, trusted()), policyKeys: [service] });
+      expect(r.checks.filter((c) => !c.ok)).toEqual([]);
+      expect(r.checks.find((c) => c.name === "policy signature (policy key)")?.ok).toBe(true);
+
+      // an approver who refuses turns the service's allow into the gateway's own deny, which claims no signature
+      behaviour = { answer: "deny", echoDetails: true };
+      const rejected = await refund(gw);
+      expect(rejected.isError).toBe(true);
+      const rb = bundleOf(fx, rejected);
+      expect(predicateOf(rb).policy).toMatchObject({ decision: "deny", errors: [expect.stringMatching(/^approval rejected: /)], provenance: "observed" });
+      expect(predicateOf(rb).policy).not.toHaveProperty("authzen");
+      expect(verifyBundle(rb, { ...keysOf(fx, trusted()), policyKeys: [service] }).checks.filter((c) => !c.ok)).toEqual([]);
+    } finally {
+      await svc.close();
+    }
   });
 
   it("asks nobody about a call over a rate limit, so an agent calling in a loop cannot flood the approver with requests", async () => {
