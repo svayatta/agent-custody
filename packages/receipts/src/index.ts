@@ -89,6 +89,8 @@ export type { Erc8004Check, Erc8004Checked, Erc8004Link, Erc8004Resolver, Erc800
 export * from "./approval.ts";
 export * from "./approval-requests.ts";
 export * from "./approval-idp.ts";
+export { channelMessage, channelRound, slackSignature, verifyChannelApproval, type ChannelVia } from "./approval-channels.ts";
+export { serveApprovalReceiver, type ApprovalReceiver } from "./approval-receiver.ts";
 export * from "./gateway.ts";
 export * from "./issue.ts";
 export * from "./log.ts";

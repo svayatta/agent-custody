@@ -25,7 +25,7 @@ Generate approver keys with `agent-custody keygen --dir keys --name approver`, k
 
 This is an addition to the [gateway config](usage.md#setup-step-by-step), with paths relative to that file. `maxLifetimeSeconds` caps the approval lifetime, `expiresAt` minus `issuedAt`. The default is `3600`. The signer chooses the expiry, so the gateway refuses an approval with a longer lifetime, in every mode. This keeps an unused approval, which the agent holds, from staying usable for years. `minApprovers` is `1` by default, or `2` for two distinct trusted signing keys. A repeated signature or the same key listed twice counts once. The operator must assign those keys to distinct people; signatures establish possession of keys, not independent human identities.
 
-`tool: "*"` protects every agent call, with an exact tool rule taking precedence. Wildcard rules do not require approvals for the gateway's internal fact lookups. A named fact-lookup tool cannot also have an exact approval rule: startup rejects that configuration. The gateway does not start with an empty tools list or duplicate tool rules, or with an empty trust list while a rule takes signed approvals. A rule that asks [through the IdP](#ask-through-the-enterprise-idp-openid-ciba) needs no trusted key.
+`tool: "*"` protects every agent call, with an exact tool rule taking precedence. Wildcard rules do not require approvals for the gateway's internal fact lookups. A named fact-lookup tool cannot also have an exact approval rule: startup rejects that configuration. The gateway does not start with an empty tools list or duplicate tool rules, or with an empty trust list while a rule takes signed approvals. A rule that asks [through the IdP](#ask-through-the-enterprise-idp-openid-ciba), or [in a channel in `answer` mode](#ask-in-slack-jira-or-servicenow), needs no trusted key.
 
 The default action argument names are `amount`, `currency`, and `beneficiary`. For a refund whose recipient is `customer_id`, map it explicitly:
 
@@ -77,7 +77,7 @@ Signing with `createApproval` in your own review tool works when you already hav
 { "approvals": { "trustedKeys": ["keys/approver.pub"], "usedDir": "approvals-used", "requests": { "dir": "approval-requests" }, "tools": [{ "tool": "stripe.refund" }] } }
 ```
 
-A protected call that arrives with no approval in `_meta`, from an agent whose grant covers the tool, is refused as before. The gateway also writes a request to `requests.dir`: the principal, the agent, the tool, the complete arguments, the field mapping, and the number of approvers the rule requires. The agent's refusal names it:
+A protected call that arrives with no approval in `_meta`, from an agent whose grant covers the tool, is refused as before. The gateway also writes a request to `requests.dir`: the principal, the agent, the tool, the complete arguments, the field mapping, and the number of approvers the rule requires. A rule that asks [in a channel](#ask-in-slack-jira-or-servicenow) adds a `nonce`, a fresh value for each asking, from which the round is derived. The agent's refusal names it:
 
 ```
 Denied by policy: approval required: request b41a90c4… is waiting for an approver; send the same call again once it is approved
@@ -147,6 +147,61 @@ The keys are trusted for that issuer only. Both the token's `iss` and the receip
 
 The token carries the action digest unsalted, and the action fields when the IdP copies them. So a tool under an IdP rule takes no capture rule that withholds, for that tool or for `*`: the gateway does not start with one. The ID token is also personal data, and it cannot be redacted: its signature covers every claim. It goes to the log whole, in the receipt and in a precommit. The gateway asks for the `openid` scope only, so that the IdP puts as few claims in the token as it allows. An IdP can still add `sub`, `sid`, `auth_time`, `amr`, `acr`, and claims of its own, such as a tenant id or groups. Check what yours sends before you turn this on, and keep the receipts and the log where that personal data may be kept. The IdP also learns the action it is asked about. The gateway supports poll mode, `client_secret_basic`, and endpoints set in the config; push and ping modes, `private_key_jwt`, and discovery are not supported. [Tutorial 68](../examples/68-ciba-approvals.ts) runs the loop against a fixture IdP.
 
+## Ask in Slack, Jira, or ServiceNow
+
+An approver can be asked where they already work. A tool rule with `channel` makes the gateway post a message in Slack, or open a request in Jira Service Management or a record in ServiceNow, once for each round of a request. The config names who counts, and `mode` says where the answer is given.
+
+```json
+{
+  "approvals": {
+    "trustedKeys": [],
+    "usedDir": "approvals-used",
+    "requests": { "dir": "approval-requests" },
+    "channels": {
+      "consoleUrl": "https://console.example.com/",
+      "slack": { "tokenEnv": "SLACK_BOT_TOKEN", "signingSecretEnv": "SLACK_SIGNING_SECRET", "teamId": "T0123ABCD" }
+    },
+    "tools": [
+      { "tool": "stripe.refund", "minApprovers": 1, "channel": { "mode": "answer", "slack": { "to": "C0123ABCD", "approvers": ["U0ALICE1", "U0BOB123"] } } }
+    ]
+  }
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `approvals.channels.consoleUrl` | The console as approvers reach it. Each message links to its request there, as `#tab=approvals&round=<round>`. `https`, or `http` to `localhost`, with no user name, password, query, or fragment. |
+| `approvals.channels.expiresSeconds` | How long an answer counts after the message. Default: `maxLifetimeSeconds`, else 3600. It is at most `maxLifetimeSeconds`. |
+| `channels.slack` | `tokenEnv` (the bot token), `signingSecretEnv` and `teamId` (needed by a rule in `answer` mode), `apiUrl` (default `https://slack.com/api`), `timeoutMs` (default 5000, at most 30000). |
+| `channels.jira` | `url`, `tokenEnv`, `user` (set: Basic `user:token`, for Cloud; unset: Bearer, for Data Center), `timeoutMs`. |
+| `channels.servicenow` | `url`, `user`, `passwordEnv`, `table` (the table of the record the gateway creates; it must extend `task`), `timeoutMs`. |
+| rule `channel.mode` | `link` (the default) or `answer`. |
+| rule `channel.slack` | `to`, the channel id; `approvers`, the Slack user ids that count. |
+| rule `channel.jira` | `serviceDeskId`, `requestTypeId`, `approvers` (Jira account ids), `approversField` (the custom field, `customfield_<n>`, that the request type's approval step reads). |
+| rule `channel.servicenow` | `approvers`, ServiceNow user `sys_id`s. |
+
+Tokens, the signing secret, and the password come from the environment variables that these keys name, never from the file. The gateway does not start without them, and `agent-custody check` names them. A rule names exactly one vendor. It has `requests` and the vendor's settings, and it asks through the channel or through the IdP, not both. A rule in `answer` mode lists at least `minApprovers` approvers, takes no signature from `_meta`, and needs no trusted key. A rule in `link` mode needs `trustedKeys`. A rule without `channel` behaves as before.
+
+**What the message says.** The agent and the principal, the tool, a code (the first 8 hex digits of the round) that the console shows beside the request, and a link to the request in the console. It shows the amount, the currency, and the beneficiary only when the capture rule keeps those arguments in clear. It shows the action digest only when the rule keeps every argument in clear, because the digest is unsalted and would confirm a guess of a private one; otherwise it says that some arguments are private. A tool that no upstream offers is not named, because its name is text the agent chose. It never carries the request id or any other argument value. Slack values are escaped so that a name cannot mention anyone. Jira and ServiceNow text keeps only letters, digits, and `+-_.,:@/ `. Each value is cut at 200 characters.
+
+**When the gateway asks.** Only about a call that the grant, the rate limits, and the policy allow, as for the IdP, and in observe mode too. It asks once for each round. A round is one asking of one request. A new round begins when the request is new, when its round was used, when its window ended, or when the rule asks in another channel. A retry of a call that waits posts nothing. The round is a digest of the request id and a nonce in the request file, never the request id, which is an unsalted digest of the arguments. Where and when the gateway asked are kept in `usedDir/asked`, not in the request directory, which is untrusted.
+
+**`link` mode.** The message only links to the console. The approver signs there, or with `agent-custody approvals approve`, as in [Ask a person](#ask-a-person-approval-requests). The evidence is the approver's own signature, and the receipt is unchanged.
+
+**`answer` mode.** The approver answers in the channel, and the receipt records what the gateway observed.
+
+- *Slack.* The message has Approve and Deny buttons. Create a Slack app with a bot token that can `chat:write`, turn on interactivity, and set its Request URL to the receiver, `agent-custody approvals serve --config gateway.json [--port 8796] [--host 127.0.0.1]`, behind TLS: `https://<host>/slack/actions`. Put the bot token and the signing secret in the environment of the receiver and of the gateway. The receiver takes a press only when Slack's signature (`v0`, HMAC-SHA256 over `v0:<timestamp>:<body>`, compared in constant time) verifies and the timestamp is within five minutes. It stores the press exactly as received, only for a listed user of the configured workspace and channel, and updates the message. It never follows a URL that a payload names. The gateway does not trust it. At the retry it verifies every stored press again, and counts one only when it names this call's round, the configured workspace and channel, the gateway's own message, and a listed approver who is not the caller, inside the window (from a minute before the message to its expiry). Distinct people count; a denial by anyone denies. A press that someone wrote into the directory by hand fails the HMAC. Rotating the signing secret invalidates the stored presses, which is safe.
+- *Jira.* The gateway opens a request in the service desk, with the listed approvers in `approversField` when it is set, and reads `/rest/servicedeskapi/request/<key>/approval` when the agent sends the call again. A listed approver's `approved` counts. A `declined` by a listed approver, or a final decision of `declined`, denies. Someone the config does not list counts for nothing.
+- *ServiceNow.* The gateway creates a record in `table` and one `sysapproval_approver` row for each listed approver, then reads the rows back on retry. The integration user needs the right to create records in `table` and in `sysapproval_approver`.
+
+Approvals are read only on retry. There is no poller and no webhook, so Jira and ServiceNow need no inbound endpoint, and a read is cached for five seconds so that a looping agent does not hammer the vendor. Only people the config lists by id count, in every vendor. A vendor group, such as a Jira group or a ServiceNow assignment group, is not supported.
+
+**Single use, threshold, expiry.** The round is consumed in `usedDir` before the call is forwarded, as a signed approval is. `minApprovers` is the number of distinct listed people. The window is `[askedAt - 60 s, expiresAt)`, with `askedAt` the vendor's time of the message, and a vendor time more than five minutes from the gateway's refuses the ask. A call is refused with a denial receipt while nobody has answered, when an approver denied it, when the window ended (the next call asks again), when the approval was used (the same), and when the vendor failed. The refusal is in the gateway's own words. Every request to a vendor ends within `timeoutMs` (a whole ask or read within three times that), follows no redirect, and reads at most 256 KiB, and no text that a vendor sends reaches a receipt.
+
+**The receipt.** In `answer` mode the approval record carries `channel`: `{ observedBy: "gateway", via, ref, answeredBy, askedAt, expiresAt }`. `ref` is `<channel>/<ts>` in Slack, the issue key in Jira, the `sys_id` in ServiceNow. `answeredBy` lists the approvers who approved, or the ones who denied once it is denied, and is empty while the call waits. The record has no envelope, no IdP token, and no key ids. It stays in clear under a private capture rule: it holds the config's names, the vendor's id, the people the config lists, and times. A note that withholds `approval.channel` fails `structural parts in clear`. Verifiers run `approval answer (observed by the gateway)`, which names who answered where and says that no approver's or IdP's signature attests it, `approval payload binding not checked`, which says that only the gateway's record ties the answer to this call, and `approval valid at forward time`. This is weaker than a signature or an IdP's token: the vendor and the gateway are trusted, and a reviewer can compare `ref` with the vendor's own record. Where that is not enough, use signatures or the IdP. Approver ids are personal data, and they are in clear in the receipt.
+
+Not built: a hold that keeps the call open while the approver answers, Slack Socket Mode, webhooks from Jira or ServiceNow, Microsoft Teams, and vendor groups. [Tutorial 73](../examples/73-slack-approvals.ts) runs the Slack loop against a stand-in on loopback. The clients are tested against stand-ins of the three APIs, not against a live Slack workspace, Jira site, or ServiceNow instance.
+
 ## Consumption and failure recovery
 
 `usedDir` is part of the enforcement boundary. Keep it persistent across restarts and share the same directory between all gateway processes that accept the same approvals. The filesystem must support exclusive file creation consistently across those processes, and durable file and directory synchronization. A synchronization failure withholds the call. The gateway synchronizes the consumption record and `usedDir`. When it creates `usedDir`, it also synchronizes each directory that it creates and the directory that holds the first of them. It opens no directory above those, so `usedDir` can be a writable volume in a container whose root filesystem is read-only. Create `usedDir` before more than one gateway starts: a gateway does not synchronize the parent of a directory that another process created a moment before. Separate directories let each gateway consume the same approval once.
@@ -157,7 +212,7 @@ An offline receipt verifier checks the signed action and the gateway's recorded 
 
 ## Verify the evidence
 
-The receipt's optional `approval` record embeds the envelope, the required threshold, checked time, status, observed signer keyids, configured field mapping when any, and consumption time when consumed. A missing, malformed, or untrusted approval envelope on a refused call is omitted. Only signature entries that verify against trusted approval keys are retained in an embedded envelope. Under a private capture rule the envelope and the reason are withheld as commitments; see [Privacy](#privacy-limits). Its provenance is `observed`: the gateway records what it checked; the embedded envelope supplies the independent approver signatures.
+An approval answered in a channel, and not signed, is described [above](#ask-in-slack-jira-or-servicenow). The receipt's optional `approval` record embeds the envelope, the required threshold, checked time, status, observed signer keyids, configured field mapping when any, and consumption time when consumed. A missing, malformed, or untrusted approval envelope on a refused call is omitted. Only signature entries that verify against trusted approval keys are retained in an embedded envelope. Under a private capture rule the envelope and the reason are withheld as commitments; see [Privacy](#privacy-limits). Its provenance is `observed`: the gateway records what it checked; the embedded envelope supplies the independent approver signatures.
 
 ```bash
 agent-custody verify receipts/<id>.json \

@@ -35,6 +35,23 @@ describe("browser verifier against the conformance vectors", () => {
       expect(line(formatReport(web)), c.name).toBe(line(cliFormatReport(cli)));
     }
   });
+  it("labels an approval answered in a channel as the CLI does", async () => {
+    const cliKey = (name: string) => cliKeyFromPem(receipts.keys[name].publicKeyPem);
+    const row = (report: string) => report.split("\n").find((l) => /^approval\s/.test(l));
+    const of = (r: { checks: { name: string; ok: boolean; detail?: string }[] }) => r.checks.filter((x) => /^approval (answer|payload binding|valid at forward)/.test(x.name));
+    let seen = 0;
+    for (const c of (receipts.cases as any[]).filter((x) => x.name.includes("channel"))) {
+      const web = await verifyBundle(c.bundle, { issuerKeys: await all(c.issuerKeys), principalKeys: await all(c.principalKeys), logKeys: await all(c.logKeys) });
+      const cli = cliVerifyBundle(c.bundle, { issuerKeys: c.issuerKeys.map(cliKey), principalKeys: c.principalKeys.map(cliKey), logKeys: c.logKeys.map(cliKey) });
+      expect(of(web), c.name).toEqual(of(cli));
+      expect(row(formatReport(web)), c.name).toBe(row(cliFormatReport(cli)));
+      if (c.name === "gateway-channel-approved") {
+        seen++;
+        expect(of(cli).find((x) => x.name === "approval answer (observed by the gateway)")?.detail).toMatch(/^answered in Slack by U0ALICE; observed by the gateway only: no approver's or IdP's signature attests it$/);
+      }
+    }
+    expect(seen).toBe(1);
+  });
   it("gives the grant window check the same detail as the CLI verifier, and a failing one says the grant had to be in force", async () => {
     const window = (r: { checks: { name: string; ok: boolean; detail?: string }[] }) => r.checks.find((x) => x.name === "delegation valid at receipt time");
     const cliKey = (name: string) => cliKeyFromPem(receipts.keys[name].publicKeyPem);

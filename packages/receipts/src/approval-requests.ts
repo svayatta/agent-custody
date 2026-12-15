@@ -4,7 +4,7 @@
 // from it exactly as it verifies one an agent sends in `_meta`, so a write to it can do no more than an agent can.
 // A request file is used only when its id and its digest are those of the call it holds, and an approver signs only
 // the statement built from that call.
-import { randomUUID, sign } from "node:crypto";
+import { randomBytes, randomUUID, sign } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -38,6 +38,8 @@ const RequestSchema = z.strictObject({
   decidedAt: Timestamp.optional(),
   /** why an approver denied it */
   reason: z.string().max(1000).optional(),
+  /** a fresh value for each asking in a channel: the round that a message names is derived from it, never the request id */
+  nonce: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 export type ApprovalRequest = z.infer<typeof RequestSchema>;
 
@@ -51,6 +53,12 @@ export function approvalRequestId(binding: ApprovalBinding): string {
   const fields = binding.fields ? { amount: binding.fields.amount, currency: binding.fields.currency, beneficiary: binding.fields.beneficiary } : null;
   return sha256Hex(JSON.stringify({ principal, agent, tool, fields, argsDigest: digestOf(binding.args) }));
 }
+
+/**
+ * The tag of one asking of one request in a channel: a digest of the request id and the file's nonce. The request id is
+ * an unsalted digest of the arguments, so no message carries it; the round names the asking and nothing else.
+ */
+export const channelRound = (requestId: string, nonce: string): string => sha256Hex(`${requestId}:${nonce}`);
 
 const fileOf = (dir: string, requestId: string) => join(dir, `${RequestId.parse(requestId)}.json`);
 
@@ -98,7 +106,7 @@ function write(dir: string, request: ApprovalRequest): ApprovalRequest {
 
 export type ApprovalPickup =
   | { envelope: Envelope; requestId: string }
-  | { requestId: string; status: "pending" | "denied"; previous?: string };
+  | { requestId: string; status: "pending" | "denied"; previous?: string; nonce?: string };
 
 /**
  * The gateway's side, for a protected call that came without an approval. An approved request whose envelope `usable`
@@ -114,6 +122,7 @@ export function pickupApproval(
   receiptId: string,
   at: string,
   usable: (envelope: Envelope) => { ok: true } | { ok: false; error: string },
+  options: { nonce?: boolean } = {},
 ): ApprovalPickup {
   const requestId = approvalRequestId(binding);
   const found = readApprovalRequest(dir, requestId);
@@ -121,7 +130,11 @@ export function pickupApproval(
   // a denial's reason is the file's free text: the gateway reports that the call was denied, not what the file says
   if (found?.status === "denied") return { requestId, status: "denied" };
   if (found && lapsed(found, at)) previous = "expired before every approver signed";
-  else if (found?.status === "pending" && found.requiredApprovers === requiredApprovers) return { requestId, status: "pending" };
+  else if (found?.status === "pending" && found.requiredApprovers === requiredApprovers) {
+    // a request that is asked in a channel needs a nonce; one found without it gets one, and keeps every other field
+    const nonce = options.nonce ? found.nonce ?? write(dir, { ...found, nonce: randomBytes(32).toString("hex") }).nonce : undefined;
+    return { requestId, status: "pending", ...(nonce ? { nonce } : {}) };
+  }
   if (found?.status === "approved" && found.envelope) {
     const env = found.envelope as Envelope;
     const id = approvalIdOf(env);
@@ -130,8 +143,39 @@ export function pickupApproval(
     else if (!checked.ok) previous = `was not accepted: ${checked.error}`;
     else return { envelope: env, requestId };
   }
-  write(dir, { version: "0.1", requestId, createdAt: at, binding: structuredClone(binding), argsDigest: digestOf(binding.args), requiredApprovers, receiptId, status: "pending" });
-  return { requestId, status: "pending", ...(previous ? { previous } : {}) };
+  const nonce = options.nonce ? randomBytes(32).toString("hex") : undefined;
+  write(dir, { version: "0.1", requestId, createdAt: at, binding: structuredClone(binding), argsDigest: digestOf(binding.args), requiredApprovers, receiptId, status: "pending", ...(nonce ? { nonce } : {}) });
+  return { requestId, status: "pending", ...(previous ? { previous } : {}), ...(nonce ? { nonce } : {}) };
+}
+
+export type ChannelPickup = { requestId: string; status: "denied" } | { requestId: string; status: "pending"; round: string; previous?: string };
+
+/**
+ * The gateway's side, for a call under a rule that is answered in a channel. No signature is evidence here, so an
+ * approved file counts for nothing. A denied request is reported as it is. A pending request that has this call's
+ * number of approvers and a nonce is taken as it is, unless `over` says that its round is over (it gives the reason);
+ * anything else opens a new pending request with a new nonce, which is a new round.
+ */
+export function pickupChannelRound(
+  dir: string,
+  binding: ApprovalBinding,
+  requiredApprovers: 1 | 2,
+  receiptId: string,
+  at: string,
+  over: (round: string) => string | undefined,
+): ChannelPickup {
+  const requestId = approvalRequestId(binding);
+  const found = readApprovalRequest(dir, requestId);
+  if (found?.status === "denied") return { requestId, status: "denied" };
+  let previous: string | undefined;
+  if (found?.status === "pending" && found.requiredApprovers === requiredApprovers && found.nonce) {
+    const round = channelRound(requestId, found.nonce);
+    previous = over(round);
+    if (previous === undefined) return { requestId, status: "pending", round };
+  }
+  const nonce = randomBytes(32).toString("hex");
+  write(dir, { version: "0.1", requestId, createdAt: at, binding: structuredClone(binding), argsDigest: digestOf(binding.args), requiredApprovers, receiptId, status: "pending", nonce });
+  return { requestId, status: "pending", round: channelRound(requestId, nonce), ...(previous ? { previous } : {}) };
 }
 
 function approvalIdOf(env: Envelope): string | undefined {
