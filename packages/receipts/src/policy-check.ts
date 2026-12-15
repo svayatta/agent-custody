@@ -232,6 +232,7 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
       ...(cfg.approvals?.tools ?? []).map((t) => t.tool),
       ...(cfg.operations?.tools ?? []).flatMap((t) => [t.tool, t.reconcile.tool]),
       ...Object.keys(cfg.rateLimits?.tools ?? {}),
+      ...Object.keys(cfg.resultPolicy ?? {}),
       ...rules.flatMap((r) => r.scope ?? []),
     ];
     for (const t of names) if (t !== "*" && !schemas.has(t)) schemas.set(t, undefined);
@@ -239,12 +240,15 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
   const tools = [...schemas.keys()].sort();
   const factNames = [...new Set(cfg.facts.map((f) => f.name))];
   const session = ["the grant", ...(cfg.rateLimits ? ["the rate counts"] : [])];
+  // the same policy decides again on the result of these tools, with the result in the context
+  const resultTools = tools.filter((t) => cfg.resultPolicy && Object.hasOwn(cfg.resultPolicy, t));
+  const resultValues = resultTools.length ? [`the result ${plural(resultTools.length, "value")} of ${and(resultTools)}`] : [];
 
-  add("ok", "schema", tools.length ? `the policy is checked against ${tools.length} ${plural(tools.length, "tool")} (${tools.join(", ")}), ${and([factNames.length ? `the ${plural(factNames.length, "fact")} ${factNames.join(", ")}` : "no facts", ...session])}` : "the config describes no tool, so no rule is validated");
+  add("ok", "schema", tools.length ? `the policy is checked against ${tools.length} ${plural(tools.length, "tool")} (${tools.join(", ")}), ${and([factNames.length ? `the ${plural(factNames.length, "fact")} ${factNames.join(", ")}` : "no facts", ...session, ...(resultTools.length ? [`the result of ${and(resultTools)}`] : [])])}` : "the config describes no tool, so no rule is validated");
   const open = tools.filter((t) => !obj(obj(schemas.get(t))?.properties));
-  const undescribed = [...factNames.map((n) => `facts.${n}`), ...(open.length ? [`the arguments of ${open.join(", ")}`] : [])];
-  const them = undescribed.length === 1 && !open.length ? "it" : "them";
-  if (tools.length && undescribed.length) add("ok", "schema", `the config does not describe ${undescribed.join(", ")}, so the check types ${them} from how the rules read ${them}`);
+  const undescribed = [...factNames.map((n) => `facts.${n}`), ...(open.length ? [`the arguments of ${and(open)}`] : []), ...resultValues];
+  const them = undescribed.length === 1 && !open.length && resultTools.length < 2 ? "it" : "them";
+  if (tools.length && undescribed.length) add("ok", "schema", `the config does not describe ${and(undescribed)}, so the check types ${them} from how the rules read ${them}`);
   for (const s of servers) add("ok", "schema", `${s} lists its own tools, so the check knows only the tool names that the config and the policy use, not every tool the server offers, and without their inputSchema it cannot catch a misspelt argument`);
 
   if (tools.length) {
@@ -254,14 +258,17 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
       const schema = schemas.get(tool);
       // only the rules that can apply to this tool type what it leaves open, so two tools may read one name differently
       const uses = collectUses(rules.filter((r) => !r.scope || r.scope.includes(tool)).flatMap((r) => r.conditions), (path) =>
-        path[0] === "grant" ? (path.length === 2 ? GRANT_FIELDS[path[1]!] : undefined) : path[0] === "rate" ? (path.length === 3 ? LONG : undefined) : path[0] === "args" ? definite(schema, path.slice(1)) : undefined);
+        path[0] === "grant" ? (path.length === 2 ? GRANT_FIELDS[path[1]!] : undefined) : path[0] === "rate" ? (path.length === 3 ? LONG : undefined) : path[0] === "result" ? (path[1] === "isError" && path.length === 2 ? BOOLEAN : undefined) : path[0] === "args" ? definite(schema, path.slice(1)) : undefined);
       const argsUse = uses.attrs.get("args");
+      const valueUse = uses.attrs.get("result")?.attrs.get("value");
       const facts = Object.fromEntries(cfg.facts.filter((f) => f.forTools.includes(tool)).map((f) => [f.name, { ...fromUse(uses.attrs.get("facts")?.attrs.get(f.name)), required: !f.optional }]));
       const context = {
         args: { ...record(schema === undefined ? fromUse(argsUse) : fromSchema(schema, argsUse)), required: true },
         facts: { type: "Record", attributes: facts, required: true },
         grant,
         ...(cfg.rateLimits ? { rate: { type: "Record", attributes: { agent: { ...COUNTS, required: true }, tool: { ...COUNTS, required: true } }, required: true } } : {}),
+        // absent when the call is decided, so a rule tests `context has result` first
+        ...(resultTools.includes(tool) ? { result: { type: "Record", attributes: { isError: { ...BOOLEAN, required: true }, value: { ...fromUse(valueUse), required: !valueUse?.tested } }, required: false } } : {}),
       };
       return [tool, { appliesTo: { principalTypes: ["Agent"], resourceTypes: ["Tool"], context: { type: "Record", attributes: context } } }];
     }));
@@ -280,8 +287,8 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
       for (const r of answer.validationWarnings) add("warn", "validation", `${where(r)}: ${text(r.error)}`);
       for (const e of answer.otherWarnings) add("warn", "validation", text(e));
       const clean = !answer.validationErrors.length && !answer.validationWarnings.length;
-      const unchecked = [...(open.length ? [`the arguments of ${and(open)}`] : []), ...(factNames.length ? [`the fields of ${and(factNames.map((n) => `facts.${n}`))}`] : [])];
-      const checked = ["the tool names", "the fact names", ...session, ...(open.length < tools.length ? ["the arguments that the config describes"] : [])];
+      const unchecked = [...(open.length ? [`the arguments of ${and(open)}`] : []), ...(factNames.length ? [`the fields of ${and(factNames.map((n) => `facts.${n}`))}`] : []), ...resultValues];
+      const checked = ["the tool names", "the fact names", ...session, ...(resultTools.length ? ["the result"] : []), ...(open.length < tools.length ? ["the arguments that the config describes"] : [])];
       if (clean && !unchecked.length) add("ok", "validation", `every rule validates against ${and(["the tools", "their arguments", "the facts", ...session])}`);
       else if (clean) add("ok", "validation", `every rule validates against ${and(checked)}; the spelling of ${unchecked.join(", and of ")} is not checked, because the config does not describe them`);
     }

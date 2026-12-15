@@ -147,6 +147,28 @@ describe("policy check", () => {
     expect(checkPolicy(POLICY, { ...mcp, rateLimits: { tools: { "crm.export": { day: 1 } } } }).find((f) => f.check === "schema")?.message).toContain("3 tools (crm.export, customer.lookup, stripe.refund)");
   });
 
+  it("checks context.result only for a tool that resultPolicy names, and only after a test that it is there, because the same policy decides the call without it", () => {
+    const fx = buildFixture(join(mkdtempSync(join(tmpdir(), "policy-check-result-")), "fx"));
+    const mcp = loadConfig(fx.configFile);
+    const decided = { ...mcp, resultPolicy: { "customer.lookup": {} } };
+    const onResult = (when: string) => `${POLICY}\nforbid(principal, action == Action::"customer.lookup", resource)\nwhen { ${when} };\n`;
+    const guarded = onResult("context has result && context.result.value has email");
+    const unguarded = onResult("context.result.value has email");
+    const lookup = (result?: { isError: boolean; value: unknown }) => ({ agentId: "support-agent", tool: "customer.lookup", context: { args: { customer: "cus_1" }, facts: {}, ...(result ? { result } : {}) } });
+    // the gateway decides the call, then decides again with the result: the guarded rule withholds an email, and the unguarded one fails on every call
+    expect(evaluate(guarded, lookup()).decision).toBe("allow");
+    expect(evaluate(guarded, lookup({ isError: false, value: { email: "a@example.com" } })).decision).toBe("deny");
+    expect(evaluate(unguarded, lookup()).decision).toBe("deny");
+    expect(flagged(guarded, decided)).toEqual([]);
+    expect(flagged(unguarded, decided)).toEqual([{ level: "error", check: "validation", message: expect.stringContaining(`policy2 (line ${lineOf(unguarded, "context.result")}): unable to guarantee safety of access to optional attribute \`result\``) }]);
+    expect(flagged(onResult("context has result && context.result.iserror"), decided)).toEqual([{ level: "error", check: "validation", message: expect.stringContaining("did you mean `isError`?") }]);
+    // without resultPolicy the gateway never decides on the result, so the forbid never applies and the email reaches the agent
+    expect(flagged(guarded, mcp)).toEqual([{ level: "warn", check: "validation", message: expect.stringContaining("policy is impossible") }]);
+    expect(flagged(unguarded, mcp)).toEqual([{ level: "error", check: "validation", message: expect.stringContaining('attribute `result` in context for Action::"customer.lookup" not found') }]);
+    expect(checkPolicy(guarded, decided).find((f) => f.check === "validation")?.message).toContain("and of the result value of customer.lookup is not checked");
+    expect(checkPolicy(POLICY, { ...mcp, resultPolicy: { "crm.export": {} } }).find((f) => f.check === "schema")?.message).toContain("3 tools (crm.export, customer.lookup, stripe.refund)");
+  });
+
   it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego, or an OPA config with no draft, is refused", () => {
     const dir = mkdtempSync(join(tmpdir(), "policy-check-cli-"));
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, "policy", "check", "--config", join(example, "gateway.json"), ...args], { encoding: "utf8", timeout: 30_000 });
