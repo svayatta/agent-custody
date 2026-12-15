@@ -4,7 +4,7 @@
 
 [The door](door.md) is a reverse proxy: it stands in front of your site and relays what the policy allows. A Node site can run the same decision loop inside its own process instead. Express takes it as middleware, `app.use(door("door.json"))`. A Next.js App Router route takes it as a wrapper around the route's handler, `export const POST = guard.route(handler)`.
 
-The decision is the proxy's own, from the same code: the arrival is classified (`verified`, `claimed`, or `unknown`, with a [Web Bot Auth signature](door.md#web-bot-auth-signatures) checked when the config has `webBotAuth`), its body is read up to `maxBodyBytes`, the Cedar policy for its route decides, a request that can change something is committed to the log before your code runs, and every arrival gets a signed, logged receipt with `issuer.kind: "door"`. A refused arrival gets the same answer the proxy gives (403 with the reason, 413, 503, 400), and your code never runs for it.
+The decision is the proxy's own, from the same code: the arrival is classified (`verified`, `claimed`, or `unknown`, with a [Web Bot Auth signature](door.md#web-bot-auth-signatures) checked when the config has `webBotAuth`), its body is read up to `maxBodyBytes`, the Cedar policy for its route decides, a request that can change something is committed to the log before your code runs, and every arrival gets a signed, logged receipt with `issuer.kind: "door"`. A refused arrival gets the same answer the proxy gives (403 with the reason, 413, 503, 400, and with `oauth` [the OAuth challenge](door.md#how-an-agent-finds-the-authorisation-server)), and your code never runs for it.
 
 Use the proxy when the site is not Node, when you cannot change its code, or when you want the door in a separate process from the app. Use the in-process door when the site is Express or Next.js and you would rather not run and secure a second process. A site in Go, Rails, Django, or Spring can keep the door in a separate process and ask it from a middleware instead: [the door in Go, Rails, Django, and Spring](door-languages.md).
 
@@ -190,6 +190,17 @@ export const GET = () => new Response(guard.formScript(), { headers: { "content-
 ```
 
 The form's own route is wrapped as any other: `export const POST = guard.route(handler)`.
+
+## The OAuth metadata
+
+With `oauth` in the config, the door publishes protected resource metadata (RFC 9728) for agents that hold a token from your authorisation server ([how an agent finds the authorisation server](door.md#how-an-agent-finds-the-authorisation-server)). In Express the middleware answers its path itself, before it decides anything. In Next.js, `guard.resourceMetadata()` gives the metadata and its path; for the resource `https://shop.example`, the path is `/.well-known/oauth-protected-resource`, so add a route at `app/.well-known/oauth-protected-resource/route.ts`:
+
+```ts
+import { guard } from "@/lib/door";
+export const GET = () => Response.json(guard.resourceMetadata()!.metadata);
+```
+
+A resource with a path, such as `https://shop.example/api`, puts the metadata under it: `/.well-known/oauth-protected-resource/api`.
 
 With `behaviour` in the config too, the script also sends the form report in `X-Agent-Custody-Form`: counts of key presses, pointer presses, and pastes, and the fill time. `guard.formScript()` returns the script with the report. The report is a claim by the script in the client's browser ([door signals](door-signals.md#the-behaviour-and-fingerprint-signals)).
 

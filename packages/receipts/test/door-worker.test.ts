@@ -305,6 +305,26 @@ forbid(principal, action, resource) when { context.facts.arrival.fingerprint has
   });
 });
 
+describe("the Worker door with oauth configured", () => {
+  // A client sent to the metadata by the 401 must find it at the edge too; nothing here needs the authorisation server.
+  it("serves the RFC 9728 metadata, and challenges a refused arrival that presented nothing", async () => {
+    const base = doorWorker();
+    const edge = new Miniflare({ ...base, cf: false, bindings: { ...base.bindings, DOOR_CONFIG: JSON.stringify({ ...CONFIG, oauth: { issuer: "https://as.test", audience: `https://${SITE}` } }) } });
+    try {
+      const metadata = await edge.dispatchFetch(`https://${SITE}/.well-known/oauth-protected-resource`);
+      expect(metadata.status).toBe(200);
+      expect(await metadata.json()).toEqual({ resource: `https://${SITE}`, authorization_servers: ["https://as.test"], scopes_supported: ["catalogue", "orders", "api", "other"] });
+      const res = await edge.dispatchFetch(`https://${SITE}/orders`, { method: "POST", headers: { "content-type": "application/json" }, body: '{"sku":"tea","qty":1}' });
+      await res.text();
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="https://${SITE}/.well-known/oauth-protected-resource"`);
+      expect(res.headers.get("x-agent-custody-class")).toBe("unknown");
+    } finally {
+      await edge.dispose();
+    }
+  });
+});
+
 describe("Web Bot Auth nonces in a Durable Object, shared by every isolate of the Worker", () => {
   // Two copies of the Worker are two isolates with their own memory, as at two Cloudflare locations; both reach one
   // DoorNonce namespace. A third reaches a nonce object that fails, standing in for one that cannot be reached.

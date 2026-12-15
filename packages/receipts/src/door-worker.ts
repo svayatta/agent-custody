@@ -373,6 +373,8 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
         if (!cfg.challenge) return answer(jsonAnswer(404, {}, { error: "this door has no challenge configured, so it has no form protector" }));
         return new Response(formScript(cfg.challenge, !!cfg.behaviour), { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" } });
       }
+      const discovery = core.resourceMetadata();
+      if (discovery && request.method === "GET" && url.pathname === discovery.path) return answer(jsonAnswer(200, {}, discovery.metadata));
       if (!core.admit()) return answer(core.busy());
       const receiptId = crypto.randomUUID();
       try {

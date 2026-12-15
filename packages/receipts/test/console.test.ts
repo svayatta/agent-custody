@@ -9,9 +9,11 @@ import vm from "node:vm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createGateway, createGatewayHost, type Gateway } from "../src/gateway.ts";
 import { loadConfig } from "../src/config.ts";
+import { generateKeyPair, loadPrivateKey, writeKeyPair } from "../src/crypto.ts";
 import { serveConsole, type RunningConsole } from "../src/console.ts";
 import { CONSOLE_CSP, CONSOLE_HTML, CONSOLE_SCRIPT } from "../src/console-page.ts";
 import { grantDigest } from "../src/delegation.ts";
+import { startAuthzen } from "../scripts/fake-authzen.ts";
 import { buildFixture, POLICY } from "../scripts/fixture.ts";
 
 const TOKEN = "console-test-token";
@@ -309,6 +311,59 @@ describe("the console, under the review's cases", () => {
       expect(connected.findings.find((f: { check: string }) => f.check === "upstreams").message).toContain("docker compose exec gateway");
     } finally {
       await c.close();
+    }
+  });
+
+  it("a gateway that asks an AuthZEN service has no policy file here: the policy editor says where its policy lives, saves nothing, and never asks the service", async () => {
+    const svc = await startAuthzen();
+    const other = buildFixture(join(mkdtempSync(join(tmpdir(), "console-authzen-")), "fx"));
+    const cfg = JSON.parse(readFileSync(other.configFile, "utf8"));
+    const before = readFileSync(join(other.dir, "policy.cedar"), "utf8");
+    delete cfg.policyFile;
+    cfg.authzen = { url: svc.url };
+    writeFileSync(other.configFile, JSON.stringify(cfg));
+    const c = await serveConsole({ configFile: other.configFile, token: TOKEN, port: 0, log: () => {} });
+    try {
+      const send = async (method: string, path: string, body?: unknown) => {
+        const r = await fetch(new URL(path, c.url), { method, headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        return { status: r.status, body: (await r.json()) as { error?: string } };
+      };
+      const read = await send("GET", "/api/policy");
+      const save = await send("PUT", "/api/policy", { text: "permit(principal, action, resource);", expectDigest: "", confirm: true });
+      for (const r of [read, save]) expect(r).toEqual({ status: 409, body: { error: `this gateway asks the AuthZEN service at ${svc.url} for its decisions; edit the policy in that service` } });
+      expect(readFileSync(join(other.dir, "policy.cedar"), "utf8")).toBe(before);
+      // a question to the service is a decision about a call; the console makes none
+      await send("GET", "/api/overview");
+      expect(svc.seen).toHaveLength(0);
+    } finally {
+      await c.close();
+      await svc.close();
+    }
+  });
+
+  it("checks a decision an AuthZEN service signed with the service's key from the config: an honest attested receipt shows no failing check", async () => {
+    const other = buildFixture(join(mkdtempSync(join(tmpdir(), "console-authzen-signed-")), "fx"));
+    const service = loadPrivateKey(writeKeyPair(generateKeyPair(), join(other.dir, "keys"), "authzen").keyFile);
+    const svc = await startAuthzen({ key: service });
+    const cfg = JSON.parse(readFileSync(other.configFile, "utf8"));
+    delete cfg.policyFile;
+    cfg.authzen = { url: svc.url, keyFile: "keys/authzen.pub" };
+    writeFileSync(other.configFile, JSON.stringify(cfg));
+    const g = await createGateway(loadConfig(other.configFile));
+    const meta = (r: { _meta?: Record<string, unknown> }) => String(r._meta?.["agent-custody/receipt"]);
+    const made = [meta(await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } })), meta(await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 9_999_999 } }))];
+    await g.close();
+    const asked = svc.seen.length;
+    const c = await serveConsole({ configFile: other.configFile, token: TOKEN, port: 0, log: () => {} });
+    try {
+      const r = await fetch(new URL("/api/receipts", c.url), { headers: { authorization: `Bearer ${TOKEN}` } });
+      const listed = ((await r.json()) as { receipts: { id: string; decision: string; verified: boolean; failing: string[] }[] }).receipts.filter((x) => made.includes(x.id));
+      // the fixture's upstream signs its results too: the service's key is a policy key here, never an upstream key
+      expect(listed.map((x) => [x.decision, x.verified, x.failing]).sort()).toEqual([["allow", true, []], ["deny", true, []]]);
+      expect(svc.seen).toHaveLength(asked);
+    } finally {
+      await c.close();
+      await svc.close();
     }
   });
 

@@ -1,13 +1,21 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { loadPublicKey } from "../src/crypto.ts";
 import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
 import type { ReceiptBundle, ReceiptStatement } from "../src/receipt.ts";
 import { formatReport, verifyBundle, type VerifyOptions } from "../src/verify.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
+
+// Cedar marks partial evaluation as experimental. A test that sets `partial.answer` answers for it; otherwise Cedar does.
+const partial = vi.hoisted(() => ({ answer: undefined as undefined | (() => unknown) }));
+vi.mock("@cedar-policy/cedar-wasm/nodejs", async (importOriginal) => {
+  const cedar = await importOriginal<typeof import("@cedar-policy/cedar-wasm/nodejs")>();
+  const isAuthorizedPartial = (call: Parameters<typeof cedar.isAuthorizedPartial>[0]) => (partial.answer ? partial.answer() : cedar.isAuthorizedPartial(call)) as ReturnType<typeof cedar.isAuthorizedPartial>;
+  return { ...cedar, isAuthorizedPartial, default: { ...cedar, isAuthorizedPartial } };
+});
 
 let fx: Fixture;
 let gw: Gateway;
@@ -71,6 +79,48 @@ describe("gateway", () => {
 
   it("only advertises tools inside the delegated scope", async () => {
     expect((await gw.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+  });
+
+  it("lists only the tools that the policy could allow: a tool whose only permit names another agent is hidden, and a tool with a permit that some arguments meet stays", async () => {
+    const f = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-listing-")));
+    writeFileSync(join(f.dir, "policy.cedar"), `permit(principal == Agent::"billing-agent", action == Action::"customer.lookup", resource);
+permit(principal, action == Action::"stripe.refund", resource) when { context.grant.principal == "user_456" && context.args.amount <= 100000 && context.facts has customer && context.facts.customer.verified == true };
+`);
+    const g = await createGateway(loadConfig(f.configFile));
+    try {
+      expect((await g.listTools()).map((t) => t.name)).toEqual(["stripe.refund"]);
+      // a listing is not a decision on a call, so it gets no receipt
+      expect(readdirSync(f.receiptsDir)).toEqual([]);
+      expect(existsSync(f.logFile)).toBe(false);
+      // the hidden tool is one that every call is denied, and the listed one has calls that are allowed
+      const lookup = await g.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
+      expect((lookup.content[0] as { text: string }).text).toMatch(/^Denied by policy/);
+      expect((await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } })).isError).toBeFalsy();
+    } finally {
+      await g.close();
+    }
+  });
+
+  it("lists a tool when Cedar's partial answer is not one it expects, and hides it only on an answer that every call is denied", async () => {
+    const all = ["customer.lookup", "stripe.refund"];
+    const answers: [string, () => unknown, string[]][] = [
+      ["a throw", () => { throw new Error("wasm trap"); }, all],
+      ["a failure that the policy's parse does not explain", () => ({ type: "failure", errors: [{ message: "unexpected" }], warnings: [] }), all],
+      ["another type", () => ({ type: "partial" }), all],
+      ["no response", () => ({ type: "residuals" }), all],
+      ["no errored list", () => ({ type: "residuals", response: { decision: null } }), all],
+      ["a deny", () => ({ type: "residuals", response: { decision: "deny", errored: [] } }), []],
+      ["a deny without an errored list", () => ({ type: "residuals", response: { decision: "deny" } }), []],
+      ["an allow beside a rule that always fails to evaluate", () => ({ type: "residuals", response: { decision: "allow", errored: ["policy1"] } }), []],
+    ];
+    try {
+      for (const [what, answer, listed] of answers) {
+        partial.answer = answer;
+        expect((await gw.listTools()).map((t) => t.name).sort(), what).toEqual(listed);
+      }
+    } finally {
+      partial.answer = undefined;
+    }
   });
 
   it("executes an in-policy refund and produces a fully verifiable receipt", async () => {

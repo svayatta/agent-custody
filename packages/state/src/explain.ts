@@ -173,11 +173,12 @@ export function formatExplain(pack: ActionPack, verification: VerifyResult | nul
   const lines: string[] = [];
   const row = (q: string, a: string) => lines.push(`${q.padEnd(28)} ${oneLine(a)}`);
   const more = (a: string) => lines.push(`${"".padEnd(28)} ${oneLine(a)}`);
-  row("WHO", `${p.agent.id} (${p.agent.provenance}${p.issuer.kind === "sdk" ? ", self-reported by its own process" : ", named in a signed grant"})`);
+  row("WHO", `${p.agent.id} (${p.agent.provenance}${p.issuer.kind === "sdk" ? ", self-reported by its own process" : p.token ? `, the client of an access token from ${p.token.issuer}` : ", named in a signed grant"})`);
   const d = p.delegation ? decodeDelegation(p.delegation.envelope) : null;
   if (p.principal.provenance === "attested") row("WHO AUTHORIZED IT", `${p.principal.id}, grant signed by key ${p.principal.keyid.slice(0, 12)}${d ? `, valid ${d.issuedAt} to ${d.expiresAt}` : ""}`);
+  else if (p.token) row("WHO AUTHORIZED IT", `${p.principal.id ?? "nobody named"}, the subject of an access token from ${p.token.issuer}${p.token.jti ? ` (jti ${p.token.jti})` : ""}, valid to ${p.token.expiresAt} (observed: the ${p.issuer.kind} checked the token's signature; no principal key signed anything)`);
   else row("WHO AUTHORIZED IT", `${p.principal.id ?? "nobody named"} (claimed; no signed grant)`);
-  row("WHAT WAS ALLOWED", d?.scopes ? `tools ${d.scopes.join(", ")}` : "no grant in this receipt");
+  row("WHAT WAS ALLOWED", d?.scopes ? `tools ${d.scopes.join(", ")}` : p.token ? `the access token's scopes ${p.token.scopes.join(", ")}${p.token.scopePrefix ? `; a tool is named by a scope that starts with ${p.token.scopePrefix}` : ""}` : "no grant in this receipt");
   // under a capture rule a message is a commitment in the receipt; the explanation says so rather than printing it
   const text = (v: unknown): string => (typeof v === "string" ? v : "(withheld under the capture rule)");
   const errors: string[] = Array.isArray(p.policy?.errors) ? p.policy.errors : p.policy?.errors ? [text(p.policy.errors)] : [];

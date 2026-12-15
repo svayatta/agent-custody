@@ -2,6 +2,7 @@
 // in-memory transport, and behind the real receipts gateway, where the receipt id and the attested agent reach it in
 // _meta and a caller's own claims about them are ignored.
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +23,43 @@ import type { Store, StoreEntry } from "../src/stores.ts";
 import { asGateway } from "./helpers.ts";
 
 const value = (r: CallToolResult) => JSON.parse((r.content[0] as { text: string }).text);
+
+describe("memory server, behind a gateway session opened with an OAuth access token", () => {
+  // No principal key signed for such a session: the gateway checked the token, and says so in agent-custody/authority.
+  // Its writes are claimed, with the gateway's oauth: actor and receipt, and it cannot lift or undo what a grant wrote.
+  it("records its writes as claimed, and refuses confirm, evidence, and a supersede or retract of an attested fact", async () => {
+    const ledger = new Ledger(join(mkdtempSync(join(tmpdir(), "memory-token-")), "ledger.jsonl"));
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await createMemoryServer(ledger, { requireGateway: true }).connect(a);
+    const raw = new Client({ name: "test", version: "0" });
+    await raw.connect(b);
+    const call = (name: string, args: Record<string, unknown>, token: boolean) => raw.callTool({ name, arguments: args, _meta: { "agent-custody/receipt": randomUUID(), "agent-custody/agent": token ? "oauth:support-agent" : "support-agent", "agent-custody/chain": [token ? "oauth:support-agent" : "support-agent"], ...(token ? { "agent-custody/authority": "token" } : {}) } }) as Promise<CallToolResult>;
+    const refusal = /is not accepted from a gateway session opened with an OAuth access token/;
+    try {
+      const attested = value(await call("memory.write", { subject: "acct:42", predicate: "plan", value: "pro", space: "org" }, false)).fact;
+      expect(attested.provenance).toBe("attested");
+      const claimed = value(await call("memory.write", { subject: "acct:43", predicate: "plan", value: "pro", space: "org" }, true)).fact;
+      expect(claimed).toMatchObject({ provenance: "claimed", actor: "oauth:support-agent" });
+      expect(claimed.source.receiptId).toMatch(/^[0-9a-f-]{36}$/);
+      for (const [name, args] of [
+        ["memory.confirm", { factId: claimed.factId }],
+        ["memory.write", { subject: "acct:42", predicate: "plan", value: "free", space: "org", supersedes: attested.factId }],
+        ["memory.retract", { factId: attested.factId, reason: "wrong" }],
+        ["memory.write", { subject: "acct:44", predicate: "plan", value: "pro", space: "org", evidence: { fact: "customer" } }],
+      ] as const) {
+        const r = await call(name, args, true);
+        expect(r.isError, name).toBe(true);
+        expect((r.content[0] as { text: string }).text).toMatch(refusal);
+      }
+      // what it wrote itself is still claimed, so it may undo it, and supersede it
+      expect((await call("memory.write", { subject: "acct:43", predicate: "plan", value: "team", space: "org", supersedes: claimed.factId }, true)).isError).toBeFalsy();
+      expect((await call("memory.retract", { factId: claimed.factId, reason: "wrong" }, true)).isError).toBeFalsy();
+      expect((await ledger.get(attested.factId))?.provenance).toBe("attested");
+    } finally {
+      await raw.close();
+    }
+  });
+});
 
 describe("memory server, driven directly", () => {
   let client: Client;

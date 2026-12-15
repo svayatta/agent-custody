@@ -283,4 +283,19 @@ describe("offline policy simulation", () => {
     expect(simulatePolicy(DENY, [view.predicate], { disclosures: new Map([[receipt.receiptId, disclosure]]) })).toMatchObject({ evaluated: 1, complete: true, changes: [{ proposed: { decision: "deny" } }] });
     expect(simulatePolicy(DENY, [view.predicate], { disclosures: new Map([["another-receipt", disclosure]]) })).toMatchObject({ evaluated: 0, complete: false });
   });
+
+  it("replays a call made under an access token with the token in context, and leaves a token-scope refusal alone", () => {
+    const cases = JSON.parse(readFileSync(join(import.meta.dirname, "..", "vectors", "receipts.json"), "utf8")).cases as { name: string; bundle: ReceiptBundle }[];
+    const named = (name: string) => decode(cases.find((c) => c.name === name)!.bundle);
+    const executed = named("gateway-token-executed");
+    const outside = named("gateway-token-out-of-scope");
+    // the policy saw context.token, and no grant: a rule on the token keeps the allow, a rule on a grant loses it
+    expect(simulatePolicy('permit(principal, action, resource) when { context has token && context.token.subject == "user_456" && context.token.clientId == "support-agent" };', [executed])).toMatchObject({ evaluated: 1, unchanged: 1, complete: true });
+    expect(simulatePolicy("permit(principal, action, resource) when { context has grant };", [executed])).toMatchObject({ evaluated: 1, changes: [{ receiptId: executed.receiptId, proposed: { decision: "deny" } }] });
+    // the token's client is the agent oauth:support-agent, never the grant agent support-agent
+    expect(simulatePolicy('permit(principal == Agent::"oauth:support-agent", action, resource);', [executed])).toMatchObject({ evaluated: 1, unchanged: 1 });
+    expect(simulatePolicy('permit(principal == Agent::"support-agent", action, resource);', [executed])).toMatchObject({ evaluated: 1, changes: [{ receiptId: executed.receiptId, proposed: { decision: "deny" } }] });
+    // the token's scopes refused the refund before any policy ran: no policy text can change that
+    expect(simulatePolicy(ALLOW, [outside])).toMatchObject({ evaluated: 0, changes: [], skipped: [{ receiptId: outside.receiptId, reason: 'non-policy gate: tool "stripe.refund" is not in the access token\'s scopes' }] });
+  });
 });
