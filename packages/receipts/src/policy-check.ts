@@ -360,8 +360,10 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
   const unreached = tools.filter((t) => !reached.has(t));
   const looked = unreached.filter((t) => lookups.has(t));
   const lookupNote = looked.length ? `; the gateway's own fact ${plural(looked.length, "lookup")} through ${looked.join(", ")} ${looked.length === 1 ? "is" : "are"} not affected` : "";
-  if (unreached.length === 1) add("warn", "reach", `no permit rule reaches ${unreached[0]}, so every call that an agent makes to it is denied${lookupNote}`);
-  else if (unreached.length) add("warn", "reach", `no permit rule reaches ${unreached.length} tools, so every call that an agent makes to them is denied: ${unreached.join(", ")}${lookupNote}`);
+  // observe mode forwards a call that the policy denies
+  const denied = (them: string) => (cfg.mode === "observe" ? `the policy denies every call that an agent makes to ${them}, which observe mode records and forwards` : `every call that an agent makes to ${them} is denied`);
+  if (unreached.length === 1) add("warn", "reach", `no permit rule reaches ${unreached[0]}, so ${denied("it")}${lookupNote}`);
+  else if (unreached.length) add("warn", "reach", `no permit rule reaches ${unreached.length} tools, so ${denied("them")}: ${unreached.join(", ")}${lookupNote}`);
   else if (tools.length) add("ok", "reach", "a permit rule reaches every tool");
   return out;
 }

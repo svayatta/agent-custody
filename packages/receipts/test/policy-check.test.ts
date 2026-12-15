@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import { buildFixture, POLICY } from "../scripts/fixture.ts";
 import { loadConfig } from "../src/config.ts";
 import { checkPolicy } from "../src/policy-check.ts";
-import { evaluate } from "../src/policy.ts";
+import { couldAllow, evaluate } from "../src/policy.ts";
 import { initRefunds } from "../src/refunds-init.ts";
 
 const example = join(import.meta.dirname, "..", "..", "..", "deploy", "gateway", "example", "config");
@@ -105,6 +105,23 @@ describe("policy check", () => {
     // orders.get is also the tool of the refund's fact lookup, which the gateway makes itself and the policy does not decide
     const noRead = shipped.replace('permit(principal, action == Action::"orders.get", resource);', "");
     expect(flagged(noRead)).toEqual([{ level: "warn", check: "reach", message: "no permit rule reaches orders.get, so every call that an agent makes to it is denied; the gateway's own fact lookup through orders.get is not affected" }]);
+  });
+
+  it("reports as unreached a tool that the gateway's tool list leaves out of every session, and in observe mode, which lists it and forwards its calls, says so", () => {
+    const misnamed = shipped.replace('Action::"orders.refund"', 'Action::"orders.refnd"');
+    const grant = { principal: "alice", scopes: ["orders.get", "orders.refund"], chain: ["support-agent"] };
+    // the gateway lists a tool for a session when some call of it could be allowed, with the arguments and facts unknown
+    const listed = (text: string, agentId: string, tool: string) => couldAllow(text, { agentId, tool, context: { grant } }, ["args", "facts"]);
+    expect(flagged(misnamed).filter((f) => f.check === "reach").map((f) => f.message)).toEqual(["no permit rule reaches orders.refund, so every call that an agent makes to it is denied"]);
+    for (const agent of ["support-agent", "other-agent"]) expect(listed(misnamed, agent, "orders.refund")).toBe(false);
+    expect(listed(misnamed, "support-agent", "orders.get")).toBe(true);
+    // the list is decided for each session, and the check knows none: the refund permit names one agent, so another
+    // agent's list leaves the refund out, and the check, which reports what no session can call, reports nothing
+    expect(listed(shipped, "support-agent", "orders.refund")).toBe(true);
+    expect(listed(shipped, "other-agent", "orders.refund")).toBe(false);
+    expect(flagged(shipped)).toEqual([]);
+    // observe mode lists every tool and forwards what the policy denies
+    expect(flagged(misnamed, { ...cfg, mode: "observe" }).filter((f) => f.check === "reach").map((f) => f.message)).toEqual(["no permit rule reaches orders.refund, so the policy denies every call that an agent makes to it, which observe mode records and forwards"]);
   });
 
   it("for an MCP server, which lists its own tools, checks the tools the config and the policy name, and says so", () => {
