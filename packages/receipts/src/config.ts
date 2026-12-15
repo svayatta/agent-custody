@@ -2,6 +2,7 @@ import { z } from "zod";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { isAddressRange } from "./addresses.ts";
+import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import { agentOrigin, normalizeAuthority } from "./web-bot-auth.ts";
 import { ACCESS_TOKEN_ALGORITHMS, authorizationServerUrlProblem } from "./access-token.ts";
 
@@ -238,11 +239,60 @@ type CaptureRuleConfig = z.infer<typeof CaptureSchema>[string];
 const ownRule = (capture: Record<string, CaptureRuleConfig> | undefined, tool: string) => (capture && Object.hasOwn(capture, tool) ? capture[tool] : undefined);
 const privateRule = (rule: CaptureRuleConfig | undefined) => !!rule && [rule.args, rule.result, rule.facts].some((side) => !!side && side.mode !== "clear");
 
+const channelVia = (c: { slack?: unknown; jira?: unknown }): "slack" | "jira" | "servicenow" => (c.slack ? "slack" : c.jira ? "jira" : "servicenow");
+
 /** The client secret goes to these URLs: https, or http to this host only (a local IdP, a test). */
 const idpUrl = z.string().url().refine((u) => {
   const url = new URL(u);
   return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
 }, { message: "an IdP URL is https, or http to localhost" });
+/** A URL the gateway sends a secret to or links to: https, or http to this host only; no user name, password, query, or fragment. */
+const serviceUrl = z.string().url().refine((u) => {
+  const url = new URL(u);
+  return (url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) && !url.username && !url.password && !url.search && !url.hash;
+}, { message: "a URL here is https, or http to localhost, with no user name, password, query, or fragment" });
+const channelTimeout = z.number().int().positive().max(30_000).optional();
+/** The vendors that approvers are asked in, and how the gateway reaches each. */
+const ApprovalChannelsSchema = strict({
+  /** the console as approvers reach it; each message links to its request there */
+  consoleUrl: serviceUrl,
+  /** how long an answer counts after the message; default: maxLifetimeSeconds, else 3600 */
+  expiresSeconds: z.number().int().positive().optional(),
+  slack: strict({
+    tokenEnv: z.string().min(1),
+    /** needed by a rule in answer mode: the receiver and the gateway check each press with it */
+    signingSecretEnv: z.string().min(1).optional(),
+    teamId: z.string().regex(/^T[A-Z0-9]{2,20}$/).optional(),
+    /** default https://slack.com/api */
+    apiUrl: serviceUrl.optional(),
+    /** default 5000 */
+    timeoutMs: channelTimeout,
+  }).optional(),
+  jira: strict({
+    url: serviceUrl,
+    /** set: Basic user:token (Jira Cloud); unset: Bearer token, for link mode on Data Center only */
+    user: z.string().min(1).optional(),
+    tokenEnv: z.string().min(1),
+    timeoutMs: channelTimeout,
+  }).optional(),
+  servicenow: strict({
+    url: serviceUrl,
+    user: z.string().min(1),
+    passwordEnv: z.string().min(1),
+    /** the table of the record the gateway creates; it must extend task */
+    table: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/),
+    timeoutMs: channelTimeout,
+  }).optional(),
+});
+/** Where a tool rule asks its approvers, and whether the answer is given there (`answer`) or only the link is (`link`). */
+const ChannelRuleSchema = strict({
+  slack: strict({ to: z.string().regex(/^[CG][A-Z0-9]{2,20}$/), approvers: z.array(z.string().regex(/^[UW][A-Z0-9]{2,20}$/)).max(20).optional() }).optional(),
+  jira: strict({ serviceDeskId: z.string().regex(/^\d{1,18}$/), requestTypeId: z.string().regex(/^\d{1,18}$/), approvers: z.array(z.string().regex(/^[A-Za-z0-9:_-]{1,128}$/)).max(20).optional(), approversField: z.string().regex(/^customfield_\d{1,10}$/).optional() }).optional(),
+  servicenow: strict({ approvers: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(20).optional() }).optional(),
+  mode: z.enum(["link", "answer"]).default("link"),
+}).refine((c) => [c.slack, c.jira, c.servicenow].filter((x) => x !== undefined).length === 1, { message: "a channel names exactly one of slack, jira, or servicenow" })
+  .refine((c) => { const ids = (c.slack ?? c.jira ?? c.servicenow)?.approvers ?? []; return new Set(ids).size === ids.length; }, { message: "each approver is listed once" });
+
 /** The enterprise IdP that approvers answer through, by OpenID CIBA in poll mode. */
 const ApprovalIdpSchema = strict({
   /** the IdP's issuer, as its ID tokens name it */
@@ -278,6 +328,8 @@ const ApprovalsSchema = strict({
   requests: strict({ dir: z.string().min(1) }).optional(),
   /** The IdP that the tool rules with `idp` ask through. */
   idp: ApprovalIdpSchema.optional(),
+  /** The vendors that the tool rules with `channel` ask in. */
+  channels: ApprovalChannelsSchema.optional(),
   tools: z.array(strict({
     tool: z.string().min(1),
     minApprovers: z.union([z.literal(1), z.literal(2)]).default(1),
@@ -288,9 +340,18 @@ const ApprovalsSchema = strict({
      * With `subject`, only a token whose `sub` is this subject approves.
      */
     idp: strict({ approver: z.string().min(1), subject: z.string().min(1).optional() }).optional(),
+    /** Ask the approvers in Slack, Jira, or ServiceNow, through `approvals.channels`. */
+    channel: ChannelRuleSchema.optional(),
   })).min(1).refine((tools) => new Set(tools.map((t) => t.tool)).size === tools.length, { message: "approval tool names must be unique" }),
-}).refine((a) => a.tools.every((t) => t.idp) || a.trustedKeys.length > 0, { message: "trustedKeys needs a key for a tool rule that takes signed approvals", path: ["trustedKeys"] })
+}).refine((a) => a.tools.every((t) => t.idp || t.channel?.mode === "answer") || a.trustedKeys.length > 0, { message: "trustedKeys needs a key for a tool rule that takes signed approvals", path: ["trustedKeys"] })
   .refine((a) => !a.tools.some((t) => t.idp) || !!a.idp, { message: "a tool rule with idp needs approvals.idp", path: ["idp"] })
+  .refine((a) => a.tools.every((t) => !(t.idp && t.channel)), { message: "a tool rule asks through the IdP or in a channel, not both", path: ["tools"] })
+  .refine((a) => !a.tools.some((t) => t.channel) || !!a.requests, { message: "a tool rule with channel needs approvals.requests", path: ["requests"] })
+  .refine((a) => a.tools.every((t) => !t.channel || !!a.channels?.[channelVia(t.channel)]), { message: "a tool rule with channel needs the settings of its vendor in approvals.channels", path: ["channels"] })
+  .refine((a) => a.tools.every((t) => t.channel?.mode !== "answer" || (t.channel[channelVia(t.channel)]?.approvers?.length ?? 0) >= t.minApprovers), { message: "a channel rule in answer mode lists at least minApprovers approvers", path: ["tools"] })
+  .refine((a) => a.tools.every((t) => !t.channel?.jira || t.channel.mode !== "answer" || !!a.channels?.jira?.user), { message: "a Jira rule in answer mode needs channels.jira.user, the Jira Cloud account's email; answer mode does not work with Data Center, so use link mode there", path: ["channels"] })
+  .refine((a) => a.tools.every((t) => !t.channel?.slack || t.channel.mode !== "answer" || (!!a.channels?.slack?.signingSecretEnv && !!a.channels.slack.teamId)), { message: "a Slack rule in answer mode needs channels.slack.signingSecretEnv and teamId", path: ["channels"] })
+  .refine((a) => a.channels?.expiresSeconds === undefined || a.channels.expiresSeconds <= (a.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS), { message: "channels.expiresSeconds is at most maxLifetimeSeconds (default 3600)", path: ["channels", "expiresSeconds"] })
   .refine((a) => a.tools.every((t) => !t.idp || t.minApprovers === 1), { message: "an approval through the IdP has one approver: minApprovers is 1", path: ["tools"] });
 /** Amounts and limits are integer minor units; one budget is shared by every principal and agent on this database. */
 const OperationBudgetSchema = strict({ id: z.string().min(1).max(128), currency: z.string().regex(/^[A-Z]{3}$/), limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) });

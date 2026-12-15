@@ -12,7 +12,8 @@ import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, wr
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import type { IdpKey } from "./approval-idp.ts";
-import { approvalRequestExpiresAt, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest } from "./approval-requests.ts";
+import { serveApprovalReceiver } from "./approval-receiver.ts";
+import { approvalRequestExpiresAt, approvalRequestSigners, channelRound, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest, requestStatusShown } from "./approval-requests.ts";
 import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
@@ -149,10 +150,12 @@ const USAGE = `agent-custody <command>
                                                    a narrower grant for a sub-agent, signed by the agent the parent names; the parent travels inside
   reveal <bundle> --capture-key-env NAME --issuer-key <pub> [--out <file>] [--include-salts]   the values a receipt withheld (capture mode encrypted), as a disclosure file
                                                    for verify --disclose; needs the customer's capture key
-  approvals list|show <id>|approve <id> --key <file> [--expires 10m]|deny <id> [--reason <text>] --config <gateway.json>
+  approvals list|show <id>|approve <id> --key <file> [--expires 10m]|deny <id> [--reason <text>]|serve [--port 8796] [--host 127.0.0.1] --config <gateway.json>
                                                    human in the loop: the approval requests a gateway with approvals.requests left for
                                                    calls that came without an approval; approve signs the exact call with your key, and
-                                                   the same call sent again is forwarded once
+                                                   the same call sent again is forwarded once. A rule with a channel also asks its approvers
+                                                   in Slack, Jira, or ServiceNow; serve takes the presses of a Slack message's buttons
+                                                   (the bot token and the signing secret come from the environment)
   revoke --config <gateway.json|door.json> --grant <grant.json>
                                                    revokes a grant: its digest goes into the config's revokedGrants file. At a gateway, every
                                                    session under it or under a grant delegated from it refuses its next call, and no new session opens for them;
@@ -444,8 +447,9 @@ async function main(argv: string[]): Promise<number> {
     case "approvals": {
       const sub = rest[0];
       const listing = sub === "list";
-      const id = listing ? undefined : rest[1];
-      const { values } = parseArgs({ args: rest.slice(listing ? 1 : 2), options: { config: { type: "string" }, key: { type: "string" }, expires: { type: "string", default: "10m" }, reason: { type: "string" }, all: { type: "boolean", default: false }, json: { type: "boolean", default: false } } });
+      const serving = sub === "serve";
+      const id = listing || serving ? undefined : rest[1];
+      const { values } = parseArgs({ args: rest.slice(listing || serving ? 1 : 2), options: { port: { type: "string", default: "8796" }, host: { type: "string", default: "127.0.0.1" }, config: { type: "string" }, key: { type: "string" }, expires: { type: "string", default: "10m" }, reason: { type: "string" }, all: { type: "boolean", default: false }, json: { type: "boolean", default: false } } });
       if (!values.config) throw new Error("approvals needs --config: the gateway config whose approvals.requests.dir holds the requests");
       const cfg = loadConfig(values.config);
       const dir = cfg.approvals?.requests?.dir;
@@ -453,22 +457,40 @@ async function main(argv: string[]): Promise<number> {
       // the config's rule and the verified signatures, not the file's word for either
       const required = (r: { requiredApprovers: 1 | 2; binding: { tool: string } }) => (cfg.approvals!.tools.find((t) => t.tool === r.binding.tool) ?? cfg.approvals!.tools.find((t) => t.tool === "*"))?.minApprovers ?? r.requiredApprovers;
       const signers = (r: Parameters<typeof approvalRequestSigners>[0]) => approvalRequestSigners(r, cfg.approvals!.trustedKeys.map(loadPublicKey));
+      const channelOf = (r: { binding: { tool: string } }) => {
+        const c = (cfg.approvals!.tools.find((t) => t.tool === r.binding.tool) ?? cfg.approvals!.tools.find((t) => t.tool === "*"))?.channel;
+        return c ? { via: c.slack ? "slack" : c.jira ? "jira" : "servicenow", mode: c.mode } : undefined;
+      };
+      const vendorName = (via: string) => ({ slack: "Slack", jira: "Jira", servicenow: "ServiceNow" })[via];
+      if (serving) {
+        const port = Number(values.port);
+        if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port is a port number, 0 to 65535");
+        const running = await serveApprovalReceiver(cfg, { port, host: values.host });
+        console.error(`agent-custody approvals serve: ${running.url}/slack/actions config=${values.config}${values.host !== "127.0.0.1" && values.host !== "localhost" ? " (reachable beyond this host: put TLS in front)" : ""}`);
+        await untilStopped();
+        await running.close();
+        return 0;
+      }
       if (listing) {
-        const all = listApprovalRequests(dir).filter((r) => values.all || r.status === "pending");
+        const shown = (r: { status: string; requestId: string; nonce?: string; binding: { tool: string } }) => (channelOf(r)?.mode === "answer" ? requestStatusShown(cfg.approvals!.usedDir, r) : r.status);
+        const all = listApprovalRequests(dir).map((r) => ({ ...r, status: shown(r) as typeof r.status })).filter((r) => values.all || r.status === "pending");
         if (values.json) console.log(JSON.stringify(all, null, 2));
         else if (!all.length) console.log("no approval requests waiting");
-        else for (const r of all) console.log(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${required(r) === 2 ? `  (two approvers, ${signers(r).length} signed)` : ""}`);
+        else for (const r of all) console.log(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${required(r) === 2 ? `  (two approvers, ${signers(r).length} signed)` : ""}${channelOf(r) ? `  (${channelOf(r)!.mode === "answer" ? "answer" : "asked"} in ${vendorName(channelOf(r)!.via)})` : ""}`);
         return 0;
       }
       if (!id) throw new Error(`approvals ${sub ?? ""} needs a request id`);
       if (sub === "show") {
         const r = readApprovalRequest(dir, id);
         if (!r) throw new Error(`no approval request ${id} in ${dir}`);
-        console.log(JSON.stringify(values.json ? r : { requestId: r.requestId, status: r.status, createdAt: r.createdAt, principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, ...(r.binding.fields ? { fields: r.binding.fields } : {}), requiredApprovers: required(r), signedBy: signers(r), ...(r.reason ? { reason: r.reason } : {}) }, null, 2));
+        console.log(JSON.stringify(values.json ? r : { requestId: r.requestId, status: channelOf(r)?.mode === "answer" ? requestStatusShown(cfg.approvals!.usedDir, r) : r.status, createdAt: r.createdAt, principal: r.binding.principal, agent: r.binding.agent, tool: r.binding.tool, arguments: r.binding.args, ...(r.binding.fields ? { fields: r.binding.fields } : {}), requiredApprovers: required(r), signedBy: signers(r), ...(channelOf(r) ? { channel: { ...channelOf(r), ...(r.nonce ? { round: channelRound(r.requestId, r.nonce) } : {}) } } : {}), ...(r.reason ? { reason: r.reason } : {}) }, null, 2));
         return 0;
       }
       if (sub === "approve") {
         if (!values.key) throw new Error("approvals approve needs --key: the approver's private key");
+        const target = readApprovalRequest(dir, id);
+        const channel = target ? channelOf(target) : undefined;
+        if (channel?.mode === "answer") throw new Error(`request ${id} is answered in ${vendorName(channel.via)}: the gateway takes no signature for it`);
         const max = cfg.approvals?.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
         const seconds = durationSeconds(values.expires);
         if (seconds > max) throw new Error(`--expires ${values.expires} is longer than the gateway accepts (approvals.maxLifetimeSeconds ${max})`);
@@ -482,7 +504,7 @@ async function main(argv: string[]): Promise<number> {
         console.log(`denied ${id}: the gateway refuses that exact call, and says so, until the request is deleted`);
         return 0;
       }
-      throw new Error("approvals takes list, show <id>, approve <id> --key <file>, or deny <id> [--reason <text>]");
+      throw new Error("approvals takes list, show <id>, approve <id> --key <file>, deny <id> [--reason <text>], or serve");
     }
     case "revoke": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, grant: { type: "string" } } });
