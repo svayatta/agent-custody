@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ClientCredentialsProvider } from "@modelcontextprotocol/sdk/client/auth-extensions.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -23,6 +24,7 @@ import { serveHttp } from "../src/gateway-http.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "../src/receipt.ts";
 import { ACCESS_TOKEN_TYPE, TOKEN_EXCHANGE_GRANT, tokenEndpointOf } from "../src/token-exchange.ts";
 import { verifyBundle } from "../src/verify.ts";
+import { startAuthzen } from "../scripts/fake-authzen.ts";
 import { financialFixture } from "../scripts/financial-fixture.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
 import { startIssuer, type FixtureIssuer } from "../scripts/oauth-issuer.ts";
@@ -66,6 +68,12 @@ const writeGateway = (fx: Fixture, as: FixtureIssuer, upstreams: Record<string, 
   });
   writeFileSync(join(fx.dir, "policy.cedar"), "permit(principal, action, resource);\n");
 };
+const freePort = () => new Promise<number>((resolve) => {
+  const s = createServer().listen(0, "127.0.0.1", () => {
+    const p = (s.address() as AddressInfo).port;
+    s.close(() => resolve(p));
+  });
+});
 const tokenGateway = (...a: Parameters<typeof writeGateway>) => {
   writeGateway(...a);
   return loadConfig(a[0].configFile);
@@ -438,6 +446,176 @@ describe("the credential config", () => {
       await expect(createGatewayHost(loadConfig(fx.configFile))).rejects.toThrow("operation stripe.refund: reconciliation tool refund.lookup is on upstream upstream, which takes the caller's exchanged credential, and a reconciliation runs with no caller");
     } finally {
       await fx.close();
+    }
+  });
+});
+
+describe("beside the gateway's other features", () => {
+  let as: FixtureIssuer;
+  let crm: TokenApi;
+  const hosts: GatewayHost[] = [];
+  beforeAll(async () => {
+    as = await startIssuer(AUDIENCE, { client: { id: CLIENT, secret: SECRET } });
+    // an API that repeats the Authorization header it was sent in its answer
+    crm = await startTokenApi(as.issuer, CRM, { echo: true });
+  }, 60_000);
+  afterEach(async () => {
+    for (const h of hosts.splice(0)) await h.close();
+    as.answer = undefined;
+    as.exchangeSeconds = 300;
+  });
+  afterAll(async () => {
+    await crm?.close();
+    await as?.close();
+  });
+  const crmRecord = (issuer: string) => [{ upstream: "crm", kind: "exchange", issuer, audience: CRM, subject: "user_456", provenance: "observed" }];
+  /** a gateway whose one upstream, crm, takes the caller's credential by exchange */
+  const gateway = async (change: (c: Record<string, any>) => void, policy?: string) => {
+    const gfx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-exchange-with-")));
+    writeGateway(gfx, as, [restUpstream("crm", crm.url, CRM)], change);
+    if (policy) writeFileSync(join(gfx.dir, "policy.cedar"), policy);
+    const host = await createGatewayHost(loadConfig(gfx.configFile));
+    hosts.push(host);
+    const bundleOf = (r: CallToolResult) => readBundle(gfx.receiptsDir, String(r._meta?.[RECEIPT_META_KEY]));
+    return {
+      host,
+      bundleOf,
+      predicateOf: (r: CallToolResult) => statementOf(bundleOf(r)).predicate,
+      failedChecks: (r: CallToolResult) => verifyBundle(bundleOf(r), { issuerKeys: [loadPublicKey(gfx.gatewayPub)], principalKeys: [] }).checks.filter((c) => !c.ok),
+    };
+  };
+
+  it("a call that a rate limit refuses exchanges nothing, for its lookup or for itself, and its receipt has no credentials", async () => {
+    // no exchanged token is kept, so every lookup and call that reaches the upstream exchanges
+    as.exchangeSeconds = null;
+    const g = await gateway((c) => {
+      c.rateLimits = { agent: { burst: 1 } };
+      c.upstreams[0].rest.tools.push({ name: "crm.contact", method: "GET", path: "/v1/me" });
+      c.facts = [{ name: "me", tool: "crm.me", args: {}, forTools: ["crm.contact"] }];
+    });
+    const gw = await g.host.openToken(as.mint({ scope: "crm.me crm.contact" }));
+    const asked = as.exchanges.length;
+    const seen = crm.seen.length;
+    const first = await gw.handleCall({ name: "crm.contact", arguments: {} });
+    expect(first.isError, textOf(first)).toBeFalsy();
+    // the control: under the limit, the lookup and the call each exchanged
+    expect(as.exchanges.length - asked).toBe(2);
+    expect(g.predicateOf(first).credentials).toEqual(crmRecord(as.issuer));
+
+    const refused = await gw.handleCall({ name: "crm.contact", arguments: {} });
+    expect(refused.isError).toBe(true);
+    expect(as.exchanges.length - asked).toBe(2);
+    expect(crm.seen.length - seen).toBe(2);
+    const p = g.predicateOf(refused);
+    expect(p.policy?.errors).toEqual([expect.stringMatching(/^rate limit rateLimits\.agent\.burst is 1: /)]);
+    expect(p.execution.status).toBe("denied");
+    expect(p.rate).toBeDefined();
+    expect(p).not.toHaveProperty("credentials");
+    expect(g.failedChecks(refused)).toEqual([]);
+  });
+
+  it("a decision on the result reads the answer with the echoed token withheld, so the policy never sees the token, and the receipt has both credentials and resultPolicy", async () => {
+    // the policy keeps from the agent an answer whose Authorization value is anything but the withheld mark
+    const policy = `permit(principal, action, resource);
+forbid(principal, action == Action::"crm.me", resource)
+when { context has result && context.result.value has authorization && context.result.value.authorization != "Bearer [credential withheld]" };
+`;
+    const g = await gateway((c) => { c.resultPolicy = { "crm.me": {} }; }, policy);
+    const r = await (await g.host.openToken(as.mint({ scope: "crm.me" }))).handleCall({ name: "crm.me", arguments: {} });
+    // the control: the API was sent the exchanged token, and its answer repeated it
+    const sent = crm.seen.at(-1)!.authorization!;
+    expect(sent).toMatch(/^Bearer ey/);
+    expect(crm.answers.at(-1)).toContain(sent);
+    expect(r.isError, textOf(r)).toBeFalsy();
+    expect(JSON.parse(textOf(r))).toMatchObject({ subject: "user_456", authorization: "Bearer [credential withheld]" });
+    const p = g.predicateOf(r);
+    expect(p.resultPolicy).toMatchObject({ decision: "allow", outcome: "delivered" });
+    expect(p.credentials).toEqual(crmRecord(as.issuer));
+    expect(JSON.stringify(p) + JSON.stringify(g.bundleOf(r))).not.toContain(sent.slice("Bearer ".length));
+    expect(g.failedChecks(r)).toEqual([]);
+  });
+
+  it("an AuthZEN service decides with the facts of a lookup on such an upstream: it is sent the user's answer, with the echoed token withheld, and never a token", async () => {
+    const authzen = await startAuthzen();
+    try {
+      const g = await gateway((c) => {
+        delete c.policyFile;
+        c.authzen = { url: authzen.url };
+        // the stand-in service allows customer.lookup
+        c.upstreams[0].rest.tools.push({ name: "customer.lookup", method: "GET", path: "/v1/me" });
+        c.facts = [{ name: "me", tool: "crm.me", args: {}, forTools: ["customer.lookup"] }];
+      });
+      const caller = as.mint({ scope: "crm.me customer.lookup" });
+      const asked = as.exchanges.length;
+      const r = await (await g.host.openToken(caller)).handleCall({ name: "customer.lookup", arguments: {} });
+      expect(r.isError, textOf(r)).toBeFalsy();
+      // the lookup exchanged before the service was asked, and the call used the token the session kept
+      expect(as.exchanges.length - asked).toBe(1);
+      expect(authzen.seen).toHaveLength(1);
+      expect(authzen.seen[0]!.body.context.facts).toEqual({ me: { subject: "user_456", client: CLIENT, actor: "support-agent", authorization: "Bearer [credential withheld]" } });
+      const told = JSON.stringify(authzen.seen);
+      for (const token of [caller, as.exchanges.at(-1)!.issued!]) expect(told).not.toContain(token);
+      const p = g.predicateOf(r);
+      expect(p.policy?.decision).toBe("allow");
+      expect(p.credentials).toEqual(crmRecord(as.issuer));
+      expect(g.failedChecks(r)).toEqual([]);
+    } finally {
+      await authzen.close();
+    }
+  });
+
+  it("leaves the OAuth challenge as it was: a client with no credential is sent to the server and its token is exchanged for the call, and a failed exchange is a tool error, never a challenge", async () => {
+    const port = await freePort();
+    const resource = `http://127.0.0.1:${port}/mcp`;
+    const server = await startIssuer(resource, { client: { id: CLIENT, secret: SECRET } });
+    // no exchanged token is kept, so each call exchanges
+    server.exchangeSeconds = null;
+    const api = await startTokenApi(server.issuer, CRM);
+    const cfx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-exchange-challenge-")));
+    writeGateway(cfx, server, [restUpstream("crm", api.url, CRM)], (c) => { c.oauth = { issuer: server.issuer, audience: resource, scopePrefix: "tools:" }; });
+    const host = await createGatewayHost(loadConfig(cfx.configFile));
+    hosts.push(host);
+    const running = await serveHttp(host, { port, idleMs: 60_000, log: () => {} });
+    const seen: { method: string; url: string; status: number; challenge: string | null }[] = [];
+    const recording: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      seen.push({ method: init?.method ?? "GET", url: input instanceof Request ? input.url : String(input), status: res.status, challenge: res.headers.get("www-authenticate") });
+      return res;
+    };
+    const client = new Client({ name: "client-credentials-agent", version: "0" });
+    try {
+      await client.connect(new StreamableHTTPClientTransport(new URL(running.url), { authProvider: new ClientCredentialsProvider({ clientId: server.client.id, clientSecret: server.client.secret, scope: "tools:crm.me" }), fetch: recording }));
+      // the challenge as with no exchange upstream: 401, the resource's metadata, the server's, a token, and the session
+      expect(seen.slice(0, 5).map((s) => [s.method, s.url, s.status])).toEqual([
+        ["POST", resource, 401],
+        ["GET", `http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp`, 200],
+        ["GET", `${server.issuer}/.well-known/oauth-authorization-server`, 200],
+        ["POST", `${server.issuer}/token`, 200],
+        ["POST", resource, 200],
+      ]);
+      const ok = (await client.callTool({ name: "crm.me", arguments: {} })) as CallToolResult;
+      expect(ok.isError, textOf(ok)).toBeFalsy();
+      // the gateway exchanged the token the client was issued, and the API saw the user it names
+      expect(server.exchanges).toHaveLength(1);
+      expect(api.seen.at(-1)).toMatchObject({ subject: "user_456", client: CLIENT, actor: "support-agent" });
+
+      // the token endpoint refuses the gateway's client: the agent gets a tool error over the same session, and no challenge
+      server.answer = () => ({ status: 401, body: JSON.stringify({ error: "invalid_client" }) });
+      const n = seen.length;
+      const refused = (await client.callTool({ name: "crm.me", arguments: {} })) as CallToolResult;
+      expect(refused.isError).toBe(true);
+      expect(textOf(refused)).toContain("the token exchange for upstream crm failed: the token endpoint answered 401");
+      expect(seen.slice(n).length).toBeGreaterThan(0);
+      expect(seen.slice(n).filter((s) => s.status !== 200 || s.challenge !== null || s.url !== resource)).toEqual([]);
+      expect(server.exchanges).toHaveLength(2);
+      const p = statementOf(readBundle(cfx.receiptsDir, String(refused._meta?.[RECEIPT_META_KEY]))).predicate;
+      expect(p.execution.status).toBe("withheld");
+      expect(p.credentials).toEqual(crmRecord(server.issuer));
+    } finally {
+      await client.close();
+      await running.close();
+      await api.close();
+      await server.close();
     }
   });
 });

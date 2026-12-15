@@ -673,6 +673,47 @@ describe("approvals through the IdP for a session opened with an access token", 
     expect(predicateOf(bundle)).toMatchObject({ principal: { id: "oauth:user_456" }, agent: { id: "oauth:support-agent" }, approval: { status: "approved", idp: { approver: APPROVER } } });
     expect(verifyBundle(bundle, keysOf(fx, trusted())).checks.filter((c) => !c.ok)).toEqual([]);
   });
+
+  it("with the caller's credential by exchange for the upstream, asks the approver before the call's own exchange: only the fact lookup exchanges first", async () => {
+    const EXCHANGE_ENV = "AGENT_CUSTODY_TEST_EXCHANGE_SECRET";
+    const PAYMENTS = "https://payments.example/api";
+    const exchanger = await startIssuer(AUDIENCE, { client: { id: "gateway-exchange", secret: "exchange-fixture-secret" } });
+    process.env[EXCHANGE_ENV] = "exchange-fixture-secret";
+    // no exchanged token is kept, so the lookup and the call each exchange
+    exchanger.exchangeSeconds = null;
+    try {
+      let atApproval: number | undefined;
+      behaviour = { answer: "approve", echoDetails: true, claims: (c) => { atApproval = exchanger.exchanges.length; return c; } };
+      const { fx } = await fixture({ precommit: true, change: (raw) => {
+        raw.oauth = { issuer: exchanger.issuer, audience: AUDIENCE };
+        raw.upstream.rest.credential = { exchange: { audience: PAYMENTS, clientId: "gateway-exchange", clientSecretEnv: EXCHANGE_ENV } };
+      } });
+      const gw = await hosts.at(-1)!.openToken(exchanger.mint({ scope: "stripe.refund customer.lookup" }));
+      const result = await gw.handleCall({ name: "stripe.refund", arguments: args() });
+      expect(result.isError, text(result)).toBeFalsy();
+      expect(refunds).toBe(1);
+      // the fact lookup exchanged before the policy and the approver; the call's own exchange came after the approval
+      expect(atApproval).toBe(1);
+      expect(exchanger.exchanges).toHaveLength(2);
+      const bundle = bundleOf(fx, result);
+      expect(predicateOf(bundle)).toMatchObject({ approval: { status: "approved", idp: { approver: APPROVER } }, credentials: [{ upstream: "upstream", audience: PAYMENTS, subject: "user_456", provenance: "observed" }] });
+      expect(verifyBundle(bundle, keysOf(fx, trusted())).checks.filter((c) => !c.ok)).toEqual([]);
+
+      // the approver says no: the lookup has exchanged, and the call's own exchange never happens
+      behaviour = { answer: "deny", echoDetails: true };
+      const denied = await gw.handleCall({ name: "stripe.refund", arguments: args() });
+      expect(denied.isError).toBe(true);
+      expect(exchanger.exchanges).toHaveLength(3);
+      expect(refunds).toBe(1);
+      const d = predicateOf(bundleOf(fx, denied));
+      expect(d.approval).toMatchObject({ status: "denied" });
+      expect(d.execution.status).toBe("denied");
+      expect(d.credentials?.map((c) => c.upstream)).toEqual(["upstream"]);
+    } finally {
+      delete process.env[EXCHANGE_ENV];
+      await exchanger.close();
+    }
+  });
 });
 
 describe("the config of approvals through the IdP", () => {
