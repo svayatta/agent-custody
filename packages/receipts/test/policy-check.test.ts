@@ -127,6 +127,26 @@ describe("policy check", () => {
     expect(flagged(text, loadConfig(fx.configFile))).toEqual([]);
   });
 
+  it("checks context.rate only under rateLimits: with them a rule reads the counts, and without them reading the counts is an error", () => {
+    const capped = shipped.replace("context.args.amount > 0", "context.args.amount > 0 && context.rate.agent.minute <= 5");
+    expect(capped).not.toBe(shipped);
+    const rated = { ...cfg, rateLimits: { agent: { minute: 30 } } };
+    const counted = (minute: number) => ({ ...refund(100), context: { ...refund(100).context, rate: { agent: { burst: 1, minute, day: minute }, tool: { burst: 1, minute, day: minute } } } });
+    // under rateLimits the gateway puts the counts in the context, and the rule decides by them
+    expect(evaluate(capped, counted(3)).decision).toBe("allow");
+    expect(evaluate(capped, counted(6)).decision).toBe("deny");
+    // without rateLimits there are no counts, so every refund fails to evaluate and is denied
+    expect(evaluate(capped, refund(100)).errors.join(" ")).toContain("`rate`");
+    expect(flagged(capped, rated)).toEqual([]);
+    expect(checkPolicy(capped, rated).find((f) => f.check === "validation")?.message).toContain("the grant, the rate counts");
+    expect(flagged(capped)).toEqual([{ level: "error", check: "validation", message: expect.stringContaining(`policy1 (line ${lineOf(capped, "context.rate")}): attribute \`rate\` in context for Action::"orders.refund" not found`) }]);
+    expect(flagged(capped.replace("agent.minute", "agent.minutes"), rated)).toEqual([{ level: "error", check: "validation", message: expect.stringContaining("did you mean `minute`?") }]);
+    // rateLimits.tools names tools, which for an MCP server is how the check knows them
+    const fx = buildFixture(join(mkdtempSync(join(tmpdir(), "policy-check-rate-")), "fx"));
+    const mcp = loadConfig(fx.configFile);
+    expect(checkPolicy(POLICY, { ...mcp, rateLimits: { tools: { "crm.export": { day: 1 } } } }).find((f) => f.check === "schema")?.message).toContain("3 tools (crm.export, customer.lookup, stripe.refund)");
+  });
+
   it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego, or an OPA config with no draft, is refused", () => {
     const dir = mkdtempSync(join(tmpdir(), "policy-check-cli-"));
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, "policy", "check", "--config", join(example, "gateway.json"), ...args], { encoding: "utf8", timeout: 30_000 });
