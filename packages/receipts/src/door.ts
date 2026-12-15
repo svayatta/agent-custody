@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { ResourceMetadata } from "./access-token.ts";
 import { registryKeyEntry, type DoorConfig } from "./config.ts";
 import { loadPrivateKey, loadPublicKey } from "./crypto.ts";
 import { createIssuer, type FlushResult } from "./issue.ts";
@@ -17,7 +18,7 @@ import { openLog, type LogSink } from "./log-sink.ts";
 import { FORM_SCRIPT_PATH, formScript } from "./door-form.ts";
 import { createRevocationList } from "./revocation.ts";
 import { openExporter, type ReceiptExporter } from "./otel.ts";
-import { AUTHZ_ALLOWED_REASON, DOOR_VERSION, RECEIPT_HEADER, authzTarget, createDoorCoreWith, registryKeysOf, jsonAnswer as json, relayedAnswer, relayToOrigin, type BodyRead, type DoorAnswer, type DoorCore, type DoorIO, type Execution, type OriginTarget } from "./door-core.ts";
+import { AUTHZ_ALLOWED_REASON, DOOR_VERSION, ORIGINAL_METHOD_HEADER, ORIGINAL_URI_HEADER, RECEIPT_HEADER, authzTarget, createDoorCoreWith, registryKeysOf, jsonAnswer as json, relayedAnswer, relayToOrigin, type BodyRead, type DoorAnswer, type DoorCore, type DoorIO, type Execution, type OriginTarget } from "./door-core.ts";
 
 export * from "./door-core.ts";
 
@@ -41,6 +42,8 @@ export interface DoorHost {
   refusedReceipts(): number;
   /** the form protector script, when the door has a challenge to protect forms with */
   formScript?(): string | null;
+  /** with `oauth`: the RFC 9728 metadata and the path it is served at */
+  resourceMetadata?(): { url: string; path: string; metadata: ResourceMetadata } | null;
   close(): Promise<void>;
 }
 
@@ -176,6 +179,7 @@ export async function createDoorHost(cfg: DoorConfig, options: DoorOptions = {})
     pendingReceipts: core.pendingReceipts,
     refusedReceipts: core.refusedReceipts,
     formScript: () => (cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null),
+    resourceMetadata: core.resourceMetadata,
     async close() {
       core.close();
     },
@@ -227,6 +231,7 @@ function createAuthzHost(cfg: DoorConfig, options: DoorOptions): DoorHost {
     pendingReceipts: core.pendingReceipts,
     refusedReceipts: core.refusedReceipts,
     formScript: () => (cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null),
+    resourceMetadata: core.resourceMetadata,
     async close() {
       core.close();
     },
@@ -247,18 +252,21 @@ export interface RunningDoor {
 /**
  * Serves a door host over plain HTTP. Bind to loopback or put TLS in front. `GET /.well-known/agent-custody-door` answers
  * the key id and the policy digest; with a challenge configured, `GET /.well-known/agent-custody-door/form.js` is the
- * form protector script.
+ * form protector script; with `oauth`, the RFC 9728 metadata is served at its well-known path. None of these answers a
+ * request that carries `X-Original-Method` or `X-Original-URI`: the door decides it, and in authz mode it is a check.
  */
 export async function serveDoor(host: DoorHost, opts: DoorServerOptions): Promise<RunningDoor> {
   const bind = opts.host ?? "127.0.0.1";
   const log = opts.log ?? ((m) => console.error(m));
   const server: HttpServer = createServer((req, res) => {
-    if (req.method === "GET" && req.url === "/.well-known/agent-custody-door") {
+    // a proxy takes any 200 to a check for an allow, so a check sent to one of these paths must not get its document
+    const check = req.headers[ORIGINAL_METHOD_HEADER] !== undefined || req.headers[ORIGINAL_URI_HEADER] !== undefined;
+    if (!check && req.method === "GET" && req.url === "/.well-known/agent-custody-door") {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ keyid: host.keyid, policyDigest: host.policyDigest(), version: DOOR_VERSION, pendingReceipts: host.pendingReceipts(), refusedReceipts: host.refusedReceipts() }));
       return;
     }
-    if (req.method === "GET" && (req.url ?? "").split("?")[0] === FORM_SCRIPT_PATH) {
+    if (!check && req.method === "GET" && (req.url ?? "").split("?")[0] === FORM_SCRIPT_PATH) {
       const script = host.formScript?.() ?? null;
       if (!script) {
         res.writeHead(404, { "content-type": "application/json", "cache-control": "no-store" });
@@ -269,6 +277,8 @@ export async function serveDoor(host: DoorHost, opts: DoorServerOptions): Promis
       res.end(script);
       return;
     }
+    const discovery = host.resourceMetadata?.() ?? null;
+    if (!check && discovery && req.method === "GET" && (req.url ?? "").split("?")[0] === discovery.path) return sendAnswer(res, json(200, {}, discovery.metadata));
     host.handle(req, res).catch((e: unknown) => {
       log(`agent-custody door: ${e instanceof Error ? e.message : String(e)}`);
       if (!res.headersSent) {

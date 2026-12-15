@@ -18,20 +18,25 @@ import { fileLog, serveLog, type LogSink } from "../src/log-sink.ts";
 import { RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationStatement, type ReceiptBundle, type ReceiptStatement } from "../src/receipt.ts";
 import { createSdkIssuer } from "../src/sdk/index.ts";
 import { auditExtends, verifyBundle, type VerifyOptions } from "../src/verify.ts";
+import type { IdpKey } from "../src/approval-idp.ts";
 import { stripeSignature } from "../src/upstream.ts";
 import { buildFixture, buildSdkFixture } from "./fixture.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
-import { randomUUID, sign as rawSign } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID, sign as rawSign, type KeyObject } from "node:crypto";
+import { createServer } from "node:http";
 import { createDoorHost, RECEIPT_HEADER, serveDoor } from "../src/door.ts";
 import { grantHeader } from "../src/gateway-http.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { buildDoorFixture, startOrigin } from "./door-fixture.ts";
 import { startPartner } from "./fake-partner.ts";
+import { signAuthzenAnswer } from "../src/authzen.ts";
+import { startAuthzen } from "./fake-authzen.ts";
 import { createEgressHost, serveEgress } from "../src/egress.ts";
 import { loadEgressConfig } from "../src/config.ts";
 import { EGRESS_AGENT, EGRESS_SECRET, buildEgressFixture, connectThrough, proxyAuth, startEcho } from "./egress-fixture.ts";
 import { ACS_RECEIPT_KEY, createAcsGuardian, type AcsResponse } from "../src/acs.ts";
+import { startIssuer } from "./oauth-issuer.ts";
 
 const out = join(import.meta.dirname, "..", "vectors");
 const decode = (b: ReceiptBundle) => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
@@ -46,7 +51,11 @@ interface Case {
   principalKeys: string[];
   logKeys: string[];
   upstreamKeys?: string[];
+  /** keys of decision services that sign their answers (an AuthZEN service) */
+  policyKeys?: string[];
   approvalKeys?: string[];
+  /** the IdP trusted to attest approvals: its issuer, its keys (see `idpKeys`), and the gateway's client id there, pinned */
+  idp?: { issuer: string; keys: string[]; clientId?: string };
   /** shared secrets for provider-native deliveries; test values, published on purpose */
   providerSecrets?: { stripe?: string; github?: string };
   /** the log id the verifier is told to expect on the tree head */
@@ -59,6 +68,8 @@ interface Case {
 
 const keys: Record<string, { publicKeyPem: string; keyid: string }> = {};
 const pems: Record<string, string> = {};
+/** IdP public keys as JWKs: an IdP's keys are RSA or P-256, not Ed25519, so they are kept apart from `keys` */
+const idpKeys: Record<string, IdpKey> = {};
 function key(name: string, pubFile: string) {
   const pem = readFileSync(pubFile, "utf8");
   pems[name] = pem;
@@ -92,7 +103,9 @@ function addCase(c: Omit<Case, "expected">, opts?: Partial<VerifyOptions>) {
     principalKeys: c.principalKeys.map((k) => keyFrom(k)),
     logKeys: c.logKeys.map((k) => keyFrom(k)),
     ...(c.upstreamKeys ? { upstreamKeys: c.upstreamKeys.map((k) => keyFrom(k)) } : {}),
+    ...(c.policyKeys ? { policyKeys: c.policyKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.approvalKeys ? { approvalKeys: c.approvalKeys.map((k) => keyFrom(k)) } : {}),
+    ...(c.idp ? { idp: { ...c.idp, keys: c.idp.keys.map((k) => idpKeys[k]!) } } : {}),
     ...(c.providerSecrets ? { providerSecrets: c.providerSecrets } : {}),
     ...(c.logId ? { logId: c.logId } : {}),
     ...(c.requireStrict ? { requireStrict: true } : {}),
@@ -353,6 +366,143 @@ addCase({ name: "resigned-approval-checked-at-no-offset", description: "The appr
   st.predicate.approval!.consumedAt = st.predicate.approval!.consumedAt!.replace("Z", "");
 }), ...A, log: alog });
 
+// ---- approvals through the enterprise IdP: the gateway asks the approver by OpenID CIBA, and the IdP's signed ID token is the approval ----
+{
+  const idpPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  idpKeys.idp = { ...(idpPair.publicKey.export({ format: "jwk" }) as Record<string, string>), kid: "vector-idp-1", use: "sig", alg: "RS256" };
+  const issuer = "https://idp.vectors.invalid";
+  const clientId = "vector-gateway";
+  const part = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const jws = (header: Record<string, unknown>, claims: Record<string, unknown>, signer: (input: Buffer) => Buffer) => {
+    const input = `${part(header)}.${part(claims)}`;
+    return `${input}.${signer(Buffer.from(input)).toString("base64url")}`;
+  };
+  const rs256 = (k: KeyObject) => (input: Buffer) => rawSign("sha256", input, k);
+  const mint = (claims: Record<string, unknown>, k: KeyObject = idpPair.privateKey) => jws({ alg: "RS256", typ: "JWT", kid: "vector-idp-1" }, claims, rs256(k));
+  // keys an IdP's key set might list that no verifier may use for RS256: a small exponent, a short modulus, a P-256 key
+  const e3Pair = generateKeyPairSync("rsa", { modulusLength: 2048, publicExponent: 3 });
+  const shortPair = generateKeyPairSync("rsa", { modulusLength: 1024 });
+  const ecPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwkOf = (k: KeyObject, kid: string, alg: string) => ({ ...(k.export({ format: "jwk" }) as Record<string, string>), kid, use: "sig", alg });
+  idpKeys["idp-e3"] = jwkOf(e3Pair.publicKey, "vector-idp-e3", "RS256");
+  idpKeys["idp-1024"] = jwkOf(shortPair.publicKey, "vector-idp-1024", "RS256");
+  idpKeys["idp-ec"] = jwkOf(ecPair.publicKey, "vector-idp-ec", "ES256");
+  const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as Record<string, unknown>;
+  // a fixture CIBA server on loopback: it approves, or refuses, at the first poll, and puts the requested
+  // authorization_details into the ID token
+  let refuse = false;
+  const requests = new Map<string, URLSearchParams>();
+  const idp = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => body += chunk);
+    req.on("end", () => {
+      const json = (status: number, value: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+      if (req.url === "/jwks") return json(200, { keys: [idpKeys.idp] });
+      const form = new URLSearchParams(body);
+      if (req.url === "/bc-authorize") {
+        const id = randomUUID();
+        requests.set(id, form);
+        return json(200, { auth_req_id: id, expires_in: 60, interval: 1 });
+      }
+      const asked = requests.get(form.get("auth_req_id") ?? "");
+      if (!asked) return json(400, { error: "invalid_grant" });
+      if (refuse) return json(400, { error: "access_denied" });
+      const details = asked.has("authorization_details") ? JSON.parse(asked.get("authorization_details")!) : undefined;
+      const now = Math.floor(Date.now() / 1000);
+      json(200, { access_token: "vector-access-token", token_type: "Bearer", id_token: mint({ iss: issuer, sub: "approver-7", aud: clientId, iat: now, exp: now + 600, ...(details ? { authorization_details: details } : {}) }), ...(details ? { authorization_details: details } : {}) });
+    });
+  });
+  await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(idp.address() as { port: number }).port}`;
+  process.env.AGENT_CUSTODY_VECTORS_CIBA_SECRET = "vector-client-secret";
+  const run = async (name: string, binding: "authorization_details" | "binding_message") => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), `vectors-idp-${name}-`)));
+    key(`idp-${name}-gateway`, fx.gatewayPub);
+    key(`idp-${name}-principal`, fx.principalPub);
+    const cfg = loadConfig(fx.configFile);
+    cfg.approvals = { trustedKeys: [], usedDir: join(fx.dir, "used-approvals"), idp: { issuer, backchannelEndpoint: `${base}/bc-authorize`, tokenEndpoint: `${base}/token`, jwksUri: `${base}/jwks`, clientId, clientSecretEnv: "AGENT_CUSTODY_VECTORS_CIBA_SECRET", binding }, tools: [{ tool: "stripe.refund", minApprovers: 1, idp: { approver: "alice@example.com", ...(binding === "authorization_details" ? { subject: "approver-7" } : {}) } }] };
+    cfg.precommit = ["stripe.refund"];
+    const g = await createGateway(cfg);
+    refuse = false;
+    const approvedCall = await g.handleCall({ name: "stripe.refund", arguments: aargs });
+    refuse = true;
+    const refusedCall = await g.handleCall({ name: "stripe.refund", arguments: aargs });
+    await g.close();
+    const ids = { issuerKeys: [`idp-${name}-gateway`], principalKeys: [`idp-${name}-principal`], logKeys: [] as string[], log: logLines(fx.logFile) };
+    return { ids, gatewayKey: loadPrivateKey(join(fx.dir, "keys", "gateway.key")), approved: bundleFile(fx.receiptsDir, String(approvedCall._meta?.[RECEIPT_META_KEY])), refused: bundleFile(fx.receiptsDir, String(refusedCall._meta?.[RECEIPT_META_KEY])) };
+  };
+  const rar = await run("rar", "authorization_details");
+  const message = await run("message", "binding_message");
+  // a session opened with an access token for user_456: someone else approves its refund through the IdP
+  const tokenAudience = "https://tools.example/mcp";
+  const as = await startIssuer(tokenAudience);
+  const tokenRun = await (async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-idp-token-")));
+    key("idp-token-gateway", fx.gatewayPub);
+    const cfg = loadConfig(fx.configFile);
+    cfg.oauth = { issuer: as.issuer, audience: tokenAudience, algorithms: ["RS256"], clockSkewSeconds: 60, timeoutMs: 3000, cacheSeconds: 300, scopePrefix: "" };
+    cfg.approvals = { trustedKeys: [], usedDir: join(fx.dir, "used-approvals"), idp: { issuer, backchannelEndpoint: `${base}/bc-authorize`, tokenEndpoint: `${base}/token`, jwksUri: `${base}/jwks`, clientId, clientSecretEnv: "AGENT_CUSTODY_VECTORS_CIBA_SECRET", binding: "authorization_details" }, tools: [{ tool: "stripe.refund", minApprovers: 1, idp: { approver: "alice@example.com" } }] };
+    cfg.precommit = ["stripe.refund"];
+    const host = await createGatewayHost(cfg);
+    refuse = false;
+    const call = await (await host.openToken(as.mint({ scope: "stripe.refund customer.lookup" }))).handleCall({ name: "stripe.refund", arguments: aargs });
+    await host.close();
+    return { ids: { issuerKeys: ["idp-token-gateway"], principalKeys: [] as string[], logKeys: [] as string[], log: logLines(fx.logFile) }, gatewayKey: loadPrivateKey(join(fx.dir, "keys", "gateway.key")), approved: bundleFile(fx.receiptsDir, String(call._meta?.[RECEIPT_META_KEY])) };
+  })();
+  await as.close();
+  idp.close();
+  // the trusted IdP: its issuer and key set, and the gateway's client id there, pinned
+  const trusted = { issuer, keys: ["idp"], clientId };
+  const I = { ...rar.ids, idp: trusted };
+  addCase({ name: "gateway-idp-approved", description: "The gateway held a refund, asked the configured approver through the IdP by OpenID CIBA with the action digest in authorization_details, and forwarded the call once the IdP's signed ID token approved it. The token carries the action digest, and its subject is the one the rule requires. With the IdP trusted by its issuer and key set, and the gateway's client pinned, `approval signature (IdP key)` passes: the approval is attested by the IdP's key, not by the approver's own.", bundle: rar.approved, ...I });
+  addCase({ name: "gateway-idp-approved-without-idp-keys", description: "The same receipt with no IdP trusted. Neither the gateway's key nor any human key substitutes for the IdP's: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids });
+  addCase({ name: "gateway-idp-approved-another-issuer", description: "The same receipt, with the same keys trusted for another issuer, as with an IdP whose keys are shared across tenants. The token and the receipt name an issuer that is not the trusted one: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids, idp: { ...trusted, issuer: `${issuer}/another-tenant` } });
+  addCase({ name: "gateway-idp-approved-another-client", description: "The same receipt, with another client id pinned. The receipt names a client that is not the pinned one: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: rar.approved, ...rar.ids, idp: { ...trusted, clientId: "another-gateway" } });
+  addCase({ name: "gateway-idp-approved-binding-message", description: "The gateway sent a short summary and a digest prefix in binding_message, and the IdP's token does not carry the digest. The approval verifies under the IdP's keys, with no client pinned. The token cannot prove what was approved, so `approval payload binding not checked` passes in place of `approval payload binding`, and says so.", bundle: message.approved, ...message.ids, idp: { issuer, keys: ["idp"] } });
+  addCase({ name: "gateway-idp-refused", description: "The approver refused at the IdP (access_denied). The call is denied, the receipt records the refusal and no token, and it verifies with no IdP trusted.", bundle: rar.refused, ...rar.ids });
+  // a re-signed receipt whose approval, in the receipt and in its precommit, is changed by `edit`
+  const bothOf = (r: { approved: ReceiptBundle; gatewayKey: KeyPair }) => (edit: (idp: NonNullable<NonNullable<ReceiptStatement["predicate"]["approval"]>["idp"]>, a: NonNullable<ReceiptStatement["predicate"]["approval"]>) => void) => resigned(r.approved, r.gatewayKey, (st) => {
+    const authorization = st.predicate.authorization!;
+    const original = JSON.parse(Buffer.from(authorization.envelope.payload, "base64").toString()) as AuthorizationStatement;
+    for (const a of [st.predicate.approval!, original.predicate.approval!]) edit(a.idp!, a);
+    authorization.envelope = dsseSign(RECEIPT_TYPE, original, r.gatewayKey);
+  });
+  const both = bothOf(rar);
+  const withToken = (token: string) => both((i) => { i.token = token; });
+  const claims = claimsOf(decode(rar.approved).predicate.approval!.idp!.token!);
+  const strangerToken = mint(claims, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey);
+  const otherActionToken = mint({ ...claims, authorization_details: [{ type: "agent_custody_action", actionDigest: "0".repeat(64) }] });
+  const callerToken = mint({ ...claims, sub: "user_456" });
+  const noDigestToken = mint({ ...claims, authorization_details: undefined });
+  const iat = claims.iat as number;
+  addCase({ name: "resigned-idp-token-another-key", description: "The token, in the receipt and in its precommit, is replaced by one with the same claims signed by a key the IdP does not list: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: withToken(strangerToken), ...I });
+  addCase({ name: "resigned-idp-token-another-action", description: "The token is replaced by one the IdP signed for another action: its authorization_details carry another digest. `approval payload binding` fails.", bundle: withToken(otherActionToken), ...I });
+  addCase({ name: "resigned-idp-token-without-digest", description: "The token is replaced by one the IdP signed without authorization_details. The gateway asked in authorization_details, so the token must carry the digest in its signed claims: `approval payload binding` fails.", bundle: withToken(noDigestToken), ...I });
+  addCase({ name: "resigned-idp-approver-is-caller", description: "The token is replaced by one the IdP signed for the principal of the call. The approver is never the caller: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: withToken(callerToken), ...I });
+  const T = { ...tokenRun.ids, idp: trusted };
+  addCase({ name: "gateway-token-idp-approved", description: "A refund by a session opened with an access token for user_456, held for the approver the config names and approved through the IdP by approver-7. The approval binds the session's principal and agent, `oauth:user_456` and `oauth:support-agent`, and verifies as one under a grant does.", bundle: tokenRun.approved, ...T });
+  addCase({ name: "resigned-idp-approver-is-token-subject", description: "The IdP's token is replaced by one it signed for user_456, the access token's subject. The principal is `oauth:user_456`, and an `oauth:` name counts as the subject it carries: the approver is the caller, so `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: bothOf(tokenRun)((i) => { i.token = mint({ ...claimsOf(i.token!), sub: "user_456" }); }), ...T });
+  addCase({ name: "resigned-idp-subject-another", description: "The record requires another subject than the token's. Only the subject the rule names approves: `approval signature (IdP key)` and `authorization approval was valid` fail.", bundle: both((i) => { i.subject = "approver-8"; }), ...I });
+  addCase({ name: "resigned-idp-record-another-action", description: "The record's action digest is changed beside a token that carries no digest. The record no longer names this call: `approval payload binding` fails.", bundle: both((i) => { i.actionDigest = "1".repeat(64); i.token = noDigestToken; }), ...I });
+  addCase({ name: "resigned-idp-envelope-beside-token", description: "The approval carries a human approval envelope beside the IdP's record. An approval is one or the other: `structural parts in clear` fails.", bundle: both((_i, a) => { a.envelope = { payloadType: APPROVAL_TYPE, payload: "e30=", signatures: [] }; }), ...I });
+  addCase({ name: "resigned-idp-key-ids-named", description: "The receipt's approval names an approver key id. No approver key signed an approval the IdP attested: `approval consistent with execution` fails.", bundle: resigned(rar.approved, rar.gatewayKey, (st) => { st.predicate.approval!.approverKeyids = ["0".repeat(64)]; }), ...I });
+  // Tokens every verifier refuses. Each is re-signed into the receipt and its precommit, so the log inclusion checks fail
+  // too; what matters is that `approval signature (IdP key)`, or the token's window, fails in all three verifiers alike.
+  const withKeys = (...names: string[]) => ({ ...rar.ids, idp: { ...trusted, keys: ["idp", ...names] } });
+  const header = { alg: "RS256", typ: "JWT", kid: "vector-idp-1" };
+  addCase({ name: "resigned-idp-token-es256", description: "The token is replaced by one with the same claims signed with ES256 by a P-256 key the IdP lists. It verifies: only the log inclusion checks fail.", bundle: withToken(jws({ alg: "ES256", typ: "JWT", kid: "vector-idp-ec" }, claims, (input) => rawSign("sha256", input, { key: ecPair.privateKey, dsaEncoding: "ieee-p1363" }))), ...withKeys("idp-ec") });
+  addCase({ name: "resigned-idp-token-alg-none", description: "The token is unsigned, with alg none: it is refused.", bundle: withToken(jws({ ...header, alg: "none" }, claims, () => Buffer.alloc(0))), ...I });
+  addCase({ name: "resigned-idp-token-hs256", description: "The token is signed with HS256, keyed with the IdP's public key: an IdP token is RS256 or ES256 only, and it is refused.", bundle: withToken(jws({ ...header, alg: "HS256" }, claims, (input) => createHmac("sha256", idpPair.publicKey.export({ format: "pem", type: "spki" })).update(input).digest())), ...I });
+  addCase({ name: "resigned-idp-token-crit", description: "The token, signed by the IdP's key, names a critical header parameter: it is refused.", bundle: withToken(jws({ ...header, crit: ["exp"] }, claims, rs256(idpPair.privateKey))), ...I });
+  addCase({ name: "resigned-idp-token-expired", description: "The token, signed by the IdP's key, expired before the approval was checked: `approval valid at forward time` and `authorization approval was valid` fail.", bundle: withToken(mint({ ...claims, iat: iat - 30, exp: iat - 1 })), ...I });
+  addCase({ name: "resigned-idp-token-another-audience", description: "The token, signed by the IdP's key, is for another client: it is refused.", bundle: withToken(mint({ ...claims, aud: "another-gateway" })), ...I });
+  addCase({ name: "resigned-idp-token-another-issuer", description: "The token, signed by the IdP's key, names another issuer, as a token of another tenant of the same IdP does: it is refused.", bundle: withToken(mint({ ...claims, iss: `${issuer}/another-tenant` })), ...I });
+  addCase({ name: "resigned-idp-token-small-exponent", description: "The token is signed by an RSA key with exponent 3 that the key set lists: no verifier uses such a key, and the token is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-e3" }, claims, rs256(e3Pair.privateKey))), ...withKeys("idp-e3") });
+  addCase({ name: "resigned-idp-token-short-modulus", description: "The token is signed by a 1024-bit RSA key that the key set lists: no verifier uses a modulus under 2048 bits, and the token is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-1024" }, claims, rs256(shortPair.privateKey))), ...withKeys("idp-1024") });
+  addCase({ name: "resigned-idp-token-ec-key-rs256-header", description: "The token's header says RS256 and names a P-256 key of the key set: a key is used only for its own algorithm, and the token is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-ec" }, claims, (input) => rawSign("sha256", input, { key: ecPair.privateKey, dsaEncoding: "ieee-p1363" }))), ...withKeys("idp-ec") });
+  addCase({ name: "resigned-idp-token-kid-mismatch", description: "The token is signed by the IdP's key but names a kid the key set does not list: a token is checked only under the key it names, and it is refused.", bundle: withToken(jws({ ...header, kid: "vector-idp-2" }, claims, rs256(idpPair.privateKey))), ...I });
+}
+
 // ---- arguments with special keys: an own property named __proto__ is in the digest, as it was in the call ----
 const protoFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-proto-")));
 key("proto-gateway", protoFx.gatewayPub);
@@ -408,6 +558,99 @@ const regoGw = await createGateway(loadConfig(regoFx.configFile));
 const regoDenied = await regoGw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } });
 await regoGw.close();
 addCase({ name: "gateway-rego-denied-private", description: "A refund that a Rego `deny` rule refuses, with a message that quotes the customer id, under a rule that withholds the arguments (digest). The reasons name only the rule (`data.agentcustody.deny`). The message is in `policy.errors`, which the rule withholds, so the customer id is not in clear anywhere in the receipt. Every verifier passes `withheld policy.errors` as committed.", bundle: bundleFile(regoFx.receiptsDir, String(regoDenied._meta?.[RECEIPT_META_KEY])), issuerKeys: ["rego-private-gateway"], principalKeys: ["rego-private-principal"], logKeys: [], log: logLines(regoFx.logFile) });
+// ---- an AuthZEN service decides each call: the service, its answer, and the digest of the request in the receipt ----
+{
+  const serviceKey = generateKeyPair();
+  const signing = await startAuthzen({ key: serviceKey });
+  const plain = await startAuthzen();
+  const zfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-authzen-")));
+  const servicePub = writeApprovalKeyPair(serviceKey, join(zfx.dir, "keys"), "authzen").pubFile;
+  key("authzen-gateway", zfx.gatewayPub);
+  key("authzen-principal", zfx.principalPub);
+  key("authzen-upstream", zfx.upstreamPub);
+  key("authzen-service", servicePub);
+  const base = JSON.parse(readFileSync(zfx.configFile, "utf8"));
+  delete base.policyFile;
+  // three gateways over one log and one receipts directory, one after another: a service that does not sign; one that
+  // signs, with its key in the config; and the same under a rule that withholds the arguments
+  const run = async (authzen: Record<string, unknown>, calls: { amount: number; mode?: "answer" | "error" }[], capture?: unknown, more: Record<string, unknown> = {}) => {
+    writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen, ...(capture ? { capture } : {}), ...more }));
+    const g = await createGateway(loadConfig(zfx.configFile));
+    const bundles: ReceiptBundle[] = [];
+    for (const c of calls) {
+      plain.mode = c.mode ?? "answer";
+      bundles.push(bundleFile(zfx.receiptsDir, String((await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: c.amount } }))._meta?.[RECEIPT_META_KEY])));
+    }
+    await g.close();
+    return bundles;
+  };
+  const [observed, unanswered] = await run({ url: plain.url }, [{ amount: 5000 }, { amount: 5000, mode: "error" }]);
+  const [attested, attestedOther, attestedDenied] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }, { amount: 7000 }, { amount: 500000 }]);
+  const [attestedPrivate] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }], { "*": { args: { mode: "digest" } } });
+  const [, attestedRate] = await run({ url: signing.url, keyFile: "keys/authzen.pub" }, [{ amount: 5000 }, { amount: 5000 }], undefined, { rateLimits: { agent: { minute: 10 } } });
+  // a sub-agent under a chain (principal -> planner -> refunder): the service is asked about each agent under one receipt id
+  writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen: { url: signing.url, keyFile: "keys/authzen.pub" } }));
+  const zPrincipal = loadPrivateKey(join(zfx.dir, "keys", "principal.key"));
+  const zPlanner = generateKeyPair();
+  const zt0 = Date.now();
+  const zParent = createDelegation(zPrincipal, { version: "0.1", principal: "user_456", agent: "planner", scopes: ["stripe.refund", "customer.lookup"], issuedAt: new Date(zt0 - 3600_000).toISOString(), expiresAt: new Date(zt0 + 7200_000).toISOString(), agentKey: publicKeyToPem(zPlanner.publicKey) });
+  const zChild = delegateFrom(zParent, zPlanner, { agent: "refunder", scopes: ["stripe.refund"] });
+  const zHost = await createGatewayHost(loadConfig(zfx.configFile));
+  const zSession = zHost.open(zChild);
+  const chainCall = async () => {
+    const before = signing.seen.length;
+    const r = await zSession.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } });
+    return { bundle: bundleFile(zfx.receiptsDir, String(r._meta?.[RECEIPT_META_KEY])), asked: signing.seen.slice(before) };
+  };
+  const chainAllowed = await chainCall();
+  signing.refuse = { planner: "deny" };
+  const chainRefused = await chainCall();
+  signing.refuse = {};
+  await zHost.close();
+  // a session opened with an access token: the service is asked about oauth:support-agent for oauth:user_456, with the token in the context
+  const zAudience = "https://tools.example/mcp";
+  const zIssuer = await startIssuer(zAudience);
+  writeFileSync(zfx.configFile, JSON.stringify({ ...base, authzen: { url: signing.url, keyFile: "keys/authzen.pub" }, oauth: { issuer: zIssuer.issuer, audience: zAudience } }));
+  const zTokenHost = await createGatewayHost(loadConfig(zfx.configFile));
+  const zTokenCall = await (await zTokenHost.openToken(zIssuer.mint({ scope: "stripe.refund customer.lookup" }))).handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 5000 } });
+  const tokenAttested = bundleFile(zfx.receiptsDir, String(zTokenCall._meta?.[RECEIPT_META_KEY]));
+  await zTokenHost.close();
+  await zIssuer.close();
+  await signing.close();
+  await plain.close();
+  const zlog = logLines(zfx.logFile);
+  const zKey = loadPrivateKey(join(zfx.dir, "keys", "gateway.key"));
+  const Z = { issuerKeys: ["authzen-gateway"], principalKeys: ["authzen-principal"], logKeys: [] as string[], log: zlog };
+  const keyed = { policyKeys: ["authzen-service"] };
+  addCase({ name: "gateway-authzen-observed", description: "An AuthZEN service decided the refund: the gateway sent it the agent with its principal as the subject, the tool as the action and the resource, and the arguments, facts, and grant as the context. The receipt's `policy` carries `reasons: [\"authzen\"]`, the sha256 of the endpoint as `policyDigest`, and `authzen: { url, requestDigest, answer }`. The service does not sign, so the decision is observed and the receipt verifies with the gateway's keys alone.", bundle: observed!, ...Z });
+  addCase({ name: "gateway-authzen-unanswered", description: "The service answered 500. No answer is a deny: the call is refused, `policy.errors` says why, and `policy.authzen` carries the endpoint and the digest of the request sent, with no answer. The receipt verifies.", bundle: unanswered!, ...Z });
+  addCase({ name: "gateway-authzen-attested", description: "The service signs its answer in the upstream attestation format, for the receipt named in X-Request-ID and the tool, over the digest of `{ request: <requestDigest>, answer }`. The gateway checked it under `authzen.keyFile`, so the decision is attested and the envelope is in `policy.authzen.attestation`. With the service's key given as a policy key, `policy signature (policy key)` passes in every verifier: the signature holds, and `requestDigest` is the digest of the request rebuilt from the receipt's arguments, facts, and grant.", bundle: attested!, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-attested-denied", description: "A refund over the limit: the service signs `decision: false` with a reason in its context, the call is refused, and the attested deny verifies with the service's key.", bundle: attestedDenied!, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-without-key", description: "The attested receipt checked without the service's key. The decision is marked attested and the reader cannot confirm it, so `policy signature (policy key)` fails rather than being skipped.", bundle: attested!, ...Z });
+  addCase({ name: "gateway-authzen-wrong-key", description: "The attested receipt with the principal's key offered in place of the service's: `policy signature (policy key)` fails; everything else passes.", bundle: attested!, ...Z, policyKeys: ["authzen-principal"] });
+  addCase({ name: "gateway-authzen-upstream-keys-only", description: "The attested receipt with the service's key offered as an upstream key, beside the key of the upstream that signed the result. An upstream key checks a signed result only: the result's signature passes, and `policy signature (policy key)` fails, since no policy key was given.", bundle: attested!, ...Z, upstreamKeys: ["authzen-service", "authzen-upstream"] });
+  addCase({ name: "gateway-authzen-attested-private", description: "An attested decision under a rule that withholds the arguments (digest). `policy.authzen` is withheld whole: the answer is the service's text and the request digest is over the arguments. The policy row stays in clear, and `policy signature not checked` passes with the service's key given.", bundle: attestedPrivate!, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-rate-limits", description: "A gateway with `rateLimits`: the service read the call counts as `context.rate`, beside the arguments, facts, and grant, and signed its allow over that request. The receipt carries the counts as `rate`, and every verifier rebuilds them into the request, so `policy signature (policy key)` passes.", bundle: attestedRate!, ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-rate-changed", description: "The receipt with rate limits re-signed with the gateway's key and other counts in `rate`. The signed request had the counts the gateway saw, so `policy signature (policy key)` fails (and the log inclusion of the changed leaf).", bundle: resigned(attestedRate!, zKey, (st) => { st.predicate.rate = { ...st.predicate.rate!, agent: { burst: 1, minute: 1, day: 1 } }; }), ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-chain-attested", description: "A refund by a sub-agent under a delegation chain (principal -> planner -> refunder). The gateway asked the service about each agent, the planner first, under one receipt id, and records the last agent's exchange for an allow: `requestDigest` is the digest of the request whose subject is the refunder, rebuilt from the receipt with the chain in `context.grant.chain`.", bundle: chainAllowed.bundle, ...Z, ...keyed });
+  addCase({ name: "gateway-authzen-chain-refused", description: "The same chain with the service refusing the planner. One refusal denies the call, and the receipt records the refusing agent's exchange: the signed `decision: false` to the request whose subject is the planner. `policy.errors` says the planner, above the refunder in the chain, is not allowed.", bundle: chainRefused.bundle, ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-moved", description: "The signed answer of one allowed refund pasted into another allowed refund's receipt, re-signed with the gateway's key. The signature binds the receipt it was made for, so `policy signature (policy key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(attestedOther!, zKey, (st) => { st.predicate.policy = decode(attested!).predicate.policy; }), ...Z, ...keyed });
+  addCase({ name: "gateway-token-authzen-attested", description: "A refund by a session opened with an access token, decided by the service, which signed its answer. The gateway asked about the agent `oauth:support-agent` for the principal `oauth:user_456`, with the token's issuer, subject, client, and scopes in the context in place of a grant. A verifier rebuilds that request from the receipt's `token` record, and `policy signature (policy key)` passes.", bundle: tokenAttested, ...Z, ...keyed });
+  addCase({ name: "resigned-token-authzen-scopes-changed", description: "The token receipt re-signed with the gateway's key and one more scope in its `token` record. The service signed for the token as the gateway checked it, so the rebuilt request is another one: `policy signature (policy key)` fails.", bundle: resigned(tokenAttested, zKey, (st) => { st.predicate.token!.scopes = [...st.predicate.token!.scopes, "other.tool"]; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-decision-flipped", description: "The attested deny re-signed with the decision changed to allow. The signed answer still verifies, but its decision is false: `policy signature (policy key)` fails, beside `policy decision consistent with execution` (and the log inclusion of the changed leaf).", bundle: resigned(attestedDenied!, zKey, (st) => { st.predicate.policy!.decision = "allow"; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-attested-unsigned", description: "The observed receipt re-signed with the decision marked attested. It carries the answer and no signature, so `policy signature (policy key)` fails with the service's key given (and the log inclusion of the changed leaf).", bundle: resigned(observed!, zKey, (st) => { st.predicate.policy!.provenance = "attested"; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-args-changed", description: "The attested allow of a refund of 5000 re-signed with the gateway's key as a refund of 500000, the receipt id, the tool, and the signed answer kept. The signature still holds, but the request rebuilt from the receipt's arguments is not the one the service answered, so `policy signature (policy key)` fails (and the log inclusion of the changed leaf).", bundle: resigned(attested!, zKey, (st) => { st.predicate.request.args = { ...st.predicate.request.args, amount: 500000 }; st.predicate.request.argsDigest = digestOf(st.predicate.request.args); st.subject[0]!.digest.sha256 = st.predicate.request.argsDigest; }), ...Z, ...keyed });
+  addCase({ name: "resigned-authzen-args-withheld", description: "The attested allow re-signed with the arguments withheld behind a commitment, as a capture rule does, and the signed answer left in clear. Without the arguments the request cannot be rebuilt, so no verifier may pass the signature as bound to this call: `policy signature not checked` passes in its place, and only the log inclusion of the changed leaf fails.", bundle: resigned(attested!, zKey, (st) => { st.predicate.request.args = { $rest: withhold(st.predicate.request.args).commitment }; st.predicate.capture = { mode: "digest", withheld: [["request", "args", "$rest"]] }; }), ...Z, ...keyed });
+  {
+    // the planner's allow, signed by the service for this receipt, recorded for the call: an allow needs every agent's,
+    // and the receipt records the last agent's, so an earlier agent's answer does not support it
+    const st = decode(chainAllowed.bundle);
+    const planner = chainAllowed.asked.find((a) => a.body.subject.id === "planner")!;
+    const answer = { decision: true };
+    const authzen = { url: signing.url, requestDigest: planner.digest, answer, attestation: signAuthzenAnswer(answer, serviceKey, st.predicate.receiptId, "stripe.refund", planner.digest) };
+    addCase({ name: "resigned-authzen-chain-earlier-agent", description: "The chain's allowed refund re-signed with the planner's signed allow in place of the refunder's, a genuine answer for this receipt and tool. For an allow the receipt records the last agent's exchange, so `policy signature (policy key)` fails (and the log inclusion of the changed leaf).", bundle: resigned(chainAllowed.bundle, zKey, (x) => { (x.predicate.policy as { authzen?: unknown }).authzen = authzen; }), ...Z, ...keyed });
+  }
+}
 // commitment-shaped data without a capture note is ordinary data: the digest covers it and a verifier must not take it for a withheld field
 const shapedFx = buildSdkFixture(mkdtempSync(join(tmpdir(), "vectors-shaped-")));
 key("shaped-app", shapedFx.appPub);
@@ -580,6 +823,42 @@ const observedPrecommitBundle = bundleFile(opFx.receiptsDir, String(observedPrec
 const OP = { issuerKeys: ["gateway-observe-precommit"], principalKeys: ["principal-observe-precommit"], logKeys: [] as string[], log: logLines(opFx.logFile) };
 addCase({ name: "gateway-observe-denied-precommitted", description: "The over-limit refund through a gateway in observe mode, where the refund tool is consequential. The policy says deny and the gateway forwarded the call, so it committed the authorization to the log first, with `decision: \"deny\"` and `enforced: false`. Every verifier accepts that authorization as one that names this call.", bundle: observedPrecommitBundle, ...OP });
 addCase({ name: "resigned-precommit-deny-enforced", description: "The same receipt, with `enforced: false` removed from its authorization and both statements re-signed with the gateway key. An enforced deny never authorizes a forwarded call, so `authorization names this call` fails in all three verifiers.", bundle: resignedPrecommit(observedPrecommitBundle, loadPrivateKey(join(opFx.dir, "keys", "gateway.key")), (ap) => { delete ap.policy!.enforced; }), ...OP });
+
+// ---- a decision on the result: the policy decides again on what the upstream answered, before the agent gets it ----
+const resFx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-result-policy-")));
+{
+  const cfg = JSON.parse(readFileSync(resFx.configFile, "utf8"));
+  // no fact lookups: a tool that a fact looks up cannot have a decision on its result
+  writeFileSync(resFx.configFile, JSON.stringify({ ...cfg, facts: [], resultPolicy: { "customer.lookup": { redact: ["email"] }, "stripe.refund": {} } }));
+  writeFileSync(join(resFx.dir, cfg.policyFile), `permit(principal, action == Action::"customer.lookup", resource);
+permit(principal, action == Action::"stripe.refund", resource) when { context.args.amount <= 5000 };
+forbid(principal, action == Action::"customer.lookup", resource) when { context has result && context.result.value has email };
+forbid(principal, action == Action::"customer.lookup", resource) when { context has result && context.result.value has verified && context.result.value.verified == false };
+`);
+}
+key("result-gateway", resFx.gatewayPub);
+key("result-principal", resFx.principalPub);
+key("result-upstream", resFx.upstreamPub);
+const resKey = loadPrivateKey(join(resFx.dir, "keys", "gateway.key"));
+const resGw = await createGateway(loadConfig(resFx.configFile));
+const resCalls = [
+  await resGw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } }),
+  await resGw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } }),
+  await resGw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_999" } }),
+];
+await resGw.close();
+const [resDelivered, resRedacted, resWithheld] = resCalls.map((r) => bundleFile(resFx.receiptsDir, String(r._meta?.[RECEIPT_META_KEY])));
+const RES = { issuerKeys: ["result-gateway"], principalKeys: ["result-principal"], logKeys: [] as string[], upstreamKeys: ["result-upstream"], log: logLines(resFx.logFile) };
+addCase({ name: "gateway-result-delivered", description: "A refund whose tool has a decision on the result. The policy allows the call and the result, and the agent got the result. The receipt carries `resultPolicy` with outcome `delivered`, and the result stays in clear. Every check passes, `result decision consistent with outcome` among them, and the upstream's signature over the result is checked.", bundle: resDelivered!, ...RES });
+addCase({ name: "gateway-result-redacted", description: "A customer lookup whose result carries an email the policy forbids. The tool's rule redacts `email`, and the policy allows what is left, so the agent got the result without it. The receipt records the deny on the result, the outcome `redacted`, and the allow on the redacted result. The removed value is a commitment at `resultPolicy.redaction.fields.email`, and the whole result is committed, so no verifier checks the upstream's signature without a disclosure. Every check passes.", bundle: resRedacted!, ...RES });
+addCase({ name: "gateway-result-withheld", description: "A lookup of an unverified customer. The policy still denies the result once the email is redacted, so the agent got an error, and the receipt says `withheld`. The result and the upstream's envelope are commitments, with no capture rule configured. Every check passes.", bundle: resWithheld!, ...RES });
+addCase({ name: "resigned-result-delivered-beside-deny", description: "The delivered receipt with the decision on the result changed to an enforced deny and re-signed with the gateway key. An enforced deny beside a result the agent got is not borne out: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resDelivered!, resKey, (st) => { st.predicate.resultPolicy!.decision = "deny"; st.predicate.resultPolicy!.reasons = []; }), ...RES });
+addCase({ name: "resigned-result-withheld-beside-allow", description: "The withheld receipt with the decision on the result changed to allow and re-signed. An allowed result that the agent did not get: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resWithheld!, resKey, (st) => { st.predicate.resultPolicy!.decision = "allow"; }), ...RES });
+addCase({ name: "resigned-result-redaction-empty", description: "The redacted receipt with the redaction's fields emptied, and the note no longer naming the removed one, re-signed. A redaction that removed nothing: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields = {}; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
+addCase({ name: "resigned-result-decision-withheld", description: "The withheld receipt with the decision on the result replaced by a commitment that the note names, re-signed. The decision is a structural part: `structural parts in clear` fails in every verifier.", bundle: resigned(resWithheld!, resKey, (st) => { (st.predicate.resultPolicy as { decision: unknown }).decision = withhold("deny").commitment; st.predicate.capture!.withheld.push(["resultPolicy", "decision"]); }), ...RES });
+addCase({ name: "resigned-result-withheld-in-clear", description: "The withheld receipt with a result in clear in place of its commitment, the digest recomputed over it, and the note no longer naming it, re-signed. A result kept from the agent must be a commitment: `result kept from the agent is withheld` fails, as does the log inclusion proof. Verified without the upstream key, so that no signature check fails beside it.", bundle: resigned(resWithheld!, resKey, (st) => { const result = { content: [{ type: "text", text: "{\"id\":\"cust_999\",\"verified\":false}" }] }; Object.assign(st.predicate.execution, { result, resultDigest: digestOf(result) }); st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => !(w[0] === "execution" && w[1] === "result")); }), ...RES, upstreamKeys: undefined });
+addCase({ name: "resigned-result-redacted-field-in-clear", description: "The redacted receipt with the removed email in clear in place of its commitment, and the note no longer naming it, re-signed. `result kept from the agent is withheld` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields.email = "alex@example.com"; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
+addCase({ name: "resigned-result-redaction-denied", description: "The redacted receipt with the decision on the redacted result changed to deny and re-signed. A redaction is recorded only when the policy allowed what was left: `structural parts in clear` fails in every verifier.", bundle: resigned(resRedacted!, resKey, (st) => { (st.predicate.resultPolicy!.redaction as { decision: string }).decision = "deny"; }), ...RES });
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----
 const cfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-precommit-")));
@@ -874,6 +1153,55 @@ try {
   } finally { await door.close(); await dhost.close(); await partner.close(); await origin.close(); }
 }
 
+// ---- an OAuth access token in place of a grant, at the gateway and at the door: principal and agent observed ----
+{
+  const audience = "https://tools.example/mcp";
+  const as = await startIssuer(audience);
+  const origin = await startOrigin();
+  try {
+    const tfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-token-")));
+    key("token-gateway", tfx.gatewayPub);
+    const tcfg = JSON.parse(readFileSync(tfx.configFile, "utf8"));
+    writeFileSync(tfx.configFile, JSON.stringify({ ...tcfg, oauth: { issuer: as.issuer, audience, scopePrefix: "tools:" } }));
+    const thost = await createGatewayHost(loadConfig(tfx.configFile));
+    const session = await thost.openToken(as.mint({ scope: "openid tools:customer.lookup", claims: { jti: "at-vector-1" } }));
+    const lookup = await session.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
+    const outside = await session.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500 } });
+    await thost.close();
+    const tokenExecuted = bundleFile(tfx.receiptsDir, String(lookup._meta?.[RECEIPT_META_KEY]));
+    const tokenKey = loadPrivateKey(join(tfx.dir, "keys", "gateway.key"));
+    const T = { issuerKeys: ["token-gateway"], principalKeys: [] as string[], logKeys: [] as string[], log: logLines(tfx.logFile) };
+    addCase({ name: "gateway-token-executed", description: "A customer lookup through the gateway by a session opened with a JWT access token (RFC 9068) in place of a grant. The principal is `oauth:` and the token's subject, and the agent `oauth:` and its client, both observed: the gateway checked the authorisation server's signature, and the receipt carries what it checked (`token`: issuer, subject, client, scopes, audience, times, jti, scope prefix, clock skew, the key's id), never the token. The gateway's scope prefix is `tools:`, so the scope `tools:customer.lookup` names the tool and `openid` names none. No principal key is needed. The access token checks run and pass.", bundle: tokenExecuted, ...T });
+    addCase({ name: "gateway-token-out-of-scope", description: "The same session asks for a refund, which its token's scopes do not name. The gateway denies the call before any policy runs, and the receipt verifies.", bundle: bundleFile(tfx.receiptsDir, String(outside._meta?.[RECEIPT_META_KEY])), ...T });
+    addCase({ name: "resigned-token-principal-not-subject", description: "The executed token receipt re-signed with another principal: `access token binds principal and agent` fails (and the log inclusion of the changed leaf).", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.principal = { id: "someone-else", provenance: "observed" }; }), ...T });
+    addCase({ name: "resigned-token-principal-attested", description: "The executed token receipt re-signed with its principal marked attested by a key id. No principal key signed anything for a token: `access token binds principal and agent` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.principal = { id: "user_456", keyid: "0".repeat(64), provenance: "attested" }; }), ...T });
+    addCase({ name: "resigned-token-expired-executed", description: "The executed token receipt re-signed with the token's expiry an hour before the receipt's time, beyond the clock skew it records: an executed call outside the token's window fails `access token valid at receipt time`.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.token!.expiresAt = new Date(Date.parse(st.predicate.timestamp) - 3600_000).toISOString(); }), ...T });
+    addCase({ name: "resigned-token-tool-out-of-scope", description: "The executed token receipt re-signed with scopes that do not name the tool: `executed tool within token scope` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.token!.scopes = ["tools:stripe.refund"]; }), ...T });
+    addCase({ name: "resigned-token-scope-prefix-dropped", description: "The executed token receipt re-signed without its scope prefix. Its scopes then name the tools `openid` and `tools:customer.lookup`, not `customer.lookup`: `executed tool within token scope` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { delete st.predicate.token!.scopePrefix; }), ...T });
+    addCase({ name: "resigned-token-agent-not-namespaced", description: "The executed token receipt re-signed with the agent as the token's bare client id, the name a grant's agent could have. A token's agent is `oauth:<client_id>`: `access token binds principal and agent` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.agent = { id: "support-agent", provenance: "observed" }; }), ...T });
+    addCase({ name: "resigned-token-removed", description: "The executed token receipt re-signed without its token. A gateway receipt then needs a grant, and its observed principal is neither attested nor claimed: `gateway receipt carries a delegation` and `principal is claimed, not attested` fail.", bundle: resigned(tokenExecuted, tokenKey, (st) => { delete st.predicate.token; }), ...T });
+    addCase({ name: "resigned-token-and-delegation", description: "The executed token receipt re-signed with a grant beside its token. A receipt carries one or the other: `structural parts in clear` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { st.predicate.delegation = decode(executed).predicate.delegation; }), ...T });
+    addCase({ name: "resigned-token-withheld", description: "The executed token receipt re-signed with its token behind a commitment, named in the capture note. The token record is structural, never withheld: `structural parts in clear` fails.", bundle: resigned(tokenExecuted, tokenKey, (st) => { (st.predicate as unknown as { token: unknown }).token = withhold(st.predicate.token).commitment; st.predicate.capture = { mode: "digest", withheld: [["token"]] }; }), ...T });
+
+    const tdfx = buildDoorFixture(mkdtempSync(join(tmpdir(), "vectors-door-token-")), origin.url, { oauth: { issuer: as.issuer, audience } });
+    key("token-door", tdfx.doorPub);
+    const tdhost = await createDoorHost(loadDoorConfig(tdfx.configFile));
+    const tdoor = await serveDoor(tdhost, { port: 0, log: () => {} });
+    try {
+      const refund = async (scope: string) => {
+        const res = await fetch(`${tdoor.url}/refunds`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${as.mint({ scope })}` }, body: JSON.stringify({ order: "o_t1", amount: 1000 }) });
+        await res.arrayBuffer();
+        return bundleFile(tdfx.receiptsDir, res.headers.get(RECEIPT_HEADER)!);
+      };
+      const inScope = await refund("refund");
+      const outOfScope = await refund("api");
+      const TD = { issuerKeys: ["token-door"], principalKeys: [] as string[], logKeys: [] as string[], log: logLines(tdfx.logFile) };
+      addCase({ name: "door-token-verified-executed", description: "An agent presents a JWT access token in scope for the refund route. The arrival is verified (`token: \"verified\"` in the arrival fact), the principal and agent are `oauth:` and the token's subject and client, observed, and the refund is committed to the log and relayed without the token. The access token checks run and pass.", bundle: inScope, ...TD });
+      addCase({ name: "door-token-out-of-scope", description: "An agent presents a JWT access token whose scopes do not name the refund route. The arrival is a claim (`token: \"out-of-scope\"`), the refund is refused, and the receipt carries no token and verifies.", bundle: outOfScope, ...TD });
+    } finally { await tdoor.close(); await tdhost.close(); }
+  } finally { await origin.close(); await as.close(); }
+}
+
 // ---- the door answering a proxy's authz check: issuer kind "door", framework "authz", a decision and never a result ----
 {
   const origin = await startOrigin();
@@ -993,7 +1321,7 @@ try {
 const witness = generateKeyPair();
 keys.witness = { publicKeyPem: publicKeyToPem(witness.publicKey), keyid: witness.keyid };
 pems.witness = keys.witness.publicKeyPem;
-writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, cases }, null, 2) + "\n");
+writeFileSync(join(out, "receipts.json"), JSON.stringify({ version: "0.2", generated: new Date().toISOString(), note: "Each case: verify `bundle` with the named keys (see `keys`; a case's `idp` names the trusted IdP's issuer, its keys in `idpKeys`, which are JWKs, and a pinned client id) and, when `log` is not null, a copy of the log whose lines are these leaves. `expected.failing` lists the check names that must fail; `expected.ok` is true only when it is empty.", keys, idpKeys, cases }, null, 2) + "\n");
 
 // ---- audit: consistency between two signed tree heads ----
 const otherLogHead = dsseSign(TREEHEAD_TYPE, { ...(JSON.parse(Buffer.from(remoteHeadLater.treeHead.payload, "base64").toString()) as object), log: "another-log" }, logKp);

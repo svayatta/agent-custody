@@ -1,10 +1,13 @@
 // The receipt: an in-toto Statement whose predicate records one tool call with per-field provenance.
+import type { AuthzenEvidence } from "./authzen.ts";
 import type { Envelope } from "./crypto.ts";
 import type { CaptureNote, Commitment } from "./capture.ts";
 import type { InclusionProof } from "./log.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { UpstreamEvidence } from "./upstream.ts";
 import type { ApprovalRecord } from "./approval.ts";
+import type { AccessTokenRecord } from "./access-token.ts";
+import type { CredentialRecord } from "./token-exchange.ts";
 export type { ApprovalRecord } from "./approval.ts";
 
 export const RECEIPT_TYPE = "application/vnd.in-toto+json";
@@ -60,6 +63,19 @@ export interface OperationEvidence {
   provenance: "observed";
 }
 
+/**
+ * The calls a gateway with `rateLimits` let past its limits in the last 10 seconds (`burst`), 60 seconds (`minute`),
+ * and 24 hours (`day`, counted by the minute, so a call stays in it for at least 24 hours and less than 24 hours and a
+ * minute), this call included: by the agent the principal's grant names (for a delegated grant, the first agent of the
+ * chain), and to this tool by every agent. Counted in the gateway process's memory. A refused call is not counted: its
+ * counts are the ones it would have made.
+ */
+export interface RateEvidence {
+  agent: { burst: number; minute: number; day: number };
+  tool: { burst: number; minute: number; day: number };
+  provenance: "observed";
+}
+
 /** A later provider read, observed by the gateway, linked to the original signed, logged operation. */
 export interface ReconciliationEvidence {
   original: ReceiptBundle | AuthorizationBundle;
@@ -71,10 +87,17 @@ export interface ReceiptPredicate {
   timestamp: string;
   /** `strict` is the gateway's own statement that it ran in strict mode: every call precommitted to a remote, hash-only log, and no outbox */
   issuer: { kind: IssuerKind; keyid: string; version: string; framework?: string; strict?: boolean };
-  principal: { id: string; keyid: string; provenance: "attested" } | { id: string | null; provenance: "claimed" };
+  /** `observed` only beside `token`: `oauth:` and the token's subject, whom the authorisation server's signature vouched for */
+  principal: { id: string; keyid: string; provenance: "attested" } | { id: string; provenance: "observed" } | { id: string | null; provenance: "claimed" };
   agent: { id: string; provenance: Provenance };
-  /** Present on gateway receipts. Absent when the issuer had no signed grant to check against. */
+  /** Present on gateway receipts of a grant. Absent when the issuer had no signed grant to check against. */
   delegation?: { envelope: Envelope; provenance: "attested" };
+  /**
+   * Present in place of `delegation` when the call's authority was an OAuth access token: what the issuer checked of it,
+   * never the token. Observed, because the receipt does not hold the token, so a reader cannot check the authorisation
+   * server's signature again. No principal key signed anything.
+   */
+  token?: AccessTokenRecord & { provenance: "observed" };
   /** The gateway's payload-bound human approval check, when this tool requires approval. */
   approval?: ApprovalRecord;
   /** Correlation ids from the host, when it supplied any. Never checked, always claimed. */
@@ -91,8 +114,14 @@ export interface ReceiptPredicate {
    * saw those results itself. Absent on SDK receipts. This is what the agent relied on, as an upper bound.
    */
   consumed?: { factIds: string[] | Commitment; provenance: "observed" };
-  /** null when the issuer evaluated no policy. Under a capture rule a non-empty `errors` is a commitment: the evaluator's messages can repeat a withheld value. */
-  policy: (Omit<PolicyDecision, "errors"> & { errors: string[] | Commitment; provenance: Provenance }) | null;
+  /** Present on a gateway receipt when the config has `rateLimits`, for a call under a grant in force and in its scopes: the counts the policy saw as `context.rate`. */
+  rate?: RateEvidence;
+  /**
+   * null when the issuer evaluated no policy. Under a capture rule a non-empty `errors` is a commitment: the evaluator's
+   * messages can repeat a withheld value; so is `authzen`. `attested` only when the AuthZEN service signed its answer
+   * for this receipt and tool, checked by the issuer; a verifier checks it again under the service's key.
+   */
+  policy: (Omit<PolicyDecision, "errors" | "authzen"> & { errors: string[] | Commitment; authzen?: AuthzenEvidence | Commitment; provenance: Provenance }) | null;
   /**
    * Present when the tool is one the gateway treats as consequential: the authorization statement it committed to the
    * log before forwarding the call, with that leaf's inclusion proof and tree head. A verifier checks that it names
@@ -100,6 +129,13 @@ export interface ReceiptPredicate {
    * side effect exists only after the side effect.
    */
   authorization?: AuthorizationBundle;
+  /**
+   * The upstreams that this call asked for a credential of the caller's for, in place of the gateway's own, one record
+   * each, for a lookup or for the call: the caller's access token, exchanged for one whose audience is that upstream.
+   * Recorded before the exchange, so a failed one is named too; the execution says whether anything was sent. Never the
+   * credential. Observed: a reader cannot check what the authorisation server issued without the token.
+   */
+  credentials?: CredentialRecord[];
   operation?: OperationEvidence;
   /** The provider read's full result is execution.result and follows the ordinary result capture rule. */
   reconciliation?: ReconciliationEvidence;
@@ -118,14 +154,27 @@ export interface ReceiptPredicate {
     /** the policy allowed the call but the gateway did not forward it, because the log would not commit the authorization first */
     | { status: "withheld"; reason: string | Commitment; provenance: Provenance };
   /**
-   * Private evidence: present when a capture rule withheld anything. Names every path in this predicate that holds a
-   * commitment in place of its value, and the mode. A verifier trusts this note, not the shape of the data.
+   * The policy's second decision, on the result, for a tool the gateway config names in `resultPolicy`; beside an
+   * executed or failed call only. `outcome` is what the agent got: the result, an error in its place, or the result
+   * without the fields in `redaction`, after the policy allowed what was left. Every value the agent did not get is a
+   * commitment in the receipt: the result, the removed fields, and the decision's errors.
+   */
+  resultPolicy?: Omit<PolicyDecision, "errors"> & {
+    errors: string[] | Commitment;
+    provenance: "observed";
+    outcome: "delivered" | "withheld" | "redacted";
+    redaction?: { fields: Record<string, unknown>; decision: "allow"; reasons: string[]; policyDigest: string };
+  };
+  /**
+   * Private evidence: present when a capture rule, or the decision on the result, withheld anything. Names every path
+   * in this predicate that holds a commitment in place of its value, and the mode. A verifier trusts this note, not the
+   * shape of the data.
    */
   capture?: CaptureNote;
 }
 
 /** What the gateway commits before a consequential call goes out: everything the receipt will say, except the outcome. */
-export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "approval" | "tool" | "request" | "facts" | "consumed" | "policy" | "capture" | "operation">;
+export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "token" | "approval" | "tool" | "request" | "facts" | "consumed" | "rate" | "policy" | "capture" | "operation">;
 
 export interface AuthorizationStatement {
   _type: "https://in-toto.io/Statement/v1";

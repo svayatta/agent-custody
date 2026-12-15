@@ -14,6 +14,7 @@ import { delegationValidAt, verifyDelegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { hasPermitRule } from "./policy.ts";
 import { compileRego, isRegoFile } from "./policy-rego.ts";
+import { authzenUrlProblem } from "./authzen.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import { createGatewayHost } from "./gateway.ts";
 
@@ -356,6 +357,18 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     } catch (e) {
       add("error", "policy", e instanceof Error ? e.message : String(e));
     }
+  } else if (cfg.authzen) {
+    // not asked: a question to the service is a decision about a call
+    const problem = authzenUrlProblem(cfg.authzen.url);
+    add(problem ? "error" : "ok", "policy", problem ? `authzen: ${problem}` : `the AuthZEN service at ${cfg.authzen.url} decides each call; check does not ask it`);
+    if (cfg.authzen.keyFile) {
+      try {
+        loadPublicKey(cfg.authzen.keyFile);
+        add("ok", "policy", `the AuthZEN service's key at ${cfg.authzen.keyFile} loads; only an answer it signed counts`);
+      } catch (e) {
+        add("error", "policy", `${cfg.authzen.keyFile}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
   } else if (!cfg.policyFile || !existsSync(cfg.policyFile)) {
     add("error", "policy", `${cfg.policyFile} does not exist`);
   } else if (isRegoFile(cfg.policyFile)) {
@@ -377,6 +390,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     const name = "name" in u ? u.name : "upstream";
     if ("tokenEnv" in u && u.tokenEnv) envNames.push([`upstream ${name}`, u.tokenEnv]);
     if ("rest" in u) for (const v of Object.values(u.rest.headerEnv ?? {})) envNames.push([`upstream ${name}`, v]);
+    if ("rest" in u && u.rest.credential) envNames.push([`upstream ${name}`, u.rest.credential.exchange.clientSecretEnv]);
     if ("a2a" in u) for (const v of Object.values(u.a2a.headerEnv ?? {})) envNames.push([`upstream ${name}`, v]);
   }
   if (cfg.log?.tokenEnv) envNames.push(["log", cfg.log.tokenEnv]);
@@ -384,6 +398,8 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   for (const v of Object.values(cfg.otel?.headersEnv ?? {})) envNames.push(["otel", v]);
   if (cfg.captureKeyEnv) envNames.push(["capture", cfg.captureKeyEnv]);
   if (cfg.opa?.tokenEnv) envNames.push(["opa", cfg.opa.tokenEnv]);
+  if (cfg.approvals?.idp) envNames.push(["approvals.idp", cfg.approvals.idp.clientSecretEnv]);
+  if (cfg.authzen?.tokenEnv) envNames.push(["authzen", cfg.authzen.tokenEnv]);
   const skipEnvironment = options.environment === "skip";
   const missing = skipEnvironment ? [] : envNames.filter(([, v]) => !process.env[v]);
   for (const [who, v] of missing) add("error", "environment", `${who}: the variable ${v} is not set here, and a gateway does not start without it`);
@@ -455,6 +471,10 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     add("ok", "grant", "no grantFile: each connection over HTTP presents its own grant");
   }
 
+  // the HTTP front, against DNS rebinding
+  add("ok", "allowedOrigins", cfg.allowedOrigins?.length ? `over HTTP, a request with an Origin header is served only from ${cfg.allowedOrigins.join(", ")}` : "over HTTP, every request with an Origin header gets 403: allowedOrigins lists no origin. Browsers send Origin; an MCP client that is not a browser sends none and is served");
+  add("ok", "allowedHosts", cfg.allowedHosts ? `over HTTP, the Host must be ${cfg.allowedHosts.join(", ")} on any bind; on a loopback bind, 127.0.0.1, localhost, and [::1] at the gateway's port are served too` : "allowedHosts is not set: over HTTP on a loopback bind (--host 127.0.0.1, the default), the Host must be 127.0.0.1, localhost, or [::1] at the gateway's port; on any other bind, such as the image's 0.0.0.0, the Host check is off");
+
   // what a log outage costs
   if (cfg.strict) add("ok", "strict", "strict mode: every call is precommitted to a remote, hash-only log with pinned keys, and no receipt goes to the outbox");
   else {
@@ -469,6 +489,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     ...cfg.facts.flatMap((f): [string, string][] => [["facts", f.tool], ...f.forTools.map((t): [string, string] => ["facts.forTools", t])]),
     ...(cfg.approvals?.tools ?? []).map((t): [string, string] => ["approvals", t.tool]),
     ...(cfg.operations?.tools ?? []).flatMap((t): [string, string][] => [["operations", t.tool], ["operations.reconcile", t.reconcile.tool]]),
+    ...Object.keys(cfg.resultPolicy ?? {}).map((t): [string, string] => ["resultPolicy", t]),
     ...scopes.map((t): [string, string] => ["grant scope", t]),
   ];
 

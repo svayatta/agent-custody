@@ -61,7 +61,7 @@ Yes. Set `"mode": "observe"` in the gateway or SDK config. Every call the grant 
 
 ## Why trust the enforcer?
 
-Three reasons, none of them "trust us". The gateway and the verifier are open source under Apache-2.0; read them. Policies are Cedar, the authorization language AWS built and formally verified, evaluated by its own engine, or Rego, compiled by Open Policy Agent's own `opa build` or answered by an OPA server you run; we do not interpret policies ourselves. And every receipt decided by a policy file carries the SHA-256 of the policy text that decided it, so a verifier knows exactly which rules were in force (an OPA server's receipt names the bundle revisions the server reported instead), and the receipt format is published with [conformance vectors](/receipt/vectors) any second implementation must pass. The verifier's report also says what a receipt does not prove: an SDK receipt is the agent's own word, tamper-evident after issue, and the report prints that sentence.
+Three reasons, none of them "trust us". The gateway and the verifier are open source under Apache-2.0; read them. Policies are Cedar, the authorization language AWS built and formally verified, evaluated by its own engine, or Rego, compiled by Open Policy Agent's own `opa build` or answered by an OPA server you run, or the answer of an AuthZEN decision service you run; we do not interpret policies ourselves. And every receipt decided by a policy file carries the SHA-256 of the policy text that decided it, so a verifier knows exactly which rules were in force (an OPA server's receipt names the bundle revisions the server reported instead, and an AuthZEN service's receipt carries the service's answer, signed when the service signs it), and the receipt format is published with [conformance vectors](/receipt/vectors) any second implementation must pass. The verifier's report also says what a receipt does not prove: an SDK receipt is the agent's own word, tamper-evident after issue, and the report prints that sentence.
 
 ## How fast is it?
 
@@ -73,7 +73,7 @@ The receipt, which holds the arguments and the result, never leaves your machine
 
 ## Does the gateway call any AI service?
 
-No. Policy evaluation is Cedar, or Rego compiled from a file, evaluated in the gateway's process. The only network calls it makes are the ones you configure: to your own tools, to the log you name, to an OPA server if you choose one, and to the exporters you turn on. It runs offline against local tools and a local log file.
+No. Policy evaluation is Cedar, or Rego compiled from a file, evaluated in the gateway's process. The only network calls it makes are the ones you configure: to your own tools, to the log you name, to an OPA server or an AuthZEN decision service if you choose one, and to the exporters you turn on. It runs offline against local tools and a local log file.
 
 ## What about prompt injection?
 

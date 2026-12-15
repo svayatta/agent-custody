@@ -14,6 +14,26 @@ export interface UpstreamClient {
   close(): Promise<void>;
 }
 
+/**
+ * A REST API as an upstream. With `credential` in its config, a call is sent only with the bearer token that the
+ * `credential` argument gives it, the caller's own; without that argument, or when it throws, nothing is sent.
+ */
+export interface RestUpstreamClient extends UpstreamClient {
+  callTool(params: { name: string; arguments?: Record<string, unknown>; _meta?: Record<string, unknown> }, credential?: () => Promise<string>): Promise<CallToolResult>;
+}
+
+/** what an answer that repeats the caller's exchanged token holds in its place */
+export const CREDENTIAL_WITHHELD = "[credential withheld]";
+
+/** `+`, `/` and `=` as an answer may write them back: as they are, escaped in JSON, percent-encoded, or as HTML entities. */
+const SPELLINGS: Record<string, string> = {
+  "+": String.raw`\+|\\u002[bB]|%2[bB]|&#0*43;|&#[xX]0*2[bB];|&plus;`,
+  "/": String.raw`/|\\/|\\u002[fF]|%2[fF]|&#0*47;|&#[xX]0*2[fF];|&sol;`,
+  "=": String.raw`=|\\u003[dD]|%3[dD]|&#0*61;|&#[xX]0*3[dD];|&equals;`,
+};
+/** Every copy of a bearer token in an answer: each `+`, `/` and `=` in any of its spellings, every other character as it is. */
+const copiesOf = (token: string) => new RegExp([...token].map((c) => (SPELLINGS[c] ? `(?:${SPELLINGS[c]})` : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join(""), "g");
+
 export interface RestOptions {
   fetch?: typeof fetch;
   /** the environment the header secrets are read from; default process.env */
@@ -108,8 +128,8 @@ export function buildRequest(base: string, tool: RestToolConfig, args: Record<st
   return { url, method, body };
 }
 
-/** A REST API as an upstream. Tools are what the config declares; credentials come from the environment at startup, never from the agent. */
-export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOptions = {}): UpstreamClient {
+/** A REST API as an upstream. Tools are what the config declares; credentials come from the environment at startup, or for each caller by exchange, never from the agent. */
+export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOptions = {}): RestUpstreamClient {
   const f = opts.fetch ?? fetch;
   const env = opts.env ?? process.env;
   const headers: Record<string, string> = { ...(cfg.headers ?? {}) };
@@ -123,7 +143,7 @@ export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOp
     async listTools() {
       return { tools: cfg.tools.map((t) => ({ name: t.name, description: t.description ?? `${t.method} ${t.path}`, inputSchema: t.inputSchema as Tool["inputSchema"] })) };
     },
-    async callTool(params): Promise<CallToolResult> {
+    async callTool(params, credential): Promise<CallToolResult> {
       const tool = tools.get(params.name);
       if (!tool) throw new Error(`upstream ${name} has no tool "${params.name}"`);
       const { url, method, body } = buildRequest(cfg.baseUrl, tool, params.arguments ?? {});
@@ -137,8 +157,21 @@ export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOp
         // the durable key. The metadata itself never enters the provider's body or query arguments.
         requestHeaders.set(tool.idempotencyHeader, idempotencyKey);
       }
-      const res = await f(url, { method, headers: requestHeaders, ...(body !== null ? { body } : {}), signal: AbortSignal.timeout(cfg.timeoutMs) });
-      const text = await res.text();
+      // The caller's own credential, or nothing sent: never the gateway's credentials in its place.
+      let bearer: string | undefined;
+      if (cfg.credential) {
+        if (!credential) throw new RestRequestRefused(`upstream ${name} takes a credential exchanged for the caller's access token, and this call has no access token to exchange`);
+        try {
+          bearer = await credential();
+        } catch (e) {
+          throw new RestRequestRefused(e instanceof Error ? e.message : String(e));
+        }
+        requestHeaders.set("authorization", `Bearer ${bearer}`);
+      }
+      // a caller's token goes to the configured URL and to no Location
+      const res = await f(url, { method, headers: requestHeaders, ...(body !== null ? { body } : {}), ...(bearer ? { redirect: "manual" as const } : {}), signal: AbortSignal.timeout(cfg.timeoutMs) });
+      const answer = await res.text();
+      const text = bearer ? answer.replace(copiesOf(bearer), CREDENTIAL_WITHHELD) : answer;
       // The result is what the API returned, as text. JSON stays JSON so policy facts and consumers can read it.
       return { content: [{ type: "text", text: text.length ? text : JSON.stringify({ status: res.status }) }], ...(res.ok ? {} : { isError: true }) };
     },
