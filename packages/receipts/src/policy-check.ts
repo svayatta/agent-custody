@@ -212,8 +212,9 @@ const lineAt = (text: string, byte: number) => Buffer.from(text, "utf8").subarra
  * Checks a Cedar policy against the tools that a gateway config describes, with Cedar's validator in strict mode. A
  * rule that reads an argument the tool's inputSchema does not have, or a fact that no lookup gives that tool, is an
  * error. A rule that Cedar finds can never apply, an oauth: id that no call can have, a permit with no condition on a
- * precommitted tool, and a tool that no permit reaches are warnings. A REST tool's inputSchema types its arguments; what the config does not describe (a
- * fact's value, an MCP server's tools, an A2A tool's arguments) is typed from how the rules read it.
+ * precommitted tool, and a tool that no permit reaches are warnings. A REST tool's inputSchema types its arguments;
+ * what the config does not describe (a fact's value, an MCP server's tools, an A2A tool's arguments, a result's
+ * value) is typed from how the rules read it.
  */
 export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFinding[] {
   const out: CheckFinding[] = [];
