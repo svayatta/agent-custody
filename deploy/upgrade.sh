@@ -16,7 +16,8 @@ fi
 compose() { docker compose --profile public "$@"; }
 
 # git replaces a mounted Caddyfile rather than editing it, and the container keeps the file it was started with, so
-# the container is recreated whenever the Caddyfile changes, going forward and going back
+# the container is recreated whenever the Caddyfile changes, going forward and going back. Compose sees any other change
+# of the proxy itself, such as a new image, and recreates the container for it
 before=$(git hash-object Caddyfile)
 old_rev=$(git -C .. rev-parse HEAD)
 if [ "$what" = docs ]; then
@@ -28,7 +29,9 @@ else
 fi
 after=$(git hash-object Caddyfile)
 echo "checkout: $(git -C .. rev-parse --short HEAD)"
-recreate_caddy() { compose up -d --force-recreate --no-deps caddy; }
+apply_caddy() {
+  if [ "$after" = "$before" ]; then compose up -d --no-deps caddy; else compose up -d --force-recreate --no-deps caddy; fi
+}
 caddy_up() {
   for _ in $(seq 6); do
     compose ps --format '{{.Status}}' caddy | grep -q '^Up' && return 0
@@ -38,7 +41,7 @@ caddy_up() {
 }
 
 if [ "$what" = docs ]; then
-  [ "$after" = "$before" ] || recreate_caddy
+  apply_caddy
 else
   ./backup.sh --local
   old=$(sed -n 's/^AGENT_CUSTODY_VERSION=//p' .env)
@@ -50,9 +53,9 @@ else
     done
     return 1
   }
-  # the new proxy file first, then the services, then both checked; any failure rolls the version and the checkout back
+  # the new proxy first, then the services, then both checked; any failure rolls the version and the checkout back
   upgrade() {
-    [ "$after" = "$before" ] || recreate_caddy || return 1
+    apply_caddy || return 1
     compose pull -q log signer portal || return 1
     compose up -d log signer portal || return 1
     healthy || return 1
@@ -64,7 +67,7 @@ else
     echo "upgrade.sh: $what did not come up healthy; going back to $old" >&2
     set_version "$old"
     git -C .. checkout -q --detach "$old_rev"
-    [ "$(git hash-object Caddyfile)" = "$after" ] || recreate_caddy || echo "upgrade.sh: the proxy did not restart on the old Caddyfile; look at the host" >&2
+    apply_caddy || echo "upgrade.sh: the proxy did not go back to $old; look at the host" >&2
     compose up -d log signer portal
     healthy || echo "upgrade.sh: $old is not healthy either; look at the host" >&2
     exit 1

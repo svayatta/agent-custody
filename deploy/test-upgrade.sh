@@ -1,7 +1,8 @@
 #!/bin/sh
 # Tests upgrade.sh against a throwaway repository with a stand-in docker: a version deploy checks out the release tag
-# and not the unreleased commits after it, "docs" returns to main, and an unhealthy version puts the previous version
-# and its checkout back. Needs git and GNU sed (the host's upgrade.sh uses `sed -i`). Run: ./test-upgrade.sh
+# and not the unreleased commits after it, "docs" returns to main, an unhealthy version puts the previous version
+# and its checkout back, and the proxy follows the release's compose file also when the Caddyfile is the same. Needs
+# git and GNU sed (the host's upgrade.sh uses `sed -i`). Run: ./test-upgrade.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -28,7 +29,9 @@ case "$*" in
 esac
 exit 0
 STUB
-chmod +x "$work/bin/docker"
+# the stand-in answers at once, so the waits between the health checks only cost time
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/sleep"
+chmod +x "$work/bin/docker" "$work/bin/sleep"
 
 cd "$work/host"
 git_ checkout -q -b main
@@ -69,4 +72,20 @@ printf 'AGENT_CUSTODY_VERSION=0.7.0\n' > .env
 if STUB_CADDY_FAIL=1 ./upgrade.sh 0.8.0 > "$work/out4" 2>&1; then fail "a proxy that did not start reported success"; fi
 [ "$(git -C .. rev-parse HEAD)" = "$tip" ] || fail "the failed proxy start did not roll the checkout back"
 grep -q '^AGENT_CUSTODY_VERSION=0.7.0$' .env || fail "the failed proxy start did not roll the version back"
+# a release with the same Caddyfile and, say, a new proxy image: compose is asked to bring the proxy to the release's
+# compose file, and back to the old one when the version is not healthy, without forcing a restart in either case
+proxy_ups() { grep -c -- "up -d --no-deps caddy$" "$STUB_LOG" || true; }
+git_ checkout -q v0.8.0
+echo "patched" > marker && git_ add -A && git_ commit -q -m "release 0.8.1 files" && git_ tag v0.8.1 && git_ push -q origin v0.8.1
+git_ checkout -q v0.8.0
+printf 'AGENT_CUSTODY_VERSION=0.8.0\n' > .env
+: > "$STUB_LOG"
+if STUB_HEALTHY=0 ./upgrade.sh 0.8.1 > "$work/out5" 2>&1; then fail "an unhealthy version with the same Caddyfile reported success"; fi
+[ "$(git -C .. rev-parse HEAD)" = "$released" ] || fail "the rollback to the same Caddyfile did not restore the checkout"
+[ "$(proxy_ups)" = 2 ] || fail "the proxy was brought to the compose file $(proxy_ups) times, not on the way forward and back"
+: > "$STUB_LOG"
+./upgrade.sh 0.8.1 > "$work/out6" 2>&1 || { cat "$work/out6" >&2; fail "a version with the same Caddyfile failed"; }
+[ "$(cat marker)" = patched ] || fail "the files of 0.8.1 are not the ones on disk"
+[ "$(proxy_ups)" = 1 ] || fail "a new proxy image would not be applied: the Caddyfile is the same"
+[ "$(recreates)" = 0 ] || fail "the proxy was forced to restart for the same Caddyfile"
 echo "test-upgrade: ok"
