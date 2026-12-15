@@ -22,6 +22,7 @@ import { createSdkIssuer } from "../src/sdk/index.ts";
 import { hecEvent } from "../src/splunk.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
 import { buildFixture, buildSdkFixture } from "../scripts/fixture.ts";
+import { startAuthzen } from "../scripts/fake-authzen.ts";
 import { buildDoorFixture, startOrigin } from "../scripts/door-fixture.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { createDelegation } from "../src/delegation.ts";
@@ -250,14 +251,16 @@ describe("the canary", () => {
     // the second gateway's log refuses authorizations; it keeps its own log file and receipts, as two writers of one log would not
     const withheldDir = join(fx.dir, "receipts-withheld");
     const withheldLogFile = join(fx.dir, "log-withheld.jsonl");
-    writeFileSync(join(fx.dir, "gateway-withheld.json"), JSON.stringify({ ...cfg, receiptsDir: "receipts-withheld", logFile: "log-withheld.jsonl" }));
+    // it also counts calls, and its agent limit lets one call through: the receipts carry the counts, and the next call is refused by the limit
+    writeFileSync(join(fx.dir, "gateway-withheld.json"), JSON.stringify({ ...cfg, receiptsDir: "receipts-withheld", logFile: "log-withheld.jsonl", rateLimits: { agent: { minute: 1 } } }));
     const gwWithheld = await createGateway(loadConfig(join(fx.dir, "gateway-withheld.json")), { exporter: exports.exporter, log: withheldLog(fileLog(withheldLogFile, loadPrivateKey(join(fx.dir, "keys", "gateway.key")))) });
     try {
       const calls = await everyGatewayPath(gw, gwWithheld);
+      calls.push({ name: "rate limited", result: await gwWithheld.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, account_ref: CANARY, amount: 2500 } }) });
       const statuses: Record<string, string> = {};
       for (const { name, result } of calls) {
         const id = String(result._meta![RECEIPT_META_KEY]);
-        const own = name === "withheld" ? { receiptsDir: withheldDir, logFile: withheldLogFile } : { receiptsDir: fx.receiptsDir, logFile: fx.logFile };
+        const own = name === "withheld" || name === "rate limited" ? { receiptsDir: withheldDir, logFile: withheldLogFile } : { receiptsDir: fx.receiptsDir, logFile: fx.logFile };
         const bundle = JSON.parse(readFileSync(join(own.receiptsDir, `${id}.json`), "utf8")) as ReceiptBundle;
         const p = decode(bundle).predicate;
         statuses[name] = p.execution.status;
@@ -269,7 +272,8 @@ describe("the canary", () => {
         if (p.execution.status === "denied" || p.execution.status === "withheld") expect(formatReport(v)).toMatch(/: \(reason withheld under the capture rule\)/);
         expect(p.tool.name).toBe(TOOLS[name] ?? "stripe.refund");
       }
-      expect(statuses).toEqual({ executed: "executed", failed: "failed", thrown: "error", denied: "denied", "lookup isError": "denied", "lookup throws": "denied", "out of scope": "denied", withheld: "withheld" });
+      expect(statuses).toEqual({ executed: "executed", failed: "failed", thrown: "error", denied: "denied", "lookup isError": "denied", "lookup throws": "denied", "out of scope": "denied", withheld: "withheld", "rate limited": "denied" });
+      expect((calls.at(-1)!.result as { content: { text: string }[] }).content[0]!.text).toContain("rate limit rateLimits.agent.minute is 1");
       expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
       expect(onDisk(withheldDir, withheldLogFile), "a file on disk carries the canary").not.toContain(CANARY);
       expect(exports.seen.join("\n"), "an export carries the canary").not.toContain(CANARY);
@@ -287,6 +291,61 @@ describe("the canary", () => {
       await gw.close();
       await gwWithheld.close();
     }
+  });
+
+  it("a result the policy keeps from the agent, whole or in part, reaches nothing in clear where the rule leaves results in clear: statement, authorization, files, log, exporters", async () => {
+    // the arguments are withheld and the results are not: only the decision on the result keeps the canary out
+    const run = async (resultPolicy?: Record<string, unknown>) => {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-result-policy-")));
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.upstream.args[2] = resolve(import.meta.dirname, "..", "scripts", "fake-canary.ts");
+      cfg.precommit = ["stripe.refund"];
+      cfg.capture = { "*": { args: { mode: "digest" }, result: { mode: "clear" } } };
+      // a tool a fact looks up cannot have a decision on its result
+      cfg.facts = [];
+      if (resultPolicy) cfg.resultPolicy = resultPolicy;
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      writeFileSync(join(fx.dir, "policy.cedar"), 'permit(principal, action, resource);\nforbid(principal, action, resource) when { context has result && context.result.value has said };\n');
+      const exports = keepExports();
+      const gw = await createGateway(loadConfig(fx.configFile), { exporter: exports.exporter });
+      try {
+        const calls = [
+          // redacted: what is left reaches the agent; the canary that is left is in a field's name
+          await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: CANARY } }),
+          // withheld, executed and failed, after a precommit
+          await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, amount: 2500 } }),
+          await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, amount: 2500, reason: "error" } }),
+        ];
+        return { fx, calls, exports };
+      } finally {
+        await gw.close();
+      }
+    };
+    const control = await run();
+    expect(onDisk(control.fx.receiptsDir, control.fx.logFile), "the control finds the canary: the results are in clear").toContain(CANARY);
+    const { fx, calls, exports } = await run({ "customer.lookup": { redact: ["said", "id", "email"] }, "stripe.refund": {} });
+    const outcomes: string[] = [];
+    const consumed: unknown[] = [];
+    for (const result of calls) {
+      const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+      const p = decode(bundle).predicate;
+      outcomes.push(`${p.execution.status}/${p.resultPolicy?.outcome}`);
+      consumed.push(p.consumed?.factIds);
+      expect(bundleText(bundle), `${p.tool.name}: the receipt carries the canary`).not.toContain(CANARY);
+      const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
+      expect(v.ok, formatReport(v)).toBe(true);
+      expect(formatReport(v)).not.toContain(CANARY);
+    }
+    expect(outcomes).toEqual(["executed/redacted", "executed/withheld", "failed/withheld"]);
+    // the upstream says each answer served a fact; the agent got none of the facts whole, so none counts as consumed
+    expect(consumed).toEqual([[], [], []]);
+    expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
+    expect(decodeAll(exports.seen.join("\n")), "an export carries the canary").not.toContain(CANARY);
+    expect(exports.seen).toHaveLength(calls.length * 3);
+    // the agent got the redacted answer, with no upstream metadata, and two refusals that name no value
+    expect(JSON.stringify(calls[0]!.content)).not.toContain('\\"said\\"');
+    expect(Object.keys(calls[0]!._meta!)).toEqual([RECEIPT_META_KEY]);
+    for (const refusal of calls.slice(1)) expect(JSON.stringify(refusal)).not.toContain(CANARY);
   });
 
   it("beside a result the rule leaves in clear, an upstream envelope that copies a withheld argument into any field of its own is withheld, in either mode; the plain one stays and verifies", async () => {
@@ -419,6 +478,53 @@ describe("the canary", () => {
       expect(exports.seen.join("\n")).toContain(CANARY);
     } finally {
       await gw.close();
+    }
+  });
+
+  it("under one private rule, an AuthZEN service's answer that repeats the secret reaches nothing in clear: allowed, refused, unanswered; the control finds it", async () => {
+    for (const rule of [{ "*": { args: { mode: "digest", clear: ["amount"] } } }, undefined]) {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-authzen-")));
+      const service = writeKeyPair(generateKeyPair(), join(fx.dir, "keys"), "authzen");
+      const svc = await startAuthzen({ key: loadPrivateKey(service.keyFile) });
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.upstream.args[2] = resolve(import.meta.dirname, "..", "scripts", "fake-canary.ts");
+      delete cfg.policyFile;
+      cfg.authzen = { url: svc.url, keyFile: "keys/authzen.pub" };
+      cfg.precommit = ["stripe.refund"];
+      if (rule) cfg.capture = rule;
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      const exports = keepExports();
+      const gw = await createGateway(loadConfig(fx.configFile), { exporter: exports.exporter });
+      try {
+        const results = [];
+        // allowed; refused, with an answer that names the customer; and unanswered
+        for (const [amount, mode] of [[2500, "answer"], [5_000_000, "answer"], [2500, "error"]] as const) {
+          svc.mode = mode;
+          results.push(await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: CANARY, amount } }));
+        }
+        const predicates = results.map((r) => {
+          const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+          const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], upstreamKeys: [loadPublicKey(fx.upstreamPub)], policyKeys: [loadPublicKey(service.pubFile)], logFile: fx.logFile });
+          expect(v.ok, formatReport(v)).toBe(true);
+          if (rule) {
+            expect(bundleText(bundle), "the receipt carries the canary").not.toContain(CANARY);
+            expect(formatReport(v), "the report carries the canary").not.toContain(CANARY);
+          }
+          return decode(bundle).predicate;
+        });
+        expect(predicates.map((p) => [p.execution.status, p.policy!.provenance])).toEqual([["executed", "attested"], ["denied", "attested"], ["denied", "observed"]]);
+        if (rule) {
+          // the answer, the request's digest, and the signature are withheld whole: the service wrote the answer, and the digest is over the arguments
+          for (const p of predicates) expect(isCommitment(p.policy!.authzen), p.execution.status).toBe(true);
+          expect(onDisk(fx.receiptsDir, fx.logFile), "a file on disk carries the canary").not.toContain(CANARY);
+          expect(exports.seen.join("\n"), "an export carries the canary").not.toContain(CANARY);
+        } else {
+          expect(JSON.stringify(predicates[1]!.policy!.authzen)).toContain(CANARY);
+        }
+      } finally {
+        await gw.close();
+        await svc.close();
+      }
     }
   });
 

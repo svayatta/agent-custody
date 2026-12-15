@@ -164,9 +164,40 @@ const FactSchema = strict({
   optional: z.boolean().default(false),
 });
 
+type CaptureRuleConfig = z.infer<typeof CaptureSchema>[string];
+const ownRule = (capture: Record<string, CaptureRuleConfig> | undefined, tool: string) => (capture && Object.hasOwn(capture, tool) ? capture[tool] : undefined);
+const privateRule = (rule: CaptureRuleConfig | undefined) => !!rule && [rule.args, rule.result, rule.facts].some((side) => !!side && side.mode !== "clear");
+
+/** The client secret goes to these URLs: https, or http to this host only (a local IdP, a test). */
+const idpUrl = z.string().url().refine((u) => {
+  const url = new URL(u);
+  return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+}, { message: "an IdP URL is https, or http to localhost" });
+/** The enterprise IdP that approvers answer through, by OpenID CIBA in poll mode. */
+const ApprovalIdpSchema = strict({
+  /** the IdP's issuer, as its ID tokens name it */
+  issuer: z.string().min(1),
+  /** the endpoints, from the IdP's discovery document */
+  backchannelEndpoint: idpUrl,
+  tokenEndpoint: idpUrl,
+  jwksUri: idpUrl,
+  clientId: z.string().min(1),
+  /** the environment variable holding the client secret; the gateway authenticates with client_secret_basic */
+  clientSecretEnv: z.string().min(1),
+  /** where the request carries the action digest: RFC 9396 authorization_details, where the IdP supports them, or binding_message */
+  binding: z.enum(["authorization_details", "binding_message"]),
+  /** the authorization_details type that the IdP knows; default "agent_custody_action" */
+  authorizationDetailsType: z.string().min(1).optional(),
+  /** how long a call is held for the approver's answer; default 50 */
+  holdSeconds: z.number().int().positive().max(600).optional(),
+  /** how many calls may be held for the IdP's answer at once; a call past it is refused without asking; default 5 */
+  maxPending: z.number().int().positive().max(100).optional(),
+});
+
 /** Signed human approvals are independent of Cedar: an approving artifact binds the whole call and is used once. */
 const ApprovalsSchema = strict({
-  trustedKeys: z.array(z.string().min(1)).min(1),
+  /** the approvers' public keys; needed when a tool rule takes signed approvals */
+  trustedKeys: z.array(z.string().min(1)).default([]),
   usedDir: z.string().min(1),
   /** The longest lifetime (expiresAt minus issuedAt) that the gateway accepts. The signer chooses the expiry, and this caps it. Default: 3600. */
   maxLifetimeSeconds: z.number().int().positive().optional(),
@@ -175,13 +206,22 @@ const ApprovalsSchema = strict({
    * signs with `agent-custody approvals approve`; the same call sent again then takes the signed envelope from it.
    */
   requests: strict({ dir: z.string().min(1) }).optional(),
+  /** The IdP that the tool rules with `idp` ask through. */
+  idp: ApprovalIdpSchema.optional(),
   tools: z.array(strict({
     tool: z.string().min(1),
     minApprovers: z.union([z.literal(1), z.literal(2)]).default(1),
     /** Argument names carrying these values; omitted names default to amount, currency, and beneficiary. */
     fields: strict({ amount: z.string().min(1).optional(), currency: z.string().min(1).optional(), beneficiary: z.string().min(1).optional() }).optional(),
+    /**
+     * Hold the call and ask this approver (the IdP's `login_hint`) through `approvals.idp`, in place of a signed approval.
+     * With `subject`, only a token whose `sub` is this subject approves.
+     */
+    idp: strict({ approver: z.string().min(1), subject: z.string().min(1).optional() }).optional(),
   })).min(1).refine((tools) => new Set(tools.map((t) => t.tool)).size === tools.length, { message: "approval tool names must be unique" }),
-});
+}).refine((a) => a.tools.every((t) => t.idp) || a.trustedKeys.length > 0, { message: "trustedKeys needs a key for a tool rule that takes signed approvals", path: ["trustedKeys"] })
+  .refine((a) => !a.tools.some((t) => t.idp) || !!a.idp, { message: "a tool rule with idp needs approvals.idp", path: ["idp"] })
+  .refine((a) => a.tools.every((t) => !t.idp || t.minApprovers === 1), { message: "an approval through the IdP has one approver: minApprovers is 1", path: ["tools"] });
 /** Amounts and limits are integer minor units; one budget is shared by every principal and agent on this database. */
 const OperationBudgetSchema = strict({ id: z.string().min(1).max(128), currency: z.string().regex(/^[A-Z]{3}$/), limit: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) });
 const OperationReconcileSchema = strict({
@@ -228,6 +268,10 @@ const OperationsSchema = strict({
 });
 export type OperationsConfig = z.infer<typeof OperationsSchema>;
 export type OperationToolConfig = z.infer<typeof OperationToolSchema>;
+/** The most calls in the last 10 seconds (`burst`), 60 seconds (`minute`), and 24 hours (`day`), the call itself included. */
+const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), minute: z.number().int().positive().optional(), day: z.number().int().positive().optional() })
+  .refine((limit) => limit.burst !== undefined || limit.minute !== undefined || limit.day !== undefined, { message: "a rate limit names at least one of burst, minute, and day" });
+export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
 /** What strict mode refuses in a config, whether or not it is on: an empty list means the config can run strict. */
 export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOnly?: boolean | undefined; keys?: string[] | undefined } | undefined }): string[] {
@@ -282,6 +326,23 @@ export const GatewayConfigSchema = strict({
   /** the one grant a stdio gateway serves; over HTTP each connection presents its own, and this is not needed */
   grantFile: z.string().optional(),
   trustedPrincipalKeys: z.array(z.string()).min(1),
+  /**
+   * over HTTP, the origins of the browser pages the gateway serves, e.g. ["https://app.example.com"]. A request with any
+   * other Origin header gets 403, and with none listed so does every request that has one. A request without Origin is served
+   */
+  allowedOrigins: z.array(z.string().refine((o) => {
+    try {
+      const u = new URL(o);
+      return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password && u.pathname === "/" && !u.search && !u.hash;
+    } catch {
+      return false;
+    }
+  }, { message: "an origin is http or https, a host, and a port if it is not the default, with no path, query, or credentials" }).transform((o) => new URL(o).origin)).optional(),
+  /**
+   * over HTTP, the Host values the gateway serves, each host or host:port (e.g. "gateway.example.com"), checked on any bind.
+   * Without it, the Host is checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the gateway's port are served
+   */
+  allowedHosts: z.array(z.string().refine((h) => /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) && URL.canParse(`http://${h}`), { message: "a Host is a name or an address, and a port if clients send one, with no scheme, path, wildcard, or spaces" }).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
   /** over HTTP, a connection may present a JWT access token from this authorisation server in place of a grant */
   oauth: OAuthSchema.optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
@@ -294,6 +355,16 @@ export const GatewayConfigSchema = strict({
     tokenEnv: z.string().min(1).optional(),
     /** milliseconds one decision may take before the call is denied; default 2000 */
     timeoutMs: z.number().int().positive().optional(),
+  }).optional(),
+  /** an OpenID AuthZEN service that decides each call instead of a local file, asked at its access evaluation endpoint */
+  authzen: strict({
+    /** the access evaluation endpoint, e.g. https://pdp.example.com/access/v1/evaluation */
+    url: z.string().url(),
+    tokenEnv: z.string().min(1).optional(),
+    /** milliseconds one decision may take, the answer included, before the call is denied; default 2000 */
+    timeoutMs: z.number().int().positive().optional(),
+    /** the service's public key file: only an answer it signed for the call counts, and the decision is attested */
+    keyFile: z.string().min(1).optional(),
   }).optional(),
   facts: z.array(FactSchema).default([]),
   /**
@@ -313,12 +384,25 @@ export const GatewayConfigSchema = strict({
   approvals: ApprovalsSchema.optional(),
   /** Durable idempotency, daily budget reservations, and provider reconciliation for financial operations. */
   operations: OperationsSchema.optional(),
+  /**
+   * Counts recent calls by agent and by tool and gives them to the policy as `context.rate`. A call that would take a
+   * count past a limit here is refused before the policy, in every mode. `tools` names a tool, or "*" for each tool
+   * without an entry of its own. With `{}` the gateway counts the calls and refuses none.
+   */
+  rateLimits: strict({ agent: RateLimitSchema.optional(), tools: z.record(z.string().min(1), RateLimitSchema).optional() }).optional(),
   /** a JSON file listing digests of revoked grant envelopes (`agent-custody revoke` appends to it); re-read whenever it changes, checked on every call */
   revokedGrants: z.string().min(1).optional(),
   /** private evidence: what the receipt file carries of each tool's arguments, result, and facts */
   capture: CaptureSchema.optional(),
   /** the environment variable holding the 32-byte key (hex or base64) that encrypts withheld fields in mode encrypted; read at startup, never in the file */
   captureKeyEnv: z.string().min(1).optional(),
+  /**
+   * Per tool: the policy decides a second time, on the upstream's result, before the agent gets it. On a deny the agent
+   * gets an error, or with `redact` the result without the fields at those dot paths, when the policy allows what is left.
+   */
+  resultPolicy: z.record(z.string().min(1), strict({
+    redact: z.array(z.string().min(1).max(512).refine((path) => path.split(".").every((part) => part.length > 0), { message: "a redact path must have nonempty dot-separated parts" })).min(1).optional(),
+  })).optional(),
   /**
    * "enforce" (the default when absent) denies what the policy denies. "observe" forwards every call the grant and required human approval allow and records the
    * decision the policy would have made, with `enforced: false` on the receipt: the way to run a new policy against
@@ -332,13 +416,22 @@ export const GatewayConfigSchema = strict({
   otel: OtelSchema.optional(),
   splunk: SplunkSchema.optional(),
 }).refine(hasOneLog, oneLog).refine((c) => (c.upstream ? 1 : 0) + (c.upstreams ? 1 : 0) === 1, { message: "exactly one of upstream or upstreams is required" })
-  .refine((c) => (c.policyFile ? 1 : 0) + (c.opa ? 1 : 0) === 1, { message: "exactly one of policyFile or opa is required" })
+  .refine((c) => (c.policyFile ? 1 : 0) + (c.opa ? 1 : 0) + (c.authzen ? 1 : 0) === 1, { message: "exactly one of policyFile, opa, or authzen is required" })
   // a key fetched from the log itself proves nothing about a log that is dishonest from the start, so a remote log that
   // gates consequential calls must have its keys pinned in the config (issue #99)
   .refine((c) => !c.log || (!c.precommit.length && !c.operations) || !!c.log.keys?.length, { message: "precommit with a remote log needs log.keys: the log's public key files, pinned, to check its answer before a consequential call is forwarded" })
   .superRefine((c, ctx) => { if (c.strict) for (const message of strictRefusals(c)) ctx.addIssue({ code: "custom", path: ["strict"], message }); })
   .refine((c) => !c.requirePrecommit || !c.log || c.precommit.length > 0 || !!c.strict, { message: "requirePrecommit is set and precommit is empty: name the consequential tools in precommit, or [\"*\"]" })
-  .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" });
+  .refine((c) => !c.operations || !c.facts.some((fact) => c.operations!.tools.some((tool) => tool.tool === fact.tool)), { message: "a fact lookup cannot invoke a financial operation tool" })
+  // a retry of a financial operation answers with the stored result, which no decision on the result would see
+  .refine((c) => !c.operations || !c.operations.tools.some((tool) => c.resultPolicy && Object.hasOwn(c.resultPolicy, tool.tool)), { message: "resultPolicy cannot name a financial operation tool: a retry answers with the stored result" })
+  .refine((c) => !c.authzen || !Object.keys(c.resultPolicy ?? {}).length, { message: "resultPolicy needs policyFile or opa: an AuthZEN service decides the call, and the gateway does not ask it about the result" })
+  // a fact lookup's answer goes into the policy's context and the receipt's facts, where no decision on the result sees it
+  .superRefine((c, ctx) => {
+    for (const fact of c.facts) if (c.resultPolicy && Object.hasOwn(c.resultPolicy, fact.tool)) ctx.addIssue({ code: "custom", path: ["resultPolicy", fact.tool], message: `fact "${fact.name}" looks up ${fact.tool}: its answers reach receipts as a fact, which no decision on the result sees; use a capture rule to keep them out of receipts` });
+  })
+  // the IdP's token carries the action's digest unsalted, which would confirm a guess of withheld arguments
+  .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 export type FactConfig = z.infer<typeof FactSchema>;
 
@@ -353,6 +446,7 @@ export function loadConfig(path: string): GatewayConfig {
     ...(cfg.grantFile ? { grantFile: r(cfg.grantFile) } : {}),
     trustedPrincipalKeys: cfg.trustedPrincipalKeys.map(r),
     ...(cfg.policyFile ? { policyFile: r(cfg.policyFile) } : {}),
+    ...(cfg.authzen?.keyFile ? { authzen: { ...cfg.authzen, keyFile: r(cfg.authzen.keyFile) } } : {}),
     receiptsDir: r(cfg.receiptsDir),
     ...(cfg.logFile ? { logFile: r(cfg.logFile) } : {}),
     ...(cfg.log?.keys ? { log: { ...cfg.log, keys: cfg.log.keys.map(r) } } : {}),

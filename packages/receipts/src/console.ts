@@ -55,8 +55,9 @@ class HttpError extends Error {
   }
 }
 
-/** The console edits Cedar files. A Rego file is edited where it lives, and an OPA server's policy in its bundles. */
+/** The console edits Cedar files. A Rego file is edited where it lives, an OPA server's policy in its bundles, and an AuthZEN service's where the service keeps it. */
 function cedarPolicyFile(cfg: GatewayConfig): string {
+  if (cfg.authzen) throw new HttpError(409, `this gateway asks the AuthZEN service at ${cfg.authzen.url} for its decisions; edit the policy in that service`);
   if (!cfg.policyFile) throw new HttpError(409, `this gateway asks the OPA server at ${cfg.opa?.url} for its decisions; edit the policy in the server's bundles`);
   if (isRegoFile(cfg.policyFile)) throw new HttpError(409, `${basename(cfg.policyFile)} is a Rego policy; the console edits Cedar policies only, so edit it in place and the gateway compiles it on its next call`);
   return cfg.policyFile;
@@ -135,7 +136,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   };
 
   /** the keys the console verifies receipts with: the gateway's own public key and the trusted principals' */
-  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; problems: string[] } => {
+  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; problems: string[] } => {
     const problems: string[] = [];
     const issuerKeys: PublicKeyRef[] = [];
     try {
@@ -154,7 +155,16 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
         problems.push(`${f}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    return { issuerKeys, principalKeys, problems };
+    // the AuthZEN service's key, for its signed decisions only: as an upstream key it would also be asked to check the results that an upstream signed
+    const policyKeys: PublicKeyRef[] = [];
+    if (cfg.authzen?.keyFile) {
+      try {
+        policyKeys.push(loadPublicKey(cfg.authzen.keyFile));
+      } catch (e) {
+        problems.push(`${cfg.authzen.keyFile}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { issuerKeys, principalKeys, policyKeys, problems };
   };
 
   const revokedList = (cfg: GatewayConfig): string[] => {
@@ -175,6 +185,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   const verifyOptionsFor = (cfg: GatewayConfig, keys: ReturnType<typeof keysOf>) => ({
     issuerKeys: keys.issuerKeys,
     principalKeys: keys.principalKeys,
+    ...(keys.policyKeys.length ? { policyKeys: keys.policyKeys } : {}),
     ...(cfg.logFile && existsSync(cfg.logFile) ? { logFile: cfg.logFile } : {}),
   });
 
@@ -354,7 +365,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
           unchanged: report.unchanged,
           reconciliations: report.reconciliations,
           complete: report.complete,
-          changes: report.changes.slice(0, 200).map((c) => ({ receiptId: c.receiptId, tool: c.tool, from: c.previous.decision, to: c.proposed.decision })),
+          changes: report.changes.slice(0, 200).map((c) => ({ receiptId: c.receiptId, tool: c.phase ? `${c.tool} (${c.phase})` : c.tool, from: c.previous.decision, to: c.proposed.decision })),
           changeCount: report.changes.length,
           skipped: report.skipped.slice(0, 50),
         },

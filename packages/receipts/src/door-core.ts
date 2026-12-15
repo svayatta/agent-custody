@@ -182,6 +182,8 @@ export interface RateTrackerLimits {
 
 export interface RateTracker {
   hit(source: string): { burst: number; minute: number };
+  /** the arrivals from `source` in each window now, recording none: what `hit` would return, less the arrival it records */
+  count(source: string): { burst: number; minute: number };
   /** sources kept now */
   size(): number;
   /** stops the sweep */
@@ -220,16 +222,20 @@ export function createRateTracker(now: () => number = () => performance.now(), l
   };
   const timer = limits.sweepTimer === false ? undefined : setInterval(sweep, RATE_MINUTE_MS);
   timer?.unref();
+  const keyOf = (source: string) => (source.length > maxKeyLength ? `sha256:${sha256Hex(source)}` : source);
+  const advance = (s: SourceTimes, t: number) => {
+    while (s.times[s.minuteHead]! <= t - RATE_MINUTE_MS) s.minuteHead += 1;
+    if (s.burstHead < s.minuteHead) s.burstHead = s.minuteHead;
+    while (s.times[s.burstHead]! <= t - RATE_BURST_MS) s.burstHead += 1;
+  };
   return {
     hit(source) {
-      const key = source.length > maxKeyLength ? `sha256:${sha256Hex(source)}` : source;
+      const key = keyOf(source);
       const t = clock();
       if (!timer && t - swept >= RATE_MINUTE_MS) sweep();
       const s = seen.get(key) ?? { times: [], minuteHead: 0, burstHead: 0 };
       s.times.push(t);
-      while (s.times[s.minuteHead]! <= t - RATE_MINUTE_MS) s.minuteHead += 1;
-      if (s.burstHead < s.minuteHead) s.burstHead = s.minuteHead;
-      while (s.times[s.burstHead]! <= t - RATE_BURST_MS) s.burstHead += 1;
+      advance(s, t);
       if (s.minuteHead > 64 && s.minuteHead * 2 > s.times.length) {
         s.times = s.times.slice(s.minuteHead);
         s.burstHead -= s.minuteHead;
@@ -239,6 +245,12 @@ export function createRateTracker(now: () => number = () => performance.now(), l
       seen.set(key, s);
       if (seen.size > maxSources) sweep();
       while (seen.size > maxSources) seen.delete(seen.keys().next().value!);
+      return { burst: s.times.length - s.burstHead, minute: s.times.length - s.minuteHead };
+    },
+    count(source) {
+      const s = seen.get(keyOf(source));
+      if (!s) return { burst: 0, minute: 0 };
+      advance(s, clock());
       return { burst: s.times.length - s.burstHead, minute: s.times.length - s.minuteHead };
     },
     size: () => seen.size,

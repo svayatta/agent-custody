@@ -24,7 +24,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 RECEIPT_PREDICATE = "https://agent-custody.dev/receipt/v0.2"
@@ -480,6 +481,7 @@ STRUCTURAL_IN = {
     "model": {"provenance"},
     "operation": {"idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"},
     "reconciliation": {"original", "lookup"},
+    "resultPolicy": {"decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"},
 }
 
 
@@ -491,6 +493,8 @@ def _structural_path(path: list[str]) -> bool:
         or (head == "facts" and (len(path) <= 2 or path[2] in ("tool", "provenance")))
         or (head == "execution" and len(path) >= 2 and path[1] == "upstream" and (len(path) == 2 or path[2] == "provider"))
         or (head == "execution" and len(path) >= 3 and path[1] == "result" and path[2] == "isError")
+        # inside a redaction, only the removed values may be withheld
+        or (head == "resultPolicy" and len(path) >= 2 and path[1] == "redaction" and not (len(path) >= 4 and path[2] == "fields"))
     )
 
 
@@ -560,7 +564,10 @@ class Trust:
     approval: list[PublicKey] = field(default_factory=list)
     upstream: list[PublicKey] = field(default_factory=list)
     log: list[PublicKey] = field(default_factory=list)
+    policy: list[PublicKey] = field(default_factory=list)
     provider_secrets: dict = field(default_factory=dict)
+    # the IdP trusted to attest approvals: {"issuer": ..., "keys": [the JWKs of its JWKS], "clientId": ... (optional, a pin)}
+    idp: Optional[dict] = None
 
 
 # Structure
@@ -640,6 +647,15 @@ def _structural(statement: Any) -> str:
         r = p["reconciliation"]
         if not (isinstance(r, dict) and isinstance(r.get("original"), dict) and isinstance(r.get("lookup"), dict)):
             return "reconciliation has no original and lookup"
+    if "resultPolicy" in p:
+        r = p["resultPolicy"]
+        if not isinstance(r, dict) or r.get("decision") not in ("allow", "deny") or not isinstance(r.get("reasons"), list) or not _is_str(r.get("policyDigest")):
+            return "resultPolicy is not a decision on the result"
+        if ("enforced" in r and not isinstance(r["enforced"], bool)) or r.get("provenance") != "observed" or r.get("outcome") not in ("delivered", "withheld", "redacted"):
+            return "resultPolicy is not a decision on the result"
+        x = r.get("redaction")
+        if "redaction" in r and not (isinstance(x, dict) and isinstance(x.get("fields"), dict) and x.get("decision") == "allow" and isinstance(x.get("reasons"), list) and _is_str(x.get("policyDigest"))):
+            return "resultPolicy.redaction is not a redaction"
     return ""
 
 
@@ -678,6 +694,21 @@ def _approval_record_fault(a: Any) -> str:
         return "approval provenance is not observed"
     if "fields" in a and not (isinstance(a["fields"], dict) and all(k in ACTION_FIELDS and _is_str(v) and v for k, v in a["fields"].items())):
         return "approval fields is not a map of names"
+    if "idp" in a:
+        i = a["idp"]
+        if not (
+            isinstance(i, dict)
+            and i.get("attestedBy") == "idp-key"
+            and all(_is_str(i.get(k)) and i[k] for k in ("issuer", "clientId", "approver"))
+            and ("subject" not in i or (_is_str(i["subject"]) and i["subject"]))
+            and i.get("binding") in ("authorization_details", "binding_message")
+            and _is_str(i.get("actionDigest"))
+            and HEX64.fullmatch(i["actionDigest"])
+            and ("token" not in i or _is_str(i["token"]))
+        ):
+            return "approval idp is not an IdP approval record"
+        if "envelope" in a:
+            return "an approval the IdP attested carries no approval envelope"
     return ""
 
 
@@ -941,6 +972,7 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         _approval_checks(p, trust, add, forwarded, approval_withheld, args_withheld)
     _digest_checks(statement, paths, add)
     _fact_attestation_checks(p, paths, trust, add)
+    _policy_attestation_check(p, paths, trust, add)
     _upstream_checks(p, paths, trust, add)
 
     policy = p.get("policy")
@@ -954,6 +986,44 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
             consistent, detail = status != "denied", "observe mode, not enforced"
         add("policy decision consistent with execution", consistent, f"{detail}, {status}")
         add("no policy errors on an allow", decision != "allow" or not policy.get("errors"))
+
+    decided = p.get("resultPolicy")
+    if isinstance(decided, dict):
+        # A result is decided on only once the call ran. The agent got the result on an allow, or on a deny that observe
+        # mode did not enforce; an enforced deny withheld it, or removed at least one field before the policy allowed the rest.
+        outcome, enforced = decided["outcome"], decided.get("enforced", True)
+        removed = len(decided["redaction"]["fields"]) if "redaction" in decided else 0
+        errors = is_commitment(decided.get("errors")) or (isinstance(decided.get("errors"), list) and len(decided["errors"]) > 0)
+        if outcome == "delivered":
+            consistent = "redaction" not in decided and (not errors if decided["decision"] == "allow" else enforced is False)
+        else:
+            consistent = decided["decision"] == "deny" and enforced is not False and ("redaction" not in decided if outcome == "withheld" else removed > 0)
+        add("result decision consistent with outcome", status in ("executed", "failed") and consistent, f"{decided['decision']} -> {outcome}, {status}")
+        # What the agent did not get is a commitment the note names, never in clear: the result but for its error flag, what
+        # the upstream wrote beside it but for the provider's name, the decision's error text, and each removed field.
+        if outcome in ("withheld", "redacted"):
+
+            def committed(path: list) -> bool:
+                value: Any = p
+                for key in path:
+                    value = value.get(key) if isinstance(value, dict) else None
+                return path in paths and is_commitment(value)
+
+            res = p["execution"].get("result")
+            upstream = p["execution"].get("upstream")
+            in_clear: list = []
+            if not committed(["execution", "result"]):
+                if isinstance(res, dict):
+                    in_clear += [f"execution.result.{k}" for k, v in res.items() if (not isinstance(v, bool) if k == "isError" else not committed(["execution", "result", k]))]
+                else:
+                    in_clear.append("execution.result")
+            if isinstance(upstream, dict):
+                in_clear += [f"execution.upstream.{k}" for k in upstream if k != "provider" and not committed(["execution", "upstream", k])]
+            if not (decided.get("errors") == [] or committed(["resultPolicy", "errors"])):
+                in_clear.append("resultPolicy.errors")
+            if "redaction" in decided:
+                in_clear += [f"resultPolicy.redaction.fields.{f}" for f in decided["redaction"]["fields"] if not committed(["resultPolicy", "redaction", "fields", f])]
+            add("result kept from the agent is withheld", not in_clear, f"in clear: {', '.join(in_clear)}" if in_clear else f"the result{f' and {removed} removed field(s)' if removed else ''} committed")
 
     if "operation" in p:
         _operation_checks(p, kind, status, reconciliation, add)
@@ -1107,6 +1177,9 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
     if not forwarded:
         add("approval consistent with execution", True, f"a refusal ({p['execution']['status']}) records the approval without endorsing it")
         return
+    if "idp" in a:
+        _idp_approval_checks(p, trust, add, args_withheld)
+        return
 
     payload = None
     if envelope_withheld:
@@ -1142,6 +1215,171 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
         and parse_instant(p.get("timestamp")) is not None
         and parse_instant(p["timestamp"]) <= checked
         and len(set(ids)) == len(ids) >= a["requiredApprovers"]
+    )
+    add("approval consistent with execution", consistent)
+
+
+# Approvals the enterprise IdP attested: its signed ID token, checked against its keys (RS256 or ES256 only).
+
+IDP_ACTION_TYPE = "application/vnd.agent-custody.approval-action+json"
+IDP_CLOCK_SKEW_SECONDS = 60
+LAST_TIME = 253402300799
+JWS_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _segment(s: Any) -> bool:
+    return isinstance(s, str) and JWS_SEGMENT.fullmatch(s) is not None and len(s) % 4 != 1
+
+
+def _b64url(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _idp_key_usable(k: Any, alg: str, kid: Optional[str]) -> bool:
+    """A key with a small RSA exponent or modulus, or off the P-256 curve, would let a forger sign."""
+    if not isinstance(k, dict) or ("use" in k and k["use"] != "sig") or ("alg" in k and k["alg"] != alg):
+        return False
+    if "key_ops" in k and not (isinstance(k["key_ops"], list) and "verify" in k["key_ops"]):
+        return False
+    if kid is not None and k.get("kid", _MISSING) != kid:
+        return False
+    if alg == "RS256":
+        return k.get("kty") == "RSA" and k.get("e") == "AQAB" and _segment(k.get("n")) and int.from_bytes(_b64url(k["n"]), "big").bit_length() >= 2048
+    return k.get("kty") == "EC" and k.get("crv") == "P-256" and _segment(k.get("x")) and _segment(k.get("y")) and len(_b64url(k["x"])) == 32 and len(_b64url(k["y"])) == 32
+
+
+def _idp_verifies(k: dict, alg: str, data: bytes, sig: bytes) -> bool:
+    big = lambda b: int.from_bytes(b, "big")  # noqa: E731
+    try:
+        if alg == "RS256":
+            rsa.RSAPublicNumbers(big(_b64url(k["e"])), big(_b64url(k["n"]))).public_key().verify(sig, data, padding.PKCS1v15(), hashes.SHA256())
+            return True
+        if len(sig) != 64:
+            return False
+        key = ec.EllipticCurvePublicNumbers(big(_b64url(k["x"])), big(_b64url(k["y"])), ec.SECP256R1()).public_key()
+        key.verify(utils.encode_dss_signature(big(sig[:32]), big(sig[32:])), data, ec.ECDSA(hashes.SHA256()))
+        return True
+    except Exception:
+        return False
+
+
+def _idp_token(record: dict, pin: Optional[dict]) -> tuple[Optional[dict], str, Optional[str], float, float]:
+    """The token's claims when it verifies under the trusted IdP's keys, for its issuer and the pinned client or the record's, else None and the fault; its kid; its window."""
+    if not isinstance(pin, dict):
+        return None, "no IdP is trusted; give its issuer and public keys (--idp-issuer, --idp-keys) to check it", None, 0, 0
+    if record.get("issuer") != pin.get("issuer"):
+        return None, "the approval names another IdP than the trusted one", None, 0, 0
+    if "clientId" in pin and record.get("clientId") != pin["clientId"]:
+        return None, "the approval names another client than the trusted one", None, 0, 0
+    issuer, client, keys = pin["issuer"], pin.get("clientId", record.get("clientId")), pin.get("keys") or []
+    token = record.get("token")
+    try:
+        if not isinstance(token, str):
+            return None, "the IdP approval carries no token", None, 0, 0
+        parts = token.split(".")
+        if len(parts) != 3 or not all(_segment(x) for x in parts):
+            return None, "the IdP token is not a compact JWS", None, 0, 0
+        header = parse_json(_b64url(parts[0]).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("alg") not in ("RS256", "ES256"):
+            return None, "the IdP token is not signed with RS256 or ES256", None, 0, 0
+        if "crit" in header:
+            return None, "the IdP token names critical header parameters", None, 0, 0
+        if "kid" in header and not _is_str(header["kid"]):
+            return None, "the IdP token's kid is not a string", None, 0, 0
+        alg, kid = header["alg"], header.get("kid")
+        data, sig = f"{parts[0]}.{parts[1]}".encode("ascii"), _b64url(parts[2])
+        if not any(_idp_key_usable(k, alg, kid) and _idp_verifies(k, alg, data, sig) for k in keys):
+            return None, "no key of the IdP verifies the token" if keys else "no key of the IdP was given", kid, 0, 0
+        claims = parse_json(_b64url(parts[1]).decode("utf-8"))
+        if not isinstance(claims, dict):
+            return None, "the IdP token's claims are not an object", kid, 0, 0
+        if claims.get("iss") != issuer:
+            return None, "the IdP token names another issuer", kid, 0, 0
+        aud = [claims["aud"]] if _is_str(claims.get("aud")) else claims.get("aud")
+        if not isinstance(aud, list) or client not in aud:
+            return None, "the IdP token's audience is not the gateway's client", kid, 0, 0
+        if len(aud) > 1 and claims.get("azp") != client:
+            return None, "the IdP token has several audiences, and its azp is not the gateway's client", kid, 0, 0
+        if not (_is_str(claims.get("sub")) and claims["sub"]):
+            return None, "the IdP token has no subject", kid, 0, 0
+        iat, exp = claims.get("iat"), claims.get("exp")
+        if not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in (iat, exp)) or not (iat >= 0 and exp > iat and exp <= LAST_TIME):
+            return None, "the IdP token has no valid iat and exp", kid, 0, 0
+        return claims, "", kid, float(iat - IDP_CLOCK_SKEW_SECONDS), float(exp)
+    except Exception:
+        return None, "the IdP token is malformed", None, 0, 0
+
+
+def _approver_is_caller(record: dict, claims: dict, p: dict) -> bool:
+    """The approver is never the caller: neither whom the gateway asked nor the token's subject is the principal or the
+    agent. An access token's oauth: names count as the subject and the client they carry. Mirrors approverIsCaller."""
+    ids = [str(p["principal"].get("id") or ""), str(p["agent"]["id"])]
+    names = {n.lower() for x in ids for n in ((x, x[len("oauth:"):]) if x.startswith("oauth:") else (x,))}
+    return any(_is_str(x) and x.lower() in names for x in (record.get("approver"), claims.get("sub")))
+
+
+def _other_subject(record: dict, claims: dict) -> bool:
+    return "subject" in record and claims.get("sub") != record["subject"]
+
+
+def _idp_binds(a: dict, claims: dict, p: dict) -> tuple[str, bool, str]:
+    """The record names the action of this call, as approvalActionDigest computes it, and the token carries it, or under binding_message names no other."""
+    check = "approval payload binding"
+    args, fields = p["request"]["args"], a.get("fields", {})
+    action = None
+    principal, agent, tool = p["principal"].get("id"), p["agent"]["id"], p["tool"]["name"]
+    if all(_is_str(x) and x for x in (principal, agent, tool)) and isinstance(args, dict):
+        action = {"type": IDP_ACTION_TYPE, "principal": principal, "agent": agent, "tool": tool, "argsDigest": digest(args)}
+        for name in ACTION_FIELDS:
+            source = fields.get(name, name)
+            if source not in args:
+                continue
+            value = args[source]
+            if name == "amount" and (isinstance(value, bool) or not isinstance(value, int) or abs(value) > MAX_SAFE_INTEGER):
+                action = None
+                break
+            if name != "amount" and not (_is_str(value) and value):
+                action = None
+                break
+            action[name] = value
+    if action is None or digest(action) != a["idp"]["actionDigest"]:
+        return check, False, "the IdP approval is for another action"
+    if "authorization_details" not in claims:
+        if a["idp"]["binding"] == "authorization_details":
+            return check, False, "the IdP's token does not carry the action digest that the gateway asked about in authorization_details"
+        return f"{check} not checked", True, "under binding_message the IdP's token does not carry the action digest, so it cannot prove what was approved"
+    details = claims["authorization_details"]
+    carried = isinstance(details, list) and any(isinstance(d, dict) and d.get("actionDigest") == a["idp"]["actionDigest"] for d in details)
+    return check, carried, "the IdP's token carries the action digest" if carried else "the IdP's token names another action"
+
+
+def _idp_approval_checks(p: dict, trust: Trust, add, args_withheld: bool) -> None:
+    a = p["approval"]
+    record = a["idp"]
+    consumed = parse_instant(a.get("consumedAt"))
+    checked = parse_instant(a["checkedAt"])
+    if a["status"] == "approved":
+        claims, fault, kid, issued, expires = _idp_token(record, trust.idp)
+        caller = claims is not None and _approver_is_caller(record, claims, p)
+        other = claims is not None and _other_subject(record, claims)
+        detail = fault or ("the approver is the caller" if caller else "the IdP's token names another subject than the rule's" if other else f"attested by the IdP's key {kid or ''} at {record['issuer']}, not by the approver's own key; {claims['sub']} approved")
+        add("approval signature (IdP key)", claims is not None and not caller and not other, detail)
+        if claims is not None:
+            times = [t for t in (checked, consumed) if t is not None]
+            add("approval valid at forward time", all(issued <= t < expires for t in times))
+            if args_withheld:
+                add("approval payload binding", False, "the arguments are withheld, so the action digest cannot be recomputed")
+            else:
+                add(*_idp_binds(a, claims, p))
+    consistent = (
+        a["status"] == "approved"
+        and consumed is not None
+        and checked is not None
+        and checked <= consumed
+        and parse_instant(p.get("timestamp")) is not None
+        and parse_instant(p["timestamp"]) <= checked
+        and a["approverKeyids"] == []
+        and _is_str(record.get("token"))
     )
     add("approval consistent with execution", consistent)
 
@@ -1228,6 +1466,86 @@ def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
                 and payload.get("contentDigest") == digest(fact.get("value"))
             )
             add(label, ok)
+
+
+def _policy_attestation_check(p: dict, paths: list, trust: Trust, add) -> None:
+    # A decision its service signed (an AuthZEN answer), marked attested by the issuer: the signature binds this receipt
+    # and tool to the digest of the request and to the answer, the request is the one rebuilt from the call the receipt
+    # records, and the answer's decision must be the receipt's.
+    policy = p.get("policy")
+    if not isinstance(policy, dict) or policy.get("provenance") != "attested":
+        return
+    label = "policy signature (policy key)"
+    evidence = policy.get("authzen")
+    env = evidence.get("attestation") if isinstance(evidence, dict) else None
+    answer = evidence.get("answer") if isinstance(evidence, dict) else None
+
+    def hidden(prefix: tuple) -> bool:
+        return any(_under(path, prefix) or _under(list(prefix), tuple(path)) for path in paths)
+
+    if hidden(("policy", "authzen")):
+        add("policy signature not checked", True, "the service's answer is withheld")
+    elif not (_is_envelope(env) and isinstance(answer, dict) and isinstance(evidence.get("requestDigest"), str)):
+        add(label, False, "the decision is marked attested and carries no signed answer, and the capture note does not say it is withheld")
+    elif hidden(("request", "args")) or hidden(("delegation",)) or any(hidden(("facts", name, "value")) for name in p["facts"]):
+        add("policy signature not checked", True, "the call's arguments, facts, or grant are withheld")
+    elif not trust.policy:
+        add(label, False, "the decision is marked attested; give the service's public key to check it")
+    else:
+        payload = dsse_payload(env)
+        decision = answer.get("decision")
+        ok = (
+            env["payloadType"] == UPSTREAM
+            and bool(dsse_first_signer(env, trust.policy))
+            and isinstance(payload, dict)
+            and payload.get("receiptId") == p["receiptId"]
+            and payload.get("tool") == p["tool"]["name"]
+            and payload.get("contentDigest") == digest({"request": evidence["requestDigest"], "answer": answer})
+            and _authzen_asked_about(p, evidence["requestDigest"])
+            and isinstance(decision, bool)
+            and decision == (policy.get("decision") == "allow")
+        )
+        add(label, ok)
+
+
+def _authzen_asked_about(p: dict, request_digest: str) -> bool:
+    """True when request_digest is that of a request the gateway sends for this call (authzenRequest in
+    src/authzen.ts): one per agent of the delegation chain, or one for an access token's client, the last agent's
+    recorded for an allow and a refusing agent's for a deny. Mirrors askedAbout in src/verify.ts."""
+    args = p["request"].get("args") if isinstance(p.get("request"), dict) else None
+    if not isinstance(args, dict):
+        return False
+    if "token" in p and not p.get("delegation"):
+        token = p["token"]
+        if not _is_token_record(token):
+            return False
+        chain: list = ["oauth:" + token["clientId"]]
+        authority: dict = {"token": {"issuer": token["issuer"], "subject": token["subject"], "clientId": token["clientId"], "scopes": token["scopes"]}}
+        principal: Any = "oauth:" + token["subject"]
+    else:
+        delegation = p.get("delegation")
+        env = delegation.get("envelope") if isinstance(delegation, dict) else None
+        grant = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == DELEGATION else None
+        if not isinstance(grant, dict) or _delegation_payload_fault(grant):
+            return False
+        chain = []
+        link: Any = grant
+        while isinstance(link, dict) and not _delegation_payload_fault(link) and len(chain) <= MAX_CHAIN_DEPTH:
+            chain.insert(0, link["agent"])
+            parent = link.get("parent")
+            link = dsse_payload(parent) if _is_envelope(parent) else None
+        authority = {"grant": {"principal": grant["principal"], "scopes": grant["scopes"], "chain": chain}}
+        principal = grant["principal"]
+    facts = {name: fact["value"] for name, fact in p["facts"].items() if isinstance(fact, dict) and "value" in fact}
+    context = {"args": args, "facts": facts, **authority}
+    if isinstance(p.get("rate"), dict):
+        context["rate"] = {key: p["rate"][key] for key in ("agent", "tool") if key in p["rate"]}
+    tool = p["tool"]["name"]
+    agents = chain[-1:] if p["policy"].get("decision") == "allow" else chain
+    return any(
+        digest({"subject": {"type": "agent", "id": agent, "properties": {"principal": principal}}, "action": {"name": tool}, "resource": {"type": "tool", "id": tool}, "context": context}) == request_digest
+        for agent in agents
+    )
 
 
 def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
@@ -1394,13 +1712,13 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
 
     if "approval" in p or "approval" in q:
         pre, final = q.get("approval"), p.get("approval")
-        carries = isinstance(pre, dict) and isinstance(final, dict) and all(pre.get(k, _MISSING) == final.get(k, _MISSING) for k in ("envelope", "requiredApprovers", "fields"))
+        carries = isinstance(pre, dict) and isinstance(final, dict) and all(pre.get(k, _MISSING) == final.get(k, _MISSING) for k in ("envelope", "idp", "requiredApprovers", "fields"))
         add("authorization carries this approval", carries, "" if carries else "the approval in the precommit and in the receipt differ, or only one of them has one")
         if forwarded:
             paths = _note_paths(q)[0] or []
             withheld = ["approval", "envelope"] in paths
             args_withheld = any(_under(path, ("request", "args")) for path in paths)
-            add("authorization approval was valid", _precommit_approval_valid(pre, final, parse_instant(p.get("timestamp")), trust, withheld, args_withheld))
+            add("authorization approval was valid", _precommit_approval_valid(pre, final, parse_instant(p.get("timestamp")), trust, withheld, args_withheld, p))
 
     if "operation" in p or "operation" in q:
         add("authorization names this operation", _same_operation(p.get("operation"), q.get("operation"), submitted=True))
@@ -1421,9 +1739,21 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
         add("authorization log file root matches tree head", _in_log_copy(log, head), f"at tree size {head['treeSize']}")
 
 
-def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float], trust: Trust, envelope_withheld: bool, args_withheld: bool) -> bool:
+def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float], trust: Trust, envelope_withheld: bool, args_withheld: bool, p: dict) -> bool:
     if _approval_record_fault(pre) or pre["status"] != "approved" or not isinstance(final, dict) or parse_instant(final.get("checkedAt")) is None:
         return False
+    if "idp" in pre:
+        checked = parse_instant(pre["checkedAt"])
+        claims, _, _, issued, expires = _idp_token(pre["idp"], trust.idp)
+        return (
+            claims is not None
+            and not _approver_is_caller(pre["idp"], claims, p)
+            and not _other_subject(pre["idp"], claims)
+            and issued <= checked < expires
+            and receipt_time is not None
+            and receipt_time <= checked <= parse_instant(final["checkedAt"])
+            and pre["approverKeyids"] == []
+        )
     ids = pre["approverKeyids"]
     if len(set(ids)) != len(ids) or len(ids) < pre["requiredApprovers"]:
         return False
@@ -1627,12 +1957,17 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
     if "approval" in p:
         pre = p["approval"]
         envelope_withheld = ["approval", "envelope"] in paths and is_commitment(pre.get("envelope"))
-        report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld))
+        report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld, p))
+        claims = _idp_token(pre["idp"], trust.idp)[0] if "idp" in pre and not _approval_record_fault(pre) else None
+        if claims is not None:
+            name, ok, _ = ("approval payload binding", False, "") if args_withheld else _idp_binds(pre, claims, p)
+            report.add(name, ok)
         payload = None if envelope_withheld or _approval_record_fault(pre) else _signed_approval(pre, trust)
         if payload is not None:
             # with the arguments withheld, the principal, agent, tool, and check time still bind; the arguments stay committed
             report.add("approval payload binding", _approval_binds(payload, p, pre.get("fields", {}), args_withheld) and _within(parse_instant(pre["checkedAt"]), payload))
     _fact_attestation_checks(p, paths, trust, report.add)
+    _policy_attestation_check(p, paths, trust, report.add)
     head = _tree_head(bundle["treeHead"], trust, report)
     if head is not None:
         if log_id is not None:
@@ -1690,7 +2025,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--issuer-key", action="append", required=True, help="PEM public key of a trusted issuer; repeatable")
     parser.add_argument("--principal-key", action="append", help="PEM public key of a trusted principal; repeatable")
     parser.add_argument("--approval-key", action="append", help="PEM public key of a trusted human approver; repeatable")
+    parser.add_argument("--idp-keys", action="append", default=[], help="JWKS file of the IdP that attests approvals (its jwks_uri document); repeatable; needs --idp-issuer")
+    parser.add_argument("--idp-issuer", help="the issuer of the IdP whose keys --idp-keys gives; a token and a receipt must name it")
+    parser.add_argument("--idp-client", help="the gateway's client id at the IdP, pinned; without it, the receipt's is used")
     parser.add_argument("--upstream-key", action="append", help="PEM public key of a trusted upstream; repeatable")
+    parser.add_argument("--policy-key", action="append", help="PEM public key of a trusted decision service (an AuthZEN service that signs its answers); repeatable")
     parser.add_argument("--log-key", action="append", help="PEM public key of a trusted remote log; repeatable")
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
     parser.add_argument("--log", help="a copy of the log, one leaf per line")
@@ -1698,6 +2037,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--require-strict", action="store_true", help="require a strict gateway, a tree head that a --log-key signed, and a precommit on every forwarded call")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
+    if bool(args.idp_keys) != bool(args.idp_issuer) or (args.idp_client and not args.idp_issuer):
+        parser.error("--idp-keys needs --idp-issuer, the IdP the keys belong to, and --idp-issuer and --idp-client need --idp-keys")
 
     secrets = {}
     for item in args.provider_secret_env:
@@ -1711,7 +2052,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         approval=_keys(args.approval_key),
         upstream=_keys(args.upstream_key),
         log=_keys(args.log_key),
+        policy=_keys(args.policy_key),
         provider_secrets=secrets,
+        idp={"issuer": args.idp_issuer, "keys": [k for path in args.idp_keys for k in _jwks(path)], **({"clientId": args.idp_client} if args.idp_client else {})} if args.idp_issuer else None,
     )
     with open(args.bundle, encoding="utf-8") as f:
         bundle = parse_json(f.read())
@@ -1726,6 +2069,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"{name:<15} {provenance:<11} {value}")
         print("VERIFIED" if report.ok else "NOT VERIFIED")
     return 0 if report.ok else 1
+
+
+def _jwks(path: str) -> list:
+    with open(path, encoding="utf-8") as f:
+        try:
+            doc = parse_json(f.read())
+        except ValueError:
+            raise SystemExit(f"{path} is not a JWKS: it is not JSON") from None
+    keys = doc.get("keys") if isinstance(doc, dict) else None
+    if not isinstance(keys, list):
+        raise SystemExit(f"{path} is not a JWKS: it has no keys array")
+    return keys
 
 
 def _fields(bundle: Any) -> list[tuple[str, str, str]]:
@@ -1747,6 +2102,8 @@ def _fields(bundle: Any) -> list[tuple[str, str, str]]:
         rows.append(("policy", str(p["policy"].get("provenance")), str(p["policy"].get("decision"))))
     if isinstance(p.get("execution"), dict):
         rows.append(("execution", str(p["execution"].get("provenance")), str(p["execution"].get("status"))))
+    if isinstance(p.get("resultPolicy"), dict):
+        rows.append(("result policy", str(p["resultPolicy"].get("provenance")), f"{p['resultPolicy'].get('decision')} -> {p['resultPolicy'].get('outcome')}"))
     return rows
 
 
