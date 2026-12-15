@@ -365,6 +365,13 @@ describe("approvals through the enterprise IdP (OpenID CIBA)", () => {
     expect(noIssuer.stderr).toContain("verify --idp-keys needs --idp-issuer");
   }, 60_000);
 
+  it("lists a tool that needs the approver when the policy could allow it, and a listing asks nobody", async () => {
+    behaviour = { answer: "approve", echoDetails: true };
+    const { gw } = await fixture({ policy: 'permit(principal, action == Action::"stripe.refund", resource) when { context.args.amount <= 100000 };' });
+    expect((await gw.listTools()).map((t) => t.name)).toEqual(["stripe.refund"]);
+    expect(asked).toHaveLength(0);
+  });
+
   it("asks nobody about a call the policy denies", async () => {
     behaviour = { answer: "approve", echoDetails: true };
     const { fx, gw } = await fixture({ policy: "forbid(principal, action, resource);" });
