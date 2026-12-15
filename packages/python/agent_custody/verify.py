@@ -1510,28 +1510,40 @@ def _policy_attestation_check(p: dict, paths: list, trust: Trust, add) -> None:
 
 def _authzen_asked_about(p: dict, request_digest: str) -> bool:
     """True when request_digest is that of a request the gateway sends for this call (authzenRequest in
-    src/authzen.ts): one per agent of the delegation chain, the last agent's recorded for an allow and a refusing
-    agent's for a deny. Mirrors askedAbout in src/verify.ts."""
-    delegation = p.get("delegation")
-    env = delegation.get("envelope") if isinstance(delegation, dict) else None
-    grant = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == DELEGATION else None
+    src/authzen.ts): one per agent of the delegation chain, or one for an access token's client, the last agent's
+    recorded for an allow and a refusing agent's for a deny. Mirrors askedAbout in src/verify.ts."""
     args = p["request"].get("args") if isinstance(p.get("request"), dict) else None
-    if not isinstance(grant, dict) or _delegation_payload_fault(grant) or not isinstance(args, dict):
+    if not isinstance(args, dict):
         return False
-    chain: list = []
-    link: Any = grant
-    while isinstance(link, dict) and not _delegation_payload_fault(link) and len(chain) <= MAX_CHAIN_DEPTH:
-        chain.insert(0, link["agent"])
-        parent = link.get("parent")
-        link = dsse_payload(parent) if _is_envelope(parent) else None
+    if "token" in p and not p.get("delegation"):
+        token = p["token"]
+        if not _is_token_record(token):
+            return False
+        chain: list = ["oauth:" + token["clientId"]]
+        authority: dict = {"token": {"issuer": token["issuer"], "subject": token["subject"], "clientId": token["clientId"], "scopes": token["scopes"]}}
+        principal: Any = "oauth:" + token["subject"]
+    else:
+        delegation = p.get("delegation")
+        env = delegation.get("envelope") if isinstance(delegation, dict) else None
+        grant = dsse_payload(env) if _is_envelope(env) and env["payloadType"] == DELEGATION else None
+        if not isinstance(grant, dict) or _delegation_payload_fault(grant):
+            return False
+        chain = []
+        link: Any = grant
+        while isinstance(link, dict) and not _delegation_payload_fault(link) and len(chain) <= MAX_CHAIN_DEPTH:
+            chain.insert(0, link["agent"])
+            parent = link.get("parent")
+            link = dsse_payload(parent) if _is_envelope(parent) else None
+        authority = {"grant": {"principal": grant["principal"], "scopes": grant["scopes"], "chain": chain}}
+        principal = grant["principal"]
     facts = {name: fact["value"] for name, fact in p["facts"].items() if isinstance(fact, dict) and "value" in fact}
-    context = {"args": args, "facts": facts, "grant": {"principal": grant["principal"], "scopes": grant["scopes"], "chain": chain}}
+    context = {"args": args, "facts": facts, **authority}
     if isinstance(p.get("rate"), dict):
         context["rate"] = {key: p["rate"][key] for key in ("agent", "tool") if key in p["rate"]}
     tool = p["tool"]["name"]
     agents = chain[-1:] if p["policy"].get("decision") == "allow" else chain
     return any(
-        digest({"subject": {"type": "agent", "id": agent, "properties": {"principal": grant["principal"]}}, "action": {"name": tool}, "resource": {"type": "tool", "id": tool}, "context": context}) == request_digest
+        digest({"subject": {"type": "agent", "id": agent, "properties": {"principal": principal}}, "action": {"name": tool}, "resource": {"type": "tool", "id": tool}, "context": context}) == request_digest
         for agent in agents
     )
 

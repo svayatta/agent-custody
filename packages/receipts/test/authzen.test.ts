@@ -20,6 +20,7 @@ import { UPSTREAM_TYPE } from "../src/upstream.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
 import { startAuthzen, type AuthzenStub } from "../scripts/fake-authzen.ts";
 import { buildFixture, type Fixture } from "../scripts/fixture.ts";
+import { startIssuer } from "../scripts/oauth-issuer.ts";
 
 const refund = (amount = 5000, customer_id = "cust_123") => ({ name: "stripe.refund", arguments: { customer_id, amount } });
 const quietly = async <T>(fn: () => Promise<T> | T): Promise<T> => {
@@ -411,6 +412,37 @@ describe("a gateway that asks an AuthZEN service", () => {
       expect(policyCheck(verify(fx, other, [k.pub]))).toMatchObject({ ok: false, detail: expect.stringMatching(/about another request/) });
     } finally {
       await gw.close();
+    }
+  });
+
+  it("asks about a session opened with an access token as its oauth: agent and principal, with the token in the context, and the verifier rebuilds that request", async () => {
+    const audience = "https://tools.example/mcp";
+    const as = await startIssuer(audience);
+    const fx = fixture({});
+    const k = serviceKey(fx);
+    const svc = await service({ key: k.key });
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    cfg.authzen = { url: svc.url, keyFile: "keys/authzen.pub" };
+    cfg.oauth = { issuer: as.issuer, audience };
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    const host = await quietly(() => createGatewayHost(loadConfig(fx.configFile)));
+    try {
+      const gw = await host.openToken(as.mint({ scope: "customer.lookup" }));
+      const b = bundleOf(fx, await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } }));
+      const asked = svc.seen.at(-1)!.body;
+      expect(asked.subject).toEqual({ type: "agent", id: "oauth:support-agent", properties: { principal: "oauth:user_456" } });
+      expect(asked.context.token).toEqual({ issuer: as.issuer, subject: "user_456", clientId: "support-agent", scopes: ["customer.lookup"] });
+      expect(asked.context).not.toHaveProperty("grant");
+      expect(predicateOf(b).policy).toMatchObject({ decision: "allow", provenance: "attested" });
+      const v = verify(fx, b, [k.pub]);
+      expect(failing(v)).toEqual([]);
+      expect(policyCheck(v)).toMatchObject({ ok: true });
+      // the token is part of the request the service signed for: other scopes are another request
+      const other = resigned(fx, b, (q) => { q.token = { ...q.token!, scopes: ["customer.lookup", "stripe.refund"] }; });
+      expect(policyCheck(verify(fx, other, [k.pub]))).toMatchObject({ ok: false, detail: expect.stringMatching(/about another request/) });
+    } finally {
+      await host.close();
+      await as.close();
     }
   });
 

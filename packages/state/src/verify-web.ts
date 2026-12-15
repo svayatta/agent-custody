@@ -482,16 +482,28 @@ async function attestedPolicyCheck(p: any, opts: Options, add: Add): Promise<voi
 
 /** Mirrors `askedAbout` in src/verify.ts: the request the gateway sends for one agent of the chain (authzenRequest in src/authzen.ts), rebuilt from the receipt; the last agent's for an allow, any agent's for a deny. */
 async function askedAbout(p: any, requestDigest: string): Promise<boolean> {
-  const env = p.delegation?.envelope;
-  const grant = env?.payloadType === DELEGATION_TYPE ? decodeDelegationPayload(env) : null;
-  if (!grant || !isObj(p.request?.args)) return false;
+  if (!isObj(p.request?.args)) return false;
   const chain: string[] = [];
-  for (let d = grant; d && chain.length <= 4; d = d.parent ? decodeDelegationPayload(d.parent) : null) chain.unshift(d.agent);
+  let authority: Record<string, unknown>;
+  let principal: unknown;
+  if (p.token !== undefined && !p.delegation) {
+    if (!isTokenRecord(p.token)) return false;
+    chain.push(`oauth:${p.token.clientId}`);
+    authority = { token: { issuer: p.token.issuer, subject: p.token.subject, clientId: p.token.clientId, scopes: p.token.scopes } };
+    principal = `oauth:${p.token.subject}`;
+  } else {
+    const env = p.delegation?.envelope;
+    const grant = env?.payloadType === DELEGATION_TYPE ? decodeDelegationPayload(env) : null;
+    if (!grant) return false;
+    for (let d = grant; d && chain.length <= 4; d = d.parent ? decodeDelegationPayload(d.parent) : null) chain.unshift(d.agent);
+    authority = { grant: { principal: grant.principal, scopes: grant.scopes, chain } };
+    principal = grant.principal;
+  }
   const facts = Object.fromEntries(Object.entries(p.facts ?? {}).map(([name, f]: [string, any]) => [name, f?.value]));
   const rate = isObj(p.rate) ? { rate: { agent: p.rate.agent, tool: p.rate.tool } } : {};
-  const context = { args: p.request.args, facts, grant: { principal: grant.principal, scopes: grant.scopes, chain }, ...rate };
+  const context = { args: p.request.args, facts, ...authority, ...rate };
   for (const agentId of p.policy.decision === "allow" ? chain.slice(-1) : chain) {
-    const request = { subject: { type: "agent", id: agentId, properties: { principal: grant.principal } }, action: { name: p.tool.name }, resource: { type: "tool", id: p.tool.name }, context };
+    const request = { subject: { type: "agent", id: agentId, properties: { principal } }, action: { name: p.tool.name }, resource: { type: "tool", id: p.tool.name }, context };
     if (await digestOf(request) === requestDigest) return true;
   }
   return false;

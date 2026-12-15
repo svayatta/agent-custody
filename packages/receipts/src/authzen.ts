@@ -1,12 +1,13 @@
 // An OpenID AuthZEN service (Authorization API 1.0) that decides each call: PingOne Authorize, or any decision service
 // behind an access evaluation endpoint. The gateway asks about the subject (the agent, with its principal), the action
-// and the resource (the tool), and the context (the arguments, the facts it fetched, and the grant), and allows the call
+// and the resource (the tool), and the context (the arguments, the facts it fetched, and the grant or the access token), and allows the call
 // only on a well-formed answer whose decision is true: an error, a timeout, a redirect, or a malformed answer is a deny.
 // The receipt records the endpoint, the sha256 of the request as sent, and the answer. A service that signs its answer
 // in the upstream attestation format (upstream.ts), for the receipt the gateway names in X-Request-ID, makes the
 // decision attested: with `keyFile`, only such an answer counts, and a reader holding the key checks it again. The
 // request carries the call's arguments and the bearer token, so the endpoint must be https, or http on a loopback
 // address, and a redirect is refused rather than followed.
+import { OAUTH_ID_PREFIX } from "./access-token.ts";
 import { isPlainEnvelope } from "./capture.ts";
 import { canonicalize, digestOf, dsseSign, loadPublicKey, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
 import { opaUrlProblem } from "./opa-server.ts";
@@ -88,8 +89,10 @@ export function authzenDigest(url: string): string {
 /** The request for one agent's decision. The context is the one a Cedar or Rego policy reads. */
 export function authzenRequest(req: PolicyRequest): AuthzenRequest {
   const grant = req.context.grant as { principal?: unknown } | undefined;
+  const token = req.context.token as { subject?: unknown } | undefined;
+  const principal = grant?.principal ?? (typeof token?.subject === "string" ? `${OAUTH_ID_PREFIX}${token.subject}` : null);
   return {
-    subject: { type: "agent", id: req.agentId, properties: { principal: grant?.principal ?? null } },
+    subject: { type: "agent", id: req.agentId, properties: { principal } },
     action: { name: req.tool },
     resource: { type: "tool", id: req.tool },
     context: req.context,

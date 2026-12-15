@@ -223,15 +223,27 @@ function attestedPolicyCheck(p: AuthorizationPredicate | ReceiptPredicate, back:
 
 /**
  * True when `requestDigest` is that of a request the gateway sends for this call (authzenRequest): it asks once for each
- * agent of the delegation chain, and records the last agent's exchange for an allow and a refusing agent's for a deny.
+ * agent of the delegation chain, or once for an access token's client, and records the last agent's exchange for an
+ * allow and a refusing agent's for a deny.
  */
 function askedAbout(r: AuthorizationPredicate | ReceiptPredicate, requestDigest: string): boolean {
-  const env = r.delegation?.envelope;
-  const grant = env?.payloadType === DELEGATION_TYPE ? decodeDelegation(env) : null;
-  if (!env || !grant || !isObject(r.request?.args)) return false;
-  const chain = grantChainAgents(env);
+  if (!isObject(r.request?.args)) return false;
+  let chain: string[];
+  let authority: Record<string, unknown>;
+  if (r.token !== undefined && !r.delegation) {
+    if (!isTokenRecord(r.token)) return false;
+    const t = r.token;
+    chain = [`${OAUTH_ID_PREFIX}${t.clientId}`];
+    authority = { token: { issuer: t.issuer, subject: t.subject, clientId: t.clientId, scopes: t.scopes } };
+  } else {
+    const env = r.delegation?.envelope;
+    const grant = env?.payloadType === DELEGATION_TYPE ? decodeDelegation(env) : null;
+    if (!env || !grant) return false;
+    chain = grantChainAgents(env);
+    authority = { grant: { principal: grant.principal, scopes: grant.scopes, chain } };
+  }
   const rate = isObject(r.rate) ? { rate: { agent: r.rate.agent, tool: r.rate.tool } } : {};
-  const context = { args: r.request.args, facts: Object.fromEntries(Object.entries(r.facts).map(([name, f]) => [name, f.value])), grant: { principal: grant.principal, scopes: grant.scopes, chain }, ...rate };
+  const context = { args: r.request.args, facts: Object.fromEntries(Object.entries(r.facts).map(([name, f]) => [name, f.value])), ...authority, ...rate };
   return (r.policy?.decision === "allow" ? chain.slice(-1) : chain).some((agentId) => digestOf(authzenRequest({ agentId, tool: r.tool.name, context })) === requestDigest);
 }
 
