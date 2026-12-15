@@ -46,7 +46,7 @@ describe("gateway", () => {
     try {
       const ok = await g.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
       expect(ok.isError).toBeFalsy();
-      expect(decode(JSON.parse(readFileSync(join(f.receiptsDir, `${String(ok._meta?.[RECEIPT_META_KEY])}.json`), "utf8"))).predicate.facts).toEqual({});
+      expect(decode(JSON.parse(readFileSync(join(f.receiptsDir, `${String(ok._meta?.[RECEIPT_META_KEY])}.json`), "utf8"))).predicate.facts).toEqual({ argsFindings: expect.objectContaining({ provenance: "observed", value: expect.objectContaining({ complete: true, kinds: [] }) }) });
       const denied = await g.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 1 } });
       expect(denied.isError).toBe(true);
       expect((denied.content[0] as any).text).toMatch(/needs call argument "other"/);

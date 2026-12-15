@@ -27,6 +27,8 @@ spec:
             - { name: http, containerPort: 8790 }
           env:
             - { name: GATEWAY_CONFIG, value: /config/gateway.json }
+            # the content checks are on by default; to turn them off, uncomment this (or set it in the gateway-env Secret)
+            # - { name: GATEWAY_CONTENT_CHECKS, value: "off" }
           # credentials the upstreams read; the Secret is created by hand and is optional here
           envFrom:
             - secretRef: { name: gateway-env, optional: true }

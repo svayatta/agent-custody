@@ -26,7 +26,7 @@ For each call, in this order, and a refusal at any step is a signed receipt:
 1. **The grant** is valid, signed by a trusted principal, inside its window, and not revoked.
 2. **The tool** is one of the grant's scopes.
 3. **The rate limits** in `rateLimits`, when there are any, have room for the call ([usage.md](usage.md#rate-limits)).
-4. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config).
+4. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config), and the content checks read the call's arguments ([content checks](content-checks.md)).
 5. **The policy** permits the call: Cedar, a Rego file, an OPA server ([policies.md](policies.md#rego)), or an AuthZEN decision service ([policies.md](policies.md#an-authzen-decision-service)). Nothing permitting it means deny, and so does a service that does not answer.
 6. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
 7. **The call** is forwarded to the upstream that owns the tool.
@@ -275,6 +275,7 @@ The same `gateway.json` works in the [gateway image](https://github.com/svayatta
 - **Anything the gateway writes needs an absolute path under `/data`**: the key, `receiptsDir`, `logFile`, `revokedGrants`. `/config` is read-only, so `"receiptsDir": "receipts"` fails.
 - **Credentials come from the container's environment** (`--env-file`, a compose `.env`, a Kubernetes Secret), under the variable names the config gives.
 - **The gateway key is created on the first start** at the path `identity.keyFile` names, if the file is absent. Keep the volume.
+- **The content checks are on by default.** `GATEWAY_CONTENT_CHECKS=off` in the container's environment turns them off for the run, over the config's `contentChecks.enabled`; `on` turns them on over a config that says off. Any other value stops the start. See [content checks](content-checks.md#turning-them-off).
 - **REST, A2A, and MCP-over-HTTP upstreams work as they are.** A **stdio** MCP server (`command`) has to be inside the image. Build on it:
 
   ```dockerfile
@@ -309,6 +310,7 @@ docker run --rm -v "$PWD/config:/config:ro" -v gateway-data:/data --env-file .en
 | the config parses, with each problem and its path | **error** |
 | a `version` that this release does not read (it reads 1; a config without `version` is 1) | **error**, named before any other problem in the config |
 | a key that is not in the schema, at any depth (a typo such as `precomit` or `log.hashonly`), which the gateway refuses at start | **error**, with its path and the key it nearly is; the other checks run once the config loads |
+| `contentChecks`: whether they are on or off, and for an engine, that its key file loads. A URL that is http to another host, or that carries a credential, is refused at start, as is a fact named `argsFindings` or `resultFindings`, which the checks keep for their own | error for an engine key that does not load; the checks' state is reported under `content checks` |
 | the gateway key loads, and is not readable by other users | error, and a warning |
 | every trusted principal key loads | error |
 | the Cedar policy parses, and has at least one `permit` rule (a `permit(` in a comment does not count); a `.rego` file compiles; an OPA server answers for the package, and reports a bundle revision; an AuthZEN endpoint is `https` or `http` on a loopback address, with no user name, password, or query string, and its `keyFile` loads (the service is not asked: a question to it is a decision) | error, and a warning |

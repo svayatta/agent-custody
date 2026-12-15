@@ -13,6 +13,8 @@ For an intercepted call to tool `T` by the agent named in the grant:
 | `resource` | `Tool::"<T>"` |
 | `context.args` | the call's arguments, exactly as the agent sent them. **Provenance: claimed.** |
 | `context.facts` | results of the gateway's own upstream lookups configured in `facts`. In Cedar, a `null` field is left out, because Cedar has no null, so `context.facts.payment has description` is false when Stripe returned `"description": null`; a `null` inside a list denies the call, because leaving it out would move the elements after it. The receipt keeps the result as returned, and Rego and OPA policies see it unchanged. **Provenance: observed.** |
+| `context.facts.argsFindings` | unless the [content checks](content-checks.md) are turned off: what they found in the call's arguments, `{ detector, version, side, complete, categories, kinds, findings }`, where `findings` lists `{ kind, at }` with `at` a JSON Pointer to the field. Never the text that matched. Absent when the checks are off or an outside engine gave no verdict, so a rule tests `context.facts has argsFindings` first. **Provenance: observed**, or attested when an outside engine signed it. |
+| `context.facts.resultFindings` | the same, for the result of a tool named in `resultPolicy`, in the decision on the result only. |
 | `context.grant` | `{ principal, scopes, chain }` from the signed delegation. `chain` holds the agent id of each grant in the chain, and has one id for a grant that the principal signed. **Provenance: attested**; in `chain`, the principal attests only the first id. |
 | `context.rate` | only when the gateway config has [`rateLimits`](usage.md#rate-limits): `{ agent: { burst, minute, day }, tool: { burst, minute, day } }`, the calls in the last 10 seconds, 60 seconds, and 24 hours by this agent (the first of a delegated chain, or `oauth:<client_id>` for a session opened with an access token) and to this tool by every agent, this call included. `day` is counted by the minute. `context has rate` is false without `rateLimits`. **Provenance: observed.** |
 | `context.result` | only when the policy decides a second time, on what the upstream answered, for a tool the config names in `resultPolicy`: `{ isError, value }`. See [Deciding on the result](#deciding-on-the-result). **Provenance: observed.** |
@@ -482,3 +484,37 @@ The call is decided without `context.result`, so a rule on the result tests `con
 The policy must read the value the agent gets. JSON text with a key twice in one object, where JSON keeps the last, is an answer the policy cannot read, and denies. So is a number that is not finite once read, such as `1e400`; one above 2^53 − 1 in magnitude, integer or not, since its integer part may have been rounded; and one with a non-zero digit before its exponent that reads as `0`, such as `1e-400`, since a rule such as `value > 0` would answer otherwise than the text. The rule compares values, not text: `12.50`, `1.0`, `1e2` and `-0` are read as the values they write.
 
 A tool that a fact looks up cannot also have a decision on its result. A fact's answers reach the receipts of the calls it is for as `facts.<name>`, where no decision on the result sees them; give those calls a capture rule on `facts` to keep them out of receipts in clear.
+
+## Deciding on content findings
+
+The gateway's [content checks](content-checks.md) read each call's arguments, and the result of each tool named in `resultPolicy`, for secrets, personal data, and instructions aimed at the model. What they find is a fact: `context.facts.argsFindings` when the call is decided, and `context.facts.resultFindings` when the result is. A finding refuses nothing by itself. A rule that reads it does.
+
+```cedar
+// a secret in the arguments refuses the call, whatever the tool
+forbid(principal, action, resource)
+when { context.facts has argsFindings && context.facts.argsFindings.categories.contains("secret") };
+
+// an instruction aimed at the model in a customer record
+forbid(principal, action == Action::"customer.lookup", resource)
+when { context.facts has resultFindings && context.facts.resultFindings.categories.contains("instruction") };
+
+// a card number in a customer record
+forbid(principal, action == Action::"customer.lookup", resource)
+when { context.facts has resultFindings && context.facts.resultFindings.kinds.contains("personal.card-number") };
+
+permit(principal, action == Action::"customer.lookup", resource);
+
+permit(principal, action == Action::"stripe.refund", resource)
+when { context.args has amount && context.args.amount <= 100000 };
+```
+
+With `"facts": []` and `"resultPolicy": { "customer.lookup": { "redact": ["notes", "card"] } }` in the config:
+
+- A refund whose `memo` holds a token is refused (`Denied by policy: policy0`) before the tool hears anything. The receipt records `secret.jwt` at `/memo`, not the token.
+- A lookup is decided without `resultFindings`, so the first two rules on the result do not apply to the call, and it goes. A record whose `notes` carries an instruction and whose `card` holds a card number is denied on the result, `notes` and `card` are removed, and what is left has only an email finding, so the policy allows it. The agent gets the record without those two fields. With no `redact`, the agent gets `Denied by policy: the call ran, and its result is withheld: policy1; policy2`.
+
+Three things to know when you write such a rule:
+
+- Cedar reads `categories` and `kinds` as sets, so use `contains`. `findings` is there for a rule that names an exact `{ kind, at }`, and for a reviewer.
+- A finding that stays after a redaction is one the removed fields did not hold. The second decision sees the findings without those at or under the removed fields. A finding in a field's *name* sits at the object that holds the field, so removing the field does not drop it.
+- A limit can stop the reading. Then the fact says `complete: false`, and `kinds` still holds every kind found in what was read. A policy that must not pass content it could not read denies on it: `forbid(principal, action, resource) when { context.facts has resultFindings && !context.facts.resultFindings.complete };`.

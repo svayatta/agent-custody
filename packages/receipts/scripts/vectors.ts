@@ -30,6 +30,7 @@ import { grantHeader } from "../src/gateway-http.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { buildDoorFixture, startOrigin } from "./door-fixture.ts";
 import { startPartner } from "./fake-partner.ts";
+import { startContentEngine } from "./fake-content-engine.ts";
 import { signAuthzenAnswer } from "../src/authzen.ts";
 import { startAuthzen } from "./fake-authzen.ts";
 import { createEgressHost, serveEgress } from "../src/egress.ts";
@@ -854,11 +855,70 @@ addCase({ name: "gateway-result-redacted", description: "A customer lookup whose
 addCase({ name: "gateway-result-withheld", description: "A lookup of an unverified customer. The policy still denies the result once the email is redacted, so the agent got an error, and the receipt says `withheld`. The result and the upstream's envelope are commitments, with no capture rule configured. Every check passes.", bundle: resWithheld!, ...RES });
 addCase({ name: "resigned-result-delivered-beside-deny", description: "The delivered receipt with the decision on the result changed to an enforced deny and re-signed with the gateway key. An enforced deny beside a result the agent got is not borne out: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resDelivered!, resKey, (st) => { st.predicate.resultPolicy!.decision = "deny"; st.predicate.resultPolicy!.reasons = []; }), ...RES });
 addCase({ name: "resigned-result-withheld-beside-allow", description: "The withheld receipt with the decision on the result changed to allow and re-signed. An allowed result that the agent did not get: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resWithheld!, resKey, (st) => { st.predicate.resultPolicy!.decision = "allow"; }), ...RES });
-addCase({ name: "resigned-result-redaction-empty", description: "The redacted receipt with the redaction's fields emptied, and the note no longer naming the removed one, re-signed. A redaction that removed nothing: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields = {}; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
+addCase({ name: "resigned-result-redaction-empty", description: "The redacted receipt with the redaction's fields emptied, and the note no longer naming the removed one, re-signed. A redaction that removed nothing: `result decision consistent with outcome` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields = {}; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy" || w[1] !== "redaction"); }), ...RES });
 addCase({ name: "resigned-result-decision-withheld", description: "The withheld receipt with the decision on the result replaced by a commitment that the note names, re-signed. The decision is a structural part: `structural parts in clear` fails in every verifier.", bundle: resigned(resWithheld!, resKey, (st) => { (st.predicate.resultPolicy as { decision: unknown }).decision = withhold("deny").commitment; st.predicate.capture!.withheld.push(["resultPolicy", "decision"]); }), ...RES });
 addCase({ name: "resigned-result-withheld-in-clear", description: "The withheld receipt with a result in clear in place of its commitment, the digest recomputed over it, and the note no longer naming it, re-signed. A result kept from the agent must be a commitment: `result kept from the agent is withheld` fails, as does the log inclusion proof. Verified without the upstream key, so that no signature check fails beside it.", bundle: resigned(resWithheld!, resKey, (st) => { const result = { content: [{ type: "text", text: "{\"id\":\"cust_999\",\"verified\":false}" }] }; Object.assign(st.predicate.execution, { result, resultDigest: digestOf(result) }); st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => !(w[0] === "execution" && w[1] === "result")); }), ...RES, upstreamKeys: undefined });
-addCase({ name: "resigned-result-redacted-field-in-clear", description: "The redacted receipt with the removed email in clear in place of its commitment, and the note no longer naming it, re-signed. `result kept from the agent is withheld` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields.email = "alex@example.com"; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), ...RES });
+addCase({ name: "resigned-result-redacted-field-in-clear", description: "The redacted receipt with the removed email in clear in place of its commitment, and the note no longer naming it, re-signed. `result kept from the agent is withheld` fails, as does the log inclusion proof.", bundle: resigned(resRedacted!, resKey, (st) => { st.predicate.resultPolicy!.redaction!.fields.email = "alex@example.com"; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => w[0] !== "resultPolicy" || w[1] !== "redaction"); }), ...RES });
 addCase({ name: "resigned-result-redaction-denied", description: "The redacted receipt with the decision on the redacted result changed to deny and re-signed. A redaction is recorded only when the policy allowed what was left: `structural parts in clear` fails in every verifier.", bundle: resigned(resRedacted!, resKey, (st) => { (st.predicate.resultPolicy!.redaction as { decision: string }).decision = "deny"; }), ...RES });
+
+// ---- content checks: findings on the arguments and on the result, as facts for the policy ----
+const CT_POLICY = `forbid(principal, action, resource) when { context.facts has argsFindings && context.facts.argsFindings.categories.contains("secret") };
+forbid(principal, action == Action::"customer.lookup", resource) when { context.facts has resultFindings && context.facts.resultFindings.categories.contains("instruction") };
+forbid(principal, action == Action::"customer.lookup", resource) when { context.facts has resultFindings && context.facts.resultFindings.kinds.contains("personal.card-number") };
+permit(principal, action == Action::"customer.lookup", resource);
+permit(principal, action == Action::"stripe.refund", resource) when { context.args has amount && context.args.amount <= 100000 };
+`;
+// a token shaped like a JSON Web Token with alg none, built here so that no source file holds one
+const ctToken = `${"ey" + "J"}hbGciOiJub25lIn0.${"ey" + "J"}zdWIiOiJ2ZWN0b3IifQ.${"a".repeat(16)}`;
+const ctRefund = { name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500, memo: ctToken } };
+const ctLookup = (id: string) => ({ name: "customer.lookup", arguments: { customer_id: id } });
+async function contentRun(tag: string, edit: (cfg: Record<string, any>) => void, calls: { name: string; arguments: Record<string, unknown> }[], engine?: { stub: Awaited<ReturnType<typeof startContentEngine>>; key: KeyPair }) {
+  const fx = buildFixture(mkdtempSync(join(tmpdir(), `vectors-content-${tag}-`)));
+  const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+  cfg.facts = [];
+  cfg.resultPolicy = { "customer.lookup": { redact: ["notes", "card"] } };
+  if (engine) cfg.contentChecks = { engine: { name: "stand-in-engine", url: engine.stub.url, keyFile: "keys/content-engine.pub" } };
+  edit(cfg);
+  writeFileSync(fx.configFile, JSON.stringify(cfg));
+  writeFileSync(join(fx.dir, cfg.policyFile), CT_POLICY);
+  key(`content-${tag}-gateway`, fx.gatewayPub);
+  key(`content-${tag}-principal`, fx.principalPub);
+  key(`content-${tag}-upstream`, fx.upstreamPub);
+  if (engine) key(`content-${tag}-engine`, writeApprovalKeyPair(engine.key, join(fx.dir, "keys"), "content-engine").pubFile);
+  const g = await createGateway(loadConfig(fx.configFile));
+  const bundles: ReceiptBundle[] = [];
+  for (const call of calls) bundles.push(bundleFile(fx.receiptsDir, String((await g.handleCall(call))._meta?.[RECEIPT_META_KEY])));
+  await g.close();
+  const K = { issuerKeys: [`content-${tag}-gateway`], principalKeys: [`content-${tag}-principal`], logKeys: [] as string[], upstreamKeys: [`content-${tag}-upstream`], log: logLines(fx.logFile) };
+  return { bundles, K, gatewayKey: loadPrivateKey(join(fx.dir, "keys", "gateway.key")) };
+}
+const ct = await contentRun("rules", () => {}, [ctRefund, ctLookup("cust_123"), ctLookup("cust_777")]);
+const [ctArgs, ctDelivered, ctRedacted] = ct.bundles as [ReceiptBundle, ReceiptBundle, ReceiptBundle];
+const ctW = await contentRun("withheld", (cfg) => { cfg.resultPolicy = { "customer.lookup": {} }; }, [ctLookup("cust_777")]);
+const ctOffRun = await contentRun("off", (cfg) => { cfg.contentChecks = { enabled: false }; }, [ctRefund]);
+const ctEngineKey = generateKeyPair();
+const ctStub = await startContentEngine(ctEngineKey, { name: "stand-in-engine" });
+let ctEngine: Awaited<ReturnType<typeof contentRun>>;
+try {
+  ctEngine = await contentRun("engine", (cfg) => { cfg.resultPolicy = { "customer.lookup": {} }; }, [ctRefund, ctLookup("cust_123")], { stub: ctStub, key: ctEngineKey });
+} finally {
+  await ctStub.close();
+}
+const [ctEngineArgs, ctEngineResult] = ctEngine.bundles as [ReceiptBundle, ReceiptBundle];
+const CTE = { ...ctEngine.K, upstreamKeys: ["content-engine-upstream", "content-engine-engine"] };
+const CTE_NOKEY = { ...ctEngine.K, upstreamKeys: ["content-engine-upstream"] };
+addCase({ name: "gateway-content-args-found", description: "A refund whose memo is a token shaped like a JSON Web Token. The gateway's content checks found `secret.jwt` at `/memo` and put the finding in `facts.argsFindings`, observed, naming the detector `agent-custody` and its version; the policy's first rule refuses a call whose arguments carry a secret, and the receipt records the denial. The finding holds the kind and the field, never the token. Every check passes.", bundle: ctArgs, ...ct.K });
+addCase({ name: "gateway-content-result-delivered", description: "A customer lookup whose record holds only an email. The content checks found `personal.email-address` at `/email`, and the policy allowed the result, so the agent got it. `resultPolicy.facts.resultFindings` is in clear and observed, beside the decision it informed. Every check passes.", bundle: ctDelivered, ...ct.K });
+addCase({ name: "gateway-content-result-redacted", description: "A customer lookup whose record carries an instruction aimed at the model and a card number. The findings denied the result, the tool's rule removed `notes` and `card`, and the policy allowed what was left, so the agent got the record without them. `resultPolicy.facts` is one commitment, as the removed fields are, and the receipt names it. Every check passes.", bundle: ctRedacted, ...ct.K });
+addCase({ name: "gateway-content-result-withheld", description: "The same lookup through a gateway whose rule for the tool has no `redact`. The findings denied the result and the agent got an error. The result, the upstream's envelope, and the findings are commitments, with no capture rule configured. Every check passes.", bundle: ctW.bundles[0]!, ...ctW.K });
+addCase({ name: "gateway-content-checks-off", description: "A refund through a gateway whose content checks are turned off (`contentChecks.enabled: false`). The receipt carries no `argsFindings`, which is how a receipt made before the checks existed looks. Every check passes.", bundle: ctOffRun.bundles[0]!, ...ctOffRun.K });
+addCase({ name: "gateway-content-engine-args-attested", description: "A refund whose arguments an outside content engine checked. The engine signed its verdict for this receipt and tool, the gateway checked the signature under the engine's key, and `facts.argsFindings` is attested, with the plain attestation envelope beside it. With the engine's key given, `fact argsFindings signature (upstream key)` passes.", bundle: ctEngineArgs, ...CTE });
+addCase({ name: "gateway-content-engine-args-without-key", description: "The same receipt checked without the engine's key. The fact is marked attested and the reader cannot confirm it: `fact argsFindings signature (upstream key)` fails; everything else passes.", bundle: ctEngineArgs, ...CTE_NOKEY });
+addCase({ name: "gateway-content-engine-result-attested", description: "A customer lookup whose result the engine checked. `resultPolicy.facts.resultFindings` is attested and in clear, because the agent got the result. With the engine's key given, `result fact resultFindings signature (upstream key)` passes.", bundle: ctEngineResult, ...CTE });
+addCase({ name: "gateway-content-engine-result-without-key", description: "The same receipt checked without the engine's key. Both facts are marked attested and the reader cannot confirm them: `fact argsFindings signature (upstream key)` and `result fact resultFindings signature (upstream key)` fail; everything else passes.", bundle: ctEngineResult, ...CTE_NOKEY });
+addCase({ name: "resigned-content-engine-result-verdict-changed", description: "The engine's verdict on the result with its findings, kinds, and categories emptied, and the receipt re-signed with the gateway's key. The engine's signature covers the verdict it gave: `result fact resultFindings signature (upstream key)` fails, as does the log inclusion proof.", bundle: resigned(ctEngineResult, ctEngine.gatewayKey, (st) => { const v = (st.predicate.resultPolicy!.facts as Record<string, { value: { findings: unknown[]; kinds: string[]; categories: string[] } }>).resultFindings!.value; v.findings = []; v.kinds = []; v.categories = []; }), ...CTE });
+addCase({ name: "resigned-content-result-facts-in-clear", description: "The redacted receipt with `resultPolicy.facts` replaced by the findings in clear, and the note no longer naming it, re-signed. The findings point at fields of a result kept from the agent: `result kept from the agent is withheld` fails, as does the log inclusion proof.", bundle: resigned(ctRedacted, ct.gatewayKey, (st) => { const value = { detector: "agent-custody", version: "1", side: "result", complete: true, categories: ["personal"], kinds: ["personal.email-address"], findings: [{ kind: "personal.email-address", at: "/email" }] }; (st.predicate.resultPolicy as { facts: unknown }).facts = { resultFindings: { tool: "gateway.content-checks", args: {}, value, resultDigest: digestOf(value), provenance: "observed" } }; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => !(w[0] === "resultPolicy" && w[1] === "facts")); }), ...ct.K });
+addCase({ name: "resigned-content-result-facts-malformed", description: "The delivered receipt with `resultPolicy.facts` set to a string, re-signed. It is not a map of facts: `structural parts in clear` fails in every verifier.", bundle: resigned(ctDelivered, ct.gatewayKey, (st) => { (st.predicate.resultPolicy as { facts: unknown }).facts = "no findings"; }), ...ct.K });
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----
 const cfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-precommit-")));

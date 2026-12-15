@@ -47,6 +47,7 @@ Each row names the attacker, the move, the defence, and whether the defence is a
 | Skip an in-process hook or SDK wrapper | Same: an SDK receipt is the agent's own report, and every field in it is `claimed`. | not covered; use the gateway for anything consequential |
 | Write memory the fleet will trust | Writes not made through the gateway are `claimed` and quarantined until a gateway confirms them; reads leave them out unless asked for. | deployment |
 | Exhaust the log so its own calls are withheld rather than recorded | A withheld call shows `allow` next to `withheld` and nothing happened upstream; there is no state in which an action occurs without a receipt when `precommit` names the tool. | evidence |
+| Carry a secret out in the arguments of a call the policy allows | The [content checks](content-checks.md) read the arguments and make what they find a fact, `context.facts.argsFindings`; a rule that denies on it refuses the call before the tool hears anything. The receipt records the kind and the field, not the secret. | deployment: the policy must read the findings, and the checks know only the formats on their list |
 
 ### By the operator
 
@@ -73,6 +74,7 @@ Each row names the attacker, the move, the defence, and whether the defence is a
 | --- | --- | --- |
 | Deny it served a result | When the upstream signs `{ receiptId, tool, contentDigest }` the receipt carries its signature. When it does not sign, the receipt carries the gateway's digest of what the gateway saw, which is the operator's word against the upstream's. | evidence, where the upstream signs |
 | Serve a different result to the gateway than it records | Same signature. Providers that deliver attestations (Stripe, GitHub webhooks) are checked against the provider's secret. | evidence, where available |
+| Send instructions aimed at the model, or personal data, back in a result | For a tool named in `resultPolicy`, the content checks read the result and make what they find a fact, `context.facts.resultFindings`; a rule that denies on it withholds the result, or with `redact` removes the fields that hold the finding. | deployment: only for tools in `resultPolicy`, and only for what the patterns recognise |
 
 ### By the log operator
 
@@ -114,6 +116,7 @@ Each row names the attacker, the move, the defence, and whether the defence is a
 | Replay an append | Appends are idempotent in effect: the same leaf hash appended twice is two leaves, both true. Nothing an attacker replays creates a receipt the gateway did not sign. | evidence |
 | Alter an append in flight | TLS between gateway and log; the leaf hash is over a signed envelope, so an altered hash simply fails inclusion for the real receipt. | evidence |
 | Drop the log's answer | The gateway retries, then errors or withholds; no receipt is handed out without an inclusion proof. Timeouts bound the wait. | evidence |
+| Answer the content engine's question in its place, or replay another call's verdict | The gateway counts a verdict only when it is signed under `contentChecks.engine.keyFile` for this receipt, tool, and side, in the plain attestation form, and every finding points into the content that was asked about. The engine is asked over https or loopback, with a timeout, a size cap, and no redirect followed. With no such verdict the call or the result is withheld by default, never passed unchecked. | evidence, with the engine's key |
 | End the portal, the log server, the signer, or the HTTP gateway with one request | A signature is compared as bytes of a checked equal length, a request target that is not a path is `400`, and a handler that fails answers `500`. No request leaves an error that nothing handles. | deployment |
 | Read the log server's internals through an error | A `5xx` answer of the log server is a fixed text. The detail goes to the operator's log. | deployment |
 | Steal a tenant token | Tokens are bearer secrets; a stolen one appends noise to that tenant's log until revoked. Rate limits bound the damage per second; the tenant's usage shows it. A limiter never refuses a new key. It keeps at most 10,000 keys; at the limit it forgets the tenth of the keys whose allowance is nearest to full, so a flood of new keys clears a key that is held back only after the keys that are fuller. An IPv6 client counts as its /64 network; an IPv4 address in IPv6 form counts whole. | deployment |
@@ -164,6 +167,8 @@ The portal is not part of the evidence: it publishes policy names and mints log 
 
 Stated plainly, because a security review that finds these itself will not believe the rest.
 
+- **Content the checks do not recognise.** The [content checks](content-checks.md) are patterns, not a model: an instruction in other words or another language, an encoded one, a secret in a format that is not on the list, and a name or an address are not found.
+- **Checks the operator turned off.** A receipt without findings says the content was not checked. Nothing proves that the checks were on when it was made.
 - **Actions outside the gateway.** A credential the agent holds directly is used directly. The gateway is a choke point only for what goes through it.
 - **Truth of SDK receipts.** An in-process receipt is the process's own report. It is history, not evidence against that process.
 - **Truth of what the upstream did** when the upstream does not sign. The receipt proves what the gateway sent and what it got back, on the gateway's word.

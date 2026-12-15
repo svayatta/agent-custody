@@ -6,6 +6,9 @@
 #   sudo install -d -o custody -g custody /var/lib/agent-custody/keys
 #   sudo systemctl enable --now agent-custody-gateway
 #
+# The content checks on each call's arguments and results are on by default. To turn them off, add --content-checks off to
+# ExecStart below, or set contentChecks.enabled to false in gateway.json.
+#
 # The gateway key is created once with: sudo -u custody agent-custody keygen --dir /var/lib/agent-custody/keys --name gateway
 # The path in gateway.json: identity.keyFile = /var/lib/agent-custody/keys/gateway.key.
 [Unit]

@@ -656,6 +656,9 @@ def _structural(statement: Any) -> str:
         x = r.get("redaction")
         if "redaction" in r and not (isinstance(x, dict) and isinstance(x.get("fields"), dict) and x.get("decision") == "allow" and isinstance(x.get("reasons"), list) and _is_str(x.get("policyDigest"))):
             return "resultPolicy.redaction is not a redaction"
+        rf = r.get("facts")
+        if "facts" in r and not is_commitment(rf) and not (isinstance(rf, dict) and all(isinstance(f, dict) and isinstance(f.get("tool"), str) for f in rf.values())):
+            return "resultPolicy.facts is not a map of facts"
     return ""
 
 
@@ -972,6 +975,7 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         _approval_checks(p, trust, add, forwarded, approval_withheld, args_withheld)
     _digest_checks(statement, paths, add)
     _fact_attestation_checks(p, paths, trust, add)
+    _result_fact_checks(p, trust, add)
     _policy_attestation_check(p, paths, trust, add)
     _upstream_checks(p, paths, trust, add)
 
@@ -1023,6 +1027,8 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
                 in_clear.append("resultPolicy.errors")
             if "redaction" in decided:
                 in_clear += [f"resultPolicy.redaction.fields.{f}" for f in decided["redaction"]["fields"] if not committed(["resultPolicy", "redaction", "fields", f])]
+            if "facts" in decided and not committed(["resultPolicy", "facts"]):
+                in_clear.append("resultPolicy.facts")
             add("result kept from the agent is withheld", not in_clear, f"in clear: {', '.join(in_clear)}" if in_clear else f"the result{f' and {removed} removed field(s)' if removed else ''} committed")
 
     if "operation" in p:
@@ -1453,6 +1459,35 @@ def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
             add(label, False, "the value is in clear but its signature is withheld")
         elif not _is_envelope(env):
             add(label, False, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld")
+        elif not trust.upstream:
+            add(label, False, "the fact is marked attested; give the signer's public key to check it")
+        else:
+            payload = dsse_payload(env)
+            ok = (
+                env["payloadType"] == UPSTREAM
+                and bool(dsse_first_signer(env, trust.upstream))
+                and isinstance(payload, dict)
+                and payload.get("receiptId") == p["receiptId"]
+                and payload.get("tool") == p["tool"]["name"]
+                and payload.get("contentDigest") == digest(fact.get("value"))
+            )
+            add(label, ok)
+
+
+def _result_fact_checks(p: dict, trust: Trust, add) -> None:
+    # A fact on the result its source signed (a content engine's verdict): checked like a fact on the call, under the key
+    # the reader trusts for that source, and not at all while the facts are withheld.
+    decided = p.get("resultPolicy")
+    facts = decided.get("facts") if isinstance(decided, dict) else None
+    if not isinstance(facts, dict) or is_commitment(facts):
+        return
+    for name, fact in facts.items():
+        if not isinstance(fact, dict) or fact.get("provenance") != "attested":
+            continue
+        label = f"result fact {name} signature (upstream key)"
+        env = fact.get("attestation")
+        if not _is_envelope(env):
+            add(label, False, "the fact is marked attested and carries no signature")
         elif not trust.upstream:
             add(label, False, "the fact is marked attested; give the signer's public key to check it")
         else:
@@ -2104,6 +2139,13 @@ def _fields(bundle: Any) -> list[tuple[str, str, str]]:
         rows.append(("execution", str(p["execution"].get("provenance")), str(p["execution"].get("status"))))
     if isinstance(p.get("resultPolicy"), dict):
         rows.append(("result policy", str(p["resultPolicy"].get("provenance")), f"{p['resultPolicy'].get('decision')} -> {p['resultPolicy'].get('outcome')}"))
+        result_facts = p["resultPolicy"].get("facts")
+        if is_commitment(result_facts):
+            rows.append(("result facts", "-", "(withheld under the capture rule)"))
+        elif isinstance(result_facts, dict):
+            for name, fact in result_facts.items():
+                if isinstance(fact, dict):
+                    rows.append((f"result.{name}", str(fact.get("provenance")), canonical_json(fact.get("value"))))
     return rows
 
 

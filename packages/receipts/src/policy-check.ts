@@ -7,7 +7,9 @@ import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { a2aToolNames } from "./a2a.ts";
 import type { CheckFinding } from "./check.ts";
 import type { GatewayConfig } from "./config.ts";
+import { contentChecksOf } from "./content-checks.ts";
 import { policyRules } from "./policy.ts";
+import { ARGS_FINDINGS, RESULT_FINDINGS } from "./receipt.ts";
 
 type CedarType =
   | { type: "String" | "Long" | "Boolean" }
@@ -32,6 +34,11 @@ const STRINGS: CedarType = { type: "Set", element: STRING };
 const GRANT_FIELDS: Record<string, CedarType> = { principal: STRING, scopes: STRINGS, chain: STRINGS };
 const TOKEN_FIELDS: Record<string, CedarType> = { issuer: STRING, subject: STRING, clientId: STRING, scopes: STRINGS };
 const COUNTS: CedarType = { type: "Record", attributes: { burst: { ...LONG, required: true }, minute: { ...LONG, required: true }, day: { ...LONG, required: true } } };
+const FINDINGS: CedarType = { type: "Record", attributes: {
+  detector: { ...STRING, required: true }, version: { ...STRING, required: true }, side: { ...STRING, required: true },
+  complete: { ...BOOLEAN, required: true }, categories: { ...STRINGS, required: true }, kinds: { ...STRINGS, required: true },
+  findings: { type: "Set", element: { type: "Record", attributes: { kind: { ...STRING, required: true }, at: { ...STRING, required: true } } }, required: true },
+} };
 const BOOLEAN_OPS = new Set(["!", "&&", "||", "==", "!=", "<", "<=", ">", ">=", "in", "contains", "containsAll", "containsAny", "isEmpty", "like", "is", "has", "hasTag"]);
 const LONG_OPS = new Set(["neg", "+", "-", "*"]);
 const CONSTRUCTORS = new Set(["ip", "decimal", "datetime", "duration"]);
@@ -287,9 +294,10 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
       const argsUse = uses.attrs.get("args");
       const valueUse = uses.attrs.get("result")?.attrs.get("value");
       const facts = Object.fromEntries(cfg.facts.filter((f) => f.forTools.includes(tool)).map((f) => [f.name, { ...fromUse(uses.attrs.get("facts")?.attrs.get(f.name)), required: !f.optional }]));
+      const found = contentChecksOf(cfg).enabled;
       const context = {
         args: { ...record(schema === undefined ? fromUse(argsUse) : fromSchema(schema, argsUse)), required: true },
-        facts: { type: "Record", attributes: facts, required: true },
+        facts: { type: "Record", attributes: { ...facts, ...(found ? { [ARGS_FINDINGS]: { ...FINDINGS, required: false } } : {}), ...(found && resultTools.includes(tool) ? { [RESULT_FINDINGS]: { ...FINDINGS, required: false } } : {}) }, required: true },
         grant,
         ...(cfg.oauth ? { token: { type: "Record", attributes: fields(TOKEN_FIELDS), required: false } } : {}),
         ...(cfg.rateLimits ? { rate: { type: "Record", attributes: { agent: { ...COUNTS, required: true }, tool: { ...COUNTS, required: true } }, required: true } } : {}),

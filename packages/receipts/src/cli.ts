@@ -61,6 +61,7 @@ import { runHook } from "./claude-hook.ts";
 import { auditExtends, formatReport, verifyBundle, type VerifyOptions } from "./verify.ts";
 import { CLEAR_WARNING, exportReceipts, formatReceiptExport as formatExportLines } from "./export.ts";
 import { formatSummaryMarkdown, receiptFiles, summarizeReceipts } from "./pr-summary.ts";
+import { describeContentChecks, withContentChecks } from "./content-checks.ts";
 import { formatSimulation, simulatePolicy, verifyOrphanAuthorization, type SimulationSkip } from "./simulate.ts";
 import { checkPolicy, formatPolicyCheck } from "./policy-check.ts";
 import { isRegoFile } from "./policy-rego.ts";
@@ -165,9 +166,10 @@ const USAGE = `agent-custody <command>
                                                    what the gateway would fail on at startup, found before it starts: the config and its unknown keys, the keys,
                                                    the Cedar policy, the grant, credential variables, stdio commands, and writable paths. --connect also starts the
                                                    upstreams (tool-name collisions, unreachable servers) and checks every tool name the config and grant mention. Exits 1 on an error
-  gateway --config <gateway.json> [--http [--port 8790] [--host 127.0.0.1] [--idle-minutes 30]]
+  gateway --config <gateway.json> [--http [--port 8790] [--host 127.0.0.1] [--idle-minutes 30]] [--content-checks on|off]
                                                    stdio: one gateway for the grant the config names. --http: one shared gateway, MCP over
                                                    Streamable HTTP at /mcp, each connection presenting its own grant as Authorization: Bearer
+                                                   --content-checks: on or off for this run, over the config's contentChecks.enabled (on by default)
   door    --config <door.json> [--port 8780] [--host 127.0.0.1]
                                                    a reverse proxy in front of your own site or API: every arrival classified (verified by a
                                                    trusted grant, claimed, or unknown), decided by the Cedar policy for its route, relayed to the
@@ -493,36 +495,40 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "gateway": {
-      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, http: { type: "boolean", default: false }, a2a: { type: "boolean", default: false }, port: { type: "string", default: "8790" }, host: { type: "string", default: "127.0.0.1" }, "idle-minutes": { type: "string", default: "30" } } });
+      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, http: { type: "boolean", default: false }, a2a: { type: "boolean", default: false }, port: { type: "string", default: "8790" }, host: { type: "string", default: "127.0.0.1" }, "idle-minutes": { type: "string", default: "30" }, "content-checks": { type: "string" } } });
       if (!values.config) throw new Error("gateway needs --config");
+      const checks = values["content-checks"];
+      if (checks !== undefined && checks !== "on" && checks !== "off") throw new Error("--content-checks takes on or off");
+      const load = () => withContentChecks(loadConfig(values.config!), checks);
       if (values.a2a) {
         // The gateway as an A2A agent: the config's one A2A upstream is what it fronts; the grant file is the default
         // session, and a request may present its own grant in the same header the HTTP gateway takes.
-        const cfg = loadConfig(values.config);
+        const cfg = load();
         const candidates = (cfg.upstreams ?? (cfg.upstream ? [cfg.upstream] : [])).filter((u) => "a2a" in u);
         if (candidates.length !== 1) throw new Error("gateway --a2a needs exactly one { a2a: ... } upstream in the config");
         const a2a = (candidates[0] as { a2a: A2aUpstreamConfig }).a2a;
         const host = await createGatewayHost(cfg, { autoFlush: true });
         const grant = cfg.grantFile ? (JSON.parse(readFileSync(cfg.grantFile, "utf8")) as Envelope) : undefined;
         const running = await serveA2a(host, a2a, { port: Number(values.port), host: values.host, ...(grant ? { grant } : {}) });
-        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as the ${a2a.prefix}.* tools; card at ${running.url}/.well-known/agent-card.json`);
+        console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as the ${a2a.prefix}.* tools; card at ${running.url}/.well-known/agent-card.json; ${describeContentChecks(cfg)}`);
         await untilStopped();
         await running.close();
         await host.close();
         return 0;
       }
       if (values.http) {
-        const cfg = loadConfig(values.config);
+        const cfg = load();
         const host = await createGatewayHost(cfg, { autoFlush: true });
         const running = await serveHttp(host, { port: Number(values.port), host: values.host, idleMs: Number(values["idle-minutes"]) * 60_000, allowedOrigins: cfg.allowedOrigins, allowedHosts: cfg.allowedHosts });
-        console.error(`agent-custody gateway: ${running.url} keyid=${host.keyid} one session per grant; GET /health`);
+        console.error(`agent-custody gateway: ${running.url} keyid=${host.keyid} one session per grant; GET /health; ${describeContentChecks(cfg)}`);
         await untilStopped();
         await running.close();
         await host.close();
         return 0;
       }
-      const gw = await createGateway(loadConfig(values.config), { autoFlush: true });
-      console.error(`agent-custody gateway: agent=${gw.agentId} principal=${gw.delegation.principal} scopes=[${gw.delegation.scopes.join(", ")}]`);
+      const cfg = load();
+      const gw = await createGateway(cfg, { autoFlush: true });
+      console.error(`agent-custody gateway: agent=${gw.agentId} principal=${gw.delegation.principal} scopes=[${gw.delegation.scopes.join(", ")}]; ${describeContentChecks(cfg)}`);
       await serveStdio(gw);
       await gw.close();
       return 0;

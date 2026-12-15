@@ -19,7 +19,7 @@ const decide = (i: number, r: ReturnType<typeof req>) => evaluate(blocks[i]!, r)
 
 describe("docs/policies.md examples", () => {
   it("contains the expected number of examples", () => {
-    expect(blocks.length).toBe(19);
+    expect(blocks.length).toBe(20);
   });
 
   it("every block parses as a Cedar policy set", () => {
@@ -159,6 +159,21 @@ describe("docs/policies.md examples", () => {
     expect(onResult({ id: "cust_123", verified: true }).decision).toBe("allow");
     expect(onResult({ id: "cust_123", email: null }).decision).toBe("allow");
     expect(onResult("cust_123: alex@example.com")).toMatchObject({ decision: "deny", errors: [expect.any(String)] });
+  });
+
+  it("19: findings from the content checks: a secret in the arguments refuses the call, an instruction or a card number in a record refuses the result, and a call without the fact is not refused by it", () => {
+    const refund = (facts: Record<string, unknown>) => evaluate(blocks[19]!, req("stripe.refund", { amount: 5000 }, facts));
+    const found = (categories: string[], kinds: string[]) => ({ detector: "agent-custody", version: "1", side: "args", complete: true, categories, kinds, findings: kinds.map((kind) => ({ kind, at: "/memo" })) });
+    expect(refund({ argsFindings: found(["secret"], ["secret.jwt"]) })).toMatchObject({ decision: "deny", reasons: ["policy0"] });
+    expect(refund({ argsFindings: found([], []) }).decision).toBe("allow");
+    expect(refund({ argsFindings: found(["personal"], ["personal.email-address"]) }).decision).toBe("allow");
+    expect(refund({}).decision).toBe("allow");
+    const lookup = (facts: Record<string, unknown>) => evaluate(blocks[19]!, req("customer.lookup", { customer_id: "cust_777" }, facts));
+    const both = lookup({ resultFindings: found(["instruction", "personal"], ["instruction.override", "personal.card-number"]) });
+    expect(both.decision).toBe("deny");
+    expect([...both.reasons].sort()).toEqual(["policy1", "policy2"]);
+    expect(lookup({ resultFindings: found(["personal"], ["personal.email-address"]) }).decision).toBe("allow");
+    expect(lookup({}).decision).toBe("allow");
   });
 
   it("the Rego example compiles and keeps the promises its prose makes", () => {

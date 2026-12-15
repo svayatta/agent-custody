@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { isCommitment, pathText, restorePaths, under } from "./capture.ts";
+import { withoutRemoved, type ContentFindings } from "./content-checks.ts";
 import { canonicalize, dsseVerify, type PublicKeyRef } from "./crypto.ts";
 import { decodeDelegation, DELEGATION_TYPE, delegationValidAt, grantChainAgents } from "./delegation.ts";
 import { accessTokenProblem, OAUTH_ID_PREFIX, scopeOf } from "./access-token.ts";
@@ -9,7 +10,7 @@ import { ARRIVAL_FACT, type Arrival } from "./door-core.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
 import { chainDecision, evaluate, policyDigest, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego } from "./policy-rego.ts";
-import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
+import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, RESULT_FINDINGS, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
 import { structuralProblem } from "./verify.ts";
 
 export interface SimulationChange {
@@ -255,16 +256,26 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       if (hidden.length) {
         skip(`the decision on the result cannot be replayed: the result is withheld: ${hidden.map(pathText).join(", ")}`);
         unreplayed = true;
+      } else if (restored.missing.some((w) => under(w, ["resultPolicy", "facts"]))) {
+        skip(`the decision on the result cannot be replayed: its facts are withheld: ${restored.missing.filter((w) => under(w, ["resultPolicy", "facts"])).map(pathText).join(", ")}`);
+        unreplayed = true;
+      } else if (Array.isArray(decided.errors) && decided.errors.some((e) => typeof e === "string" && e.startsWith("the content engine "))) {
+        skip("the decision on the result was the content engine's failure, not the policy's: it cannot be replayed");
+        unreplayed = true;
       } else {
         const read = resultInput((p.execution as { result?: { content?: unknown } }).result ?? {});
-        const onResult = "error" in read ? { decision: "deny" as const, reasons: [], errors: [read.error], policyDigest: report.policyDigest } : decide({ ...context, result: read });
+        const resultFacts = decided.facts && !isCommitment(decided.facts) ? Object.fromEntries(Object.entries(decided.facts).map(([name, fact]) => [name, fact.value])) : {};
+        const withResult = (facts: Record<string, unknown>) => ({ ...context, facts: { ...(context.facts as object), ...facts } });
+        const onResult = "error" in read ? { decision: "deny" as const, reasons: [], errors: [read.error], policyDigest: report.policyDigest } : decide({ ...withResult(resultFacts), result: read });
         const recorded = { outcome: decided.outcome, ...(decided.redaction ? { redacted: Object.keys(decided.redaction.fields) } : {}) };
         if (onResult.decision !== decided.decision) {
           const hadErrors = isCommitment(decided.errors) || (Array.isArray(decided.errors) && decided.errors.length > 0);
           const previous = { decision: decided.decision, reasons: decided.reasons, errors: decided.reasons.length || !hadErrors ? [] : [UNDECIDED], policyDigest: decided.policyDigest, ...(decided.enforced === false ? { enforced: false } : {}), provenance: "observed" as const };
           changes.push({ receiptId, tool, phase: "result", previous, proposed: asTheAgentHearsIt(onResult), ...recorded });
         } else if (decided.redaction && !("error" in read)) {
-          const rest = decide({ ...context, result: { isError: read.isError, value: redactFields(read.value, Object.keys(decided.redaction.fields)).value } });
+          const removed = Object.keys(decided.redaction.fields);
+          const found = resultFacts[RESULT_FINDINGS] as ContentFindings | undefined;
+          const rest = decide({ ...withResult(found ? { ...resultFacts, [RESULT_FINDINGS]: withoutRemoved(found, removed) } : resultFacts), result: { isError: read.isError, value: redactFields(read.value, removed).value } });
           if (rest.decision !== "allow") changes.push({ receiptId, tool, phase: "redacted result", previous: { decision: "allow", reasons: decided.redaction.reasons, errors: [], policyDigest: decided.redaction.policyDigest, provenance: "observed" }, proposed: asTheAgentHearsIt(rest), ...recorded });
         }
       }

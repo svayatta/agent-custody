@@ -12,6 +12,7 @@ import { configIssues, DoorConfigSchema, EgressConfigSchema, GatewayConfigSchema
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { delegationValidAt, verifyDelegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
+import { CONTENT_RULESET_VERSION, contentChecksOf } from "./content-checks.ts";
 import { hasPermitRule } from "./policy.ts";
 import { compileRego, isRegoFile } from "./policy-rego.ts";
 import { authzenUrlProblem } from "./authzen.ts";
@@ -383,6 +384,17 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     else add("ok", "policy", "the policy parses");
   }
   if (cfg.mode === "observe") add("warn", "mode", "observe mode forwards every call the grant allows and records what the policy would have decided; nothing is denied by policy");
+  const content = contentChecksOf(cfg);
+  if (!content.enabled) add("ok", "content checks", "off: no detector runs, and receipts carry no findings (contentChecks.enabled is false)");
+  else if (content.engine) {
+    const e = content.engine;
+    try {
+      loadPublicKey(e.keyFile);
+      add("ok", "content checks", `on: the engine ${e.name} at ${e.url} is asked about each call's arguments, and the result of each tool in resultPolicy, within ${e.timeoutMs} ms; only a verdict signed under ${e.keyFile} for the call counts, as context.facts.argsFindings and context.facts.resultFindings. Without one: ${e.onFailure === "deny" ? "the call or the result is withheld" : "the policy decides without the findings"}`);
+    } catch (err) {
+      add("error", "content checks", `${e.keyFile}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else add("ok", "content checks", `on: each call's arguments, and the result of each tool in resultPolicy, are read by the agent-custody rule set ${CONTENT_RULESET_VERSION}, up to ${content.maxChars} characters each; the findings are context.facts.argsFindings and context.facts.resultFindings, and refuse nothing by themselves`);
 
   // credentials: a variable the config names must be set where the gateway runs
   const envNames: [string, string][] = [];

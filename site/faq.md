@@ -19,7 +19,7 @@ The egress witness is a proxy too, for the connections a locked-down agent makes
 
 ## What does a receipt contain? Is there personal data in it?
 
-A receipt records the call as the tool saw it: the tool name, the arguments the agent sent, the facts the gateway fetched itself, the policy decision with the policy's hash, the grant that authorized the agent, and, for a call that ran, the result the tool returned. Every field is labelled `attested`, `observed`, or `claimed`.
+A receipt records the call as the tool saw it: the tool name, the arguments the agent sent, the facts the gateway fetched itself, the policy decision with the policy's hash, the grant that authorized the agent, and, for a call that ran, the result the tool returned. Every field is labelled `attested`, `observed`, or `claimed`. With the content checks on, as they are by default, it also records what they found in the arguments, and in the result of a tool whose result the policy decides on: the kind of thing found, such as a card number or a cloud key, and the field it is in, never the text itself.
 
 So yes: if the agent passes a customer's email as an argument, or the tool returns an account record, that is in the receipt. A receipt is evidence of what happened, and the arguments and the result are what happened. Treat the receipts directory the way you treat the tool's own logs: it lives on your infrastructure, under your retention rules, and it never leaves unless you send it.
 
@@ -35,7 +35,7 @@ The same hash is what a verifier checks: the inclusion proof ties the receipt yo
 
 It holds the credentials it needs to reach your tools, the same way any process that calls them does, and it reads them from the environment at startup: an upstream's header token, the log's API key, a webhook secret. They are never written into the configuration file, never written into a receipt, and never sent anywhere but to the service they belong to.
 
-What a receipt does record is what the agent sent as arguments. If an agent passes a secret as a tool argument, it is in the receipt, exactly as it would be in any log of that call. The fix is the same as for any logging: do not hand secrets to agents as arguments; give the tool its credentials and let the agent ask for the action.
+The content checks, on by default, look for keys and tokens in every call's arguments and give what they find to the policy, so a policy can refuse a call that would carry a secret out. The receipt records the kind of secret and where it was, not the secret. The arguments themselves are still in the receipt unless a capture rule keeps them out. What a receipt does record is what the agent sent as arguments. If an agent passes a secret as a tool argument, it is in the receipt, exactly as it would be in any log of that call. The fix is the same as for any logging: do not hand secrets to agents as arguments; give the tool its credentials and let the agent ask for the action.
 
 ## Can I keep arguments and results out of receipts and track actions only?
 
@@ -73,11 +73,23 @@ The receipt, which holds the arguments and the result, never leaves your machine
 
 ## Does the gateway call any AI service?
 
-No. Policy evaluation is Cedar, or Rego compiled from a file, evaluated in the gateway's process. The only network calls it makes are the ones you configure: to your own tools, to the log you name, to an OPA server or an AuthZEN decision service if you choose one, and to the exporters you turn on. It runs offline against local tools and a local log file.
+No. Policy evaluation is Cedar, or Rego compiled from a file, evaluated in the gateway's process. The content checks run there too, and are patterns, not a model. The only network calls it makes are the ones you configure: to your own tools, to the log you name, to an OPA server or an AuthZEN decision service if you choose one, to a content engine if you name one, which is sent the arguments and results it checks, and to the exporters you turn on. It runs offline against local tools and a local log file.
 
 ## What about prompt injection?
 
-The gateway does not read prompts, so it cannot detect an injection. It does not need to. An injection that succeeds makes the agent call a tool it should not; the gateway evaluates that call against the policy and the facts it fetched itself, and denies it before the tool hears anything. The denial is a receipt with the arguments the agent tried, which is what your investigation wants. The film on the home page shows exactly this case.
+The gateway does not see prompts: the model's traffic does not pass through it. It sees each tool call the agent makes and each result that goes back to the model, and its content checks, on by default, read both.
+
+Two defences work together. The policy decides every call on facts the gateway fetched itself, so an injection that makes the agent call a tool it should not is denied before the tool hears anything, and the denial is a receipt with the arguments the agent tried. The film on the home page shows this case. The content checks cover what a decision on the call alone cannot see: a result that carries instructions aimed at the model, or personal data, back to it, and arguments that carry a secret out to a tool the policy allows. They look for:
+
+- secrets: cloud and API keys (AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI, Anthropic), private keys, JSON Web Tokens, and passwords in URLs;
+- personal data: card numbers that pass the Luhn check, IBANs, US social security numbers, UK National Insurance numbers, email addresses, and phone numbers in international form;
+- instructions aimed at the model: text that tells it to ignore its instructions, presents new ones or a system prompt, tells it to hide something from the user, or to send secrets to an address; chat-template control tokens; and invisible Unicode tag characters.
+
+What they find is a fact for the policy: `context.facts.argsFindings` for the arguments, `context.facts.resultFindings` for a result. A finding alone refuses nothing. A policy that reads them denies the call, withholds the result, or with `redact` removes the fields that hold a finding. The receipt records what was found and where, never the text that matched. [Content checks](/receipts/content-checks) has the list and a policy.
+
+What they miss: they are patterns, not a model. They do not catch an instruction in other words or another language, one that is encoded or split across fields, or one in an image or a linked file; a secret in a format not on the list, or a password on its own; or personal data such as a name, an address, or a date of birth. Results are checked only for the tools in `resultPolicy`, where the policy decides on the result. Only the first 262,144 characters of a call or a result are read, and the receipt then says `complete: false`. A detector of your own can take their place and sign its verdict (`contentChecks.engine`); when it gives none in time, the call or the result is withheld, never passed unchecked.
+
+To turn them off, set `"contentChecks": { "enabled": false }` in `gateway.json`, start the gateway with `--content-checks off`, or set `GATEWAY_CONTENT_CHECKS=off` in the gateway container's environment. Off, no detector runs and receipts carry no findings. The grant, the policy, and the receipts are otherwise unchanged.
 
 ## Who can read the dashboard and the admin page?
 

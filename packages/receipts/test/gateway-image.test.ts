@@ -148,4 +148,27 @@ describe("the gateway image entrypoint", () => {
     child.kill("SIGTERM");
     expect(await ended).toEqual({ code: 0, signal: null });
   });
+  it("GATEWAY_CONTENT_CHECKS: a value that is not on or off stops the start before a key is made, off starts with the checks off, and unset starts with them on", async () => {
+    const fresh = mkdtempSync(join(tmpdir(), "gateway-image-checks-"));
+    const bogus = spawnSync("sh", [entrypoint, "serve"], { cwd: receipts, env: { ...env, DATA_DIR: fresh, GATEWAY_KEY: join(fresh, "keys", "gateway.key"), GATEWAY_CONTENT_CHECKS: "bogus" }, encoding: "utf8", timeout: 30_000 });
+    expect(bogus.status).toBe(1);
+    expect(bogus.stderr).toContain("GATEWAY_CONTENT_CHECKS must be on or off");
+    expect(existsSync(join(fresh, "keys", "gateway.key"))).toBe(false);
+    for (const [value, line] of [["off", "content checks off"], [undefined, "content checks on"]] as const) {
+      const port = await freePort();
+      const child = spawn("sh", [entrypoint, "serve"], { cwd: receipts, env: { ...env, GATEWAY_PORT: String(port), ...(value ? { GATEWAY_CONTENT_CHECKS: value } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
+      let seen = "";
+      const up = new Promise<void>((resolve, reject) => {
+        const onData = (d: Buffer) => { seen += d; if (/one session per grant/.test(seen)) resolve(); };
+        child.stdout.on("data", onData);
+        child.stderr.on("data", onData);
+        child.on("close", () => reject(new Error(`exited before it was ready:\n${seen}`)));
+      });
+      const ended = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));
+      await up;
+      expect(seen).toContain(line);
+      child.kill("SIGTERM");
+      expect(await ended).toEqual({ code: 0, signal: null });
+    }
+  });
 });

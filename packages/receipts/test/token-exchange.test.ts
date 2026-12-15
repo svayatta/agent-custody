@@ -552,7 +552,7 @@ when { context has result && context.result.value has authorization && context.r
       // the lookup exchanged before the service was asked, and the call used the token the session kept
       expect(as.exchanges.length - asked).toBe(1);
       expect(authzen.seen).toHaveLength(1);
-      expect(authzen.seen[0]!.body.context.facts).toEqual({ me: { subject: "user_456", client: CLIENT, actor: "support-agent", authorization: "Bearer [credential withheld]" } });
+      expect(authzen.seen[0]!.body.context.facts).toEqual({ argsFindings: expect.objectContaining({ complete: true, kinds: [] }), me: { subject: "user_456", client: CLIENT, actor: "support-agent", authorization: "Bearer [credential withheld]" } });
       const told = JSON.stringify(authzen.seen);
       for (const token of [caller, as.exchanges.at(-1)!.issued!]) expect(told).not.toContain(token);
       const p = g.predicateOf(r);

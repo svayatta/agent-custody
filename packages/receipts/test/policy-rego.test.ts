@@ -279,7 +279,7 @@ describe("a gateway asking an OPA server", () => {
       expect(sent.url).toBe("/v1/data/agentcustody?provenance=true");
       expect(sent.input).toEqual({
         principal: "support-agent", action: "stripe.refund", resource: "stripe.refund",
-        context: { args: { customer_id: "cust_123", amount: 5000 }, facts: { customer: expect.objectContaining({ verified: true }) }, grant: { principal: "user_456", scopes: ["customer.lookup", "stripe.refund"], chain: ["support-agent"] } },
+        context: { args: { customer_id: "cust_123", amount: 5000 }, facts: { argsFindings: expect.objectContaining({ complete: true, kinds: [] }), customer: expect.objectContaining({ verified: true }) }, grant: { principal: "user_456", scopes: ["customer.lookup", "stripe.refund"], chain: ["support-agent"] } },
       });
 
       // a new bundle revision is a new digest, recorded once with what it stands for

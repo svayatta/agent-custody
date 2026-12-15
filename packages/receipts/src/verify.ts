@@ -194,6 +194,24 @@ function attestedFactChecks(p: AuthorizationPredicate | ReceiptPredicate, back: 
   }
 }
 
+/** `result fact <name> signature (upstream key)` for each fact on the result its source signed (a content engine's verdict), read from the statement as restored. */
+function resultFactChecks(p: ReceiptPredicate, back: Restoration<AuthorizationPredicate | ReceiptPredicate>, opts: VerifyOptions, add: Add): void {
+  const restored = (back.predicate as Partial<ReceiptPredicate>).resultPolicy?.facts;
+  if (!isObject(restored) || isCommitment(restored)) return;
+  for (const [name, f] of Object.entries(restored as Record<string, { provenance?: unknown; value?: unknown; attestation?: unknown }>)) {
+    if (!isObject(f) || f.provenance !== "attested") continue;
+    const label = `result fact ${name} signature (upstream key)`;
+    const env = f.attestation as Envelope | undefined;
+    const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
+    if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature");
+    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
+    else {
+      const u = checkUpstream(env, opts.upstreamKeys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(f.value) });
+      add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
+    }
+  }
+}
+
 /**
  * `policy signature (policy key)` for a decision its service signed (an AuthZEN answer, authzen.ts), read from the
  * statement as restored. The signature binds this receipt and tool to the request's digest and the answer, and the
@@ -413,6 +431,7 @@ export function structuralProblem(p: unknown): string | null {
     if (!isObject(r) || (r.decision !== "allow" && r.decision !== "deny") || !Array.isArray(r.reasons) || typeof r.policyDigest !== "string" || (r.enforced !== undefined && typeof r.enforced !== "boolean") || r.provenance !== "observed" || !["delivered", "withheld", "redacted"].includes(r.outcome as string)) return "resultPolicy is not a decision on the result";
     const x = r.redaction;
     if (x !== undefined && (!isObject(x) || !isObject(x.fields) || x.decision !== "allow" || !Array.isArray(x.reasons) || typeof x.policyDigest !== "string")) return "resultPolicy.redaction is not a redaction";
+    if (r.facts !== undefined && !isCommitment(r.facts) && (!isObject(r.facts) || Object.values(r.facts).some((f) => !isObject(f) || typeof f.tool !== "string"))) return "resultPolicy.facts is not a map of facts";
   }
   return null;
 }
@@ -649,6 +668,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
   // binds this receipt and route, so a verdict moved from another arrival fails here. A decision an AuthZEN service
   // signed is checked the same way, under the key the reader trusts for that service.
   attestedFactChecks(p, back, opts, add);
+  resultFactChecks(p, back, opts, add);
   attestedPolicyCheck(p, back, opts, add);
   const evidence = executedOrFailed && "upstream" in p.execution ? p.execution.upstream : undefined;
   if (executedOrFailed && evidence) {
@@ -710,6 +730,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
         ...(isObject(upstream) ? Object.keys(upstream).filter((k) => k !== "provider" && !committed(["execution", "upstream", k])).map((k) => `execution.upstream.${k}`) : []),
         ...(Array.isArray(r.errors) && r.errors.length === 0 || committed(["resultPolicy", "errors"]) ? [] : ["resultPolicy.errors"]),
         ...(r.redaction ? Object.keys(r.redaction.fields).filter((f) => !committed(["resultPolicy", "redaction", "fields", f])).map((f) => `resultPolicy.redaction.fields.${f}`) : []),
+        ...(r.facts !== undefined && !committed(["resultPolicy", "facts"]) ? ["resultPolicy.facts"] : []),
       ];
       add("result kept from the agent is withheld", inClear.length === 0, inClear.length ? `in clear: ${inClear.join(", ")}` : `the result${removed ? ` and ${removed} removed field(s)` : ""} committed`);
     }
@@ -949,5 +970,14 @@ export function formatReport(r: VerifyResult): string {
   const why = reason === undefined ? "" : typeof reason === "string" ? `: ${reason}` : ": (reason withheld under the capture rule)";
   row("execution", attestedAs, `${p.reconciliation ? "provider read, " : ""}${p.execution.status}${why}${note}`);
   if (p.resultPolicy) row("result policy", p.resultPolicy.provenance, `${p.resultPolicy.decision}${p.resultPolicy.enforced === false ? " (observe mode, not enforced)" : ""} [${p.resultPolicy.reasons.join(",")}] -> ${p.resultPolicy.outcome}${p.resultPolicy.redaction ? ` without ${Object.keys(p.resultPolicy.redaction.fields).join(", ")}` : ""}`);
+  const resultFacts = p.resultPolicy?.facts;
+  if (resultFacts !== undefined && isCommitment(resultFacts)) row("result facts", "-", "(withheld under the capture rule)");
+  else if (resultFacts !== undefined) {
+    for (const [k, f] of Object.entries(resultFacts)) {
+      const signed = f.provenance === "attested" ? r.checks.find((c) => c.name === `result fact ${k} signature (upstream key)`) : undefined;
+      const note = f.provenance !== "attested" ? "" : signed ? (signed.ok ? ` (signed by ${signed.detail})` : " (signature FAILED)") : " (signature not checked)";
+      row(`result.${k}`, f.provenance, `${JSON.stringify(f.value)}${note}`);
+    }
+  }
   return lines.join("\n");
 }

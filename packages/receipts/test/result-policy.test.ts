@@ -68,7 +68,7 @@ describe("the decision on the result", () => {
     expect(p.resultPolicy).not.toHaveProperty("redaction");
     // no capture rule is configured, and still the result the agent did not get is a commitment, and so is the upstream's
     // signed envelope, whose payload carries an unsalted digest of the result
-    expect(p.capture?.withheld).toEqual([["execution", "result", "$rest"], ["execution", "upstream", "envelope"]]);
+    expect(p.capture?.withheld).toEqual([["execution", "result", "$rest"], ["execution", "upstream", "envelope"], ["resultPolicy", "facts"]]);
     expect(onDisk(fx)).not.toContain(EMAIL);
     const v = verifyBundle(bundle, keysOf(fx));
     expect(v.ok, formatReport(v)).toBe(true);
@@ -113,7 +113,7 @@ describe("the decision on the result", () => {
     expect(Object.keys(r._meta!)).toEqual([RECEIPT_META_KEY]);
     const bundle = bundleOf(fx, r);
     const p = predicateOf(bundle);
-    expect(p.resultPolicy).toEqual({ decision: "allow", reasons: ["policy0"], errors: [], policyDigest: p.policy!.policyDigest, provenance: "observed", outcome: "delivered" });
+    expect(p.resultPolicy).toEqual({ decision: "allow", reasons: ["policy0"], errors: [], policyDigest: p.policy!.policyDigest, provenance: "observed", outcome: "delivered", facts: { resultFindings: expect.objectContaining({ provenance: "observed", value: expect.objectContaining({ kinds: ["personal.email-address"] }) }) } });
     expect(p.capture).toBeUndefined();
     const v = verifyBundle(bundle, keysOf(fx));
     expect(v.ok, formatReport(v)).toBe(true);
@@ -227,7 +227,7 @@ deny contains msg if {
     const captureKey = randomBytes(32);
     process.env.RESULT_POLICY_TEST_KEY = captureKey.toString("hex");
     const redacted = await gatewayWith({ redact: ["email"] }, FORBID_EMAIL, (cfg) => {
-      cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" } } };
+      cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" }, facts: { mode: "clear" } } };
       cfg.captureKeyEnv = "RESULT_POLICY_TEST_KEY";
     });
     const cut = predicateOf(bundleOf(redacted.fx, await redacted.gw.handleCall(lookup)));
