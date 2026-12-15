@@ -2,10 +2,11 @@
 // be. It answers the door's question about an arrival with a verdict signed for the receipt the door named, so the door
 // passes the verdict to its policy and a verifier holding this key sees the partner fact as attested. Its judgement is
 // a toy (a user agent that names a bot is a bot); the signature is the point. `mode` makes it misbehave for the tests:
-// `replay` answers every question with the first signed answer it gave, `slow` answers after `slowMs`.
+// `replay` answers every question with the first signed answer it gave, `slow` answers after `slowMs`. `answer`, when
+// set, answers in its place.
 //
 // Run: node scripts/fake-partner.ts --key <engine.key> [--port 8790] [--engine stub-engine]
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { loadPrivateKey, type KeyPair } from "../src/crypto.ts";
@@ -16,6 +17,8 @@ export interface PartnerStub {
   /** every question the engine was asked */
   seen: PartnerQuestion[];
   mode: "sign" | "replay" | "slow";
+  /** writes the response to a question, in place of the signed verdict */
+  answer?: (q: PartnerQuestion, res: ServerResponse) => void;
   close(): Promise<void>;
 }
 
@@ -41,6 +44,7 @@ export async function startPartner(key: KeyPair, opts: { engine?: string; port?:
         return;
       }
       seen.push(q);
+      if (stub.answer) return stub.answer(q, res);
       const verdict = judge(engine, q);
       const answer: PartnerAnswer = stub.mode === "replay" && first ? first : { verdict, signature: signVerdict(verdict, key, q.receiptId, q.route) };
       first ??= answer;

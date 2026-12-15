@@ -389,7 +389,7 @@ const SCRIPT = String.raw`
         a.requests.forEach(function (r) {
           var st = r.status === 'pending' && r.requiredApprovers === 2 ? 'pending, ' + r.signedBy.length + ' of 2 signed' : r.status;
           t.appendChild(h('tr', null, h('td', null, when(r.createdAt)), h('td', { text: r.agent }), h('td', null, h('code', { text: r.tool })), h('td', { text: r.principal }),
-            h('td', null, h('span', { class: 'pill', text: st })), h('td', null, h('button', { type: 'button', class: 'link', onclick: function () { open(r); } }, r.status === 'pending' ? 'Review' : 'View'))));
+            h('td', null, h('span', { class: 'pill', text: st }), r.channel ? h('span', { class: 'pill', text: (r.channel.mode === 'answer' ? 'answer in ' : 'asked in ') + ({ slack: 'Slack', jira: 'Jira', servicenow: 'ServiceNow' })[r.channel.via] }) : ''), h('td', null, h('button', { type: 'button', class: 'link', onclick: function () { open(r); } }, r.status === 'pending' ? 'Review' : 'View'))));
         });
         function open(r) {
           var head = h('h3', { tabindex: '-1', text: (r.status === 'pending' ? 'Review ' : 'Request ') + r.requestId });
@@ -424,19 +424,28 @@ const SCRIPT = String.raw`
                 api('POST', '/api/approvals/deny', { requestId: r.requestId, reason: reason.value }).then(function (res) { show('Approvals'); say(res.note); }).catch(fail);
               });
             };
-            card.appendChild(h('div', { class: 'card' }, h('h3', { text: r.signedBy.length ? 'Countersign' : 'Approve' }),
-              h('p', { class: 'muted', text: 'Your key is read by this browser to sign the call, and only the signature is sent. The key must be one of the gateway\'s trusted approver keys' + (r.signedBy.length ? ', and not the one that already signed.' : '.') }),
-              h('div', { class: 'row' }, h('label', null, 'Key file ', file), h('label', null, 'Valid for ', expires),
-                h('button', { type: 'button', class: 'primary', onclick: approve }, r.signedBy.length ? 'Countersign' : 'Sign and approve'), status),
+            var answered = !!r.channel && r.channel.mode === 'answer';
+            card.appendChild(h('div', { class: 'card' }, h('h3', { text: answered ? 'Answered in ' + ({ slack: 'Slack', jira: 'Jira', servicenow: 'ServiceNow' })[r.channel.via] : r.signedBy.length ? 'Countersign' : 'Approve' }),
+              answered ? h('p', { class: 'muted', text: 'The approvers answer in the channel, and the gateway records what it observes there. It takes no signature for this request. You can still deny it here.' }) : h('div', null,
+                h('p', { class: 'muted', text: 'Your key is read by this browser to sign the call, and only the signature is sent. The key must be one of the gateway\'s trusted approver keys' + (r.signedBy.length ? ', and not the one that already signed.' : '.') }),
+                h('div', { class: 'row' }, h('label', null, 'Key file ', file), h('label', null, 'Valid for ', expires),
+                  h('button', { type: 'button', class: 'primary', onclick: approve }, r.signedBy.length ? 'Countersign' : 'Sign and approve'), status)),
               h('div', { class: 'row mt' }, reason, h('button', { type: 'button', class: 'secondary', onclick: deny }, 'Deny'))));
           }
           card.appendChild(h('div', { class: 'row' }, h('button', { type: 'button', class: 'secondary', onclick: function () { clear(detail); } }, 'Close')));
           clear(detail).appendChild(card);
           head.focus();
         }
-        return h('div', null, title,
+        var page = h('div', null, title,
           h('p', { class: 'muted', text: pending.length + ' waiting for a person. A protected call that came with no approval waits here; once it is approved, the agent sends the same call again and it goes through once.' }),
           h('div', { class: 'card scroll' }, a.requests.length ? t : h('p', { class: 'muted', text: 'No requests yet.' })), detail);
+        // a message in a channel links here by its round
+        var round = roundOf(location.hash);
+        if (round) {
+          var found = a.requests.filter(function (r) { return r.round === round && r.status === 'pending'; })[0];
+          if (found) open(found); else detail.appendChild(h('p', { class: 'bad', role: 'alert', text: 'That request is no longer waiting: it was answered, used, or has been asked again.' }));
+        }
+        return page;
       });
     },
 
@@ -454,7 +463,8 @@ const SCRIPT = String.raw`
 
   // "tab=" keeps the hash from ever matching an element id, so the browser does not scroll to one
   function hashOf(name) { return '#tab=' + name.toLowerCase(); }
-  function tabOf(hash) { return tabs.filter(function (n) { return hashOf(n) === hash; })[0]; }
+  function tabOf(hash) { var base = hash.split('&')[0]; return tabs.filter(function (n) { return hashOf(n) === base; })[0]; }
+  function roundOf(hash) { var m = /[#&]round=([0-9a-f]{64})(?:&|$)/.exec(hash); return m ? m[1] : null; }
   function show(name) {
     current = name;
     dirty = false;
@@ -468,7 +478,7 @@ const SCRIPT = String.raw`
   tabs.forEach(function (n) { nav.appendChild(h('button', { type: 'button', onclick: function () { location.hash = hashOf(n); } }, n)); });
   window.addEventListener('hashchange', function () {
     var name = tabOf(location.hash);
-    if (document.getElementById('app').hidden || !name || name === current) return;
+    if (document.getElementById('app').hidden || !name || (name === current && !(name === 'Approvals' && !dirty))) return;
     if (!dirty) return show(name);
     ask('Leave the policy editor?', ['The policy has changes that are not saved. If you leave, they are lost.'], 'Discard the changes', true).then(function (yes) {
       if (yes) show(name); else history.replaceState(null, '', hashOf(current));

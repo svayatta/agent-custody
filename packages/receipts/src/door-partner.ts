@@ -31,6 +31,7 @@ export interface PartnerVerdict {
 export interface ArrivalPartner {
   engine: string;
   outcome: "verified" | "rejected" | "unavailable";
+  /** why there is no verified verdict. Never text from the answer, since the signed receipt and the refusal carry it */
   error?: string;
 }
 
@@ -86,7 +87,8 @@ export function checkPartnerAnswer(answer: unknown, key: PublicKeyRef, expected:
   const digest = digestOf(verdict);
   const signature = answer.signature as Envelope;
   const signed = checkUpstream(signature, [key], { receiptId: expected.receiptId, tool: expected.route, contentDigest: digest });
-  if (!signed.ok) return rejected(`the verdict's signature does not hold: ${signed.error}`);
+  // signed.error quotes the answer: its key ids, its payload type, or its tool name
+  if (!signed.ok) return rejected("the verdict's signature does not verify under the engine's key for this receipt and route");
   if (!isPlainEnvelope(signature, expected.receiptId, expected.route, digest)) return rejected("the signature envelope carries more than the attestation of this verdict");
   return { check: { engine, outcome: "verified" }, verdict, signature };
 }

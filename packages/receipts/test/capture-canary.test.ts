@@ -25,6 +25,10 @@ import { hecEvent } from "../src/splunk.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
 import { buildFixture, buildSdkFixture } from "../scripts/fixture.ts";
 import { startAuthzen } from "../scripts/fake-authzen.ts";
+import { startSlackApi, slackPress } from "../scripts/channel-fixtures.ts";
+import { channelRound, readChannelAsked, storeSlackPress } from "../src/approval-channels.ts";
+import { approvalRequestId, readApprovalRequest } from "../src/approval-requests.ts";
+import { createServer } from "node:http";
 import { buildDoorFixture, startOrigin } from "../scripts/door-fixture.ts";
 import { loadDoorConfig } from "../src/config.ts";
 import { createDelegation } from "../src/delegation.ts";
@@ -294,6 +298,70 @@ describe("the canary", () => {
     } finally {
       await gw.close();
       await gwWithheld.close();
+    }
+  });
+
+  it("under one private rule, a call answered in a channel keeps the secret out of the receipt, the authorization, the files, the log, the exports, and every message the vendor got; the control finds it", async () => {
+    const slack = await startSlackApi();
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(req.method === "GET" ? { id: "cust_123", verified: true } : { refund_id: "re_1" })); });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    process.env.CANARY_SLACK_TOKEN = "xoxb-canary";
+    process.env.CANARY_SLACK_SIGNING = "canary-signing";
+    const run = async (capture: Record<string, unknown> | undefined) => {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-channel-")), 3600_000);
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.upstream = { rest: { baseUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}`, tools: [{ name: "customer.lookup", path: "/customer/{customer_id}" }, { name: "stripe.refund", method: "POST", path: "/refund" }] } };
+      cfg.precommit = ["stripe.refund"];
+      if (capture) cfg.capture = capture;
+      cfg.approvals = {
+        trustedKeys: [], usedDir: "used", requests: { dir: "requests" },
+        channels: { consoleUrl: "https://console.example.com/", slack: { tokenEnv: "CANARY_SLACK_TOKEN", signingSecretEnv: "CANARY_SLACK_SIGNING", teamId: "T0TEAM1", apiUrl: slack.url } },
+        tools: [{ tool: "stripe.refund", channel: { slack: { to: "C0APPROVE", approvers: ["U0ALICE"] }, mode: "answer" } }],
+      };
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      const exports = keepExports();
+      const loaded = loadConfig(fx.configFile);
+      const gw = await createGateway(loaded, { exporter: exports.exporter });
+      try {
+        const args = { customer_id: "cust_123", amount: 2500, currency: "GBP", note: CANARY };
+        const waiting = await gw.handleCall({ name: "stripe.refund", arguments: args });
+        const binding = { principal: "user_456", agent: "support-agent", tool: "stripe.refund", args };
+        const request = readApprovalRequest(loaded.approvals!.requests!.dir, approvalRequestId(binding))!;
+        const round = channelRound(request.requestId, request.nonce!);
+        const ref = readChannelAsked(loaded.approvals!.usedDir, round)!.ref;
+        storeSlackPress(loaded.approvals!.requests!.dir, round, slackPress({ secret: "canary-signing", round, user: "U0ALICE", team: "T0TEAM1", channel: "C0APPROVE", messageTs: ref.slice(ref.indexOf("/") + 1) }));
+        const done = await gw.handleCall({ name: "stripe.refund", arguments: args });
+        expect(done.isError, JSON.stringify(done.content)).toBeFalsy();
+        const bundles = [waiting, done].map((r) => JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle);
+        return { fx, bundles, exports: exports.seen.join("\n"), vendor: slack.requests.map((r) => r.body).join("\n"), disk: onDisk(fx.receiptsDir, fx.logFile) };
+      } finally {
+        await gw.close();
+      }
+    };
+    try {
+      const priv = await run({ "*": { args: { mode: "digest", clear: ["amount", "currency"] } } });
+      for (const b of priv.bundles) {
+        expect(bundleText(b), "a receipt carries the canary").not.toContain(CANARY);
+        const v = verifyBundle(b, { issuerKeys: [loadPublicKey(priv.fx.gatewayPub)], principalKeys: [loadPublicKey(priv.fx.principalPub)] });
+        expect(v.ok, formatReport(v)).toBe(true);
+      }
+      expect(decode(priv.bundles[1]!).predicate.approval!.channel).toMatchObject({ via: "slack", answeredBy: ["U0ALICE"] });
+      expect(priv.disk, "a file on disk carries the canary").not.toContain(CANARY);
+      expect(priv.exports, "an export carries the canary").not.toContain(CANARY);
+      expect(priv.vendor, "a message carries the canary").not.toContain(CANARY);
+      // the control: with no rule, the receipt carries it, so that the checks above can fail
+      const open = await run(undefined);
+      expect(bundleText(open.bundles[1]!)).toContain(CANARY);
+      expect(open.disk).toContain(CANARY);
+    } finally {
+      await slack.close();
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      delete process.env.CANARY_SLACK_TOKEN;
+      delete process.env.CANARY_SLACK_SIGNING;
     }
   });
 

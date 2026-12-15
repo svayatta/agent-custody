@@ -472,7 +472,7 @@ def _under(path: list[str], prefix: tuple[str, ...]) -> bool:
 # The same rule as `noteProblem` in the TypeScript verifiers.
 STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"}
 STRUCTURAL_IN = {
-    "approval": {"status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"},
+    "approval": {"status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "channel", "provenance"},
     "request": {"argsDigest", "provenance"},
     "execution": {"status", "resultDigest", "provenance"},
     "policy": {"decision", "reasons", "policyDigest", "enforced", "provenance"},
@@ -717,6 +717,26 @@ def _approval_record_fault(a: Any) -> str:
             return "approval idp is not an IdP approval record"
         if "envelope" in a:
             return "an approval the IdP attested carries no approval envelope"
+    if "channel" in a:
+        c = a["channel"]
+        asked = parse_instant(c.get("askedAt")) if isinstance(c, dict) else None
+        expires = parse_instant(c.get("expiresAt")) if isinstance(c, dict) else None
+        if not (
+            isinstance(c, dict)
+            and c.get("observedBy") == "gateway"
+            and c.get("via") in ("slack", "jira", "servicenow")
+            and _is_str(c.get("ref"))
+            and re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", c["ref"])
+            and isinstance(c.get("answeredBy"), list)
+            and all(_is_str(x) and re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", x) for x in c["answeredBy"])
+            and len(set(c["answeredBy"])) == len(c["answeredBy"])
+            and asked is not None
+            and expires is not None
+            and asked < expires
+        ):
+            return "approval channel is not a channel approval record"
+        if "envelope" in a or "idp" in a:
+            return "an approval observed in a channel carries no approval envelope or IdP token"
     return ""
 
 
@@ -1188,6 +1208,9 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
     if not forwarded:
         add("approval consistent with execution", True, f"a refusal ({p['execution']['status']}) records the approval without endorsing it")
         return
+    if "channel" in a:
+        _channel_approval_checks(p, add)
+        return
     if "idp" in a:
         _idp_approval_checks(p, trust, add, args_withheld)
         return
@@ -1226,6 +1249,40 @@ def _approval_checks(p: dict, trust: Trust, add, forwarded: bool, envelope_withh
         and parse_instant(p.get("timestamp")) is not None
         and parse_instant(p["timestamp"]) <= checked
         and len(set(ids)) == len(ids) >= a["requiredApprovers"]
+    )
+    add("approval consistent with execution", consistent)
+
+
+# Approvals answered in Slack, Jira, or ServiceNow: the gateway's observation, which no approver's or IdP's key attests.
+CHANNEL_CLOCK_SKEW_SECONDS = 60
+CHANNEL_NAMES = {"slack": "Slack", "jira": "Jira", "servicenow": "ServiceNow"}
+CHANNEL_BINDING_DETAIL = "only the gateway's record ties the answer to this call: nothing the approver signed names it"
+
+
+def _channel_in_window(c: dict, times: list) -> bool:
+    return all(parse_instant(c["askedAt"]) - CHANNEL_CLOCK_SKEW_SECONDS <= t < parse_instant(c["expiresAt"]) for t in times)
+
+
+def _channel_approval_checks(p: dict, add) -> None:
+    a = p["approval"]
+    c = a["channel"]
+    consumed = parse_instant(a.get("consumedAt"))
+    checked = parse_instant(a["checkedAt"])
+    if a["status"] == "approved":
+        enough = len(c["answeredBy"]) >= a["requiredApprovers"]
+        add("approval answer (observed by the gateway)", enough, f"answered in {CHANNEL_NAMES[c['via']]} by {', '.join(c['answeredBy'])}; observed by the gateway only: no approver's or IdP's signature attests it" if enough else "fewer people answered than the approval requires")
+        add("approval payload binding not checked", True, CHANNEL_BINDING_DETAIL)
+        times = [t for t in (checked, consumed) if t is not None]
+        add("approval valid at forward time", _channel_in_window(c, times), f"{c['askedAt']} .. {c['expiresAt']}")
+    consistent = (
+        a["status"] == "approved"
+        and consumed is not None
+        and checked is not None
+        and checked <= consumed
+        and parse_instant(p.get("timestamp")) is not None
+        and parse_instant(p["timestamp"]) <= checked
+        and a["approverKeyids"] == []
+        and len(c["answeredBy"]) >= a["requiredApprovers"]
     )
     add("approval consistent with execution", consistent)
 
@@ -1758,7 +1815,7 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
 
     if "approval" in p or "approval" in q:
         pre, final = q.get("approval"), p.get("approval")
-        carries = isinstance(pre, dict) and isinstance(final, dict) and all(pre.get(k, _MISSING) == final.get(k, _MISSING) for k in ("envelope", "idp", "requiredApprovers", "fields"))
+        carries = isinstance(pre, dict) and isinstance(final, dict) and all(pre.get(k, _MISSING) == final.get(k, _MISSING) for k in ("envelope", "idp", "channel", "requiredApprovers", "fields"))
         add("authorization carries this approval", carries, "" if carries else "the approval in the precommit and in the receipt differ, or only one of them has one")
         if forwarded:
             paths = _note_paths(q)[0] or []
@@ -1788,6 +1845,15 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
 def _precommit_approval_valid(pre: Any, final: Any, receipt_time: Optional[float], trust: Trust, envelope_withheld: bool, args_withheld: bool, p: dict) -> bool:
     if _approval_record_fault(pre) or pre["status"] != "approved" or not isinstance(final, dict) or parse_instant(final.get("checkedAt")) is None:
         return False
+    if "channel" in pre:
+        checked = parse_instant(pre["checkedAt"])
+        return (
+            _channel_in_window(pre["channel"], [checked])
+            and receipt_time is not None
+            and receipt_time <= checked <= parse_instant(final["checkedAt"])
+            and pre["approverKeyids"] == []
+            and len(pre["channel"]["answeredBy"]) >= pre["requiredApprovers"]
+        )
     if "idp" in pre:
         checked = parse_instant(pre["checkedAt"])
         claims, _, _, issued, expires = _idp_token(pre["idp"], trust.idp)
@@ -2004,6 +2070,8 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
         pre = p["approval"]
         envelope_withheld = ["approval", "envelope"] in paths and is_commitment(pre.get("envelope"))
         report.add("authorization approval was valid", _precommit_approval_valid(pre, pre, parse_instant(p.get("timestamp")), trust, envelope_withheld, args_withheld, p))
+        if "channel" in pre and not _approval_record_fault(pre):
+            report.add("approval payload binding not checked", True, CHANNEL_BINDING_DETAIL)
         claims = _idp_token(pre["idp"], trust.idp)[0] if "idp" in pre and not _approval_record_fault(pre) else None
         if claims is not None:
             name, ok, _ = ("approval payload binding", False, "") if args_withheld else _idp_binds(pre, claims, p)

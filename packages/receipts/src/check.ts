@@ -411,6 +411,10 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   if (cfg.captureKeyEnv) envNames.push(["capture", cfg.captureKeyEnv]);
   if (cfg.opa?.tokenEnv) envNames.push(["opa", cfg.opa.tokenEnv]);
   if (cfg.approvals?.idp) envNames.push(["approvals.idp", cfg.approvals.idp.clientSecretEnv]);
+  const channels = cfg.approvals?.channels;
+  if (channels?.slack) envNames.push(["approvals.channels.slack", channels.slack.tokenEnv], ...(channels.slack.signingSecretEnv ? [["approvals.channels.slack", channels.slack.signingSecretEnv] as [string, string]] : []));
+  if (channels?.jira) envNames.push(["approvals.channels.jira", channels.jira.tokenEnv]);
+  if (channels?.servicenow) envNames.push(["approvals.channels.servicenow", channels.servicenow.passwordEnv]);
   if (cfg.authzen?.tokenEnv) envNames.push(["authzen", cfg.authzen.tokenEnv]);
   const skipEnvironment = options.environment === "skip";
   const missing = skipEnvironment ? [] : envNames.filter(([, v]) => !process.env[v]);

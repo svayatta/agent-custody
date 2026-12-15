@@ -21,6 +21,9 @@ import { auditExtends, verifyBundle, type VerifyOptions } from "../src/verify.ts
 import type { IdpKey } from "../src/approval-idp.ts";
 import { stripeSignature } from "../src/upstream.ts";
 import { buildFixture, buildSdkFixture } from "./fixture.ts";
+import { startSlackApi, slackPress } from "./channel-fixtures.ts";
+import { channelRound, readChannelAsked, storeSlackPress } from "../src/approval-channels.ts";
+import { approvalRequestId, readApprovalRequest } from "../src/approval-requests.ts";
 import { financialFixture } from "./financial-fixture.ts";
 import { OPERATION_META_KEY } from "../src/operations.ts";
 import { createHmac, generateKeyPairSync, randomUUID, sign as rawSign, type KeyObject } from "node:crypto";
@@ -264,6 +267,64 @@ for (const variant of ["clear", "private"] as const) {
     ] as const) addCase({ name, description: `The precommit's note names ${why} beside its withheld arguments and approval envelope. Such a note is malformed and names nothing, in all three verifiers, so the envelope commitment is not counted as withheld: \`authorization approval was valid\` fails.`, bundle: resignedPrecommit(privateBundle, privateKey, (ap) => { ap.capture = { mode: "digest", withheld: [...ap.capture!.withheld, [...path]] }; }), ...V, approvalKeys: ["human"], log: vlog });
   }
 }
+// ---- approvals answered in Slack: the gateway's observation, which no approver's or IdP's key attests ----
+{
+  const SIGNING = "vector-slack-signing-secret";
+  process.env.VECTOR_SLACK_TOKEN = "vector-slack-token";
+  process.env.VECTOR_SLACK_SIGNING = SIGNING;
+  const slackApi = await startSlackApi();
+  const TEAM = "T0VECTOR";
+  const CHANNEL = "C0VECTOR";
+  const ALICE = "U0ALICE";
+  const BOB = "U0BOB";
+  const run = async (name: string, o: { minApprovers: 1 | 2; presses: ("alice" | "bob" | "deny")[]; private?: boolean }) => {
+    const cfx = buildFixture(mkdtempSync(join(tmpdir(), `vectors-channel-${name}-`)));
+    key(`channel-${name}-gateway`, cfx.gatewayPub);
+    key(`channel-${name}-principal`, cfx.principalPub);
+    const ccfg = loadConfig(cfx.configFile);
+    ccfg.approvals = {
+      trustedKeys: [], usedDir: join(cfx.dir, "used-approvals"), requests: { dir: join(cfx.dir, "requests") },
+      channels: { consoleUrl: "https://console.example.com/", slack: { tokenEnv: "VECTOR_SLACK_TOKEN", signingSecretEnv: "VECTOR_SLACK_SIGNING", teamId: TEAM, apiUrl: slackApi.url } },
+      tools: [{ tool: "stripe.refund", minApprovers: o.minApprovers, channel: { slack: { to: CHANNEL, approvers: [ALICE, BOB] }, mode: "answer" } }],
+    };
+    ccfg.precommit = ["stripe.refund"];
+    if (o.private) ccfg.capture = { "*": { args: { mode: "digest" } } };
+    const cgw = await createGateway(ccfg);
+    const waiting = await cgw.handleCall({ name: "stripe.refund", arguments: aargs });
+    const request = readApprovalRequest(ccfg.approvals.requests!.dir, approvalRequestId(abinding))!;
+    const round = channelRound(request.requestId, request.nonce!);
+    const asked = readChannelAsked(ccfg.approvals.usedDir, round)!;
+    for (const who of o.presses) {
+      storeSlackPress(ccfg.approvals.requests!.dir, round, slackPress({ secret: SIGNING, round, user: who === "bob" ? BOB : ALICE, team: TEAM, channel: CHANNEL, messageTs: asked.ref.slice(asked.ref.indexOf("/") + 1), ...(who === "deny" ? { action: "deny" as const } : {}) }));
+    }
+    const answered = await cgw.handleCall({ name: "stripe.refund", arguments: aargs });
+    await cgw.close();
+    return { cfx, waiting: bundleFile(cfx.receiptsDir, String(waiting._meta?.[RECEIPT_META_KEY])), answered: bundleFile(cfx.receiptsDir, String(answered._meta?.[RECEIPT_META_KEY])), keys: { issuerKeys: [`channel-${name}-gateway`], principalKeys: [`channel-${name}-principal`], logKeys: [] as string[] }, log: logLines(cfx.logFile), issuer: loadPrivateKey(join(cfx.dir, "keys", "gateway.key")) };
+  };
+  const one = await run("one", { minApprovers: 1, presses: ["alice"] });
+  addCase({ name: "gateway-channel-approved", description: "An approval answered in Slack by one listed approver. The receipt names the channel, the message, and the person, and every verifier labels the approval as observed by the gateway: no approver's or IdP's signature attests it, and no approval key is needed.", bundle: one.answered, ...one.keys, log: one.log });
+  addCase({ name: "gateway-channel-waiting", description: "The refusal of a call whose approval had been asked in Slack and not yet answered. It records the channel and nobody who answered, and verifies without any key for approvals.", bundle: one.waiting, ...one.keys, log: one.log });
+  const two = await run("two", { minApprovers: 2, presses: ["alice", "bob"] });
+  addCase({ name: "gateway-channel-approved-two-people", description: "A two-person rule answered in Slack by two distinct listed approvers.", bundle: two.answered, ...two.keys, log: two.log });
+  const priv = await run("private", { minApprovers: 1, presses: ["alice"], private: true });
+  addCase({ name: "gateway-channel-approved-private", description: "An approval answered in Slack under a private args rule (digest). The channel record holds the config's names, the vendor's id for the message, the approver's id, and times, so it stays in clear and every check passes.", bundle: priv.answered, ...priv.keys, log: priv.log });
+  const denied = await run("denied", { minApprovers: 1, presses: ["deny"] });
+  addCase({ name: "gateway-channel-refused", description: "A listed approver denied the request in Slack. The call was not forwarded; the denial receipt records who denied it, and verifies without any key for approvals.", bundle: denied.answered, ...denied.keys, log: denied.log });
+  const R = (name: string, description: string, edit: (a: NonNullable<ReceiptStatement["predicate"]["approval"]>, st: ReceiptStatement) => void, source = one) =>
+    addCase({ name: `resigned-channel-${name}`, description, bundle: resigned(source.answered, source.issuer, (st) => edit(st.predicate.approval!, st)), ...source.keys, log: source.log });
+  R("observed-by-approver", "The channel record says an approver observed it, not the gateway. The record is not a channel approval record: `structural parts in clear` fails.", (a) => { (a.channel as any).observedBy = "approver"; });
+  R("with-envelope", "A channel approval that also carries an approval envelope. An approval observed in a channel carries no envelope: `structural parts in clear` fails.", (a) => { a.envelope = createApproval(human, { ...abinding, expiresAt: new Date(Date.now() + 3600_000).toISOString() }); });
+  R("with-idp", "A channel approval that also carries an IdP record. It carries no IdP token: `structural parts in clear` fails.", (a) => { a.idp = { attestedBy: "idp-key", issuer: "https://idp.example.com", clientId: "c", approver: "a@example.com", binding: "binding_message", actionDigest: "0".repeat(64) }; });
+  R("via-email", "The channel names a vendor that no verifier knows. `structural parts in clear` fails.", (a) => { (a.channel as any).via = "email"; });
+  R("answered-by-twice", "The same person listed twice among those who answered, to reach a count of two. `structural parts in clear` fails.", (a) => { a.requiredApprovers = 2; a.channel!.answeredBy = [ALICE, ALICE]; });
+  R("short", "A two-person rule answered by one person, and executed. `approval answer (observed by the gateway)` and `approval consistent with execution` fail.", (a) => { a.requiredApprovers = 2; });
+  R("approver-keyids", "A channel approval that lists an approver key id. No key signed it: `approval consistent with execution` fails.", (a) => { a.approverKeyids = [human.keyid]; });
+  R("after-expiry", "The approval was consumed after the window of the message ended. `approval valid at forward time` fails.", (a) => { a.channel!.expiresAt = new Date(Date.parse(a.channel!.askedAt) + 1000).toISOString(); a.channel!.askedAt = new Date(Date.parse(a.channel!.askedAt) - 1000).toISOString(); a.checkedAt = a.channel!.expiresAt; a.consumedAt = new Date(Date.parse(a.channel!.expiresAt) + 5000).toISOString(); });
+  R("withheld", "A capture note that withholds `approval.channel`. The record is structural and stays in clear: `structural parts in clear` fails.", (a, st) => { st.predicate.capture = { mode: "digest", withheld: [["approval", "channel"]] }; });
+  addCase({ name: "resigned-channel-precommit-differs", description: "The precommit records another person than the receipt does. `authorization carries this approval` fails.", bundle: resignedPrecommit(one.answered, one.issuer, (ap) => { ap.approval!.channel!.answeredBy = [BOB]; }), ...one.keys, log: one.log });
+  await slackApi.close();
+}
+
 // A grant revoked right after the approval was consumed: the call is withheld, the approval stays recorded as approved
 // with its consumption time, and the precommit exists. Verifies without human keys. The revocation is written from the
 // durable claim's fsync, as the gateway tests do, so that it lands between the claim and the forward.

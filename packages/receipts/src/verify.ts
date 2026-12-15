@@ -1,7 +1,7 @@
 // Independent verification of a receipt bundle. Needs only public keys, and optionally a copy of the log.
 import { internalAddress, isAddressLiteral, sameAddress } from "./addresses.ts";
 import { canonicalize, digestOf, dsseVerifiers, dsseVerify, type Envelope, type PublicKeyRef } from "./crypto.ts";
-import { approvalActionDigest, isApprovalTime, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
+import { approvalActionDigest, isApprovalTime, verifyApproval, verifyApprovalStatement, type ChannelApprovalRecord, type IdpApprovalRecord } from "./approval.ts";
 import { approverIsCaller, idpTokenBinding, verifyIdpToken, type IdpKey, type IdpTokenCheck } from "./approval-idp.ts";
 import { digestSaltFor, getAt, isCommitment, pathKey, pathText, restorePaths, under, type How, type Restoration } from "./capture.ts";
 import { authzenRequest } from "./authzen.ts";
@@ -108,6 +108,16 @@ type Add = (name: string, ok: boolean, detail?: string) => unknown;
 const APPROVAL_VALID_DETAIL = "the precommit must record an approved statement with trusted signer observations and a check inside its validity window";
 const APPROVAL_SEALED_DETAIL = "the envelope is withheld, so only the recorded status, times, and signer count are checked; disclose it or give the capture key to check the signatures";
 
+/** An answer is counted from this long before the vendor's time of the message, for the clocks of two machines. */
+const CHANNEL_CLOCK_SKEW_SECONDS = 60;
+const CHANNEL_ANSWER_CHECK = "approval answer (observed by the gateway)";
+const CHANNEL_BINDING_CHECK = "approval payload binding not checked";
+const CHANNEL_BINDING_DETAIL = "only the gateway's record ties the answer to this call: nothing the approver signed names it";
+const CHANNEL_NAMES = { slack: "Slack", jira: "Jira", servicenow: "ServiceNow" } as const;
+const channelAnswerDetail = (c: ChannelApprovalRecord) => `answered in ${CHANNEL_NAMES[c.via]} by ${c.answeredBy.join(", ")}; observed by the gateway only: no approver's or IdP's signature attests it`;
+/** whether every time is in `[askedAt - 60 s, expiresAt)` */
+const channelInWindow = (c: ChannelApprovalRecord, times: string[]) => times.every((t) => Date.parse(t) >= Date.parse(c.askedAt) - CHANNEL_CLOCK_SKEW_SECONDS * 1000 && Date.parse(t) < Date.parse(c.expiresAt));
+
 type IdpApproval = ApprovalRecord & { idp: IdpApprovalRecord };
 /**
  * The token of an approval that the IdP attested, checked under the trusted IdP's keys, for its issuer and the pinned
@@ -155,6 +165,11 @@ function idpBinding(a: IdpApproval, claims: Record<string, unknown>, call: { pri
  * arguments in clear is not a private receipt (see "approval signatures (human keys)").
  */
 function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, envelopeWithheld: boolean, argsWithheld: boolean, from: string, until: string, opts: VerifyOptions, caller: { principal: string | null; agent: string }) {
+  if (ac?.channel) {
+    const valid = ac.status === "approved" && ac.provenance === "observed" && isApprovalTime(ac.checkedAt) && channelInWindow(ac.channel, [ac.checkedAt]) &&
+      Date.parse(ac.checkedAt) >= Date.parse(from) && Date.parse(ac.checkedAt) <= Date.parse(until) && Array.isArray(ac.approverKeyids) && ac.approverKeyids.length === 0 && ac.channel.answeredBy.length >= ac.requiredApprovers;
+    return { valid, sealed: false, signed: null };
+  }
   if (ac?.idp) {
     const { signed, inWindow } = idpApprovalToken(ac as IdpApproval, caller, [ac.checkedAt], opts);
     const valid = ac.status === "approved" && ac.provenance === "observed" && isApprovalTime(ac.checkedAt) && signed && inWindow &&
@@ -325,7 +340,9 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
     const envelopeWithheld = back.missing.some((w) => pathKey(w) === pathKey(["approval", "envelope"]));
     const { valid, sealed, signed } = precommitApproval(p.approval, envelope, envelopeWithheld, argsWithheld, p.timestamp, p.approval.checkedAt, opts, { principal: p.principal.id, agent: p.agent.id });
     add("authorization approval was valid", valid, sealed ? APPROVAL_SEALED_DETAIL : APPROVAL_VALID_DETAIL);
-    if (p.approval.idp) {
+    if (p.approval.channel) {
+      add(CHANNEL_BINDING_CHECK, true, CHANNEL_BINDING_DETAIL);
+    } else if (p.approval.idp) {
       const { token } = idpApprovalToken(p.approval as IdpApproval, { principal: p.principal.id, agent: p.agent.id }, [p.approval.checkedAt], opts);
       if (token.ok) {
         const binding = missingArgs ? { name: "approval payload binding", ok: false, detail: "the arguments are withheld, so the action digest cannot be recomputed" } : idpBinding(p.approval as IdpApproval, token.claims, { principal: p.principal.id, agent: p.agent.id, tool: p.tool.name, args: back.predicate.request.args });
@@ -363,7 +380,7 @@ function verifyOriginalAuthorization(bundle: AuthorizationBundle, opts: VerifyOp
 /** The parts of a statement a capture note may never name: what a verifier reads to run its checks. A note naming one, or a commitment sitting there, is not a private receipt but a broken one. */
 const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"]);
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
-const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]), resultPolicy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"]) };
+const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "channel", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]), resultPolicy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"]) };
 /** Why a capture note is malformed or names a structural part, or null. */
 function noteProblem(note: unknown): string | null {
   if (!isObject(note) || (note.mode !== "digest" && note.mode !== "encrypted") || !Array.isArray(note.withheld)) return "the capture note is malformed";
@@ -418,6 +435,13 @@ export function structuralProblem(p: unknown): string | null {
       const nonempty = (v: unknown) => typeof v === "string" && v.length > 0;
       if (!isObject(i) || i.attestedBy !== "idp-key" || !nonempty(i.issuer) || !nonempty(i.clientId) || !nonempty(i.approver) || (i.subject !== undefined && !nonempty(i.subject)) || (i.binding !== "authorization_details" && i.binding !== "binding_message") || !hex64(i.actionDigest) || (i.token !== undefined && typeof i.token !== "string")) return "approval idp is not an IdP approval record";
       if (a.envelope !== undefined) return "an approval the IdP attested carries no approval envelope";
+    }
+    if (a.channel !== undefined) {
+      const c = a.channel;
+      if (!isObject(c) || c.observedBy !== "gateway" || !["slack", "jira", "servicenow"].includes(c.via as string) || typeof c.ref !== "string" || !/^[A-Za-z0-9._/-]{1,200}$/.test(c.ref) ||
+        !Array.isArray(c.answeredBy) || !c.answeredBy.every((x) => typeof x === "string" && /^[A-Za-z0-9:_-]{1,128}$/.test(x)) || new Set(c.answeredBy).size !== c.answeredBy.length ||
+        !isApprovalTime(c.askedAt) || !isApprovalTime(c.expiresAt) || !(Date.parse(c.askedAt) < Date.parse(c.expiresAt))) return "approval channel is not a channel approval record";
+      if (a.envelope !== undefined || a.idp !== undefined) return "an approval observed in a channel carries no approval envelope or IdP token";
     }
   }
   if (p.operation !== undefined) {
@@ -595,11 +619,17 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
     const a = p.approval;
     const consumed = a.consumedAt !== undefined && Date.parse(a.consumedAt) >= Date.parse(a.checkedAt) && Date.parse(a.checkedAt) >= Date.parse(p.timestamp);
     // each approver key id counts once, as in the Python verifier; an IdP's token is signed by no approver key
-    const distinct = Array.isArray(a.approverKeyids) && (a.idp ? a.approverKeyids.length === 0 && typeof a.idp.token === "string" : new Set(a.approverKeyids).size === a.approverKeyids.length && a.approverKeyids.length >= a.requiredApprovers);
+    const distinct = Array.isArray(a.approverKeyids) && (a.channel ? a.approverKeyids.length === 0 && a.channel.answeredBy.length >= a.requiredApprovers : a.idp ? a.approverKeyids.length === 0 && typeof a.idp.token === "string" : new Set(a.approverKeyids).size === a.approverKeyids.length && a.approverKeyids.length >= a.requiredApprovers);
     add("approval consistent with execution", !forwarded || (a.status === "approved" && consumed && distinct), a.status === "denied" ? `approval refused: ${typeof a.reason === "string" ? a.reason : "not approved"}` : "single use is enforced by the gateway's persistent store; one receipt cannot prove absence of reuse elsewhere");
     // Only a forwarded call must rest on a valid approval. A refusal is an authentic record whatever its approval was:
     // missing, expired, forged, already used, or valid for a call that the policy or the grant then refused.
-    if (forwarded && a.status === "approved" && a.idp) {
+    if (forwarded && a.status === "approved" && a.channel) {
+      const at = a.consumedAt ?? a.checkedAt;
+      const c = a.channel;
+      add(CHANNEL_ANSWER_CHECK, c.answeredBy.length >= a.requiredApprovers, c.answeredBy.length >= a.requiredApprovers ? channelAnswerDetail(c) : "fewer people answered than the approval requires");
+      add(CHANNEL_BINDING_CHECK, true, CHANNEL_BINDING_DETAIL);
+      add("approval valid at forward time", channelInWindow(c, [a.checkedAt, at]), `${c.askedAt} .. ${c.expiresAt}; checked at ${at}`);
+    } else if (forwarded && a.status === "approved" && a.idp) {
       const at = a.consumedAt ?? a.checkedAt;
       const { token, signed, inWindow, detail } = idpApprovalToken(a as IdpApproval, { principal: p.principal.id, agent: p.agent.id }, [a.checkedAt, at], opts);
       add("approval signature (IdP key)", signed, detail);
@@ -803,7 +833,7 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
       const same = ap.receiptId === p.receiptId && ap.tool.name === p.tool.name && ap.request.argsDigest === p.request.argsDigest && ap.agent.id === p.agent.id && ap.principal.id === p.principal.id && (ap.policy?.decision === "allow" || ap.policy?.decision === "deny" && ap.policy.enforced === false);
       add("authorization names this call", same, same ? `${ap.tool.name} for receipt ${short(ap.receiptId)}` : "committed for a different receipt, tool, arguments, agent, or decision");
       if (ap.approval || p.approval) {
-        const stable = (approval: typeof p.approval) => approval ? { envelope: approval.envelope, idp: approval.idp, requiredApprovers: approval.requiredApprovers, fields: approval.fields } : null;
+        const stable = (approval: typeof p.approval) => approval ? { envelope: approval.envelope, idp: approval.idp, channel: approval.channel, requiredApprovers: approval.requiredApprovers, fields: approval.fields } : null;
         const carries = canonicalize(stable(ap.approval)) === canonicalize(stable(p.approval));
         add("authorization carries this approval", carries, "approval envelope or IdP token, signer requirement, and argument mapping must match the precommit");
         // A refusal needs no human keys, so the precommit's approval is checked for a forwarded call only.
@@ -965,7 +995,7 @@ export function formatReport(r: VerifyResult): string {
     const a = p.approval;
     // an approval through the IdP says whose key attests it, and what its token can show of the action
     const shown = a.idp ? r.checks.find((c) => c.name.startsWith("approval payload binding"))?.detail : undefined;
-    const who = a.idp ? `through the IdP ${a.idp.issuer}, attested by the IdP's key, not the approver's own; ${a.idp.approver} was asked${shown ? `; ${shown}` : ""}` : `${a.requiredApprovers} approver(s) required`;
+    const who = a.channel ? `${a.channel.answeredBy.length ? `answered in ${CHANNEL_NAMES[a.channel.via]} (${a.channel.ref}) by ${a.channel.answeredBy.join(", ")}` : `asked in ${CHANNEL_NAMES[a.channel.via]} (${a.channel.ref}); no answer by a listed approver is recorded`}, observed by the gateway only: no approver's or IdP's signature` : a.idp ? `through the IdP ${a.idp.issuer}, attested by the IdP's key, not the approver's own; ${a.idp.approver} was asked${shown ? `; ${shown}` : ""}` : `${a.requiredApprovers} approver(s) required`;
     row("approval", a.provenance, `${a.status}; ${who}${a.consumedAt ? `; consumed ${a.consumedAt}` : ""}${typeof a.reason === "string" ? `; ${a.reason}` : ""}`);
   }
   const upstreamCheck = r.checks.find((c) => c.name === "upstream signature (upstream key)" || c.name === "upstream signature (provider secret)");
