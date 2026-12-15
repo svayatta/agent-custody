@@ -1,5 +1,5 @@
 // Aspect: an OAuth access token in place of a grant, at the gateway over HTTP and at the door. Source: src/access-token.ts, src/gateway.ts, src/gateway-http.ts, src/door-core.ts
-// Run:    node examples/66-oauth-access-token.ts
+// Run:    node examples/70-oauth-access-token.ts
 //
 // A stand-in authorisation server on a loopback port publishes its metadata (RFC 8414) and its keys, and mints JWT
 // access tokens (RFC 9068) for the user user_456 and the client support-agent. The gateway and the door name it in
@@ -25,7 +25,7 @@ import { out, step } from "./_out.ts";
 
 const AUDIENCE = "https://tools.example/mcp";
 const as = await startIssuer(AUDIENCE);
-const dir = out("66-oauth-access-token");
+const dir = out("70-oauth-access-token");
 const read = (receiptsDir: string, id: string) => JSON.parse(readFileSync(`${receiptsDir}/${id}.json`, "utf8")) as ReceiptBundle;
 const predicate = (b: ReceiptBundle) => (JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement).predicate;
 

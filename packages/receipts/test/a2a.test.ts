@@ -258,6 +258,68 @@ describe("a remote agent as an upstream, behind the MCP gateway", () => {
   });
 });
 
+describe("a decision on a remote agent's answer", () => {
+  // the delegate's artifacts carry what it wrote; the policy forbids handing them to the calling agent, and the
+  // gateway delivers the task without them, whether the delegate answered at once or streamed
+  let agent: Awaited<ReturnType<typeof fakeAgent>>;
+  let fx: ReturnType<typeof fixtureFor>;
+  let host: GatewayHost;
+  let proxy: RunningA2aServer;
+  beforeAll(async () => {
+    agent = await fakeAgent("1.0");
+    fx = fixtureFor(agent.url);
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    cfg.resultPolicy = { "docs.send": { redact: ["artifacts"] } };
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    writeFileSync(join(fx.dir, "policy.cedar"), `${POLICY}
+forbid(principal, action == Action::"docs.send", resource) when { context has result && context.result.value has artifacts };
+`);
+    host = await createGatewayHost(loadConfig(fx.configFile));
+    proxy = await serveA2a(host, (loadConfig(fx.configFile).upstream as { a2a: Parameters<typeof serveA2a>[1] }).a2a, { port: 0, grant: JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8")) as Envelope, log: () => {} });
+  });
+  afterAll(async () => {
+    await proxy.close();
+    await host.close();
+    agent.server.close();
+  });
+  const receiptText = (id: string) => {
+    const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${id}.json`), "utf8")) as ReceiptBundle;
+    return JSON.stringify(decode(bundle));
+  };
+
+  it("delivers the task without its artifacts, sent or streamed, with none of the stream's events, and the receipts verify with the artifacts committed", async () => {
+    const gw = host.open(JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8")) as Envelope);
+    const ids: string[] = [];
+    for (const method of ["SendMessage", "SendStreamingMessage"]) {
+      const r = await gw.handleCall({ name: "docs.send", arguments: { text: "summarise the evidence for matter M-1042", method } });
+      expect(r.isError, method).toBeFalsy();
+      const task = JSON.parse((r.content[0] as { text: string }).text) as Record<string, unknown>;
+      expect(task.artifacts, method).toBeUndefined();
+      expect(JSON.stringify(r), method).not.toContain("document agent says");
+      // the events of a stream would carry the artifacts again: the agent gets the receipt id and nothing else in _meta
+      expect(Object.keys(r._meta!), method).toEqual([RECEIPT_META_KEY]);
+      ids.push(String(r._meta![RECEIPT_META_KEY]));
+    }
+    expect(agent.seen.filter((s) => s.method === "POST")).toHaveLength(2);
+    const statements = await verifyAll(fx, ids);
+    for (const st of statements) {
+      expect(st.predicate.resultPolicy).toMatchObject({ decision: "deny", outcome: "redacted", redaction: { decision: "allow" } });
+      expect(Object.keys(st.predicate.resultPolicy!.redaction!.fields)).toEqual(["artifacts"]);
+    }
+    for (const id of ids) expect(receiptText(id)).not.toContain("document agent says");
+  });
+
+  it("answers the A2A front door's stream with the task without its artifacts, not the delegate's events", async () => {
+    const res = await fetch(proxy.url, { method: "POST", headers: { "content-type": "application/json", "a2a-version": "1.0" }, body: JSON.stringify({ jsonrpc: "2.0", id: "r1", method: "SendStreamingMessage", params: { message: { messageId: "m1", role: "ROLE_USER", parts: [{ text: "summarise the evidence, streamed" }] }, configuration: {} } }) });
+    const body = await res.text();
+    const events = parseSse(body) as { result: { task?: { status: { state: string }; artifacts?: unknown } } }[];
+    expect(events).toHaveLength(1);
+    expect(events[0]!.result.task!.status.state).toBe("TASK_STATE_COMPLETED");
+    expect(events[0]!.result.task!.artifacts).toBeUndefined();
+    expect(body).not.toContain("document agent says");
+  });
+});
+
 describe("the gateway as an A2A agent in front of a 1.0 agent", () => {
   let agent: Awaited<ReturnType<typeof fakeAgent>>;
   let fx: ReturnType<typeof fixtureFor>;
