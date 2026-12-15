@@ -829,6 +829,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         const r = rule!;
         const result = await channels!.run({ rule: r, binding: approvalBinding, round: round!, minApprovers: r.minApprovers, toolKnown: owner.has(tool), clear: argsInClear(effectiveRule(cfg.capture, tool, !owner.has(tool))), at: timestamp });
         const id = requested?.requestId ?? "";
+        // the agent's view of the request follows the answer: a denied call is not waiting, and an approved one is forwarded
+        if (requested && result.state === "denied") requested = { ...requested, status: "denied" };
+        else if (result.state === "approved") requested = undefined;
         if (result.state === "denied") {
           try { denyApprovalRequest(cfg.approvals!.requests!.dir, id); } catch (e) { console.error(`agent-custody gateway: denial not recorded: ${e instanceof Error ? e.message : String(e)}`); }
         }
@@ -942,8 +945,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           policy = { decision: "deny", reasons: [], errors: [chan.text ?? `approval rejected: ${checked.error}`], policyDigest: pDigest };
           forward = false;
         }
-      } else if (deferred && forward && round !== undefined) {
-        await askChannel();
+      } else if (deferred && forward) {
+        if (round !== undefined) await askChannel();
         if (chan.result?.state === "failed") console.error(`agent-custody gateway: ${chan.result.problem}`);
         policy = { decision: "deny", reasons: [], errors: [approvalProblem!], policyDigest: pDigest };
         forward = false;

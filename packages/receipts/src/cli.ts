@@ -13,7 +13,7 @@ import { createPrivateKey, createPublicKey } from "node:crypto";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import type { IdpKey } from "./approval-idp.ts";
 import { serveApprovalReceiver } from "./approval-receiver.ts";
-import { approvalRequestExpiresAt, approvalRequestSigners, channelRound, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest } from "./approval-requests.ts";
+import { approvalRequestExpiresAt, approvalRequestSigners, channelRound, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, readApprovalRequest, requestStatusShown } from "./approval-requests.ts";
 import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
@@ -466,7 +466,8 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       if (listing) {
-        const all = listApprovalRequests(dir).filter((r) => values.all || r.status === "pending");
+        const shown = (r: { status: string; requestId: string; nonce?: string; binding: { tool: string } }) => (channelOf(r)?.mode === "answer" ? requestStatusShown(cfg.approvals!.usedDir, r) : r.status);
+        const all = listApprovalRequests(dir).map((r) => ({ ...r, status: shown(r) as typeof r.status })).filter((r) => values.all || r.status === "pending");
         if (values.json) console.log(JSON.stringify(all, null, 2));
         else if (!all.length) console.log("no approval requests waiting");
         else for (const r of all) console.log(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${required(r) === 2 ? `  (two approvers, ${signers(r).length} signed)` : ""}${channelOf(r) ? `  (${channelOf(r)!.mode === "answer" ? "answer" : "asked"} in ${vendorName(channelOf(r)!.via)})` : ""}`);

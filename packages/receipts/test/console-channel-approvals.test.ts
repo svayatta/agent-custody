@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { consumeApproval } from "../src/approval.ts";
 import { approvalRequestId, channelRound, pickupApproval, pickupChannelRound, readApprovalRequest } from "../src/approval-requests.ts";
 import { loadConfig } from "../src/config.ts";
 import { serveConsole, type RunningConsole } from "../src/console.ts";
@@ -16,6 +17,7 @@ const TOKEN = "console-channel-token";
 const approver = generateKeyPair();
 let con: RunningConsole;
 let dir: string;
+let configFile: string;
 const call = async (path: string, body?: unknown) => {
   const r = await fetch(new URL(path, con.url), { method: body === undefined ? "GET" : "POST", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   return { status: r.status, body: (await r.json()) as any };
@@ -36,6 +38,7 @@ beforeAll(async () => {
     ],
   };
   writeFileSync(fx.configFile, JSON.stringify(raw));
+  configFile = fx.configFile;
   dir = loadConfig(fx.configFile).approvals!.requests!.dir;
   con = await serveConsole({ configFile: fx.configFile, token: TOKEN, port: 0, log: () => {} });
 });
@@ -60,6 +63,14 @@ describe("the console's approvals asked in a channel", () => {
     expect(sign.status).toBe(409);
     expect((await call("/api/approvals/deny", { requestId: id, reason: "no" })).status).toBe(200);
     expect(readApprovalRequest(dir, id)!.status).toBe("denied");
+  });
+
+  it("shows a request answered in its channel as used once the gateway has consumed its round, and offers nothing to do with it", async () => {
+    const used = { ...bind("stripe.refund"), args: { customer_id: "cust_used" } };
+    const pickup = pickupChannelRound(dir, used, 1, "r3", at, () => undefined) as { requestId: string; round: string };
+    expect((await call("/api/approvals")).body.requests.find((r: any) => r.requestId === pickup.requestId).status).toBe("pending");
+    consumeApproval(loadConfig(configFile).approvals!.usedDir, pickup.round, "r3", at);
+    expect((await call("/api/approvals")).body.requests.find((r: any) => r.requestId === pickup.requestId).status).toBe("used");
   });
 
   it("still prepares a signature for a request whose message only links to the console", async () => {

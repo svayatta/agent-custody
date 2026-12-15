@@ -216,7 +216,7 @@ const ApprovalChannelsSchema = strict({
   }).optional(),
   jira: strict({
     url: serviceUrl,
-    /** set: Basic user:token (Cloud); unset: Bearer token (Data Center) */
+    /** set: Basic user:token (Jira Cloud); unset: Bearer token, for link mode on Data Center only */
     user: z.string().min(1).optional(),
     tokenEnv: z.string().min(1),
     timeoutMs: channelTimeout,
@@ -295,6 +295,7 @@ const ApprovalsSchema = strict({
   .refine((a) => !a.tools.some((t) => t.channel) || !!a.requests, { message: "a tool rule with channel needs approvals.requests", path: ["requests"] })
   .refine((a) => a.tools.every((t) => !t.channel || !!a.channels?.[channelVia(t.channel)]), { message: "a tool rule with channel needs the settings of its vendor in approvals.channels", path: ["channels"] })
   .refine((a) => a.tools.every((t) => t.channel?.mode !== "answer" || (t.channel[channelVia(t.channel)]?.approvers?.length ?? 0) >= t.minApprovers), { message: "a channel rule in answer mode lists at least minApprovers approvers", path: ["tools"] })
+  .refine((a) => a.tools.every((t) => !t.channel?.jira || t.channel.mode !== "answer" || !!a.channels?.jira?.user), { message: "a Jira rule in answer mode needs channels.jira.user: answer mode reads Jira Cloud account ids, and a Bearer token without a user is Data Center, which it does not support", path: ["channels"] })
   .refine((a) => a.tools.every((t) => !t.channel?.slack || t.channel.mode !== "answer" || (!!a.channels?.slack?.signingSecretEnv && !!a.channels.slack.teamId)), { message: "a Slack rule in answer mode needs channels.slack.signingSecretEnv and teamId", path: ["channels"] })
   .refine((a) => a.channels?.expiresSeconds === undefined || a.channels.expiresSeconds <= (a.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS), { message: "channels.expiresSeconds is at most maxLifetimeSeconds (default 3600)", path: ["channels", "expiresSeconds"] })
   .refine((a) => a.tools.every((t) => !t.idp || t.minApprovers === 1), { message: "an approval through the IdP has one approver: minApprovers is 1", path: ["tools"] });

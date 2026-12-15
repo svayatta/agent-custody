@@ -67,9 +67,10 @@ export async function startSlackApi(): Promise<SlackStandin> {
 }
 
 /** A press of Slack's button, signed as Slack signs it. */
-export function slackPress(o: { secret: string; round: string; user: string; team: string; channel: string; messageTs: string; action?: "approve" | "deny"; at?: number; blocks?: unknown[] }): { timestamp: string; signature: string; body: string } {
+export function slackPress(o: { secret: string; round: string; user: string; team: string; channel: string; messageTs: string; action?: "approve" | "deny"; at?: number; blocks?: unknown[]; responseUrl?: string }): { timestamp: string; signature: string; body: string } {
   const payload = {
     type: "block_actions",
+    ...(o.responseUrl ? { response_url: o.responseUrl } : {}),
     user: { id: o.user, team_id: o.team },
     container: { channel_id: o.channel, message_ts: o.messageTs },
     actions: [{ action_id: o.action === "deny" ? SLACK_DENY : SLACK_APPROVE, value: o.round }],
@@ -116,6 +117,8 @@ export interface ServiceNowStandin extends Standin {
   approvals: Record<string, any>[];
   /** set what a listed approver answered */
   setState(approver: string, state: "requested" | "approved" | "rejected"): void;
+  /** the time the instance reports for a new record, in place of now; undefined clears it */
+  clock(at: number | undefined): void;
 }
 
 /** ServiceNow's Table API for a task table and `sysapproval_approver`. */
@@ -123,7 +126,8 @@ export async function startServiceNow(): Promise<ServiceNowStandin> {
   const state: { requests: Recorded[]; failure?: Failure } = { requests: [] };
   const records: Record<string, any>[] = [];
   const approvals: Record<string, any>[] = [];
-  const stamp = () => new Date().toISOString().slice(0, 19).replace("T", " ");
+  let clockAt: number | undefined;
+  const stamp = () => new Date(clockAt ?? Date.now()).toISOString().slice(0, 19).replace("T", " ");
   const { server, url } = await listen((req, res, body) => {
     const path = (req.url ?? "").split("?")[0]!;
     if (req.method === "POST" && path === "/api/now/table/sysapproval_approver") {
@@ -136,9 +140,13 @@ export async function startServiceNow(): Promise<ServiceNowStandin> {
       return json(res, { result: { sys_id: String(records.length).padStart(32, "a"), sys_created_on: stamp() } });
     }
     if (req.method === "GET" && path === "/api/now/table/sysapproval_approver") {
-      return json(res, { result: approvals.map((a) => ({ approver: a.approver, state: a.state })) });
+      // only the filter the gateway sends: the approvals of one record, by its sys_id
+      const query = new URLSearchParams(String(req.url).split("?")[1] ?? "").get("sysparm_query") ?? "";
+      const wanted = /^sysapproval=([0-9a-f]{32})$/.exec(query)?.[1];
+      if (!wanted) return json(res, { result: [] });
+      return json(res, { result: approvals.filter((a) => a.sysapproval === wanted).map((a) => ({ approver: a.approver, state: a.state })) });
     }
     res.writeHead(404).end();
   }, state);
-  return { url, requests: state.requests, records, approvals, fail: (mode) => { state.failure = mode; }, setState: (approver, s) => { for (const a of approvals) if (a.approver === approver) a.state = s; }, close: closer(server) };
+  return { url, requests: state.requests, records, approvals, fail: (mode) => { state.failure = mode; }, setState: (approver, s) => { for (const a of approvals) if (a.approver === approver) a.state = s; }, clock: (at) => { clockAt = at; }, close: closer(server) };
 }

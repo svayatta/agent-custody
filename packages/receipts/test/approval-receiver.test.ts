@@ -86,8 +86,7 @@ describe("the receiver of Slack's button presses", () => {
     const s = setup();
     const calls: { url: string; body: any }[] = [];
     const r = await start(s.cfg, (async (url: string, init: RequestInit) => { calls.push({ url: String(url), body: JSON.parse(String(init.body)) }); return new Response("{\"ok\":true}"); }) as typeof fetch);
-    const p = press(s);
-    const withUrl = { ...p };
+    const withUrl = press(s, { responseUrl: "http://127.0.0.1:1/response-url-that-must-not-be-followed" });
     expect((await post(r, withUrl)).status).toBe(200);
     expect((await post(r, withUrl)).status).toBe(200);
     expect(stored(s)).toBe(1);

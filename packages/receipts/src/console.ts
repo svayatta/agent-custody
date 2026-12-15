@@ -10,7 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { basename, dirname, join } from "node:path";
 import { a2aToolNames } from "./a2a.ts";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
-import { approvalRequestPayload, approvalRequestSigners, channelRound, denyApprovalRequest, listApprovalRequests, readApprovalRequest, signApprovalRequest } from "./approval-requests.ts";
+import { approvalRequestPayload, approvalRequestSigners, channelRound, denyApprovalRequest, listApprovalRequests, readApprovalRequest, requestStatusShown, signApprovalRequest } from "./approval-requests.ts";
 import { checkConfig } from "./check.ts";
 import { loadConfig, type GatewayConfig } from "./config.ts";
 import { loadPrivateKey, loadPublicKey, type Envelope, type PublicKeyRef } from "./crypto.ts";
@@ -455,7 +455,8 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const cfg = loadConfig(options.configFile);
       const dir = cfg.approvals?.requests?.dir;
       if (!dir) return { configured: false };
-      const all = listApprovalRequests(dir);
+      const answered = (r: { binding: { tool: string } }) => channelOf(cfg, r.binding.tool)?.mode === "answer";
+      const all = listApprovalRequests(dir).map((r) => ({ ...r, status: (answered(r) ? requestStatusShown(cfg.approvals!.usedDir, r) : r.status) as typeof r.status }));
       const shown = [...all.filter((r) => r.status === "pending"), ...all.filter((r) => r.status !== "pending").reverse().slice(0, 50)];
       const keys = approverKeys(cfg);
       // the config's rule and the verified signatures, not the file's word for either

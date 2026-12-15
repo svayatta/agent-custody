@@ -60,6 +60,13 @@ export function approvalRequestId(binding: ApprovalBinding): string {
  */
 export const channelRound = (requestId: string, nonce: string): string => sha256Hex(`${requestId}:${nonce}`);
 
+/**
+ * The status to show for a request answered in a channel. Its file stays pending after the call is forwarded, because only
+ * the gateway's consumption record says the round was used; showing it as waiting would invite a Deny that blocks the next call.
+ */
+export const requestStatusShown = (usedDir: string, r: { status: string; requestId: string; nonce?: string }): string =>
+  r.status === "pending" && r.nonce && approvalConsumed(usedDir, channelRound(r.requestId, r.nonce)) ? "used" : r.status;
+
 const fileOf = (dir: string, requestId: string) => join(dir, `${RequestId.parse(requestId)}.json`);
 
 /** The request, or undefined when there is none or the file is not a request: its id and its digest must be those of the call it holds. */

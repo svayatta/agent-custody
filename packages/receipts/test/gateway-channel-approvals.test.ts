@@ -6,10 +6,10 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { APPROVAL_META_KEY, approvalActionDigest } from "../src/approval.ts";
+import { APPROVAL_META_KEY, approvalActionDigest, createApproval } from "../src/approval.ts";
 import { channelRound, storeSlackPress } from "../src/approval-channels.ts";
 import { serveApprovalReceiver, type ApprovalReceiver } from "../src/approval-receiver.ts";
-import { approvalRequestId, approveApprovalRequest, readApprovalRequest } from "../src/approval-requests.ts";
+import { APPROVAL_REQUEST_META_KEY, approvalRequestId, approveApprovalRequest, readApprovalRequest } from "../src/approval-requests.ts";
 import { loadConfig, type GatewayConfig } from "../src/config.ts";
 import { digestOf, generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope } from "../src/crypto.ts";
 import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost } from "../src/gateway.ts";
@@ -105,6 +105,8 @@ interface Options {
   change?: (raw: Record<string, any>) => void;
   timeoutMs?: number;
   vendor?: "slack" | "jira" | "servicenow";
+  /** write the approver's key and list it in trustedKeys, in either mode */
+  trustApprover?: boolean;
 }
 
 async function fixture(o: Options = {}) {
@@ -119,7 +121,7 @@ async function fixture(o: Options = {}) {
     tools: [{ tool: "stripe.refund", minApprovers: o.minApprovers ?? 1, channel: { slack: { to: CHANNEL, approvers: o.approvers ?? [ALICE, BOB] }, mode: o.mode ?? "answer" } }],
   };
   const approver = generateKeyPair();
-  if (o.mode === "link") {
+  if (o.mode === "link" || o.trustApprover) {
     writeKeyPair(approver, join(fx.dir, "keys"), "approver");
     raw.approvals.trustedKeys = ["keys/approver.pub"];
   }
@@ -162,7 +164,7 @@ async function press(receiver: ApprovalReceiver, cfg: GatewayConfig, o: { user?:
   const posted = slack.posts.at(-1)!;
   const round = o.round ?? roundOf(cfg);
   const ts = o.messageTs ?? readdirAsked(cfg, round).ts;
-  const p = slackPress({ secret: SIGNING, round, user: o.user ?? ALICE, team: TEAM, channel: posted.channel, messageTs: ts, ...(o.action ? { action: o.action } : {}) });
+  const p = slackPress({ secret: SIGNING, round, user: o.user ?? ALICE, team: TEAM, channel: posted.channel, messageTs: ts, blocks: posted.blocks, ...(o.action ? { action: o.action } : {}) });
   const res = await fetch(`${receiver.url}/slack/actions`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", "x-slack-request-timestamp": p.timestamp, "x-slack-signature": p.signature }, body: p.body });
   return res.status;
 }
@@ -181,6 +183,8 @@ describe("approvals asked in Slack", () => {
     expect(slack.posts).toHaveLength(1);
     const post = slack.posts[0]!;
     expect(post.channel).toBe(CHANNEL);
+    // Slack must not turn a URL in a value into a link beside the console's
+    expect(post.blocks[0].text.verbatim).toBe(true);
     const round = roundOf(cfg);
     const actions = post.blocks.find((b: any) => b.type === "actions").elements;
     expect(actions.map((e: any) => [e.action_id, e.value])).toEqual([["agent-custody-approve", round], ["agent-custody-deny", round]]);
@@ -259,7 +263,9 @@ describe("approvals asked in Slack", () => {
 describe("the approval observed in a channel, as a verifier reads it", () => {
   it("labels the approval as observed by the gateway, and needs no approval key", async () => {
     const { fx, cfg, gw, receiver } = await fixture({ precommit: true });
-    await refund(gw);
+    const asked = await refund(gw);
+    // a refusal that nobody has answered yet does not read as an answer
+    expect(formatReport(verifyBundle(bundleOf(fx, asked), keysOf(fx)))).toMatch(/approval +observed +denied; asked in Slack \(C0APPROVE\/\d{10}\.\d{6}\); nobody has answered, observed by the gateway only/);
     await press(receiver, cfg);
     const done = await refund(gw);
     expect(done.isError, text(done)).toBeFalsy();
@@ -310,6 +316,7 @@ describe("when the gateway asks, and what it does with a refusal", () => {
     await press(receiver, cfg, { user: BOB, action: "deny" });
     const r = await refund(gw);
     expect(text(r)).toMatch(/an approver denied request [0-9a-f]{64}/);
+    expect(r._meta?.[APPROVAL_REQUEST_META_KEY]).toMatchObject({ status: "denied" });
     expect(refunds).toBe(0);
     expect(predicateOf(bundleOf(fx, r)).approval).toMatchObject({ status: "denied", channel: { answeredBy: [BOB] } });
     expect(readApprovalRequest(requestsDirOf(cfg), approvalRequestId({ principal: "user_456", agent: "support-agent", tool: "stripe.refund", args: args() }))!.status).toBe("denied");
@@ -367,10 +374,14 @@ describe("when the gateway asks, and what it does with a refusal", () => {
     await refund(gw);
     await press(receiver, cfg);
     await press(receiver, cfg);
-    waiting(await refund(gw));
+    const partial = await refund(gw);
+    waiting(partial);
+    // nobody has answered as far as the record goes: Alice's approval alone is not an answer, and the refusal is not hers
+    expect(predicateOf(bundleOf(fx, partial)).approval?.channel?.answeredBy).toEqual([]);
     await press(receiver, cfg, { user: BOB });
     const r = await refund(gw);
     expect(r.isError, text(r)).toBeFalsy();
+    expect(r._meta?.[APPROVAL_REQUEST_META_KEY]).toBeUndefined();
     expect(predicateOf(bundleOf(fx, r)).approval).toMatchObject({ requiredApprovers: 2, channel: { answeredBy: [ALICE, BOB] } });
   });
 
@@ -415,10 +426,25 @@ describe("link mode: the message only links to the console", () => {
     expect(refunds).toBe(1);
   });
 
-  it("does not take a signature for an answer-mode rule from the call's _meta", async () => {
-    const { gw } = await fixture();
-    const r = await gw.handleCall({ name: "stripe.refund", arguments: args(), _meta: { [APPROVAL_META_KEY]: { payloadType: "x", payload: "x", signatures: [] } } });
+  it("does not take a signature for an answer-mode rule from the call's _meta, even a valid one from a trusted key", async () => {
+    const { fx, gw, approver } = await fixture({ trustApprover: true });
+    const envelope = createApproval(approver, { principal: "user_456", agent: "support-agent", tool: "stripe.refund", args: args(), expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    const r = await gw.handleCall({ name: "stripe.refund", arguments: args(), _meta: { [APPROVAL_META_KEY]: envelope } });
     waiting(r);
+    expect(refunds).toBe(0);
+    expect(predicateOf(bundleOf(fx, r)).approval?.envelope).toBeUndefined();
+  });
+
+  it("takes the approver's signature from the call's _meta under a link-mode rule, forwards without posting, and records the envelope", async () => {
+    const { fx, gw, approver } = await fixture({ mode: "link" });
+    const envelope = createApproval(approver, { principal: "user_456", agent: "support-agent", tool: "stripe.refund", args: args(), expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    const r = await gw.handleCall({ name: "stripe.refund", arguments: args(), _meta: { [APPROVAL_META_KEY]: envelope } });
+    expect(r.isError, text(r)).toBeFalsy();
+    expect(refunds).toBe(1);
+    expect(slack.posts).toHaveLength(0);
+    const p = predicateOf(bundleOf(fx, r));
+    expect(p.approval?.envelope).toBeDefined();
+    expect(p.approval?.channel).toBeUndefined();
   });
 });
 
@@ -439,6 +465,19 @@ describe("approvals asked in Jira", () => {
     expect(r.isError, text(r)).toBeFalsy();
     expect(predicateOf(bundleOf(fx, r)).approval).toMatchObject({ channel: { via: "jira", ref: "APR-1", answeredBy: [JIRA_BOB] } });
     expect(refunds).toBe(1);
+  }, 20_000);
+
+  it("does not count the caller's own approval, and forwards on another listed person's", async () => {
+    const { fx, gw } = await fixture({ vendor: "jira", approvers: ["user_456", JIRA_BOB] });
+    await refund(gw);
+    jira.setApproval({ decisions: { user_456: "approved" } });
+    waiting(await refund(gw));
+    expect(refunds).toBe(0);
+    jira.setApproval({ decisions: { user_456: "approved", [JIRA_BOB]: "approved" } });
+    await new Promise((r) => setTimeout(r, 5100));
+    const r = await refund(gw);
+    expect(r.isError, text(r)).toBeFalsy();
+    expect(predicateOf(bundleOf(fx, r)).approval).toMatchObject({ channel: { answeredBy: [JIRA_BOB] } });
   }, 20_000);
 
   it("takes a declined final decision as a denial receipt", async () => {
@@ -489,5 +528,24 @@ describe("approvals asked in ServiceNow", () => {
     await refund(gw);
     snow.setState(SNOW_BOB, "rejected");
     expect(text(await refund(gw))).toMatch(/an approver denied request/);
+  });
+
+  for (const order of [["approved", "rejected"], ["rejected", "approved"]] as const) {
+    it(`denies when one listed person has two approval rows, ${order.join(" then ")}`, async () => {
+      const { gw } = await fixture({ vendor: "servicenow" });
+      await refund(gw);
+      snow.approvals.splice(0, snow.approvals.length, { ...snow.approvals[0], state: order[0] }, { ...snow.approvals[0], state: order[1] });
+      expect(text(await refund(gw))).toMatch(/an approver denied request/);
+      expect(refunds).toBe(0);
+    });
+  }
+
+  it("reads only the approvals of its own record", async () => {
+    const { gw } = await fixture({ vendor: "servicenow" });
+    await refund(gw);
+    // another record's approval by a listed person is not this call's
+    snow.approvals.push({ sysapproval: "c".repeat(32), approver: SNOW_ALICE, state: "approved" });
+    expect(text(await refund(gw))).toMatch(/is waiting for an approver/);
+    expect(refunds).toBe(0);
   });
 });

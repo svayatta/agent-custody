@@ -966,7 +966,7 @@ export function formatReport(r: VerifyResult): string {
     const a = p.approval;
     // an approval through the IdP says whose key attests it, and what its token can show of the action
     const shown = a.idp ? r.checks.find((c) => c.name.startsWith("approval payload binding"))?.detail : undefined;
-    const who = a.channel ? `answered in ${CHANNEL_NAMES[a.channel.via]} (${a.channel.ref}) by ${a.channel.answeredBy.join(", ")}, observed by the gateway only: no approver's or IdP's signature` : a.idp ? `through the IdP ${a.idp.issuer}, attested by the IdP's key, not the approver's own; ${a.idp.approver} was asked${shown ? `; ${shown}` : ""}` : `${a.requiredApprovers} approver(s) required`;
+    const who = a.channel ? `${a.channel.answeredBy.length ? `answered in ${CHANNEL_NAMES[a.channel.via]} (${a.channel.ref}) by ${a.channel.answeredBy.join(", ")}` : `asked in ${CHANNEL_NAMES[a.channel.via]} (${a.channel.ref}); nobody has answered`}, observed by the gateway only: no approver's or IdP's signature` : a.idp ? `through the IdP ${a.idp.issuer}, attested by the IdP's key, not the approver's own; ${a.idp.approver} was asked${shown ? `; ${shown}` : ""}` : `${a.requiredApprovers} approver(s) required`;
     row("approval", a.provenance, `${a.status}; ${who}${a.consumedAt ? `; consumed ${a.consumedAt}` : ""}${typeof a.reason === "string" ? `; ${a.reason}` : ""}`);
   }
   const upstreamCheck = r.checks.find((c) => c.name === "upstream signature (upstream key)" || c.name === "upstream signature (provider secret)");

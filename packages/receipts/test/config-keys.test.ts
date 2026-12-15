@@ -211,6 +211,12 @@ describe("an approval rule asked in a channel", () => {
     expect(messages(withRule((a) => { a.tools[0].channel.mode = "link"; a.trustedKeys = ["keys/principal.pub"]; delete a.channels.slack.signingSecretEnv; delete a.channels.slack.teamId; }))).toEqual([]);
   });
 
+  it("accepts a Jira rule in link mode without a user, for Data Center, and in answer mode with one", () => {
+    const jira = (user: boolean, mode: string) => withRule((a) => { a.trustedKeys = ["keys/principal.pub"]; a.tools[0].channel = { mode, jira: { serviceDeskId: "1", requestTypeId: "2", approvers: ["acc-1"] } }; a.channels = { consoleUrl: "https://console.example.com/", jira: { url: "https://jira.example.com", tokenEnv: "J", ...(user ? { user: "bot@example.com" } : {}) } }; });
+    expect(messages(jira(false, "link"))).toEqual([]);
+    expect(messages(jira(true, "answer"))).toEqual([]);
+  });
+
   it("names the path of a key it does not know, under the channel", () => {
     const m = messages(withRule((a) => { a.tools[0].channel.slack.aprovers = ["U0ALICE"]; }));
     expect(m.join("\n")).toMatch(/tools\.0\.channel\.slack/);
@@ -227,6 +233,7 @@ describe("an approval rule asked in a channel", () => {
     ["fewer approvers than minApprovers in answer mode", (a) => { a.tools[0].minApprovers = 2; a.tools[0].channel.slack.approvers = ["U0ALICE"]; }, /at least minApprovers approvers/],
     ["a Slack rule in answer mode without a signing secret", (a) => { delete a.channels.slack.signingSecretEnv; }, /signingSecretEnv and teamId/],
     ["a Slack rule in answer mode without a team", (a) => { delete a.channels.slack.teamId; }, /signingSecretEnv and teamId/],
+    ["a Jira rule in answer mode against Data Center (a Bearer token, no user)", (a) => { a.tools[0].channel = { mode: "answer", jira: { serviceDeskId: "1", requestTypeId: "2", approvers: ["acc-1"] } }; a.channels = { consoleUrl: "https://console.example.com/", jira: { url: "https://jira.example.com", tokenEnv: "J" } }; }, /Jira rule in answer mode needs channels.jira.user/],
     ["a window longer than the approval lifetime", (a) => { a.channels.expiresSeconds = 7200; }, /expiresSeconds is at most maxLifetimeSeconds/],
     ["a console URL with a query", (a) => { a.channels.consoleUrl = "https://console.example.com/?x=1"; }, /no user name, password, query, or fragment/],
     ["a console URL over plain http to another host", (a) => { a.channels.consoleUrl = "http://console.example.com/"; }, /https, or http to localhost/],

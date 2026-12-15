@@ -187,10 +187,12 @@ export function readSlackPresses(requestsDir: string, round: string): SlackPress
   const dir = answersDir(requestsDir, round);
   let names: string[];
   try {
-    names = readdirSync(dir).filter((n) => /^[0-9a-f]{64}\.json$/.test(n)).slice(0, MAX_PRESSES);
+    names = readdirSync(dir).filter((n) => /^[0-9a-f]{64}\.json$/.test(n));
   } catch {
     return [];
   }
+  // a round with more presses than listed people can have is not read in part: a denial could be left out
+  if (names.length > MAX_PRESSES) throw new ChannelError("approval rejected: the round has more stored presses than the gateway reads");
   const presses: SlackPress[] = [];
   for (const name of names) {
     try {
@@ -347,7 +349,7 @@ function slackVendor(rule: NonNullable<ChannelRule["slack"]>, cfg: NonNullable<A
   return {
     timeoutMs,
     async ask(m, view, overall) {
-      const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text: `*${m.summary}*\n${m.text}` } }];
+      const blocks: unknown[] = [{ type: "section", text: { type: "mrkdwn", text: `*${m.summary}*\n${m.text}`, verbatim: true } }];
       if (view.mode === "answer") {
         blocks.push({ type: "actions", block_id: "agent-custody", elements: [
           { type: "button", action_id: SLACK_APPROVE, text: { type: "plain_text", text: "Approve" }, style: "primary", value: view.round },
@@ -393,7 +395,7 @@ function jiraVendor(rule: NonNullable<ChannelRule["jira"]>, cfg: NonNullable<Non
       if (typeof key !== "string" || !/^[A-Z][A-Z0-9_]{0,30}-\d{1,12}$/.test(key) || typeof epoch !== "number" || !Number.isSafeInteger(epoch)) throw new ChannelError("Jira answered something unexpected");
       return { ref: key, askedAt: checkClock(new Date(epoch), "Jira") };
     },
-    async read(asked, _round, _binding, overall) {
+    async read(asked, _round, binding, overall) {
       const answer = obj(await vendorJson(s, "Jira", timeoutMs, overall, `${api}/${encodeURIComponent(asked.ref)}/approval`, { method: "GET", headers }));
       const values = answer?.values;
       if (!Array.isArray(values) || answer?.isLastPage === false) throw new ChannelError("Jira answered something unexpected");
@@ -406,7 +408,7 @@ function jiraVendor(rule: NonNullable<ChannelRule["jira"]>, cfg: NonNullable<Non
         for (const entry of (approval.approvers ?? []) as unknown[]) {
           const e = obj(entry);
           const id = obj(e?.approver)?.accountId;
-          if (typeof id !== "string" || !listed.has(id)) continue;
+          if (typeof id !== "string" || !listed.has(id) || approverIsCaller(id, undefined, binding)) continue;
           const into = e?.approverDecision === "approved" ? out.approvedBy : e?.approverDecision === "declined" ? out.deniedBy : undefined;
           if (into && !into.includes(id)) into.push(id);
         }
@@ -434,7 +436,7 @@ function servicenowVendor(rule: NonNullable<ChannelRule["servicenow"]>, cfg: Non
       }
       return { ref: id, askedAt };
     },
-    async read(asked, _round, _binding, overall) {
+    async read(asked, _round, binding, overall) {
       const query = `sysparm_query=sysapproval%3D${asked.ref}&sysparm_fields=approver,state&sysparm_exclude_reference_link=true&sysparm_limit=100`;
       const answer = obj(await vendorJson(s, "ServiceNow", timeoutMs, overall, `${api}/sysapproval_approver?${query}`, { method: "GET", headers }));
       if (!Array.isArray(answer?.result)) throw new ChannelError("ServiceNow answered something unexpected");
@@ -443,9 +445,9 @@ function servicenowVendor(rule: NonNullable<ChannelRule["servicenow"]>, cfg: Non
       for (const row of answer.result as unknown[]) {
         const r = obj(row);
         const who = typeof r?.approver === "string" ? r.approver : obj(r?.approver)?.value;
-        if (typeof who !== "string" || !listed.has(who)) continue;
+        if (typeof who !== "string" || !listed.has(who) || approverIsCaller(who, undefined, binding)) continue;
         const into = r?.state === "approved" ? out.approvedBy : r?.state === "rejected" ? out.deniedBy : undefined;
-        if (into && !out.approvedBy.includes(who) && !out.deniedBy.includes(who)) into.push(who);
+        if (into && !into.includes(who)) into.push(who);
       }
       return out;
     },
@@ -578,7 +580,7 @@ export function createChannels(approvals: ApprovalsConfig, options: { env?: Node
         });
         if (answers.deniedBy.length || answers.declined) return { state: "denied", record: record(asked, answers.deniedBy, approversOf(channel)) };
         if (answers.approvedBy.length >= input.minApprovers) return { state: "approved", record: record(asked, answers.approvedBy, approversOf(channel)) };
-        return { state: "waiting", record: record(asked, answers.approvedBy, approversOf(channel)) };
+        return { state: "waiting", record: record(asked, [], []) };
       } catch (e) {
         if (e instanceof ChannelError) return { state: "failed", problem: e.message };
         return { state: "failed", problem: `approval rejected: the approver was not asked: the gateway could not record the request (${e instanceof Error ? e.message.replace(/[^A-Za-z0-9 .,:_/-]/g, "_") : "storage"})` };

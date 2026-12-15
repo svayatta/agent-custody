@@ -1,12 +1,12 @@
 // The pieces of an approval asked in a channel: the message, Slack's signature, the tally of presses, the record of
 // where and when the gateway asked, the check of an answer, and the failure modes of each vendor's client.
 import { createHash, createHmac } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { approvalActionDigest, type ChannelApprovalRecord } from "../src/approval.ts";
-import { channelMessage, createChannels, readChannelAsked, recordChannelAsked, slackSignature, slackSignatureOk, tallySlackPresses, verifyChannelApproval, type ChannelAsk, type MessageView } from "../src/approval-channels.ts";
+import { channelMessage, createChannels, readChannelAsked, readSlackPresses, recordChannelAsked, slackSignature, slackSignatureOk, tallySlackPresses, verifyChannelApproval, type ChannelAsk, type MessageView } from "../src/approval-channels.ts";
 import { approvalRequestId } from "../src/approval-requests.ts";
 import type { GatewayConfig } from "../src/config.ts";
 import { startJira, startServiceNow, startSlackApi, slackPress, type JiraStandin, type ServiceNowStandin, type SlackStandin } from "../scripts/channel-fixtures.ts";
@@ -160,9 +160,41 @@ describe("the vendors' clients", () => {
     }
   }
 
-  it("takes a vendor's clock that is ten minutes off as a refusal, for each vendor that reports one", async () => {
-    jira.clock(Date.now() - 600_000);
-    expect(await channels(jiraRule).run(channels(jiraRule).input("d1".repeat(32)))).toMatchObject({ state: "failed" });
+  for (const [name, mk, standin] of [["Jira", jiraRule, () => jira], ["ServiceNow", snowRule, () => snow]] as const) {
+    it(`takes ${name}'s clock that is ten minutes off as a refusal, and one that is right as an ask`, async () => {
+      const { run, input } = channels(mk);
+      standin().clock(Date.now() - 600_000);
+      const r = await run(input(createHash("sha256").update(`clock${name}`).digest("hex")));
+      expect(r).toMatchObject({ state: "failed" });
+      expect((r as { problem: string }).problem).toContain(`${name}'s clock is more than five minutes from the gateway's`);
+      standin().clock(undefined);
+      expect((await run(input(createHash("sha256").update(`clock-ok${name}`).digest("hex")))).state).toBe("waiting");
+    });
+  }
+
+  it("does not count the caller's own approval in ServiceNow, and counts another listed person's", async () => {
+    const caller = "c".repeat(32);
+    const other = "d".repeat(32);
+    const rule = { servicenow: { approvers: [caller, other] } };
+    const c = channels(rule);
+    const ask = { ...c.input("f1".repeat(32)), binding: binding(undefined, { principal: `oauth:${caller}`, agent: "support-agent" }) };
+    expect((await c.run(ask)).state).toBe("waiting");
+    snow.setState(caller, "approved");
+    expect((await c.run(ask)).state).toBe("waiting");
+    snow.setState(other, "approved");
+    await new Promise((r) => setTimeout(r, 5100));
+    expect(await c.run(ask)).toMatchObject({ state: "approved", record: { answeredBy: [other] } });
+  }, 20_000);
+
+  it("refuses to read a round with more stored presses than it can have approvers", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-custody-presses-"));
+    const round = "ab".repeat(32);
+    const answers = join(dir, "answers", round);
+    mkdirSync(answers, { recursive: true });
+    for (let i = 0; i < 100; i++) writeFileSync(join(answers, `${createHash("sha256").update(String(i)).digest("hex")}.json`), "{}");
+    expect(readSlackPresses(dir, round)).toEqual([]);
+    writeFileSync(join(answers, `${"0".repeat(64)}.json`), "{}");
+    expect(() => readSlackPresses(dir, round)).toThrow(/more stored presses/);
   });
 
   it("reads at most what the config lists, and a vendor that pages its answer is a failure", async () => {
