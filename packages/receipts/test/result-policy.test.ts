@@ -13,12 +13,13 @@ import { describe, expect, it } from "vitest";
 import { isCommitment, pathKey } from "../src/capture.ts";
 import { GatewayConfigSchema, loadConfig } from "../src/config.ts";
 import { dsseSign, loadPrivateKey, loadPublicKey } from "../src/crypto.ts";
-import { createGateway, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
+import { createGateway, createGatewayHost, RECEIPT_META_KEY, type Gateway } from "../src/gateway.ts";
 import { evaluate, redactFields, resultInput } from "../src/policy.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "../src/receipt.ts";
 import { simulatePolicy } from "../src/simulate.ts";
 import { formatReport, verifyBundle } from "../src/verify.ts";
 import { buildFixture, POLICY, type Fixture } from "../scripts/fixture.ts";
+import { startIssuer } from "../scripts/oauth-issuer.ts";
 
 /** what the stand-in upstream answers for cust_123, beside its id and verified flag; never in the call's arguments */
 const EMAIL = "alex@example.com";
@@ -325,6 +326,57 @@ describe("the decision on the result beside rate limits", () => {
     const report = simulatePolicy(paced, predicates, { captureKey });
     expect(report).toMatchObject({ evaluated: 2, unchanged: 2, changes: [], complete: false });
     expect(report.skipped).toEqual([{ receiptId: predicates[2]!.receiptId, tool: "customer.lookup", reason: expect.stringMatching(/^non-policy gate: rate limit rateLimits\.agent\.minute is 2/) }]);
+  });
+});
+
+describe("the decision on the result for a session opened with an access token", () => {
+  it("reads the access token record as context.token, as the decision on the call does, and a replay reads it from the receipt", async () => {
+    const audience = "https://tools.example/mcp";
+    const as = await startIssuer(audience);
+    // only the result can decide this rule, and it names the token's subject: one user's lookups are withheld
+    const policy = `${POLICY}
+forbid(principal, action == Action::"customer.lookup", resource)
+when { context has result && context has token && context.token.subject == "user_789" };
+`;
+    const captureKey = randomBytes(32);
+    process.env.RESULT_TOKEN_TEST_KEY = captureKey.toString("hex");
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "result-policy-token-")));
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    cfg.facts = [];
+    cfg.resultPolicy = { "customer.lookup": {} };
+    cfg.oauth = { issuer: as.issuer, audience };
+    cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" } } };
+    cfg.captureKeyEnv = "RESULT_TOKEN_TEST_KEY";
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    writeFileSync(join(fx.dir, cfg.policyFile), policy);
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    const results = [];
+    try {
+      for (const sub of ["user_456", "user_789"]) results.push(await (await host.openToken(as.mint({ scope: "customer.lookup", claims: { sub } }))).handleCall(lookup));
+      results.push(await host.open(JSON.parse(readFileSync(join(fx.dir, "grant.json"), "utf8"))).handleCall(lookup));
+    } finally {
+      await host.close();
+      await as.close();
+      delete process.env.RESULT_TOKEN_TEST_KEY;
+    }
+    const bundles = results.map((r) => bundleOf(fx, r));
+    const predicates = bundles.map(predicateOf);
+    expect(predicates.map((p) => `${p.principal.id} ${p.policy?.decision} ${p.execution.status}/${p.resultPolicy?.outcome}`)).toEqual([
+      "oauth:user_456 allow executed/delivered",
+      "oauth:user_789 allow executed/withheld",
+      "user_456 allow executed/delivered",
+    ]);
+    expect(predicates[1]!.resultPolicy).toMatchObject({ decision: "deny", reasons: ["policy2"], errors: [] });
+    expect(text(results[1]!)).toMatch(/^Denied by policy: the call ran, and its result is withheld: policy2 /);
+    for (const bundle of bundles) {
+      const v = verifyBundle(bundle, keysOf(fx));
+      expect(v.ok, formatReport(v)).toBe(true);
+    }
+    // the replay gives the decision on the result the token record from each receipt
+    const report = simulatePolicy(policy, predicates, { captureKey });
+    expect(report).toMatchObject({ evaluated: 3, unchanged: 3, changes: [], skipped: [] });
+    const lenient = simulatePolicy(POLICY, predicates, { captureKey });
+    expect(lenient.changes).toEqual([expect.objectContaining({ receiptId: predicates[1]!.receiptId, phase: "result", proposed: expect.objectContaining({ decision: "allow" }) })]);
   });
 });
 
