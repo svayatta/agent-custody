@@ -1,5 +1,6 @@
-// A credential per caller for an upstream, by OAuth 2.0 token exchange (RFC 8693): the gateway trades the caller's access
-// token, at the token endpoint of the authorisation server that issued it, for a token whose audience is the upstream.
+// A credential per caller for an upstream (a REST API, an MCP server over HTTP, or an A2A agent), by OAuth 2.0 token
+// exchange (RFC 8693): the gateway trades the caller's access token, at the token endpoint of the authorisation server
+// that issued it, for a token whose audience is the upstream.
 // The upstream then sees the person the agent acts for, not the gateway. The gateway asks as an OAuth client of its own,
 // with a secret from the environment. An exchanged token is held in the memory of one session only, and what a receipt
 // records of it is a `CredentialRecord`.
@@ -9,7 +10,7 @@ import { readCapped } from "./web-bot-auth.ts";
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 
-/** How the gateway asks for one upstream's token: the `credential.exchange` block of a REST upstream. */
+/** How the gateway asks for one upstream's token: the `credential.exchange` block of an upstream. */
 export interface TokenExchangeOptions {
   /** the upstream's identifier at the authorisation server: the exchanged token's audience */
   audience: string;
@@ -25,20 +26,24 @@ export interface TokenExchangeOptions {
 
 /**
  * What a receipt records of a credential the gateway asked for, for the caller, to send an upstream in place of its own.
- * It is recorded before the exchange, so a failed exchange is named too; whether anything was sent is the execution's to
- * say. Never the credential.
+ * It is recorded before the credential is asked for, so a failed one is named too; whether anything was sent is the
+ * execution's to say. Never the credential.
  */
 export interface CredentialRecord {
   /** the upstream it was for */
   upstream: string;
-  /** how it was made: the caller's access token, exchanged under RFC 8693 */
-  kind: "exchange";
-  /** the authorisation server whose token endpoint issued it, which also issued the caller's token */
+  /** how it was made: "exchange", the caller's access token exchanged under RFC 8693; "vault", kept for the caller in the gateway's vault */
+  kind: "exchange" | "vault";
+  /** the authorisation server that issued the caller's token; for an exchange, its token endpoint also issued this credential */
   issuer: string;
-  /** the audience the gateway asked for: the upstream's identifier at that server */
-  audience: string;
+  /** an exchange's audience: the upstream's identifier at that server */
+  audience?: string;
   /** whom the caller's token named as its subject, and so whom the credential was asked for */
   subject: string;
+  /** a vault entry's id, the same across refreshes; absent when the vault held none for the caller */
+  id?: string;
+  /** how a vault entry got there: the user's own consent at the upstream, or an operator */
+  source?: "consent" | "operator";
   /** the gateway's own account: the receipt holds no token, so a reader cannot check what was issued */
   provenance: "observed";
 }
@@ -52,16 +57,16 @@ export interface TokenExchange {
 
 const MAX_ANSWER_BYTES = 64 * 1024;
 /** RFC 6750's b64token: what goes into `Authorization: Bearer` as it is */
-const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
+export const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
 /** the error codes of RFC 6749 and RFC 8693; any other `error` in an answer is not repeated */
-const OAUTH_ERRORS = new Set(["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "invalid_target", "access_denied", "server_error", "temporarily_unavailable"]);
+export const OAUTH_ERRORS = new Set(["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "invalid_target", "access_denied", "server_error", "temporarily_unavailable"]);
 /** a kept token is exchanged again this long before it, or the caller's token, expires, so that none expires on its way to the upstream */
-const EARLY_MS = 30_000;
+export const EARLY_MS = 30_000;
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isTimeout = (e: unknown) => e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
 /** a value as application/x-www-form-urlencoded writes it, for HTTP Basic client authentication (RFC 6749, section 2.3.1) */
-const formEncoded = (v: string) => new URLSearchParams([["", v]]).toString().slice(1);
+export const formEncoded = (v: string) => new URLSearchParams([["", v]]).toString().slice(1);
 
 /** The token endpoint that the authorisation server's metadata names: https, or http to a loopback address when the issuer is http there too. */
 export async function tokenEndpointOf(verifier: Pick<AccessTokenVerifier, "metadata">, issuer: string): Promise<string> {
@@ -77,6 +82,44 @@ export async function tokenEndpointOf(verifier: Pick<AccessTokenVerifier, "metad
 }
 
 /**
+ * Posts a form to a token endpoint, follows no redirect, gives up after `timeoutMs`, reads at most 64 KiB, and returns
+ * the JSON object of a 200 answer. Anything else throws `failed(reason)`, with a fixed reason and only a known OAuth
+ * error code from the answer.
+ */
+export async function postTokenForm(f: typeof fetch, url: string, form: URLSearchParams, authorization: string | undefined, timeoutMs: number, failed: (why: string) => Error): Promise<Record<string, unknown>> {
+  const slow = `the token endpoint did not answer within ${timeoutMs} ms`;
+  let res: Response;
+  try {
+    res = await f(url, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded", ...(authorization ? { authorization } : {}) }, body: form, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+  } catch (e) {
+    throw failed(isTimeout(e) ? slow : "the token endpoint could not be reached");
+  }
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel().catch(() => undefined);
+    throw failed(`the token endpoint answered ${res.status}, a redirect, which is not followed`);
+  }
+  let body: Buffer | null;
+  try {
+    body = await readCapped(res, MAX_ANSWER_BYTES);
+  } catch (e) {
+    throw failed(isTimeout(e) ? slow : "the answer could not be read");
+  }
+  let answer: unknown;
+  try {
+    answer = body ? JSON.parse(body.toString("utf8")) : undefined;
+  } catch {
+    answer = undefined;
+  }
+  if (res.status !== 200) {
+    const code = isObject(answer) && typeof answer.error === "string" && OAUTH_ERRORS.has(answer.error) ? ` (${answer.error})` : "";
+    throw failed(`the token endpoint answered ${res.status}${code}`);
+  }
+  if (!body) throw failed(`the answer is larger than ${MAX_ANSWER_BYTES} bytes`);
+  if (!isObject(answer)) throw failed("the answer is not a JSON object");
+  return answer;
+}
+
+/**
  * The exchange for one upstream. The client secret is read from the environment now, and a missing one throws. Each
  * exchange posts to the endpoint that `endpoint` names, authenticated with HTTP Basic, follows no redirect, and is cut
  * off after `timeoutMs` and 64 KiB. Anything but a 200 that holds a bearer access token of the type asked for is a
@@ -87,7 +130,6 @@ export function createTokenExchange(upstream: string, opts: TokenExchangeOptions
   if (!secret) throw new Error(`upstream ${upstream}: environment variable ${opts.clientSecretEnv} is not set`);
   const basic = `Basic ${Buffer.from(`${formEncoded(opts.clientId)}:${formEncoded(secret)}`).toString("base64")}`;
   const failed = (why: string) => new Error(`the token exchange for upstream ${upstream} failed: ${why}`);
-  const slow = `the token endpoint did not answer within ${opts.timeoutMs} ms`;
   return {
     audience: opts.audience,
     async exchange(subjectToken) {
@@ -98,34 +140,7 @@ export function createTokenExchange(upstream: string, opts: TokenExchangeOptions
         throw failed(e instanceof Error ? e.message : String(e));
       }
       const form = new URLSearchParams({ grant_type: TOKEN_EXCHANGE_GRANT, subject_token: subjectToken, subject_token_type: ACCESS_TOKEN_TYPE, requested_token_type: ACCESS_TOKEN_TYPE, audience: opts.audience, ...(opts.scope ? { scope: opts.scope } : {}) });
-      let res: Response;
-      try {
-        res = await f(url, { method: "POST", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded", authorization: basic }, body: form, redirect: "manual", signal: AbortSignal.timeout(opts.timeoutMs) });
-      } catch (e) {
-        throw failed(isTimeout(e) ? slow : "the token endpoint could not be reached");
-      }
-      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-        await res.body?.cancel().catch(() => undefined);
-        throw failed(`the token endpoint answered ${res.status}, a redirect, which is not followed`);
-      }
-      let body: Buffer | null;
-      try {
-        body = await readCapped(res, MAX_ANSWER_BYTES);
-      } catch (e) {
-        throw failed(isTimeout(e) ? slow : "the answer could not be read");
-      }
-      let answer: unknown;
-      try {
-        answer = body ? JSON.parse(body.toString("utf8")) : undefined;
-      } catch {
-        answer = undefined;
-      }
-      if (res.status !== 200) {
-        const code = isObject(answer) && typeof answer.error === "string" && OAUTH_ERRORS.has(answer.error) ? ` (${answer.error})` : "";
-        throw failed(`the token endpoint answered ${res.status}${code}`);
-      }
-      if (!body) throw failed(`the answer is larger than ${MAX_ANSWER_BYTES} bytes`);
-      if (!isObject(answer)) throw failed("the answer is not a JSON object");
+      const answer = await postTokenForm(f, url, form, basic, opts.timeoutMs, failed);
       if (typeof answer.access_token !== "string" || !BEARER.test(answer.access_token)) throw failed("the answer holds no access token that can be sent as a bearer token");
       if (answer.issued_token_type !== ACCESS_TOKEN_TYPE) throw failed(`the issued token is not of the type asked for, ${ACCESS_TOKEN_TYPE}`);
       if (typeof answer.token_type !== "string" || answer.token_type.toLowerCase() !== "bearer") throw failed("the issued token is not a bearer token");

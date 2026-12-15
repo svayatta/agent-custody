@@ -7,7 +7,7 @@ import { registryKeysOf } from "./door-core.ts";
 import * as cedar from "@cedar-policy/cedar-wasm/nodejs";
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { configIssues, DoorConfigSchema, EgressConfigSchema, GatewayConfigSchema, loadConfig, loadDoorConfig, loadEgressConfig, ONE_LOG, registryKeyEntry, strictRefusals, type GatewayConfig } from "./config.ts";
 import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair, type Envelope, type PublicKeyRef } from "./crypto.ts";
 import { delegationValidAt, verifyDelegation } from "./delegation.ts";
@@ -402,13 +402,16 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     const name = "name" in u ? u.name : "upstream";
     if ("tokenEnv" in u && u.tokenEnv) envNames.push([`upstream ${name}`, u.tokenEnv]);
     if ("rest" in u) for (const v of Object.values(u.rest.headerEnv ?? {})) envNames.push([`upstream ${name}`, v]);
-    if ("rest" in u && u.rest.credential) envNames.push([`upstream ${name}`, u.rest.credential.exchange.clientSecretEnv]);
     if ("a2a" in u) for (const v of Object.values(u.a2a.headerEnv ?? {})) envNames.push([`upstream ${name}`, v]);
+    const credential = "rest" in u ? u.rest.credential : "a2a" in u ? u.a2a.credential : "url" in u ? u.credential : undefined;
+    if (credential?.exchange) envNames.push([`upstream ${name}`, credential.exchange.clientSecretEnv]);
+    if (credential?.vault?.oauth) envNames.push([`upstream ${name}`, credential.vault.oauth.clientSecretEnv]);
   }
   if (cfg.log?.tokenEnv) envNames.push(["log", cfg.log.tokenEnv]);
   if (cfg.splunk?.tokenEnv) envNames.push(["splunk", cfg.splunk.tokenEnv]);
   for (const v of Object.values(cfg.otel?.headersEnv ?? {})) envNames.push(["otel", v]);
   if (cfg.captureKeyEnv) envNames.push(["capture", cfg.captureKeyEnv]);
+  if (cfg.vault) for (const v of [cfg.vault.keyEnv, ...(cfg.vault.previousKeyEnvs ?? [])]) envNames.push(["vault", v]);
   if (cfg.opa?.tokenEnv) envNames.push(["opa", cfg.opa.tokenEnv]);
   if (cfg.approvals?.idp) envNames.push(["approvals.idp", cfg.approvals.idp.clientSecretEnv]);
   const channels = cfg.approvals?.channels;
@@ -448,6 +451,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   if (cfg.approvals) writes.push(["approvals.usedDir", cfg.approvals.usedDir]);
   if (cfg.approvals?.requests) writes.push(["approvals.requests.dir", cfg.approvals.requests.dir]);
   if (cfg.logFile) writes.push(["logFile", cfg.logFile]);
+  if (cfg.vault) writes.push(["vault.dir", cfg.vault.dir]);
   if (cfg.revokedGrants) writes.push(["revokedGrants", cfg.revokedGrants]);
   let writable = true;
   for (const [key, path] of writes) {
@@ -457,6 +461,12 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     }
   }
   if (writable) add("ok", "paths", "every path the gateway writes can be written");
+  if (cfg.vault) {
+    const away = relative(cfg.receiptsDir, cfg.vault.dir);
+    const back = relative(cfg.vault.dir, cfg.receiptsDir);
+    if (away === "" || !away.startsWith("..")) add("error", "paths", `vault: the directory ${cfg.vault.dir} is inside receiptsDir, which is shared with reviewers and exports; keep the vault apart`);
+    else if (!back.startsWith("..")) add("error", "paths", `vault: receiptsDir ${cfg.receiptsDir} is inside the vault directory ${cfg.vault.dir}; keep the vault apart`);
+  }
   if (cfg.revokedGrants && existsSync(cfg.revokedGrants)) {
     try {
       if (!Array.isArray(JSON.parse(readFileSync(cfg.revokedGrants, "utf8")))) throw new Error("expected a JSON array of grant digests");

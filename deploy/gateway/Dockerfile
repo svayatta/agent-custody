@@ -4,7 +4,7 @@
 # that. Mounts: /config (read-only: gateway.json, policy.cedar or policy.rego, the principals' public keys) and /data (the gateway
 # key, receipts, the local log, the revocation file). The opa binary is copied in from the official static image so a
 # policy.rego compiles when the gateway loads it; Cedar policies and OPA servers do not use it.
-FROM openpolicyagent/opa:1.23.0-static@sha256:5eda3af02ff7b2c5f12bbf893a5bdebfde3adb8d6338e7fcf1f37d90b819e88d AS opa
+FROM openpolicyagent/opa:1.23.2-static@sha256:b80fa434c2b3bc6ebe218cb5d49dc4569eaf9fa2c17f49240345c87e63983de3 AS opa
 
 FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
 

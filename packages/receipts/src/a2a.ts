@@ -27,7 +27,7 @@ import type { A2aUpstreamConfig } from "./config.ts";
 import type { Envelope } from "./crypto.ts";
 import { RECEIPT_META_KEY, type Gateway, type GatewayHost } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./gateway-http.ts";
-import type { UpstreamClient } from "./rest.ts";
+import { CREDENTIAL_WITHHELD, copiesOf, RestRequestRefused, withheldCopies, type RestUpstreamClient } from "./rest.ts";
 
 export const A2A_CARD_PATH = "/.well-known/agent-card.json";
 /** where cards lived before 0.3 */
@@ -200,7 +200,7 @@ export function finalOfStream(events: unknown[]): unknown {
 }
 
 /** A remote agent as an upstream: `<prefix>.send` delegates a task to it, `<prefix>.card` reads its card, and each other A2A method is the tool A2A_TOOLS names. */
-export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptions = {}): UpstreamClient & { resolved(): Promise<ResolvedCard> } {
+export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptions = {}): RestUpstreamClient & { resolved(): Promise<ResolvedCard> } {
   const f = opts.fetch ?? fetch;
   const headers = resolveHeaders(name, cfg, opts.env ?? process.env);
   const sendTool = `${cfg.prefix}.send`;
@@ -208,6 +208,53 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
   let resolved: Promise<ResolvedCard> | null = null;
   const card = () => (resolved ??= fetchAgentCard(cfg.url, headers, f, cfg.timeoutMs, cfg.endpointOrigins));
   const text = (v: unknown, isError = false): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }], ...(isError ? { isError: true } : {}) });
+
+  const call = async (params: { name: string; arguments?: Record<string, unknown> }, sentHeaders: Record<string, string>): Promise<CallToolResult> => {
+    const r = await card();
+    if (params.name === cardTool) {
+      const fresh = await fetchAgentCard(r.cardUrl, sentHeaders, f, cfg.timeoutMs, cfg.endpointOrigins);
+      return text(fresh.card);
+    }
+    const tool = params.name.startsWith(`${cfg.prefix}.`) ? params.name.slice(cfg.prefix.length + 1) : "";
+    const methods = Object.hasOwn(A2A_TOOLS, tool) ? A2A_TOOLS[tool]! : null;
+    if (!methods) throw new Error(`upstream ${name} has no tool "${params.name}"`);
+    const { method: named, ...rest } = params.arguments ?? {};
+    // A tool sends its own methods and no other: a call cannot turn a send into a cancel by naming one.
+    const method = named === undefined ? (r.legacy ? methods.v03 : methods.v1)[0] : named;
+    if (typeof method !== "string" || TOOL_OF.get(method) !== tool) return text({ code: -32601, message: method === undefined ? `the agent speaks A2A 0.3, which has no method for ${params.name}` : `${params.name} does not send the A2A method ${JSON.stringify(method)}` }, true);
+    const stream = STREAM_METHODS.has(method);
+    const sent = tool !== "send"
+      ? rest
+      : { message: (rest.message as Message | undefined) ?? buildMessage(typeof rest.text === "string" ? rest.text : "", r.legacy, rest.taskId as string | undefined, rest.contextId as string | undefined), ...(rest.configuration ? { configuration: rest.configuration } : {}), ...(rest.metadata ? { metadata: rest.metadata } : {}) };
+    const rpc = { jsonrpc: "2.0", id: randomUUID(), method, params: sent };
+    const res = await f(r.endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", ...(r.legacy ? {} : { "a2a-version": "1.0" }), ...sentHeaders },
+      body: JSON.stringify(rpc),
+      redirect: "manual",
+      signal: AbortSignal.timeout(cfg.timeoutMs),
+    });
+    const body = await res.text();
+    // a token is cut out before the body is cut short, or the part of it before the cut would stay
+    const sentToken = /^Bearer (.+)$/.exec(sentHeaders.authorization ?? "")?.[1];
+    const shortened = () => (sentToken ? body.replace(copiesOf(sentToken), CREDENTIAL_WITHHELD) : body).slice(0, 2000);
+    if (!res.ok) return text({ code: -32000, message: `HTTP ${res.status} from ${r.endpoint}`, data: shortened() }, true);
+    if (stream) {
+      const envelopes = parseSse(body) as { result?: unknown; error?: unknown }[];
+      const failed = envelopes.find((e) => e.error);
+      if (failed) return text(failed.error, true);
+      const events = envelopes.map((e) => e.result).filter((e) => e !== undefined);
+      return { ...text(finalOfStream(events)), _meta: { [A2A_STREAM_META_KEY]: events } };
+    }
+    let parsed: { result?: unknown; error?: unknown };
+    try {
+      parsed = JSON.parse(body) as { result?: unknown; error?: unknown };
+    } catch {
+      return text({ code: -32700, message: "the agent did not answer with JSON", data: shortened() }, true);
+    }
+    if (parsed.error) return text(parsed.error, true);
+    return text(parsed.result ?? null);
+  };
 
   return {
     resolved: card,
@@ -240,48 +287,21 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
       }
       return { tools };
     },
-    async callTool(params): Promise<CallToolResult> {
-      const r = await card();
-      if (params.name === cardTool) {
-        const fresh = await fetchAgentCard(r.cardUrl, headers, f, cfg.timeoutMs, cfg.endpointOrigins);
-        return text(fresh.card);
-      }
-      const tool = params.name.startsWith(`${cfg.prefix}.`) ? params.name.slice(cfg.prefix.length + 1) : "";
-      const methods = Object.hasOwn(A2A_TOOLS, tool) ? A2A_TOOLS[tool]! : null;
-      if (!methods) throw new Error(`upstream ${name} has no tool "${params.name}"`);
-      const { method: named, ...rest } = params.arguments ?? {};
-      // A tool sends its own methods and no other: a call cannot turn a send into a cancel by naming one.
-      const method = named === undefined ? (r.legacy ? methods.v03 : methods.v1)[0] : named;
-      if (typeof method !== "string" || TOOL_OF.get(method) !== tool) return text({ code: -32601, message: method === undefined ? `the agent speaks A2A 0.3, which has no method for ${params.name}` : `${params.name} does not send the A2A method ${JSON.stringify(method)}` }, true);
-      const stream = STREAM_METHODS.has(method);
-      const sent = tool !== "send"
-        ? rest
-        : { message: (rest.message as Message | undefined) ?? buildMessage(typeof rest.text === "string" ? rest.text : "", r.legacy, rest.taskId as string | undefined, rest.contextId as string | undefined), ...(rest.configuration ? { configuration: rest.configuration } : {}), ...(rest.metadata ? { metadata: rest.metadata } : {}) };
-      const rpc = { jsonrpc: "2.0", id: randomUUID(), method, params: sent };
-      const res = await f(r.endpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: stream ? "text/event-stream" : "application/json", ...(r.legacy ? {} : { "a2a-version": "1.0" }), ...headers },
-        body: JSON.stringify(rpc),
-        redirect: "manual",
-        signal: AbortSignal.timeout(cfg.timeoutMs),
-      });
-      const body = await res.text();
-      if (!res.ok) return text({ code: -32000, message: `HTTP ${res.status} from ${r.endpoint}`, data: body.slice(0, 2000) }, true);
-      if (stream) {
-        const envelopes = parseSse(body) as { result?: unknown; error?: unknown }[];
-        const failed = envelopes.find((e) => e.error);
-        if (failed) return text(failed.error, true);
-        const events = envelopes.map((e) => e.result).filter((e) => e !== undefined);
-        return { ...text(finalOfStream(events)), _meta: { [A2A_STREAM_META_KEY]: events } };
-      }
-      let parsed: { result?: unknown; error?: unknown };
+    async callTool(params, credential): Promise<CallToolResult> {
+      // The caller's own credential, or nothing sent: never the gateway's credentials in its place.
+      if (!cfg.credential) return call(params, headers);
+      if (!credential) throw new RestRequestRefused(`upstream ${name} takes the caller's own credential, and this call has none`);
+      let bearer: string;
       try {
-        parsed = JSON.parse(body) as { result?: unknown; error?: unknown };
-      } catch {
-        return text({ code: -32700, message: "the agent did not answer with JSON", data: body.slice(0, 2000) }, true);
+        bearer = await credential();
+      } catch (e) {
+        throw new RestRequestRefused(e instanceof Error ? e.message : String(e));
       }
-      if (parsed.error) return text(parsed.error, true);
-      return text(parsed.result ?? null);
+      try {
+        return withheldCopies(await call(params, { ...headers, authorization: `Bearer ${bearer}` }), bearer);
+      } catch (e) {
+        throw e instanceof Error ? new Error(e.message.replace(copiesOf(bearer), CREDENTIAL_WITHHELD)) : e;
+      }
     },
     async close() {},
   };
@@ -345,6 +365,7 @@ function withReceipt(value: unknown, receiptId: string): unknown {
  * header. A method without a tool is refused and not sent.
  */
 export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: A2aServerOptions): Promise<RunningA2aServer> {
+  if (cfg.credential) throw new Error("gateway --a2a opens sessions under grants only, and this upstream takes the caller's own credential; serve it with gateway --http");
   const bind = opts.host ?? "127.0.0.1";
   const log = opts.log ?? ((m) => console.error(m));
   const f = fetch;

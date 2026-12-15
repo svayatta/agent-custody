@@ -36,6 +36,9 @@ import { createDoorHost, RECEIPT_HEADER as DOOR_RECEIPT_HEADER, serveDoor } from
 import { grantHeader, serveHttp } from "../src/gateway-http.ts";
 import { startIssuer } from "../scripts/oauth-issuer.ts";
 import { startTokenApi } from "../scripts/token-api.ts";
+import { startUpstreamAuth, startUserMcpServer } from "../scripts/user-upstreams.ts";
+import { spawnSync } from "node:child_process";
+import { freePort } from "./helpers-credentials.ts";
 
 const CANARY = `CANARY_${randomBytes(8).toString("hex")}`;
 const decode = (b: ReceiptBundle) => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
@@ -863,5 +866,110 @@ describe("the canary", () => {
     expect(decodeAll(exports.seen.join("\n"))).not.toContain(CANARY);
     const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
     expect(v.ok, formatReport(v)).toBe(true);
+  });
+
+  // A credential from the vault is a token the gateway keeps for a user, with a refresh token, and is made with a client secret
+  // and a code. None of them reaches anything but the upstream's own token endpoint and the upstream, even when it echoes them.
+  it("with a credential from the vault, no access token, refresh token, code, state, client secret, or vault key reaches a receipt, an authorization, a file, the log, an exporter, the console, the HTTP gateway's log, or the agent", async () => {
+    const SECRET = `${CANARY}_client_secret`;
+    const KEY = randomBytes(32).toString("hex");
+    const OPERATOR = `${CANARY}_operator`;
+    process.env.CANARY_VAULT_KEY = KEY;
+    process.env.CANARY_VAULT_SECRET = SECRET;
+    process.env.CANARY_VAULT_PUT = OPERATOR;
+    const as = await startIssuer("https://tools.example/mcp");
+    const auth = await startUpstreamAuth();
+    auth.client.secret = SECRET;
+    const wiki = await startUserMcpServer({ resolve: (t) => (t === OPERATOR ? "bob@wiki" : auth.subjectOf(t)), tools: ["wiki.whoami"], echo: true });
+    const port = await freePort();
+    const redirectUri = `http://127.0.0.1:${port}/vault/wiki`;
+    auth.redirectUris.push(redirectUri);
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-vault-")));
+    const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    delete cfg.upstream;
+    cfg.upstreams = [{ name: "wiki", url: wiki.url, tools: [{ name: "wiki.whoami" }], credential: { vault: { oauth: { authorizationEndpoint: auth.authorizationEndpoint, tokenEndpoint: auth.tokenEndpoint, clientId: auth.client.id, clientSecretEnv: "CANARY_VAULT_SECRET", redirectUri, timeoutMs: 1000 } } } }];
+    cfg.oauth = { issuer: as.issuer, audience: "https://tools.example/mcp" };
+    cfg.vault = { dir: "vault", keyEnv: "CANARY_VAULT_KEY" };
+    cfg.facts = [];
+    cfg.precommit = ["*"];
+    writeFileSync(fx.configFile, JSON.stringify(cfg));
+    writeFileSync(join(fx.dir, "policy.cedar"), "permit(principal, action, resource);\n");
+    const exports = keepExports();
+    const consoles = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m));
+    const host = await createGatewayHost(loadConfig(fx.configFile), { exporter: exports.exporter });
+    const logs: string[] = [];
+    const running = await serveHttp(host, { port, idleMs: 60_000, log: (m) => logs.push(m) });
+    const cli = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "..", "src", "cli.ts"), "vault", ...args, "--config", fx.configFile], { encoding: "utf8", timeout: 30_000, env: { ...process.env } });
+    type Result = { _meta?: Record<string, unknown>; isError?: boolean };
+    try {
+      const results: { name: string; result: Result }[] = [];
+      const bobGw = await host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "bob" } }));
+      const put = cli("put", "--upstream", "wiki", "--subject", "bob", "--value-env", "CANARY_VAULT_PUT");
+      expect(put.status, put.stderr).toBe(0);
+      results.push({ name: "operator", result: await bobGw.handleCall({ name: "wiki.whoami", arguments: {} }) });
+      auth.accessSeconds = 1;
+      auth.signedIn = "alice@wiki";
+      const connect = cli("connect", "--upstream", "wiki", "--subject", "alice");
+      expect(connect.status, connect.stderr).toBe(0);
+      const link = connect.stdout.trim();
+      const at = new URL(link);
+      const confirmed = await fetch(at.origin + at.pathname, { method: "POST", redirect: "manual", headers: { origin: at.origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ link: at.searchParams.get("link")! }) });
+      const back = (await fetch(confirmed.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
+      expect((await fetch(back, { headers: { cookie: confirmed.headers.getSetCookie()[0]!.split(";")[0]! } })).status).toBe(200);
+      const alice = await host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }));
+      results.push({ name: "consent", result: await alice.handleCall({ name: "wiki.whoami", arguments: {} }) });
+      results.push({ name: "refreshed", result: await alice.handleCall({ name: "wiki.whoami", arguments: {} }) });
+      // the token endpoint refuses and repeats the refresh token it was sent; then answers with a page that holds the client secret
+      auth.answer = (form) => (form.get("grant_type") === "refresh_token" ? { status: 400, body: JSON.stringify({ error: "invalid_grant", error_description: `${form.get("refresh_token")} is not accepted for ${SECRET}` }) } : undefined);
+      results.push({ name: "refresh refused", result: await alice.handleCall({ name: "wiki.whoami", arguments: {} }) });
+      auth.answer = (form) => (form.get("grant_type") === "refresh_token" ? { status: 200, body: `<p>${SECRET}</p>` } : undefined);
+      results.push({ name: "refresh page", result: await alice.handleCall({ name: "wiki.whoami", arguments: {} }) });
+      auth.answer = undefined;
+      await alice.close();
+      results.push({ name: "closed", result: await alice.handleCall({ name: "wiki.whoami", arguments: {} }) });
+
+      const statuses: Record<string, string> = {};
+      const bundles: ReceiptBundle[] = [];
+      for (const { name, result } of results) {
+        const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(result._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+        bundles.push(bundle);
+        statuses[name] = decode(bundle).predicate.execution.status;
+        const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [], logFile: fx.logFile });
+        expect(v.ok, `${name}: ${formatReport(v)}`).toBe(true);
+      }
+      expect(statuses).toEqual({ operator: "executed", consent: "executed", refreshed: "executed", "refresh refused": "withheld", "refresh page": "withheld", closed: "withheld" });
+
+      const sent = wiki.requests.flatMap((r) => (r.authorization ? [r.authorization.slice("Bearer ".length)] : []));
+      const refreshTokens = auth.requests.flatMap((r) => (r.form?.refresh_token ? [r.form.refresh_token] : []));
+      const code = new URL(back).searchParams.get("code")!;
+      const state = new URL(back).searchParams.get("state")!;
+      const secrets = [SECRET, KEY, OPERATOR, code, state, ...new Set([...sent, ...refreshTokens])];
+      const vaultFiles = readdirSync(join(fx.dir, "vault"), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => readFileSync(join(e.parentPath, e.name), "utf8")).join("\n");
+      const places = {
+        "a receipt, or an authorization in it": bundles.map(bundleText).join("\n"),
+        "a file or the log": onDisk(fx.receiptsDir, fx.logFile),
+        "an export": exports.seen.join("\n"),
+        "the console": consoles.flatMap((c) => c.mock.calls.map((a) => a.map(String).join(" "))).join("\n"),
+        "the HTTP gateway's log": logs.join("\n"),
+        "the agent": JSON.stringify(results),
+        "a file of the vault": vaultFiles,
+        "what the vault command printed": [put.stdout, put.stderr, cli("list").stdout, cli("list", "--json").stdout].join("\n"),
+      };
+      for (const [where, text] of Object.entries(places)) for (const secret of secrets) expect(text, `${where} carries a secret`).not.toContain(secret);
+      // the control: the upstream was sent the tokens and echoed them, and the token endpoint was sent the code, the refresh tokens, and the secret
+      expect(sent.length).toBeGreaterThan(3);
+      expect(refreshTokens.length).toBeGreaterThan(2);
+      expect(auth.requests.some((r) => r.form?.code === code)).toBe(true);
+      expect(auth.requests.some((r) => r.authorization === `Basic ${Buffer.from(`${auth.client.id}:${SECRET}`).toString("base64")}`)).toBe(true);
+      expect(JSON.stringify(results.find((r) => r.name === "operator"))).toContain("Bearer [credential withheld]");
+    } finally {
+      for (const c of consoles) c.mockRestore();
+      await running.close();
+      await host.close();
+      await wiki.close();
+      await auth.close();
+      await as.close();
+      for (const k of ["CANARY_VAULT_KEY", "CANARY_VAULT_SECRET", "CANARY_VAULT_PUT"]) delete process.env[k];
+    }
   });
 });

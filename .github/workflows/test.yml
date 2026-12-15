@@ -131,6 +131,9 @@ jobs:
         env:
           MINIO_ROOT_USER: agent-custody
           MINIO_ROOT_PASSWORD: agent-custody-test
+          # without this, the image starts a server for its own set-up, stops it, and then starts the real one: the
+          # health check can pass on the first, and the tests can run in the gap between the two
+          MINIO_SKIP_CLIENT: "yes"
         ports:
           - 9000:9000
     env:
@@ -146,9 +149,10 @@ jobs:
         with:
           node-version: 22
       - run: bun install --frozen-lockfile
+      # `cluster` answers 200 only when MinIO can serve S3 requests; `live` and `ready` answer 200 before that
       - name: MinIO is up
         run: |
-          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:9000/minio/health/live && exit 0; sleep 2; done
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:9000/minio/health/cluster && exit 0; sleep 2; done
           exit 1
       - name: the S3 store on MinIO
         working-directory: packages/receipts
