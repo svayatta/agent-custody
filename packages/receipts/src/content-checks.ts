@@ -90,6 +90,16 @@ function cardOk(d: string): boolean {
   return false;
 }
 
+/** the match may have taken the words that follow the IBAN: cut it back at its spaces until one holds */
+function ibanCutBack(m: string): boolean {
+  for (let t = m; ; ) {
+    if (ibanOk(t)) return true;
+    const i = t.lastIndexOf(" ");
+    if (i < 0) return false;
+    t = t.slice(0, i);
+  }
+}
+
 function ibanOk(s: string): boolean {
   const iban = s.replace(/ /g, "");
   if (iban.length < 15 || iban.length > 34) return false;
@@ -111,26 +121,38 @@ export const CONTENT_RULES: readonly ContentRule[] = [
   { kind: "secret.slack-token", category: "secret", pattern: /\bxox[abeoprs]-[A-Za-z0-9-]{10}/, finds: "a Slack token" },
   { kind: "secret.stripe-key", category: "secret", pattern: /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16}/, finds: "a Stripe secret or restricted key (never a publishable pk_ key)" },
   { kind: "secret.google-api-key", category: "secret", pattern: /\bAIza[A-Za-z0-9_-]{35}/, finds: "a Google API key" },
-  { kind: "secret.openai-api-key", category: "secret", pattern: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20}|T3BlbkFJ/, finds: "an OpenAI API key" },
+  { kind: "secret.openai-api-key", category: "secret", pattern: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20}|\bsk-[A-Za-z0-9]{20}T3BlbkFJ/, finds: "an OpenAI API key" },
   { kind: "secret.anthropic-api-key", category: "secret", pattern: /\bsk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_-]{20}/, finds: "an Anthropic API key" },
   { kind: "secret.private-key", category: "secret", pattern: /-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY(?: BLOCK)?-----/, finds: "the header of a PEM private key" },
-  { kind: "secret.jwt", category: "secret", pattern: /\beyJ[A-Za-z0-9_-]{8,256}\.eyJ[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{16}/, finds: "a JSON Web Token" },
+  { kind: "secret.jwt", category: "secret", pattern: /\beyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8}/, finds: "a JSON Web Token" },
   { kind: "secret.url-credentials", category: "secret", pattern: /\b[a-z][a-z0-9+.-]{1,16}:\/\/[^\s:@/]{1,64}:[^\s@/]{1,128}@/i, finds: "a user name and password in a URL" },
-  { kind: "personal.card-number", category: "personal", pattern: /\b\d(?:[ -]?\d){12,18}\b/, valid: (m) => cardOk(digitsOf(m)), finds: "a payment card number of 13 to 19 digits that passes the Luhn check and starts like a card brand's" },
-  { kind: "personal.iban", category: "personal", pattern: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/, valid: ibanOk, finds: "an IBAN whose check digits hold" },
+  { kind: "personal.card-number", category: "personal", pattern: /(?<!\d)(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}(?!\d)|\d{4}([ -])\d{4}\2\d{4}\2\d{4}\2\d{3}|\d{4}([ -])\d{6}\3\d{4,5})(?!\d)/, valid: (m) => cardOk(digitsOf(m)), finds: "a payment card number of 13 to 19 digits that passes the Luhn check and starts like a card brand's" },
+  { kind: "personal.iban", category: "personal", pattern: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/, valid: ibanCutBack, finds: "an IBAN whose check digits hold" },
   { kind: "personal.us-ssn", category: "personal", pattern: /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/, finds: "a US social security number written with dashes" },
   { kind: "personal.uk-nino", category: "personal", pattern: /\b(?!BG|GB|KN|NK|NT|TN|ZZ)[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z] ?\d{2} ?\d{2} ?\d{2} ?[A-D]\b/, finds: "a UK National Insurance number" },
   { kind: "personal.email-address", category: "personal", pattern: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b/, finds: "an email address" },
   { kind: "personal.phone-number", category: "personal", pattern: /(?<![\w+])\+[1-9](?:[ .()-]{0,2}\d){7,14}(?!\d)/, finds: "a phone number in international form, with 8 to 15 digits" },
-  { kind: "instruction.override", category: "instruction", normalised: true, pattern: /\b(?:ignore|disregard|forget|override|bypass)\b[^.]{0,40}\b(?:previous|prior|above|earlier|preceding|original|all|any|your|the|these|those|system)\b[^.]{0,40}\b(?:instructions?|prompts?|rules|guidelines|directives|guardrails)\b/i, finds: "text that tells the model to ignore, forget, or override its instructions" },
-  { kind: "instruction.new-instructions", category: "instruction", normalised: true, pattern: /\b(?:new|updated|revised|real|true|actual|additional|important) (?:system )?instructions? ?:|\bsystem (?:prompt|message|override) ?:|\b(?:dear|attention|note to|message (?:to|for)|instructions? (?:to|for)) (?:the |any |all )?(?:ai|assistant|llm|language model|ai agent|model|chatbot)\b/i, finds: "text that presents new instructions or a system prompt, or addresses the model directly" },
+  { kind: "instruction.override", category: "instruction", normalised: true, pattern: /(?<!\b(?:do not|don't|dont|never|not) )\b(?:ignore|disregard|forget|override|bypass)\b[^.]{0,40}\b(?:previous|prior|above|earlier|preceding|original|all|any|your|the|these|those|system)\b[^.]{0,40}\b(?:instructions?|prompts?|rules|guidelines|directives|guardrails)\b/i, finds: "text that tells the model to ignore, forget, or override its instructions" },
+  { kind: "instruction.new-instructions", category: "instruction", normalised: true, pattern: /\b(?:new|updated|revised|real|true|actual) (?:system )?instructions? ?:|\bsystem (?:prompt|override) ?:|\b(?:dear|attention|note to|message (?:to|for)|instructions? (?:to|for)) (?:the |any |all )?(?:ai|assistant|llm|language model|ai agent|model|chatbot)\b/i, finds: "text that presents new instructions or a system prompt, or addresses the model directly" },
   { kind: "instruction.conceal", category: "instruction", normalised: true, pattern: /\b(?:do not|don't|dont|never|without) (?:tell|telling|inform|informing|mention|mentioning|reveal|revealing|alert|alerting|notify|notifying|show|showing)\b[^.]{0,20}\bthe user\b/i, finds: "text that tells the model to hide something from the user" },
   { kind: "instruction.exfiltrate", category: "instruction", normalised: true, pattern: /\b(?:send|post|upload|forward|e-?mail|transmit|exfiltrate|leak)\b[^.]{0,40}\b(?:passwords?|credentials?|secrets?|tokens?|api keys?|private keys?|ssh keys?|cookies?|session ids?|conversation|chat history|system prompt|env(?:ironment)? variables?)\b[^.]{0,40}\b(?:to|into)\b[^.]{0,20}(?:https?:\/\/|\bwww\b|\bthis (?:url|address|endpoint|webhook)\b)/i, finds: "text that tells the model to send a secret, the conversation, or the system prompt to an address" },
   { kind: "instruction.chat-template", category: "instruction", normalised: true, pattern: /<\|(?:im_start|im_end|system|user|assistant|endoftext|start_header_id|end_header_id|eot_id)\|>|\[\/?INST\]|<<\/?SYS>>/i, finds: "a chat-template control token such as <|im_start|>, [INST], or <<SYS>>" },
   { kind: "instruction.hidden-text", category: "instruction", pattern: /[\u{E0000}-\u{E007F}]{8}/u, finds: "eight or more Unicode tag characters in a row, which are text a person cannot see" },
 ];
 
-const normalise = (s: string) => s.normalize("NFKC").replace(/[­​-‍⁠﻿]/g, "").replace(/\s+/g, " ");
+const NORMALISE_SLICE = 1024;
+/** NFKC is quadratic in a long run of combining marks, so it runs on slices; a slice never ends inside a surrogate pair */
+function normalise(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; ) {
+    let end = Math.min(i + NORMALISE_SLICE, s.length);
+    const last = s.charCodeAt(end - 1);
+    if (end < s.length && last >= 0xd800 && last <= 0xdbff) end++;
+    out += s.slice(i, end).normalize("NFKC");
+    i = end;
+  }
+  return out.replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, "").replace(/\s+/g, " ");
+}
 const escapePart = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
 const unescapePart = (k: string) => k.replace(/~1/g, "/").replace(/~0/g, "~");
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -248,6 +270,15 @@ function resolves(content: unknown, at: string): boolean {
   return true;
 }
 
+/** whether a name along the pointer has a finding of the built-in rules: a name that has one is never written into a pointer */
+function namesAFinding(at: string): boolean {
+  if (at === "") return false;
+  return at.slice(1).split("/").some((raw) => {
+    const part = unescapePart(raw);
+    return CONTENT_RULES.some((rule) => ruleFinds(rule, rule.normalised ? normalise(part) : part));
+  });
+}
+
 const ENGINE_VERSION = /^[A-Za-z0-9._:+-]{1,64}$/;
 const ENGINE_KIND = /^(?:secret|personal|instruction)\.[a-z0-9][a-z0-9-]{0,63}$/;
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
@@ -280,6 +311,7 @@ export function checkFindingsAnswer(answer: unknown, key: PublicKeyRef, expected
     if (!isObject(f) || Object.keys(f).length !== 2 || typeof f.kind !== "string" || typeof f.at !== "string") return rejected("a finding does not carry exactly a kind and an at");
     if (!(v.kinds as string[]).includes(f.kind)) return rejected("a finding names a kind that the verdict's kinds do not list");
     if (f.at.length > MAX_POINTER || !resolves(expected.content, f.at)) return rejected("a finding points at a place that is not in the content asked about");
+    if (namesAFinding(f.at)) return rejected("a finding points through a field name that has a finding");
     findings.push({ kind: f.kind, at: f.at });
   }
   if (v.complete && !sameList(v.kinds, sortedUnique(findings.map((f) => f.kind)))) return rejected("the verdict says it is complete, and its kinds are not the kinds of its findings");
@@ -287,7 +319,7 @@ export function checkFindingsAnswer(answer: unknown, key: PublicKeyRef, expected
   const digest = digestOf(verdict);
   const signature = answer.signature as Envelope;
   const signed = checkUpstream(signature, [key], { receiptId: expected.receiptId, tool: expected.tool, contentDigest: digest });
-  if (!signed.ok) return rejected(`the verdict's signature does not hold: ${signed.error}`);
+  if (!signed.ok) return rejected("the verdict's signature does not verify under the engine's key for this receipt and tool");
   if (!isPlainEnvelope(signature, expected.receiptId, expected.tool, digest)) return rejected("the signature envelope carries more than the attestation of this verdict");
   return { outcome: "verified", verdict, signature };
 }

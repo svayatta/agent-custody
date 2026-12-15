@@ -143,7 +143,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   };
 
   /** the keys the console verifies receipts with: the gateway's own public key and the trusted principals' */
-  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; problems: string[] } => {
+  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; findingsKeys: PublicKeyRef[]; problems: string[] } => {
     const problems: string[] = [];
     const issuerKeys: PublicKeyRef[] = [];
     try {
@@ -171,7 +171,17 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
         problems.push(`${cfg.authzen.keyFile}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    return { issuerKeys, principalKeys, policyKeys, problems };
+    // the content engine's key, for its findings only: as an upstream key it would also be asked to check the results that an upstream signed
+    const findingsKeys: PublicKeyRef[] = [];
+    const engineKeyFile = cfg.contentChecks?.enabled === false ? undefined : cfg.contentChecks?.engine?.keyFile;
+    if (engineKeyFile) {
+      try {
+        findingsKeys.push(loadPublicKey(engineKeyFile));
+      } catch (e) {
+        problems.push(`${engineKeyFile}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { issuerKeys, principalKeys, policyKeys, findingsKeys, problems };
   };
 
   const revokedList = (cfg: GatewayConfig): string[] => {
@@ -193,6 +203,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     issuerKeys: keys.issuerKeys,
     principalKeys: keys.principalKeys,
     ...(keys.policyKeys.length ? { policyKeys: keys.policyKeys } : {}),
+    ...(keys.findingsKeys.length ? { findingsKeys: keys.findingsKeys } : {}),
     ...(cfg.logFile && existsSync(cfg.logFile) ? { logFile: cfg.logFile } : {}),
   });
 

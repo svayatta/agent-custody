@@ -429,7 +429,7 @@ describe("gateway rate limits", () => {
       expect(p.capture!.withheld).toContainEqual(["rate"]);
       expect(p.request.args).toEqual({ customer_id: "cust_123" });
       const paced = `${POLICY}\nforbid(principal, action == Action::"customer.lookup", resource)\nwhen { context.rate.agent.minute > 0 };\n`;
-      expect(simulatePolicy(paced, [p]).skipped).toEqual([{ receiptId: p.receiptId, tool: "customer.lookup", reason: "required policy inputs are withheld: facts.argsFindings.value.$rest, rate" }]);
+      expect(simulatePolicy(paced, [p]).skipped).toEqual([{ receiptId: p.receiptId, tool: "customer.lookup", reason: "required policy inputs are withheld: rate" }]);
     } finally {
       await g.close();
     }

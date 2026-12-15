@@ -33,6 +33,8 @@ export interface VerifyOptions {
   logKeys?: PublicKeyRef[];
   /** keys of upstreams that sign their results; with one given, an execution carrying an upstream signature is checked and becomes attested */
   upstreamKeys?: PublicKeyRef[];
+  /** keys of a content engine that signs its findings; with one given, the facts argsFindings and resultFindings are checked under these and not under `upstreamKeys` */
+  findingsKeys?: PublicKeyRef[];
   /** keys of decision services that sign their answers (an AuthZEN service); with one given, a decision marked attested is checked */
   policyKeys?: PublicKeyRef[];
   /** shared secrets for provider-native deliveries; with the matching one given, an execution carrying a Stripe or GitHub delivery is checked */
@@ -169,6 +171,9 @@ function precommitApproval(ac: ApprovalRecord | undefined, envelope: unknown, en
   return { valid, sealed, signed };
 }
 
+/** the keys that check a fact's signature: a content engine's findings go to `findingsKeys` when any are given */
+const findingsKeysFor = (name: string, opts: VerifyOptions) => ((name === "argsFindings" || name === "resultFindings") && opts.findingsKeys?.length ? opts.findingsKeys : opts.upstreamKeys);
+
 /** `fact <name> signature (upstream key)` for each fact its source signed, read from the statement as restored. */
 function attestedFactChecks(p: AuthorizationPredicate | ReceiptPredicate, back: Restoration<AuthorizationPredicate | ReceiptPredicate>, opts: VerifyOptions, add: Add): void {
   const note = p.capture;
@@ -176,6 +181,7 @@ function attestedFactChecks(p: AuthorizationPredicate | ReceiptPredicate, back: 
   for (const [name, f] of Object.entries(p.facts)) {
     if (f.provenance !== "attested") continue;
     const label = `fact ${name} signature (upstream key)`;
+    const keys = findingsKeysFor(name, opts);
     const valuePath = ["facts", name, "value"];
     const envPath = ["facts", name, "attestation"];
     const valueHidden = back.problems.some((x) => under(x.path, valuePath)) || back.missing.some((w) => under(w, valuePath));
@@ -186,9 +192,9 @@ function attestedFactChecks(p: AuthorizationPredicate | ReceiptPredicate, back: 
     if (valueHidden) add(`fact ${name} signature not checked`, true, "the value is withheld; disclose it or give the capture key to check its signature");
     else if (stillWithheld) add(label, false, "the value is in clear but its signature is withheld; disclose it or give the capture key to check it");
     else if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld");
-    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
+    else if (!keys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
     else {
-      const u = checkUpstream(env, opts.upstreamKeys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(restored!.value) });
+      const u = checkUpstream(env, keys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(restored!.value) });
       add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
     }
   }
@@ -201,12 +207,13 @@ function resultFactChecks(p: ReceiptPredicate, back: Restoration<AuthorizationPr
   for (const [name, f] of Object.entries(restored as Record<string, { provenance?: unknown; value?: unknown; attestation?: unknown }>)) {
     if (!isObject(f) || f.provenance !== "attested") continue;
     const label = `result fact ${name} signature (upstream key)`;
+    const keys = findingsKeysFor(name, opts);
     const env = f.attestation as Envelope | undefined;
     const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
     if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature");
-    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
+    else if (!keys?.length) add(label, false, "the fact is marked attested; give the signer's public key (--upstream-key) to check it");
     else {
-      const u = checkUpstream(env, opts.upstreamKeys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(f.value) });
+      const u = checkUpstream(env, keys, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: digestOf(f.value) });
       add(label, u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
     }
   }
@@ -432,6 +439,7 @@ export function structuralProblem(p: unknown): string | null {
     const x = r.redaction;
     if (x !== undefined && (!isObject(x) || !isObject(x.fields) || x.decision !== "allow" || !Array.isArray(x.reasons) || typeof x.policyDigest !== "string")) return "resultPolicy.redaction is not a redaction";
     if (r.facts !== undefined && !isCommitment(r.facts) && (!isObject(r.facts) || Object.values(r.facts).some((f) => !isObject(f) || typeof f.tool !== "string"))) return "resultPolicy.facts is not a map of facts";
+    if (isCommitment(r.facts) && !((p.capture as { withheld?: string[][] } | undefined)?.withheld ?? []).some((w) => pathKey(w) === pathKey(["resultPolicy", "facts"]))) return "resultPolicy.facts is a commitment that the capture note does not name";
   }
   return null;
 }

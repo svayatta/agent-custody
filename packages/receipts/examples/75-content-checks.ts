@@ -1,5 +1,5 @@
 // Aspect: content checks on a call's arguments and a tool's result, as facts for the policy. Source: src/content-checks.ts, src/gateway.ts
-// Run:    node examples/73-content-checks.ts
+// Run:    node examples/75-content-checks.ts
 //
 // The gateway reads each call's arguments, and the result of each tool named in `resultPolicy`, for secrets, personal
 // data, and instructions aimed at the model. What it finds is a fact, `argsFindings` or `resultFindings`: the kind of
@@ -35,7 +35,7 @@ permit(principal, action == Action::"stripe.refund", resource)
 when { context.args has amount && context.args.amount <= 100000 };
 `;
 
-const dir = out("73-content-checks");
+const dir = out("75-content-checks");
 const text = (r: { content: unknown }) => (r.content as { text: string }[])[0]!.text;
 const predicateOf = (fx: Fixture, r: { _meta?: Record<string, unknown> }) => {
   const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
@@ -58,7 +58,7 @@ const verify = (fx: Fixture, bundle: ReceiptBundle) => {
 };
 const found = (p: ReceiptPredicate) => (p.resultPolicy?.facts as Record<string, { value: ContentFindings }> | undefined)?.resultFindings?.value;
 
-const { fx, gw } = await gateway("73-checks-on");
+const { fx, gw } = await gateway("75-checks-on");
 try {
   step(1, "a lookup of cust_123: the record holds an email, the policy allows it, and the receipt records the finding");
   const plain = await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_123" } });
@@ -88,7 +88,7 @@ try {
 }
 
 step(4, "the same lookup of cust_777 with the checks off (contentChecks.enabled false): nothing is found, and the record reaches the agent whole");
-const off = await gateway("73-checks-off", (cfg) => { cfg.contentChecks = { enabled: false }; });
+const off = await gateway("75-checks-off", (cfg) => { cfg.contentChecks = { enabled: false }; });
 try {
   const whole = await off.gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_777" } });
   const p4 = predicateOf(off.fx, whole);

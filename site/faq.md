@@ -77,7 +77,7 @@ No. Policy evaluation is Cedar, or Rego compiled from a file, evaluated in the g
 
 ## What about prompt injection?
 
-The gateway does not see prompts: the model's traffic does not pass through it. It sees each tool call the agent makes and each result that goes back to the model, and its content checks, on by default, read both.
+The gateway does not see prompts: the model's traffic does not pass through it. It sees each tool call the agent makes and each result that goes back to the model, and its content checks, on by default, read each call's arguments and the result of each tool in `resultPolicy`.
 
 Two defences work together. The policy decides every call on facts the gateway fetched itself, so an injection that makes the agent call a tool it should not is denied before the tool hears anything, and the denial is a receipt with the arguments the agent tried. The film on the home page shows this case. The content checks cover what a decision on the call alone cannot see: a result that carries instructions aimed at the model, or personal data, back to it, and arguments that carry a secret out to a tool the policy allows. They look for:
 
@@ -87,7 +87,7 @@ Two defences work together. The policy decides every call on facts the gateway f
 
 What they find is a fact for the policy: `context.facts.argsFindings` for the arguments, `context.facts.resultFindings` for a result. A finding alone refuses nothing. A policy that reads them denies the call, withholds the result, or with `redact` removes the fields that hold a finding. The receipt records what was found and where, never the text that matched. [Content checks](/receipts/content-checks) has the list and a policy.
 
-What they miss: they are patterns, not a model. They do not catch an instruction in other words or another language, one that is encoded or split across fields, or one in an image or a linked file; a secret in a format not on the list, or a password on its own; or personal data such as a name, an address, or a date of birth. Results are checked only for the tools in `resultPolicy`, where the policy decides on the result. Only the first 262,144 characters of a call or a result are read, and the receipt then says `complete: false`. A detector of your own can take their place and sign its verdict (`contentChecks.engine`); when it gives none in time, the call or the result is withheld, never passed unchecked.
+What they miss: they are patterns, not a model. They do not catch an instruction in other words or another language, one that is encoded or split across fields, or one in an image or a linked file; a secret in a format not on the list, or a password on its own; or personal data such as a name, an address, or a date of birth. Results are checked only for the tools in `resultPolicy`, where the policy decides on the result. Only the first 262,144 characters of a call or a result are read, and the receipt then says `complete: false`. A detector of your own can take their place and sign its verdict (`contentChecks.engine`); when it gives no verified verdict, the call or the result is withheld by default, and it goes on without the check if you set `onFailure` to `absent` or run in observe mode.
 
 To turn them off, set `"contentChecks": { "enabled": false }` in `gateway.json`, start the gateway with `--content-checks off`, or set `GATEWAY_CONTENT_CHECKS=off` in the gateway container's environment. Off, no detector runs and receipts carry no findings. The grant, the policy, and the receipts are otherwise unchanged.
 

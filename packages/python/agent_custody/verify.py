@@ -563,6 +563,8 @@ class Trust:
     principal: list[PublicKey] = field(default_factory=list)
     approval: list[PublicKey] = field(default_factory=list)
     upstream: list[PublicKey] = field(default_factory=list)
+    # a content engine's key for its findings: the facts argsFindings and resultFindings are checked under these when given, else under upstream
+    findings: list[PublicKey] = field(default_factory=list)
     log: list[PublicKey] = field(default_factory=list)
     policy: list[PublicKey] = field(default_factory=list)
     provider_secrets: dict = field(default_factory=dict)
@@ -659,6 +661,9 @@ def _structural(statement: Any) -> str:
         rf = r.get("facts")
         if "facts" in r and not is_commitment(rf) and not (isinstance(rf, dict) and all(isinstance(f, dict) and isinstance(f.get("tool"), str) for f in rf.values())):
             return "resultPolicy.facts is not a map of facts"
+        note = p.get("capture")
+        if is_commitment(rf) and not (isinstance(note, dict) and isinstance(note.get("withheld"), list) and ["resultPolicy", "facts"] in note["withheld"]):
+            return "resultPolicy.facts is a commitment that the capture note does not name"
     return ""
 
 
@@ -1445,6 +1450,10 @@ def _is_provider_attestation(v: Any) -> bool:
     return isinstance(v, dict) and v.get("provider") in _PROVIDERS and all(_is_str(v.get(f)) or is_commitment(v.get(f)) for f in ("rawBody", "signature", "bind"))
 
 
+def _findings_keys(name: str, trust: Trust) -> list:
+    return trust.findings if name in ("argsFindings", "resultFindings") and trust.findings else trust.upstream
+
+
 def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
     # A fact its source signed (the door's partner verdict), marked attested by the issuer: checked again under the
     # key the reader trusts for that source. The signature binds this receipt and tool, so a moved verdict fails.
@@ -1453,19 +1462,20 @@ def _fact_attestation_checks(p: dict, paths: list, trust: Trust, add) -> None:
             continue
         label = f"fact {name} signature (upstream key)"
         env = fact.get("attestation")
+        keys = _findings_keys(name, trust)
         if any(_under(path, ("facts", name, "value")) for path in paths):
             add(f"fact {name} signature not checked", True, "the value is withheld")
         elif ["facts", name, "attestation"] in paths:
             add(label, False, "the value is in clear but its signature is withheld")
         elif not _is_envelope(env):
             add(label, False, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld")
-        elif not trust.upstream:
+        elif not keys:
             add(label, False, "the fact is marked attested; give the signer's public key to check it")
         else:
             payload = dsse_payload(env)
             ok = (
                 env["payloadType"] == UPSTREAM
-                and bool(dsse_first_signer(env, trust.upstream))
+                and bool(dsse_first_signer(env, keys))
                 and isinstance(payload, dict)
                 and payload.get("receiptId") == p["receiptId"]
                 and payload.get("tool") == p["tool"]["name"]
@@ -1486,15 +1496,16 @@ def _result_fact_checks(p: dict, trust: Trust, add) -> None:
             continue
         label = f"result fact {name} signature (upstream key)"
         env = fact.get("attestation")
+        keys = _findings_keys(name, trust)
         if not _is_envelope(env):
             add(label, False, "the fact is marked attested and carries no signature")
-        elif not trust.upstream:
+        elif not keys:
             add(label, False, "the fact is marked attested; give the signer's public key to check it")
         else:
             payload = dsse_payload(env)
             ok = (
                 env["payloadType"] == UPSTREAM
-                and bool(dsse_first_signer(env, trust.upstream))
+                and bool(dsse_first_signer(env, keys))
                 and isinstance(payload, dict)
                 and payload.get("receiptId") == p["receiptId"]
                 and payload.get("tool") == p["tool"]["name"]
@@ -2064,6 +2075,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--idp-issuer", help="the issuer of the IdP whose keys --idp-keys gives; a token and a receipt must name it")
     parser.add_argument("--idp-client", help="the gateway's client id at the IdP, pinned; without it, the receipt's is used")
     parser.add_argument("--upstream-key", action="append", help="PEM public key of a trusted upstream; repeatable")
+    parser.add_argument("--findings-key", action="append", help="PEM public key of a content engine that signs its findings; checks the facts argsFindings and resultFindings; repeatable")
     parser.add_argument("--policy-key", action="append", help="PEM public key of a trusted decision service (an AuthZEN service that signs its answers); repeatable")
     parser.add_argument("--log-key", action="append", help="PEM public key of a trusted remote log; repeatable")
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
@@ -2088,6 +2100,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         upstream=_keys(args.upstream_key),
         log=_keys(args.log_key),
         policy=_keys(args.policy_key),
+        findings=_keys(args.findings_key),
         provider_secrets=secrets,
         idp={"issuer": args.idp_issuer, "keys": [k for path in args.idp_keys for k in _jwks(path)], **({"clientId": args.idp_client} if args.idp_client else {})} if args.idp_issuer else None,
     )

@@ -307,7 +307,7 @@ const ISSUER_NOTE: Record<string, string> = {
 const issuerNote = (issuer: { kind: string; framework?: string }) => (issuer.kind === "door" && issuer.framework === "authz" ? ISSUER_NOTE["door/authz"]! : ISSUER_NOTE[issuer.kind] ?? "unknown issuer kind");
 const short = (s: string) => s.slice(0, 12);
 
-export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; idp?: { issuer: string; keys: IdpKey[]; clientId?: string }; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; policyKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
+export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; idp?: { issuer: string; keys: IdpKey[]; clientId?: string }; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; findingsKeys?: PublicKey[]; policyKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
 
 /** Mirrors headKeys in src/verify.ts: a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree head only when no log key is given. */
 const headKeys = (opts: Options) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
@@ -425,20 +425,23 @@ async function precommitApproval(ac: any, envelopeWithheld: boolean, argsWithhel
   return { valid, sealed, signed };
 }
 
+const findingsKeysFor = (name: string, opts: Options) => ((name === "argsFindings" || name === "resultFindings") && opts.findingsKeys?.length ? opts.findingsKeys : opts.upstreamKeys);
+
 /** Mirrors `attestedFactChecks` in src/verify.ts: `fact <name> signature (upstream key)` for each fact its source signed. */
 async function attestedFactChecks(p: any, opts: Options, add: Add): Promise<void> {
   const withheld: string[][] = p.capture?.withheld ?? [];
   for (const [name, f] of Object.entries<any>(p.facts)) {
     if (f?.provenance !== "attested") continue;
     const label = `fact ${name} signature (upstream key)`;
+    const keys = findingsKeysFor(name, opts);
     const env = f.attestation;
     const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
     if (withheld.some((w) => w.length >= 3 && w[0] === "facts" && w[1] === name && w[2] === "value")) add(`fact ${name} signature not checked`, true, "the value is withheld; disclose it with the command-line verifier to check its signature");
     else if (withheld.some((w) => JSON.stringify(w) === JSON.stringify(["facts", name, "attestation"]))) add(label, false, "the value is in clear but its signature is withheld; disclose it or give the capture key to check it");
     else if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature, and the capture note does not say it is withheld");
-    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key to check it");
+    else if (!keys?.length) add(label, false, "the fact is marked attested; give the signer's public key to check it");
     else {
-      const u = await dsseVerify(env, opts.upstreamKeys);
+      const u = await dsseVerify(env, keys);
       let ok = u.ok && env.payloadType === UPSTREAM_TYPE;
       let detail = u.ok ? (ok ? `keyid ${short(u.keyid)}` : `payload type ${env.payloadType}`) : u.error;
       if (ok && u.ok) {
@@ -458,12 +461,13 @@ async function resultFactChecks(p: any, opts: Options, add: Add): Promise<void> 
   for (const [name, f] of Object.entries<any>(facts)) {
     if (!isObj(f) || f.provenance !== "attested") continue;
     const label = `result fact ${name} signature (upstream key)`;
+    const keys = findingsKeysFor(name, opts);
     const env = f.attestation;
     const wellFormed = !!env && typeof env === "object" && typeof env.payload === "string" && Array.isArray(env.signatures);
     if (!wellFormed) add(label, false, "the fact is marked attested and carries no signature");
-    else if (!opts.upstreamKeys?.length) add(label, false, "the fact is marked attested; give the signer's public key to check it");
+    else if (!keys?.length) add(label, false, "the fact is marked attested; give the signer's public key to check it");
     else {
-      const u = await dsseVerify(env, opts.upstreamKeys);
+      const u = await dsseVerify(env, keys);
       let ok = u.ok && env.payloadType === UPSTREAM_TYPE;
       let detail = u.ok ? (ok ? `keyid ${short(u.keyid)}` : `payload type ${env.payloadType}`) : u.error;
       if (ok && u.ok) {
@@ -733,6 +737,7 @@ export function structuralProblem(p: unknown): string | null {
     const x = r.redaction;
     if (x !== undefined && (!isObj(x) || !isObj(x.fields) || x.decision !== "allow" || !Array.isArray(x.reasons) || typeof x.policyDigest !== "string")) return "resultPolicy.redaction is not a redaction";
     if (r.facts !== undefined && !isCommitment(r.facts) && (!isObj(r.facts) || Object.values<any>(r.facts).some((f) => !isObj(f) || typeof f.tool !== "string"))) return "resultPolicy.facts is not a map of facts";
+    if (isCommitment(r.facts) && !(p.capture?.withheld ?? []).some((w: string[]) => JSON.stringify(w) === JSON.stringify(["resultPolicy", "facts"]))) return "resultPolicy.facts is a commitment that the capture note does not name";
   }
   return null;
 }

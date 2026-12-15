@@ -50,6 +50,15 @@ describe("explain a receipt", () => {
     expect(text).toMatch(/WHO AUTHORIZED IT\s+user_456, grant signed by key/);
     expect(text).toMatch(/WHAT WAS ALLOWED\s+tools memory.write, memory.read, memory.retract/);
     expect(text).toMatch(/WHAT IT DID\s+memory.write .*-> executed/);
+    // the content checks' findings are not a fact the agent saw or the gateway fetched: they have a row of their own
+    expect(text).toMatch(/WHAT THE AGENT SAW\s+no facts fetched for this call/);
+    expect(text).toMatch(/WHAT THE CHECKS FOUND\s+nothing found in the arguments/);
+    expect(text).not.toContain("gateway.content-checks");
+    const found = structuredClone(pack);
+    const statement = JSON.parse(Buffer.from(found.receipt.envelope.payload, "base64").toString("utf8"));
+    statement.predicate.facts.argsFindings.value = { ...statement.predicate.facts.argsFindings.value, kinds: ["personal.email-address"], findings: [{ kind: "personal.email-address", at: "/value" }] };
+    found.receipt.envelope.payload = Buffer.from(JSON.stringify(statement)).toString("base64");
+    expect(formatExplain(found, null, true)).toMatch(/WHAT THE CHECKS FOUND\s+personal.email-address at \/value/);
     expect(text).toMatch(/authorization committed as leaf \d+, before the call was forwarded/);
     expect(text).toMatch(/CAN I VERIFY IT\s+VERIFIED, \d+ checks/);
     expect(text).toMatch(/DID ANYTHING DEPEND ON THIS\s+1 belief\(s\) written in this call, 1 later call\(s\) made after seeing them, 1 belief\(s\) derived/);

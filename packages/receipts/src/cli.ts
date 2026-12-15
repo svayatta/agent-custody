@@ -227,7 +227,7 @@ const USAGE = `agent-custody <command>
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
   log     --file <log.jsonl> --key <log.key> [--port 8787] [--host 127.0.0.1] [--token-env <NAME>]   reference log server
-  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
+  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--findings-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
           verify --markdown <dir|bundle.json>... --issuer-key <pub>   one Markdown table for a directory of bundles; exit 1 when one does not verify or none exists
   verify-perathos <session.jsonl> [--key <hex>]... [--allow-unsigned] [--head <session.head.json>] [--json]
           check another project's record format, a Perathos session log (perathos.receipt/v1), against its spec; exit 1 when it is not valid
@@ -239,7 +239,7 @@ const USAGE = `agent-custody <command>
                                                    validator on a schema built from each tool's inputSchema, the fact lookups, and the grant; then a permit
                                                    with no condition on a precommitted tool, a rule that can never apply, and a tool that no rule reaches.
                                                    Exits 1 when the policy does not validate
-  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--policy-key <pub>]... [--json] [--out <file>]
+  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--policy-key <pub>]... [--findings-key <pub>]... [--json] [--out <file>]
   completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
@@ -1089,6 +1089,7 @@ async function main(argv: string[]): Promise<number> {
           "log-id": { type: "string" },
           "require-strict": { type: "boolean", default: false },
           "upstream-key": { type: "string", multiple: true },
+          "findings-key": { type: "string", multiple: true },
           "policy-key": { type: "string", multiple: true },
           "stripe-secret-env": { type: "string" },
           "github-secret-env": { type: "string" },
@@ -1118,6 +1119,7 @@ async function main(argv: string[]): Promise<number> {
         ...(values["require-strict"] ? { requireStrict: true } : {}),
         ...(values["upstream-key"] ? { upstreamKeys: values["upstream-key"].map(loadPublicKey) } : {}),
         ...(values["policy-key"] ? { policyKeys: values["policy-key"].map(loadPublicKey) } : {}),
+        ...(values["findings-key"] ? { findingsKeys: values["findings-key"].map(loadPublicKey) } : {}),
         ...(values["stripe-secret-env"] || values["github-secret-env"] ? { providerSecrets: { ...(values["stripe-secret-env"] ? { stripe: secretFrom(values["stripe-secret-env"]) } : {}), ...(values["github-secret-env"] ? { github: secretFrom(values["github-secret-env"]) } : {}) } } : {}),
         ...(values.log ? { logFile: values.log } : {}),
         ...(captureKey ? { captureKey } : {}),
@@ -1259,6 +1261,7 @@ async function main(argv: string[]): Promise<number> {
           "approval-key": { type: "string", multiple: true },
           "log-key": { type: "string", multiple: true },
           "policy-key": { type: "string", multiple: true },
+          "findings-key": { type: "string", multiple: true },
           "capture-key-env": { type: "string" },
           disclose: { type: "string", multiple: true },
           json: { type: "boolean", default: false },
@@ -1273,6 +1276,7 @@ async function main(argv: string[]): Promise<number> {
         approvalKeys: (values["approval-key"] ?? []).map(loadPublicKey),
         logKeys: (values["log-key"] ?? []).map(loadPublicKey),
         ...(values["policy-key"] ? { policyKeys: values["policy-key"].map(loadPublicKey) } : {}),
+        ...(values["findings-key"] ? { findingsKeys: values["findings-key"].map(loadPublicKey) } : {}),
       };
       const names = readdirSync(values.receipts, { withFileTypes: true })
         .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json"))

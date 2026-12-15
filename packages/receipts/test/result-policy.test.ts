@@ -207,7 +207,7 @@ deny contains msg if {
     // a deny that says the result was delivered claims the agent got what the policy refused
     expect(check(forged((p) => { delete p.resultPolicy!.redaction; p.resultPolicy!.outcome = "delivered"; }), "result decision consistent with outcome")?.ok).toBe(false);
     // a redaction that removed nothing
-    expect(check(forged((p) => { p.resultPolicy!.redaction!.fields = {}; p.capture!.withheld = p.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), "result decision consistent with outcome")?.ok).toBe(false);
+    expect(check(forged((p) => { p.resultPolicy!.redaction!.fields = {}; p.capture!.withheld = p.capture!.withheld.filter((w) => w[0] !== "resultPolicy" || w[1] === "facts"); }), "result decision consistent with outcome")?.ok).toBe(false);
     // the decision itself may not hide behind a commitment
     expect(check(forged((p) => { (p.resultPolicy as { decision: unknown }).decision = { $custody: "withheld", sha256: "00".repeat(32) }; p.capture!.withheld.push(["resultPolicy", "decision"]); }), "structural parts in clear")?.ok).toBe(false);
     expect(check(forged((p) => { p.capture!.withheld.push(["resultPolicy", "redaction", "decision"]); }), "structural parts in clear")?.ok).toBe(false);
@@ -227,7 +227,7 @@ deny contains msg if {
     const captureKey = randomBytes(32);
     process.env.RESULT_POLICY_TEST_KEY = captureKey.toString("hex");
     const redacted = await gatewayWith({ redact: ["email"] }, FORBID_EMAIL, (cfg) => {
-      cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" }, facts: { mode: "clear" } } };
+      cfg.capture = { "customer.lookup": { args: { mode: "clear" }, result: { mode: "encrypted" } } };
       cfg.captureKeyEnv = "RESULT_POLICY_TEST_KEY";
     });
     const cut = predicateOf(bundleOf(redacted.fx, await redacted.gw.handleCall(lookup)));

@@ -54,7 +54,7 @@ agent-custody-verify receipts/<id>.json --issuer-key gateway.pub --principal-key
 
 | flag | meaning |
 | --- | --- |
-| `--issuer-key`, `--principal-key`, `--approval-key`, `--upstream-key`, `--policy-key`, `--log-key` | PEM public keys, each repeatable; signatures are matched by keyid. With `--log-key` given, every tree head must verify under a log key. `--policy-key` is the key of a decision service that signs its answers (an AuthZEN service) |
+| `--issuer-key`, `--principal-key`, `--approval-key`, `--upstream-key`, `--findings-key`, `--policy-key`, `--log-key` | PEM public keys, each repeatable; signatures are matched by keyid. With `--log-key` given, every tree head must verify under a log key. `--policy-key` is the key of a decision service that signs its answers (an AuthZEN service), and `--findings-key` the key of a content engine that signs its findings |
 | `--idp-issuer`, `--idp-keys` | the IdP that attests approvals through the IdP: its issuer, and its JWKS file (repeatable). The keys are trusted for that issuer only, and each flag needs the other |
 | `--idp-client` | pins the gateway's client id at the IdP; without it, the receipt's is used |
 | `--provider-secret-env PROVIDER=VAR` | the environment variable holding a provider's shared secret (`stripe`, `github`); never the secret itself |

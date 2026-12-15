@@ -10,7 +10,7 @@ import { ARRIVAL_FACT, type Arrival } from "./door-core.ts";
 import { leafHash, verifyInclusion } from "./log.ts";
 import { chainDecision, evaluate, policyDigest, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego } from "./policy-rego.ts";
-import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, RESULT_FINDINGS, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
+import { ARGS_FINDINGS, AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, RESULT_FINDINGS, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
 import { structuralProblem } from "./verify.ts";
 
 export interface SimulationChange {
@@ -193,7 +193,9 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     if (restored.problems.length) {
       skip(`malformed capture: ${restored.problems.map((p) => p.error).join("; ")}`); continue;
     }
-    const missing = restored.missing.filter((p) => under(p, ["request", "args"]) || (p[0] === "facts" && p[2] === "value") || under(p, ["rate"]));
+    // the findings are inputs only to a draft that names them: one that does not still replays a receipt that withheld them
+    const needs = (fact: string) => policyText.includes(fact);
+    const missing = restored.missing.filter((p) => under(p, ["request", "args"]) || (p[0] === "facts" && p[2] === "value" && (p[1] !== ARGS_FINDINGS || needs(ARGS_FINDINGS))) || under(p, ["rate"]));
     if (missing.length) { skip(`required policy inputs are withheld: ${missing.map(pathText).join(", ")}`); continue; }
     const p = restored.predicate;
     if (tool === "(unknown tool)" && p.issuer.kind === "gateway" && p.capture) {
@@ -207,7 +209,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
     if (p.rate !== undefined && !rateCounts(p.rate)) { skip("malformed receipt: the recorded rate counts are malformed"); continue; }
     const context: Record<string, unknown> = {
       args: p.request.args,
-      facts: Object.fromEntries(Object.entries(p.facts).map(([name, fact]) => [name, fact.value])),
+      facts: Object.fromEntries(Object.entries(p.facts).filter(([name]) => name !== ARGS_FINDINGS || !restored.missing.some((w) => w[0] === "facts" && w[1] === name)).map(([name, fact]) => [name, fact.value])),
       ...(p.rate !== undefined ? { rate: { agent: p.rate.agent, tool: p.rate.tool } } : {}),
     };
     // a delegated grant is decided for every agent in its chain, as the gateway and the door decide it; without a grant,
@@ -256,7 +258,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
       if (hidden.length) {
         skip(`the decision on the result cannot be replayed: the result is withheld: ${hidden.map(pathText).join(", ")}`);
         unreplayed = true;
-      } else if (restored.missing.some((w) => under(w, ["resultPolicy", "facts"]))) {
+      } else if (needs(RESULT_FINDINGS) && restored.missing.some((w) => under(w, ["resultPolicy", "facts"]))) {
         skip(`the decision on the result cannot be replayed: its facts are withheld: ${restored.missing.filter((w) => under(w, ["resultPolicy", "facts"])).map(pathText).join(", ")}`);
         unreplayed = true;
       } else if (Array.isArray(decided.errors) && decided.errors.some((e) => typeof e === "string" && e.startsWith("the content engine "))) {
@@ -264,7 +266,7 @@ export function simulatePolicy(policyText: string, receipts: Iterable<ReceiptPre
         unreplayed = true;
       } else {
         const read = resultInput((p.execution as { result?: { content?: unknown } }).result ?? {});
-        const resultFacts = decided.facts && !isCommitment(decided.facts) ? Object.fromEntries(Object.entries(decided.facts).map(([name, fact]) => [name, fact.value])) : {};
+        const resultFacts = decided.facts && !isCommitment(decided.facts) && !restored.missing.some((w) => under(w, ["resultPolicy", "facts"])) ? Object.fromEntries(Object.entries(decided.facts).map(([name, fact]) => [name, fact.value])) : {};
         const withResult = (facts: Record<string, unknown>) => ({ ...context, facts: { ...(context.facts as object), ...facts } });
         const onResult = "error" in read ? { decision: "deny" as const, reasons: [], errors: [read.error], policyDigest: report.policyDigest } : decide({ ...withResult(resultFacts), result: read });
         const recorded = { outcome: decided.outcome, ...(decided.redaction ? { redacted: Object.keys(decided.redaction.fields) } : {}) };

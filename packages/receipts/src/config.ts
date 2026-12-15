@@ -290,11 +290,11 @@ const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), 
   .refine((limit) => limit.burst !== undefined || limit.minute !== undefined || limit.day !== undefined, { message: "a rate limit names at least one of burst, minute, and day" });
 export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
-/** The engine is sent the content of calls: https, or http to this host only, and no credential in the URL, which `check` and the start line print. */
+/** The engine is sent the content of calls: https, or http to this host only, and no credential, query, or fragment in the URL, which `check` and the start line print. */
 const contentEngineUrl = z.string().url().refine((u) => {
   const url = new URL(u);
-  return !url.username && !url.password && (url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)));
-}, { message: "a content engine URL is https, or http to localhost, with no credentials in it" });
+  return !url.username && !url.password && !url.search && !url.hash && (url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)));
+}, { message: "a content engine URL is https, or http to localhost, with no credentials, query, or fragment in it" });
 const ContentChecksSchema = strict({
   /** false: no detector runs, and receipts carry no findings. Default true */
   enabled: z.boolean().optional(),
