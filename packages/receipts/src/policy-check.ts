@@ -30,6 +30,7 @@ const LONG: CedarType = { type: "Long" };
 const BOOLEAN: CedarType = { type: "Boolean" };
 const STRINGS: CedarType = { type: "Set", element: STRING };
 const GRANT_FIELDS: Record<string, CedarType> = { principal: STRING, scopes: STRINGS, chain: STRINGS };
+const TOKEN_FIELDS: Record<string, CedarType> = { issuer: STRING, subject: STRING, clientId: STRING, scopes: STRINGS };
 const COUNTS: CedarType = { type: "Record", attributes: { burst: { ...LONG, required: true }, minute: { ...LONG, required: true }, day: { ...LONG, required: true } } };
 const BOOLEAN_OPS = new Set(["!", "&&", "||", "==", "!=", "<", "<=", ">", ">=", "in", "contains", "containsAll", "containsAny", "isEmpty", "like", "is", "has", "hasTag"]);
 const LONG_OPS = new Set(["neg", "+", "-", "*"]);
@@ -177,6 +178,27 @@ function collectUses(conditions: Expr[], described: (path: string[]) => CedarTyp
   return root;
 }
 
+/** Every Agent id that a rule names, in its scope or its conditions. */
+function agentIds(x: unknown, out: string[] = []): string[] {
+  const o = obj(x);
+  if (o?.type === "Agent" && typeof o.id === "string") out.push(o.id);
+  for (const v of Array.isArray(x) ? x : Object.values(o ?? {})) if (v && typeof v === "object") agentIds(v, out);
+  return out;
+}
+
+/** Each comparison of one of `fields` with a string that starts with oauth:, as [field, string]. */
+function oauthComparisons(e: unknown, fields: string[], out: [string, string][] = []): [string, string][] {
+  const x = obj(e);
+  for (const op of ["==", "!=", "contains"]) {
+    const sides = [obj(x?.[op])?.left, obj(x?.[op])?.right];
+    const field = sides.map((s) => contextPath(s)?.join(".")).find((f) => f && fields.includes(f));
+    const literal = sides.flatMap((s) => [obj(s), ...(obj(s)?.Set ?? []).map(obj)]).map((v) => v?.Value).find((v) => typeof v === "string" && v.startsWith("oauth:"));
+    if (field && literal) out.push([field, literal]);
+  }
+  for (const v of Array.isArray(e) ? e : Object.values(x ?? {})) if (v && typeof v === "object") oauthComparisons(v, fields, out);
+  return out;
+}
+
 /** The tools an action scope names; null for a rule on every action. */
 function scopeTools(action: Scope): string[] | null {
   if (action.op === "All") return null;
@@ -189,8 +211,8 @@ const lineAt = (text: string, byte: number) => Buffer.from(text, "utf8").subarra
 /**
  * Checks a Cedar policy against the tools that a gateway config describes, with Cedar's validator in strict mode. A
  * rule that reads an argument the tool's inputSchema does not have, or a fact that no lookup gives that tool, is an
- * error. A rule that Cedar finds can never apply, a permit with no condition on a precommitted tool, and a tool that no
- * permit reaches are warnings. A REST tool's inputSchema types its arguments; what the config does not describe (a
+ * error. A rule that Cedar finds can never apply, an oauth: id that no call can have, a permit with no condition on a
+ * precommitted tool, and a tool that no permit reaches are warnings. A REST tool's inputSchema types its arguments; what the config does not describe (a
  * fact's value, an MCP server's tools, an A2A tool's arguments) is typed from how the rules read it.
  */
 export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFinding[] {
@@ -205,7 +227,7 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
   const rules = texts.map((t) => {
     const j = cedar.policyToJson(t);
     if (j.type !== "success") throw new Error(`Cedar parsed the policy set but not its rule: ${t}`);
-    return { effect: j.json.effect, principal: j.json.principal as { op: string; entity?: { type: string; id: string } }, scope: scopeTools(j.json.action as Scope), conditions: (j.json.conditions ?? []).map((c) => c.body as Expr) };
+    return { effect: j.json.effect, principal: j.json.principal as { op: string; entity?: { type: string; id: string } }, scope: scopeTools(j.json.action as Scope), conditions: (j.json.conditions ?? []).map((c) => c.body as Expr), agents: agentIds([j.json.principal, j.json.conditions]) };
   });
   let from = 0;
   const lines = texts.map((t) => {
@@ -239,7 +261,7 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
   }
   const tools = [...schemas.keys()].sort();
   const factNames = [...new Set(cfg.facts.map((f) => f.name))];
-  const session = ["the grant", ...(cfg.rateLimits ? ["the rate counts"] : [])];
+  const session = [cfg.oauth ? "the grant or the access token" : "the grant", ...(cfg.rateLimits ? ["the rate counts"] : [])];
   // the same policy decides again on the result of these tools, with the result in the context
   const resultTools = tools.filter((t) => cfg.resultPolicy && Object.hasOwn(cfg.resultPolicy, t));
   const resultValues = resultTools.length ? [`the result ${plural(resultTools.length, "value")} of ${and(resultTools)}`] : [];
@@ -253,12 +275,14 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
 
   if (tools.length) {
     const record = (t: CedarType): CedarType => (t.type === "Record" ? t : { type: "Record", attributes: {} });
-    const grant = { type: "Record", attributes: Object.fromEntries(Object.entries(GRANT_FIELDS).map(([k, t]) => [k, { ...t, required: true }])), required: true };
+    const fields = (f: Record<string, CedarType>) => Object.fromEntries(Object.entries(f).map(([k, t]) => [k, { ...t, required: true }]));
+    // with oauth, a session holds a grant or an access token, so a rule tests for the one it reads
+    const grant = { type: "Record", attributes: fields(GRANT_FIELDS), required: !cfg.oauth };
     const actions = Object.fromEntries(tools.map((tool) => {
       const schema = schemas.get(tool);
       // only the rules that can apply to this tool type what it leaves open, so two tools may read one name differently
       const uses = collectUses(rules.filter((r) => !r.scope || r.scope.includes(tool)).flatMap((r) => r.conditions), (path) =>
-        path[0] === "grant" ? (path.length === 2 ? GRANT_FIELDS[path[1]!] : undefined) : path[0] === "rate" ? (path.length === 3 ? LONG : undefined) : path[0] === "result" ? (path[1] === "isError" && path.length === 2 ? BOOLEAN : undefined) : path[0] === "args" ? definite(schema, path.slice(1)) : undefined);
+        path[0] === "grant" ? (path.length === 2 ? GRANT_FIELDS[path[1]!] : undefined) : path[0] === "token" ? (path.length === 2 ? TOKEN_FIELDS[path[1]!] : undefined) : path[0] === "rate" ? (path.length === 3 ? LONG : undefined) : path[0] === "result" ? (path[1] === "isError" && path.length === 2 ? BOOLEAN : undefined) : path[0] === "args" ? definite(schema, path.slice(1)) : undefined);
       const argsUse = uses.attrs.get("args");
       const valueUse = uses.attrs.get("result")?.attrs.get("value");
       const facts = Object.fromEntries(cfg.facts.filter((f) => f.forTools.includes(tool)).map((f) => [f.name, { ...fromUse(uses.attrs.get("facts")?.attrs.get(f.name)), required: !f.optional }]));
@@ -266,6 +290,7 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
         args: { ...record(schema === undefined ? fromUse(argsUse) : fromSchema(schema, argsUse)), required: true },
         facts: { type: "Record", attributes: facts, required: true },
         grant,
+        ...(cfg.oauth ? { token: { type: "Record", attributes: fields(TOKEN_FIELDS), required: false } } : {}),
         ...(cfg.rateLimits ? { rate: { type: "Record", attributes: { agent: { ...COUNTS, required: true }, tool: { ...COUNTS, required: true } }, required: true } } : {}),
         // absent when the call is decided, so a rule tests `context has result` first
         ...(resultTools.includes(tool) ? { result: { type: "Record", attributes: { isError: { ...BOOLEAN, required: true }, value: { ...fromUse(valueUse), required: !valueUse?.tested } }, required: false } } : {}),
@@ -293,6 +318,15 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
       else if (clean) add("ok", "validation", `every rule validates against ${and(checked)}; the spelling of ${unchecked.join(", and of ")} is not checked, because the config does not describe them`);
     }
   }
+
+  // an access token's session has the agent oauth:<client_id>, and the token's fields as the token has them; a grant
+  // never names an id that starts with oauth:
+  rules.forEach((r, i) => {
+    if (!cfg.oauth) for (const id of new Set(r.agents.filter((a) => a.startsWith("oauth:")))) add("warn", "ids", `${label(i)} names Agent::${JSON.stringify(id)}: an agent whose id starts with oauth: is the client of an access token, and the config has no oauth, so no call has that agent`);
+    for (const [field, literal] of oauthComparisons(r.conditions, ["grant.principal", "grant.chain", ...(cfg.oauth ? ["token.subject", "token.clientId"] : [])])) {
+      add("warn", "ids", `${label(i)} compares context.${field} with ${JSON.stringify(literal)}, which can never match: ${field.startsWith("grant") ? "a grant never names an id that starts with oauth:" : "the token's fields are the token's own, without oauth:"}`);
+    }
+  });
 
   // a permit with no condition allows any arguments, which matters most on a call the gateway precommits
   const everyCall = cfg.strict ? "strict" : cfg.precommit.includes("*") ? "precommit *" : null;

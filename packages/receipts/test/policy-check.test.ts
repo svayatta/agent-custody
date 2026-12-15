@@ -169,6 +169,33 @@ describe("policy check", () => {
     expect(checkPolicy(POLICY, { ...mcp, resultPolicy: { "crm.export": {} } }).find((f) => f.check === "schema")?.message).toContain("3 tools (crm.export, customer.lookup, stripe.refund)");
   });
 
+  it("under oauth, a session holds a grant or an access token, so a rule tests for the one it reads; and it flags an oauth: id that no call can have", () => {
+    const dir = mkdtempSync(join(tmpdir(), "policy-check-oauth-"));
+    const json = JSON.parse(readFileSync(join(example, "gateway.json"), "utf8"));
+    json.oauth = { issuer: "https://as.example.com", audience: "https://gateway.example.com/mcp" };
+    writeFileSync(join(dir, "gateway.json"), JSON.stringify(json));
+    const oauth = loadConfig(join(dir, "gateway.json"));
+    const forbidGet = (when: string) => `${shipped}\nforbid(principal, action == Action::"orders.get", resource) when { ${when} };\n`;
+    const byToken = (subject: string) => ({ agentId: "oauth:client-1", tool: "orders.get", context: { args: { order_id: "ord_1" }, facts: {}, token: { issuer: "https://as.example.com", subject, clientId: "client-1", scopes: ["orders.get"] } } });
+    // a session opened with an access token has no grant: a rule that reads the grant without testing for it fails, and the gateway denies every read
+    const unguarded = forbidGet('context.grant.principal == "mallory"');
+    expect(evaluate(unguarded, byToken("alice")).decision).toBe("deny");
+    expect(evaluate(forbidGet('context has grant && context.grant.principal == "mallory"'), byToken("alice")).decision).toBe("allow");
+    expect(flagged(unguarded)).toEqual([]);
+    expect(flagged(unguarded, oauth)).toEqual([{ level: "error", check: "validation", message: expect.stringContaining("optional attribute `grant`") }]);
+    expect(flagged(forbidGet('context has token && context.token.subject == "mallory"'), oauth)).toEqual([]);
+    expect(flagged(forbidGet('context.token.subject == "mallory"'))).toEqual([{ level: "error", check: "validation", message: expect.stringContaining("attribute `token` in context") }]);
+    // the receipt's principal is oauth:mallory, but the token's subject is mallory: this forbid never applies, and mallory reads
+    const prefixed = forbidGet('context has token && context.token.subject == "oauth:mallory"');
+    expect(evaluate(prefixed, byToken("mallory")).decision).toBe("allow");
+    expect(flagged(prefixed, oauth)).toEqual([{ level: "warn", check: "ids", message: `policy2 (line ${lineOf(prefixed, "oauth:mallory")}) compares context.token.subject with "oauth:mallory", which can never match: the token's fields are the token's own, without oauth:` }]);
+    // the agent oauth:<client_id> exists only under oauth, and a grant never names an oauth: id
+    const client = `${shipped}\npermit(principal == Agent::"oauth:client-1", action == Action::"orders.get", resource);\n`;
+    expect(flagged(client, oauth)).toEqual([]);
+    expect(flagged(client)).toEqual([{ level: "warn", check: "ids", message: expect.stringContaining('names Agent::"oauth:client-1"') }]);
+    expect(flagged(forbidGet('context.grant.chain.contains("oauth:client-1")'))).toEqual([{ level: "warn", check: "ids", message: expect.stringContaining("a grant never names an id that starts with oauth:") }]);
+  });
+
   it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego, or an OPA config with no draft, is refused", () => {
     const dir = mkdtempSync(join(tmpdir(), "policy-check-cli-"));
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, "policy", "check", "--config", join(example, "gateway.json"), ...args], { encoding: "utf8", timeout: 30_000 });
