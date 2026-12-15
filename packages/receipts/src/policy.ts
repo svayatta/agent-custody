@@ -338,13 +338,13 @@ export function evaluate(policyText: string, req: PolicyRequest): PolicyDecision
 }
 
 /**
- * Whether some call of `req.tool` by `req.agentId` could be allowed. Cedar evaluates the policy partially, with
- * `context.args` and `context.facts` unknown and the rest of `req.context` as given. The answer is false only when the
+ * Whether some call of `req.tool` by `req.agentId` could be allowed. Cedar evaluates the policy partially, with the
+ * context keys in `unknownKeys` unknown and the rest of `req.context` as given. The answer is false only when the
  * policy is known to deny every call, as `evaluate` would: it does not parse, Cedar answers deny because no permit can
  * apply or a forbid always applies, or a rule always fails to evaluate. Cedar marks partial evaluation as experimental,
  * so any other answer, and an error, is true. A true allows no call: each call is still decided in full.
  */
-export function couldAllow(policyText: string, req: PolicyRequest): boolean {
+export function couldAllow(policyText: string, req: PolicyRequest, unknownKeys: string[] = ["args", "facts"]): boolean {
   try {
     if (parsedPolicy(policyText).parseErrors.length > 0) return false;
     const unknown = (name: string) => ({ __extn: { fn: "unknown", arg: name } });
@@ -352,7 +352,7 @@ export function couldAllow(policyText: string, req: PolicyRequest): boolean {
       principal: { type: "Agent", id: req.agentId },
       action: { type: "Action", id: req.tool },
       resource: { type: "Tool", id: req.tool },
-      context: { ...req.context, args: unknown("args"), facts: unknown("facts") } as cedar.Context,
+      context: { ...req.context, ...Object.fromEntries(unknownKeys.map((key) => [key, unknown(key)])) } as cedar.Context,
       policies: { staticPolicies: policyText },
       entities: [],
     });

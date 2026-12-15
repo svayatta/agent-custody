@@ -1188,7 +1188,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         // Rego, an OPA server, and an AuthZEN service cannot decide with the arguments unknown, and observe mode forwards what the policy denies.
         if (rego || opaServer || authzen || cfg.mode === "observe") return inScope;
         const { text } = currentPolicy();
-        return inScope.filter((t) => chainAgents.every((agentId) => couldAllow(text, { agentId, tool: t.name, context: a.context })));
+        const unknownKeys = rates ? ["args", "facts", "rate"] : ["args", "facts"];
+        return inScope.filter((t) => chainAgents.every((agentId) => couldAllow(text, { agentId, tool: t.name, context: a.context }, unknownKeys)));
       },
       handleCall,
       async close() {

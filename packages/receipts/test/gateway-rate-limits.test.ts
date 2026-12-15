@@ -180,6 +180,27 @@ describe("gateway rate limits", () => {
     }
   });
 
+  it("the tool list takes context.rate as unknown, as each call has counts: a rule on them hides no tool, and a listing is not counted", async () => {
+    const paced = `${POLICY}\nforbid(principal, action == Action::"customer.lookup", resource)\nwhen { context.rate.agent.minute > 4 };\n`;
+    const g = await rateGateway((cfg) => { cfg.rateLimits = {}; }, paced);
+    const session = g.host.open(g.grant);
+    try {
+      for (let i = 0; i < 3; i++) expect((await session.listTools()).map((t) => t.name).sort()).toEqual(["customer.lookup", "stripe.refund"]);
+      expect(g.receipt(await session.handleCall(lookup)).rate).toMatchObject({ agent: { minute: 1 }, tool: { minute: 1 } });
+    } finally {
+      await g.close();
+    }
+    // without rateLimits a call has no counts, so the rule fails to evaluate and denies every call
+    const uncounted = await rateGateway(() => {}, paced);
+    const other = uncounted.host.open(uncounted.grant);
+    try {
+      expect((await other.listTools()).map((t) => t.name)).toEqual(["stripe.refund"]);
+      expect((await quietly(() => other.handleCall(lookup))).isError).toBe(true);
+    } finally {
+      await uncounted.close();
+    }
+  });
+
   it("an agent refused at its own limit takes no share of a tool's limit, so one looping agent does not lock the others out of the tool", async () => {
     const g = await rateGateway((cfg) => { cfg.rateLimits = { agent: { minute: 2 }, tools: { "customer.lookup": { minute: 3 } } }; });
     const looping = g.host.open(g.grant);

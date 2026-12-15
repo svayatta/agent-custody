@@ -32,7 +32,7 @@ Three things happen before Cedar runs and cannot be overridden by policy:
 - **`forbid` wins.** A matching `forbid` overrides every `permit`.
 - **Errors deny.** If evaluating any policy raises an error, such as a missing attribute or a float, the gateway denies regardless of what other policies said. The errors are recorded in the receipt.
 - **The policy is pinned.** The receipt carries the sha256 of the policy file, so a verifier knows which text produced the decision.
-- **The tool list follows the policy.** The agent's `tools/list` leaves out a tool that the policy denies for every call, whatever its arguments and facts: its only `permit` names another agent, a `forbid` always applies, or a rule always fails to evaluate. A rule on `context.args` or `context.facts` keeps the tool listed, because some call could meet it, and each call is still decided in full. Observe mode, a Rego file, and an OPA server list every tool in the grant's scopes ([what the agent sees](../../../site/reference/gateway.md#what-the-agent-sees)).
+- **The tool list follows the policy.** The agent's `tools/list` leaves out a tool that the policy denies for every call, whatever its arguments and facts: its only `permit` names another agent, a `forbid` always applies, or a rule always fails to evaluate. A rule on `context.args`, `context.facts`, or, with [rate limits](usage.md#rate-limits), `context.rate` keeps the tool listed, because some call could meet it, and each call is still decided in full. Observe mode, a Rego file, and an OPA server list every tool in the grant's scopes ([what the agent sees](../../../site/reference/gateway.md#what-the-agent-sees)).
 
 ## Examples
 
