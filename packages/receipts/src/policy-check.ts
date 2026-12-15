@@ -246,6 +246,7 @@ export function checkPolicy(policyText: string, cfg: GatewayConfig): CheckFindin
   for (const u of cfg.upstreams ?? (cfg.upstream ? [cfg.upstream] : [])) {
     if ("rest" in u) for (const t of u.rest.tools) schemas.set(t.name, t.inputSchema);
     else if ("a2a" in u) for (const t of a2aToolNames(u.a2a.prefix)) schemas.set(t, undefined);
+    else if ("url" in u && u.tools) for (const t of u.tools) schemas.set(t.name, t.inputSchema);
     else servers.push("name" in u ? `upstream ${u.name}` : "the upstream");
   }
   if (servers.length) {

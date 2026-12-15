@@ -129,17 +129,52 @@ const TokenExchangeSchema = strict({
   timeoutMs: z.number().int().positive().default(3_000),
 });
 
+/** where a client secret or a user's code goes: https, or http to a loopback address, with no user name or password */
+const upstreamAuthUrl = z.string().refine((u) => authorizationServerUrlProblem(u) === null, { message: "an https URL, or http to a loopback address, with no user name or password" });
+/** a user's own consent at an upstream's authorisation server (authorization code with PKCE), into the vault */
+const VaultOAuthSchema = strict({
+  authorizationEndpoint: upstreamAuthUrl,
+  tokenEndpoint: upstreamAuthUrl,
+  clientId: z.string().min(1),
+  /** the environment variable holding the gateway's client secret at the upstream's authorisation server; a missing variable fails at startup */
+  clientSecretEnv: z.string().min(1),
+  /** HTTP Basic (RFC 6749, section 2.3.1), or client_id and client_secret in the form. Default basic */
+  clientAuth: z.enum(["basic", "post"]).default("basic"),
+  scope: z.string().min(1).optional(),
+  /** RFC 8707 resource, sent with the authorization request, the redemption, and each refresh; for an MCP upstream it defaults to the upstream's url */
+  resource: z.string().url().optional(),
+  /** where the authorisation server sends the browser back: the gateway over HTTP serves its path, and it is registered there. Each upstream has its own */
+  redirectUri: upstreamAuthUrl.refine((u) => !URL.canParse(u) || (!new URL(u).search && !new URL(u).hash), { message: "the redirect URI has no query or fragment" }),
+  /** one request to the token endpoint; at most 60 s, so that a refresh never holds an entry's lock for long. Default 3000 */
+  timeoutMs: z.number().int().positive().max(60_000).default(3_000),
+});
+/** a credential kept for each user in the gateway's vault; without `oauth`, only an operator puts entries in */
+const VaultCredentialSchema = strict({ oauth: VaultOAuthSchema.optional() });
+/** the caller's own credential in place of the gateway's: the caller's access token exchanged, or one kept for the caller in the vault. Only a session opened with an access token has one; any other call is not sent */
+const CredentialSchema = strict({ exchange: TokenExchangeSchema.optional(), vault: VaultCredentialSchema.optional() })
+  .refine((c) => !!c.exchange !== !!c.vault, { message: "credential takes exactly one of exchange or vault" });
+/** a tool of an MCP server that takes the caller's credential, declared here because the gateway cannot list it at startup, when there is no caller */
+const McpToolSchema = strict({
+  name: z.string().min(1),
+  description: z.string().optional(),
+  /** the JSON Schema the agent sees; default accepts any object */
+  inputSchema: z.record(z.string(), z.unknown()).default({ type: "object" }),
+});
+/** true when `headers` or `headerEnv` names Authorization, in any case */
+const setsAuthorization = (u: { headers?: Record<string, string> | undefined; headerEnv?: Record<string, string> | undefined }) => [...Object.keys(u.headers ?? {}), ...Object.keys(u.headerEnv ?? {})].some((h) => h.toLowerCase() === "authorization");
+
 /** A plain HTTP API as an upstream: no MCP server needed. Secrets come from the environment through headerEnv, never from the file or the agent. */
 const RestUpstreamSchema = strict({
   baseUrl: z.string().url(),
   headers: z.record(z.string(), z.string()).optional(),
   /** header name to environment variable, e.g. { "authorization": "STRIPE_BEARER" }; a missing variable fails at startup */
   headerEnv: z.record(z.string(), z.string().min(1)).optional(),
-  /** a credential for each caller in place of the gateway's own: the caller's access token, exchanged for one whose audience is this API, in Authorization. Only a session opened with an access token has one; any other call is not sent */
-  credential: strict({ exchange: TokenExchangeSchema }).optional(),
+  /** a credential for each caller in place of the gateway's own: the caller's access token exchanged for one whose audience is this API, or one kept for the caller in the vault, in Authorization. Only a session opened with an access token has one; any other call is not sent */
+  credential: CredentialSchema.optional(),
   timeoutMs: z.number().int().positive().default(30_000),
   tools: z.array(RestToolSchema).min(1),
-}).refine((r) => !r.credential || ![...Object.keys(r.headers ?? {}), ...Object.keys(r.headerEnv ?? {})].some((h) => h.toLowerCase() === "authorization"), { message: "with credential, the exchanged token goes in Authorization: headers and headerEnv cannot set it" });
+}).refine((r) => !r.credential?.exchange || !setsAuthorization(r), { message: "with credential, the exchanged token goes in Authorization: headers and headerEnv cannot set it" })
+  .refine((r) => !r.credential?.vault || !setsAuthorization(r), { message: "with credential, the caller's token from the vault goes in Authorization: headers and headerEnv cannot set it" });
 export type RestUpstreamConfig = z.infer<typeof RestUpstreamSchema>;
 
 /** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, `<prefix>.card`, a read of the card for use as a fact, and one tool for each other A2A method. */
@@ -155,18 +190,37 @@ const A2aUpstreamSchema = strict({
   prefix: z.string().min(1).regex(/^[A-Za-z0-9_-]+$/).default("a2a"),
   /** other origins the agent's card may name as its endpoint, e.g. ["https://rpc.example.com"]. By default the endpoint must be on the origin of `url`, because the headers above are sent to it. */
   endpointOrigins: z.array(z.string().url()).optional(),
-});
+  /** the caller's own credential in place of the gateway's, sent with each task and each read of the card through `<prefix>.card`; the card read at startup is read without it */
+  credential: CredentialSchema.optional(),
+}).refine((a) => !a.credential?.exchange || !setsAuthorization(a), { message: "with credential, the exchanged token goes in Authorization: headers and headerEnv cannot set it" })
+  .refine((a) => !a.credential?.vault || !setsAuthorization(a), { message: "with credential, the caller's token from the vault goes in Authorization: headers and headerEnv cannot set it" });
 export type A2aUpstreamConfig = z.infer<typeof A2aUpstreamSchema>;
+
+type McpCredentialShape = { credential?: unknown; tools?: unknown; tokenEnv?: unknown };
 
 /** The kinds of upstream, each with the `extra` keys; a strict object cannot be intersected with another, so `name` goes in here. */
 const upstreamSchema = <T extends z.ZodRawShape>(extra: T) => z.union([
   strict({ command: z.string(), args: z.array(z.string()).default([]), env: z.record(z.string(), z.string()).optional(), ...extra }),
-  strict({ url: z.string().url(), tokenEnv: z.string().min(1).optional(), ...extra }),
+  strict({
+    url: z.string().url(),
+    tokenEnv: z.string().min(1).optional(),
+    /** the caller's own credential in place of the gateway's, on every request of a session's own MCP session */
+    credential: CredentialSchema.optional(),
+    /** the tools of a server that takes the caller's credential, which the gateway cannot list at startup */
+    tools: z.array(McpToolSchema).min(1).optional(),
+    ...extra,
+  })
+    .refine((u: McpCredentialShape) => !u.credential || !!u.tools, { path: ["tools"], message: "an MCP server that takes the caller's credential is not asked for its tools at startup, when there is no caller: declare them in tools" })
+    .refine((u: McpCredentialShape) => !u.credential || !u.tokenEnv, { path: ["tokenEnv"], message: "with credential, the caller's token goes in Authorization: tokenEnv cannot set it" })
+    .refine((u: McpCredentialShape) => !!u.credential || !u.tools, { path: ["tools"], message: "tools are declared only beside credential: the gateway asks any other MCP server for its own" }),
   strict({ rest: RestUpstreamSchema, ...extra }),
   strict({ a2a: A2aUpstreamSchema, ...extra }),
 ]);
 const UpstreamSchema = upstreamSchema({});
 export type UpstreamConfig = z.infer<typeof UpstreamSchema>;
+
+const upstreamsOf = (c: { upstream?: UpstreamConfig | undefined; upstreams?: UpstreamConfig[] | undefined }): UpstreamConfig[] => [...(c.upstream ? [c.upstream] : []), ...(c.upstreams ?? [])];
+const credentialOf = (u: UpstreamConfig) => ("rest" in u ? u.rest.credential : "a2a" in u ? u.a2a.credential : "url" in u ? u.credential : undefined);
 
 const FactSchema = strict({
   /** key under context.facts */
@@ -422,6 +476,15 @@ export const GatewayConfigSchema = strict({
   allowedHosts: z.array(z.string().refine((h) => /^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) && URL.canParse(`http://${h}`), { message: "a Host is a name or an address, and a port if clients send one, with no scheme, path, wildcard, or spaces" }).transform(normalizeAuthority)).min(1, "list at least one Host, or leave allowedHosts out").optional(),
   /** over HTTP, a connection may present a JWT access token from this authorisation server in place of a grant */
   oauth: OAuthSchema.optional(),
+  /** where each user's own credential for an upstream is kept, encrypted, for the upstreams with `credential.vault` */
+  vault: strict({
+    /** the directory, relative to the config file; created owner-only, and kept apart from receiptsDir */
+    dir: z.string().min(1),
+    /** the environment variable holding the key: 32 bytes as 64 hex digits or base64; read at startup, never in the file */
+    keyEnv: z.string().min(1),
+    /** variables holding earlier keys, used only to open entries written under them */
+    previousKeyEnvs: z.array(z.string().min(1)).optional(),
+  }).optional(),
   /** the policy file: Cedar, or Rego when it ends in .rego (compiled with the opa binary on PATH when it loads) */
   policyFile: z.string().optional(),
   /** an OPA server that decides each call instead of a local file; its package defines allow and deny, as a .rego file does */
@@ -509,8 +572,12 @@ export const GatewayConfigSchema = strict({
   })
   // the IdP's token carries the action's digest unsalted, which would confirm a guess of withheld arguments
   .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] })
-  .refine((c) => !!c.oauth || ![c.upstream, ...(c.upstreams ?? [])].some((u) => !!u && "rest" in u && !!u.rest.credential), { message: "an upstream's credential.exchange needs oauth: the caller's access token is exchanged at that issuer's token endpoint" });
+  .refine((c) => !!c.oauth || !upstreamsOf(c).some((u) => !!credentialOf(u)?.exchange), { message: "an upstream's credential.exchange needs oauth: the caller's access token is exchanged at that issuer's token endpoint" })
+  .refine((c) => !!c.oauth || !upstreamsOf(c).some((u) => !!credentialOf(u)?.vault), { message: "an upstream's credential.vault needs oauth: the vault keeps a credential for the subject of the caller's access token" })
+  .refine((c) => !!c.vault || !upstreamsOf(c).some((u) => !!credentialOf(u)?.vault), { message: "an upstream's credential.vault needs vault: the directory and the key of the gateway's vault" });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
+export type VaultConfig = NonNullable<GatewayConfig["vault"]>;
+export type VaultOAuthConfig = z.infer<typeof VaultOAuthSchema>;
 export type FactConfig = z.infer<typeof FactSchema>;
 
 /** Loads a config file and resolves every path relative to the file's directory. */
@@ -526,6 +593,7 @@ export function loadConfig(path: string): GatewayConfig {
     ...(cfg.policyFile ? { policyFile: r(cfg.policyFile) } : {}),
     ...(cfg.authzen?.keyFile ? { authzen: { ...cfg.authzen, keyFile: r(cfg.authzen.keyFile) } } : {}),
     receiptsDir: r(cfg.receiptsDir),
+    ...(cfg.vault ? { vault: { ...cfg.vault, dir: r(cfg.vault.dir) } } : {}),
     ...(cfg.logFile ? { logFile: r(cfg.logFile) } : {}),
     ...(cfg.log?.keys ? { log: { ...cfg.log, keys: cfg.log.keys.map(r) } } : {}),
     ...(cfg.revokedGrants ? { revokedGrants: r(cfg.revokedGrants) } : {}),

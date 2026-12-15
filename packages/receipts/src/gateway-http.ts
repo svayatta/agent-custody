@@ -23,6 +23,7 @@ import { inRange } from "./addresses.ts";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
 import { normalizeAuthority } from "./web-bot-auth.ts";
+import type { ConsentAnswer } from "./vault-oauth.ts";
 import { accessTokenIssuer, bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
@@ -87,6 +88,8 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config` : null;
   const oauth = host.oauth;
   const discovery = oauth ? resourceMetadata(oauth, []) : undefined;
+  const consent = host.vaultConsent;
+  if (consent) for (const p of consent.paths) if (p === path || p === "/health" || p === discovery?.path) throw new Error(`vault: the redirect path ${p} is the path of the gateway's own route; give the upstream another redirectUri path`);
 
   const json = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
@@ -158,6 +161,55 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       // a page on another origin may read the metadata, so its Origin is not checked; its Host is, against DNS rebinding
       const refused = hostRefusal(req.headers.host);
       return refused ? json(res, 403, { error: refused }) : json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
+    }
+    if (consent && (req.method === "GET" || req.method === "POST") && consent.paths.has(url.pathname)) {
+      // a browser navigation, or the form of the confirmation page: only the Host is checked, against DNS rebinding
+      const refused = hostRefusal(req.headers.host);
+      if (refused) return json(res, 403, { error: refused });
+      const plain = (status: number, text: string, extra: Record<string, string> = {}) => {
+        res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff", ...extra });
+        res.end(text);
+      };
+      let done: ConsentAnswer;
+      if (req.method === "POST") {
+        // the confirmation comes from the page this gateway served: a browser sends the Origin of the page with a form post
+        const from = req.headers.origin;
+        // the origin of the redirect URI, not the Host: behind a proxy the Host may be the gateway's own address
+        const sameOrigin = from !== undefined && from === consent.originOf(url.pathname);
+        const site = req.headers["sec-fetch-site"];
+        if (!sameOrigin || (site !== undefined && site !== "same-origin")) {
+          log("agent-custody gateway: vault consent refused: the confirmation did not come from the gateway's own page");
+          return plain(403, "This confirmation did not come from the page. Open your link again.");
+        }
+        if (!/^application\/x-www-form-urlencoded\s*(;|$)/i.test(req.headers["content-type"] ?? "")) return plain(415, "This confirmation is not a form.");
+        let text = "";
+        for await (const chunk of req) {
+          text += chunk;
+          if (text.length > 4096) return plain(413, "This confirmation is too large.");
+        }
+        done = consent.confirm(url.pathname, new URLSearchParams(text));
+      } else if (url.searchParams.has("link") && !url.searchParams.has("state")) {
+        done = consent.page(url.pathname, url.searchParams);
+      } else {
+        done = await consent.complete(url.pathname, url.searchParams, req.headers.cookie);
+      }
+      log(`agent-custody gateway: ${done.log}`);
+      const cookie: Record<string, string> = done.setCookie ? { "set-cookie": done.setCookie } : {};
+      if (done.location) return plain(done.status, "", { location: done.location, ...cookie });
+      if (done.html) {
+        res.writeHead(done.status, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          // strict-origin: with no-referrer a browser sends "Origin: null" with the form post, and the post could not be told from another site's
+          "referrer-policy": "strict-origin",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          // no form-action: Chromium and WebKit check every redirect after the post against it, and an authorisation endpoint may redirect to a login page on another origin
+          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        });
+        return void res.end(done.text);
+      }
+      return plain(done.status, done.text, cookie);
     }
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {

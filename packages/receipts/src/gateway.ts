@@ -2,7 +2,7 @@
 // and emits a signed, logged receipt for every tool call, allowed or denied.
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -26,6 +26,9 @@ import { openExporter, type ReceiptExporter } from "./otel.ts";
 import { upstreamEvidenceOf } from "./upstream.ts";
 import { RestRequestRefused, restUpstream, type RestUpstreamClient, type UpstreamClient } from "./rest.ts";
 import { createTokenExchange, sessionCredentials, tokenEndpointOf, type CredentialRecord, type TokenExchange } from "./token-exchange.ts";
+import { mcpCallerUpstream, type McpCallerUpstream } from "./mcp-upstream.ts";
+import { openVault } from "./vault.ts";
+import { createVaultConsent, createVaultCredentials, upstreamOAuth, type UpstreamOAuth, type VaultConsent } from "./vault-oauth.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { argsInClear, captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, couldAllow, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
@@ -128,9 +131,19 @@ interface Authority {
   head: Pick<ReceiptPredicate, "principal" | "agent" | "delegation" | "token">;
   /** what the policy sees of it, beside the arguments and the facts */
   context: { grant: { principal: string; scopes: string[]; chain: string[] } } | { token: { issuer: string; subject: string; clientId: string; scopes: string[] } };
-  /** an access token's session: what the receipt records of the caller's credential for an upstream that takes one by exchange, and the credential */
-  credential?: { record(upstream: string): CredentialRecord; token(upstream: string): Promise<string> };
+  /** an access token's session: the caller's own credential for an upstream that takes one, by exchange or from the vault; `note` is told what the receipt records of it, before the credential is asked for */
+  credential?: { token(upstream: string, note: (record: CredentialRecord) => void): Promise<string> };
 }
+
+/** what one call needs to send an upstream the caller's own credential */
+interface CallerCredential {
+  token(upstream: string): Promise<string>;
+  /** the session's own MCP session with an upstream over HTTP that takes the caller's credential */
+  connection(upstream: string): McpCallerUpstream;
+}
+
+/** the clients of an upstream that takes the caller's own credential: a REST connector or an A2A agent */
+type CallerClient = { callTool(params: { name: string; arguments?: Record<string, unknown>; _meta?: Record<string, unknown> }, credential?: () => Promise<string>): Promise<unknown> };
 
 /** Returns null when an optional lookup references a call argument that is absent. */
 function resolveFactArgs(template: Record<string, string>, args: Record<string, unknown>, optional = false): Record<string, unknown> | null {
@@ -251,7 +264,7 @@ export interface GatewayOptions {
   autoFlush?: boolean;
   /** the clock that `rateLimits` counts by, in monotonic milliseconds; `performance.now` by default. For tests */
   now?: () => number;
-  /** what reads the authorisation server's metadata and keys for `oauth`, and asks its token endpoint for an upstream's credential; default the global fetch */
+  /** what reads the authorisation server's metadata and keys for `oauth`, asks its token endpoint for an upstream's credential, and asks an upstream's own token endpoint for the vault; default the global fetch */
   fetch?: typeof fetch;
 }
 
@@ -285,6 +298,8 @@ export interface GatewayHost {
   pendingReceipts(): number;
   /** the receipts set aside because the log refused them; they are not in the log */
   refusedReceipts(): number;
+  /** the redirect of the upstreams that take a user's consent into the vault, served by `serveHttp`; absent when none does */
+  vaultConsent?: VaultConsent;
   /** closes the upstreams; every session opened from this host is finished with */
   close(): Promise<void>;
 }
@@ -451,8 +466,21 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   // startup, so a receipt's tool is unambiguous and consumed facts flow across them.
   const upstreamConfigs: { name: string; cfg: UpstreamConfig }[] = cfg.upstreams ? cfg.upstreams.map((u) => ({ name: u.name, cfg: u })) : [{ name: "upstream", cfg: cfg.upstream! }];
   const upstreams = new Map<string, UpstreamClient>();
-  /** the REST upstreams that take a credential for each caller, by exchange of the caller's access token */
+  /** the upstreams that take a credential for each caller, by exchange of the caller's access token */
   const exchanges = new Map<string, TokenExchange>();
+  /** the upstreams that take the caller's own credential from the vault, and the OAuth clients of those that take a user's consent */
+  const vaulted = new Set<string>();
+  const vaultClients = new Map<string, UpstreamOAuth>();
+  /** the MCP servers over HTTP that take the caller's credential: each session connects to them itself */
+  const mcpUrls = new Map<string, string>();
+  const liveConnections = new Set<McpCallerUpstream>();
+  if (cfg.vault) {
+    const away = relative(cfg.receiptsDir, cfg.vault.dir);
+    const back = relative(cfg.vault.dir, cfg.receiptsDir);
+    if (away === "" || !away.startsWith("..")) throw new Error(`vault: the directory ${cfg.vault.dir} is inside receiptsDir, which is shared with reviewers and exports; keep the vault apart`);
+    if (!back.startsWith("..")) throw new Error(`vault: receiptsDir ${cfg.receiptsDir} is inside the vault directory ${cfg.vault.dir}; keep the vault apart`);
+  }
+  const vault = cfg.vault ? openVault(cfg.vault) : undefined;
   const owner = new Map<string, string>();
   const advertised: Tool[] = [];
   const cancelled = options.signal
@@ -469,19 +497,38 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     for (const { name, cfg: u } of upstreamConfigs) {
       options.signal?.throwIfAborted();
       let client: UpstreamClient;
+      const credential = "rest" in u ? u.rest.credential : "a2a" in u ? u.a2a.credential : "url" in u ? u.credential : undefined;
+      if (credential?.exchange && !cfg.oauth) throw new Error(`upstream ${name}: credential.exchange needs oauth in the config: the caller's access token is exchanged at that issuer's token endpoint`);
+      if (credential?.vault && !cfg.oauth) throw new Error(`upstream ${name}: credential.vault needs oauth in the config: the vault keeps a credential for the subject of the caller's access token`);
+      if (credential?.vault && !vault) throw new Error(`upstream ${name}: credential.vault needs vault in the config`);
+      if (credential?.exchange) exchanges.set(name, createTokenExchange(name, credential.exchange, () => tokenEndpointOf(tokens!, cfg.oauth!.issuer), options.fetch ?? fetch));
+      if (credential?.vault) {
+        vaulted.add(name);
+        const oauth = credential.vault.oauth;
+        if (oauth) vaultClients.set(name, upstreamOAuth(name, oauth, oauth.resource ?? ("url" in u ? u.url : undefined), options.fetch ?? fetch));
+      }
       if ("rest" in u) {
         client = restUpstream(name, { ...u.rest, tools: u.rest.tools.map((tool) => {
           const rule = operationRule(tool.name);
           return rule ? { ...tool, idempotencyHeader: rule.idempotencyHeader } : tool;
         }) });
         upstreams.set(name, client);
-        if (u.rest.credential) {
-          if (!cfg.oauth) throw new Error(`upstream ${name}: credential.exchange needs oauth in the config: the caller's access token is exchanged at that issuer's token endpoint`);
-          const issuer = cfg.oauth.issuer;
-          exchanges.set(name, createTokenExchange(name, u.rest.credential.exchange, () => tokenEndpointOf(tokens!, issuer), options.fetch ?? fetch));
-        }
       } else if ("a2a" in u) {
         client = a2aUpstream(name, u.a2a);
+        upstreams.set(name, client);
+      } else if ("url" in u && credential) {
+        // not connected, and not asked for its tools: there is no caller yet. Each session connects with its caller's credential
+        mcpUrls.set(name, u.url);
+        const declared = u.tools!;
+        client = {
+          async listTools() {
+            return { tools: declared.map((t) => ({ name: t.name, description: t.description ?? `a tool of upstream ${name}, sent with the caller's own credential`, inputSchema: t.inputSchema as Tool["inputSchema"] })) };
+          },
+          async callTool() {
+            throw new RestRequestRefused(`upstream ${name} takes the caller's own credential, and this call has none`);
+          },
+          async close() {},
+        };
         upstreams.set(name, client);
       } else if ("url" in u) {
         client = new Client({ name: "agent-custody-gateway", version: GATEWAY_VERSION });
@@ -512,15 +559,24 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     throw e;
   }
 
-  for (const rule of cfg.operations?.tools ?? []) {
-    const via = upstreamConfigs.find((u) => u.name === owner.get(rule.tool));
-    const readVia = upstreamConfigs.find((u) => u.name === owner.get(rule.reconcile.tool));
-    // A REST read makes the provider lookup contract explicit. MCP payment providers must honor the operation
-    // metadata; A2A has no payment idempotency contract and cannot be used here.
-    if (!via || "a2a" in via.cfg) throw new Error(`operation tool ${rule.tool} needs an MCP or REST upstream`);
-    if (!readVia || operationRule(rule.reconcile.tool) || precommit.has(rule.reconcile.tool)) throw new Error(`operation ${rule.tool}: reconciliation must name an advertised read tool`);
-    if (exchanges.has(readVia.name)) throw new Error(`operation ${rule.tool}: reconciliation tool ${rule.reconcile.tool} is on upstream ${readVia.name}, which takes the caller's exchanged credential, and a reconciliation runs with no caller`);
-    if ("rest" in readVia.cfg && readVia.cfg.rest.tools.find((t) => t.name === rule.reconcile.tool)?.method !== "GET") throw new Error(`operation ${rule.tool}: REST reconciliation must use GET`);
+  let vaultCredentials: ReturnType<typeof createVaultCredentials> | undefined;
+  let vaultConsent: ReturnType<typeof createVaultConsent> | undefined;
+  try {
+    for (const rule of cfg.operations?.tools ?? []) {
+      const via = upstreamConfigs.find((u) => u.name === owner.get(rule.tool));
+      const readVia = upstreamConfigs.find((u) => u.name === owner.get(rule.reconcile.tool));
+      // A REST read makes the provider lookup contract explicit. MCP payment providers must honor the operation
+      // metadata; A2A has no payment idempotency contract and cannot be used here.
+      if (!via || "a2a" in via.cfg) throw new Error(`operation tool ${rule.tool} needs an MCP or REST upstream`);
+      if (!readVia || operationRule(rule.reconcile.tool) || precommit.has(rule.reconcile.tool)) throw new Error(`operation ${rule.tool}: reconciliation must name an advertised read tool`);
+      if (exchanges.has(readVia.name) || vaulted.has(readVia.name)) throw new Error(`operation ${rule.tool}: reconciliation tool ${rule.reconcile.tool} is on upstream ${readVia.name}, which takes the caller's ${exchanges.has(readVia.name) ? "exchanged credential" : "credential from the vault"}, and a reconciliation runs with no caller`);
+      if ("rest" in readVia.cfg && readVia.cfg.rest.tools.find((t) => t.name === rule.reconcile.tool)?.method !== "GET") throw new Error(`operation ${rule.tool}: REST reconciliation must use GET`);
+    }
+    vaultCredentials = vault && vaulted.size ? createVaultCredentials(vault, vaultClients) : undefined;
+    vaultConsent = vault && vaultClients.size ? createVaultConsent(vault, vaultClients) : undefined;
+  } catch (e) {
+    for (const c of upstreams.values()) await c.close().catch(() => {});
+    throw e;
   }
   const operations = cfg.operations ? new OperationStore(cfg.operations.database) : undefined;
   const providerDigest = (tool: string) => digestOf({ upstream: upstreamConfigs.find((u) => u.name === owner.get(tool)), reconciliationUpstream: upstreamConfigs.find((u) => u.name === owner.get(operationRule(tool)!.reconcile.tool)), rule: operationRule(tool) });
@@ -568,17 +624,21 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     return "unknown";
   };
 
-  /** `credential` gives the caller's token for an upstream that takes one by exchange; only such an upstream is handed it. */
-  const callUpstream = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>, credential?: (upstream: string) => Promise<string>): Promise<CallToolResult> => {
+  /** `caller` gives the caller's own credential for an upstream that takes one; only such an upstream is handed it, and without `caller` nothing is sent to it. */
+  const callUpstream = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>, caller?: CallerCredential): Promise<CallToolResult> => {
     const via = owner.get(name);
     if (!via) throw new Error(`no upstream offers tool "${name}"`);
     const params = { name, arguments: args, ...(meta ? { _meta: meta } : {}) };
-    if (exchanges.has(via)) return (upstreams.get(via) as RestUpstreamClient).callTool(params, credential && (() => credential(via)));
-    return (await upstreams.get(via)!.callTool(params)) as CallToolResult;
+    const takes = exchanges.has(via) ? "exchange" : vaulted.has(via) ? "vault" : null;
+    if (!takes) return (await upstreams.get(via)!.callTool(params)) as CallToolResult;
+    if (!caller) throw new RestRequestRefused(takes === "exchange" ? `upstream ${via} takes a credential exchanged for the caller's access token, and this call has no access token to exchange` : `upstream ${via} takes the caller's own credential from the vault, and this call has no access token that names the caller`);
+    const credential = () => caller.token(via);
+    if (mcpUrls.has(via)) return caller.connection(via).callTool(params, credential);
+    return (await (upstreams.get(via) as CallerClient).callTool(params, credential)) as CallToolResult;
   };
 
   /** The facts for a call, the argument template of the fact config each one came from (two configs may share a name), and each lookup's full result. */
-  async function gatherFacts(tool: string, args: Record<string, unknown>, meta: Record<string, unknown>, credential?: (upstream: string) => Promise<string>): Promise<{ facts: Record<string, FactRecord>; templates: Record<string, Record<string, string>>; results: Record<string, unknown> }> {
+  async function gatherFacts(tool: string, args: Record<string, unknown>, meta: Record<string, unknown>, caller?: CallerCredential): Promise<{ facts: Record<string, FactRecord>; templates: Record<string, Record<string, string>>; results: Record<string, unknown> }> {
     // null-prototype, so a fact named __proto__ or constructor is a fact and not a prototype
     const facts: Record<string, FactRecord> = Object.create(null);
     const templates: Record<string, Record<string, string>> = Object.create(null);
@@ -591,7 +651,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // under a private rule.
       let result: CallToolResult;
       try {
-        result = await callUpstream(f.tool, fargs, meta, credential);
+        result = await callUpstream(f.tool, fargs, meta, caller);
       } catch (e) {
         throw new Error(`fact "${f.name}" lookup via ${f.tool} failed: ${String(e instanceof Error ? e.message : e)}`);
       }
@@ -695,7 +755,16 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     const agent = `${OAUTH_ID_PREFIX}${token.clientId}`;
     const problem = (at: string = new Date().toISOString()) => accessTokenProblem(token, at);
     let held: string | undefined = presented;
-    const credentials = exchanges.size ? sessionCredentials(() => held, token, exchanges) : undefined;
+    const exchanged = exchanges.size ? sessionCredentials(() => held, token, exchanges) : undefined;
+    const credential: Authority["credential"] | undefined = exchanged || vaultCredentials ? {
+      token: (upstream, note) => {
+        if (exchanges.has(upstream)) {
+          note(exchanged!.record(upstream));
+          return exchanged!.token(upstream);
+        }
+        return vaultCredentials!.token({ upstream, issuer: token.issuer, subject: token.subject }, note, () => held !== undefined);
+      },
+    } : undefined;
     const s = session({
       kind: "token",
       name: "access token",
@@ -714,7 +783,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         token: { ...token, provenance: "observed" },
       },
       context: { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } },
-      ...(credentials ? { credential: credentials } : {}),
+      ...(credential ? { credential } : {}),
     });
     return {
       ...s,
@@ -727,7 +796,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       async close() {
         held = undefined;
         // the caller's exchanged tokens end with the session
-        credentials?.clear();
+        exchanged?.clear();
         await s.close();
       },
     };
@@ -742,6 +811,18 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const ids = result._meta?.[FACTS_META_KEY];
       if (!Array.isArray(ids)) return;
       for (const id of ids) if (typeof id === "string" && !consumed.includes(id)) consumed.push(id);
+    };
+
+    /** this session's own MCP sessions with the upstreams that take the caller's credential; no two sessions share one */
+    const connections = new Map<string, McpCallerUpstream>();
+    const connectionFor = (upstream: string): McpCallerUpstream => {
+      let c = connections.get(upstream);
+      if (!c) {
+        c = mcpCallerUpstream(upstream, mcpUrls.get(upstream)!, { version: GATEWAY_VERSION, ...(options.fetch ? { fetch: options.fetch } : {}) });
+        connections.set(upstream, c);
+        liveConnections.add(c);
+      }
+      return c;
     };
 
     async function handleCall(params: CallParams): Promise<CallToolResult> {
@@ -764,11 +845,15 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       /** the upstreams this call asked for a credential of the caller's for, in place of the gateway's own, for the receipt */
       const credentials: CredentialRecord[] = [];
       const credentialOf = a.credential;
-      const credential = credentialOf && (async (upstream: string) => {
-        // recorded before the exchange, so that the receipt of a failed one names it
-        if (!credentials.some((r) => r.upstream === upstream)) credentials.push(credentialOf.record(upstream));
-        return credentialOf.token(upstream);
-      });
+      const caller: CallerCredential | undefined = credentialOf && {
+        token: (upstream) => credentialOf.token(upstream, (record) => {
+          // noted before the credential is asked for, so the receipt of a failed one names it; a later note for the upstream replaces it
+          const at = credentials.findIndex((r) => r.upstream === upstream);
+          if (at < 0) credentials.push(record);
+          else credentials[at] = record;
+        }),
+        connection: connectionFor,
+      };
 
       let facts: Record<string, FactRecord> = {};
       let factTemplates: Record<string, Record<string, string>> = {};
@@ -908,7 +993,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
         try {
-          ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta, credential));
+          ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta, caller));
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
           const context = { args, facts: factValues, ...a.context, ...(rate ? { rate: rate.counts } : {}) };
           const decisions: PolicyDecision[] = [];
@@ -1082,7 +1167,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             execution = { status: "withheld", reason: `the ${a.name} is outside its validity window before the call was forwarded`, provenance: "observed" };
           } else {
             attemptedOperation = !!operation;
-            const result = await callUpstream(tool, args, { ...upstreamMeta, [OBSERVED_META_KEY]: observed, ...(operation ? { [OPERATION_META_KEY]: { id: operation.id, idempotencyKey: operation.idempotencyKey } } : {}) }, credential);
+            const result = await callUpstream(tool, args, { ...upstreamMeta, [OBSERVED_META_KEY]: observed, ...(operation ? { [OPERATION_META_KEY]: { id: operation.id, idempotencyKey: operation.idempotencyKey } } : {}) }, caller);
             const evidence = upstreamEvidenceOf(result);
             forwarded = result;
             execution = { status: result.isError ? "failed" : "executed", result, resultDigest: digestOf(result), provenance: "observed", ...(evidence ? { upstream: evidence } : {}) };
@@ -1258,7 +1343,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       },
       handleCall,
       async close() {
-        // a session holds nothing of its own beyond what it consumed; the host owns the upstreams
+        // a session holds what it consumed, and its own MCP sessions with the upstreams that take the caller's credential; the host owns the upstreams
+        for (const c of connections.values()) {
+          liveConnections.delete(c);
+          await c.close().catch(() => undefined);
+        }
+        connections.clear();
       },
     };
   }
@@ -1350,9 +1440,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       if (outboxTimer) clearInterval(outboxTimer);
       rates?.close();
       await flushing?.catch(() => {});
+      for (const c of liveConnections) await c.close().catch(() => undefined);
+      liveConnections.clear();
       for (const c of upstreams.values()) await c.close();
       operations?.close();
     },
+    ...(vaultConsent ? { vaultConsent } : {}),
   };
 }
 

@@ -18,6 +18,7 @@ import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
 import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
+import { vaultCommand } from "./vault-cli.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
 import { bothCheckpoints, dirCheckpoints, postgresCheckpoints, type CheckpointStore } from "./checkpoints.ts";
@@ -160,6 +161,10 @@ const USAGE = `agent-custody <command>
                                                    session under it or under a grant delegated from it refuses its next call, and no new session opens for them;
                                                    at a door, an arrival carrying it, or a grant delegated from it, is claimed with grant "revoked"
   reconcile --config <gateway.json> --operation <uuid>   operator-only provider lookup; commits a receipt before closing an unknown/pending financial operation
+  vault put|connect|list|remove|rekey --config <gateway.json> [--upstream <name> --subject <sub>] [--value-env NAME] [--name "Alex Doe"] [--expires 15m] [--json]
+                                                   each user's own credential for an upstream, kept encrypted in the vault: put stores a
+                                                   token from an environment variable, connect prints a single-use link for the user's
+                                                   consent at the upstream; values are never printed
   console --config <gateway.json> [--port 8795] [--host 127.0.0.1] [--token-env CONSOLE_TOKEN | --token-file <path>] [--gateway-url <url>] [--state-dir <dir>]
                                                    the admin console for a gateway: its config and tools, a config check, receipts with a verdict each, a policy editor that
                                                    validates and replays recorded calls before it saves, grant inspection and revocation, and an audit trail of its own changes.
@@ -368,6 +373,7 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       } finally { await host.close(); }
     }
+    case "vault": return vaultCommand(rest);
     case "keygen": {
       const { values } = parseArgs({ args: rest, options: { dir: { type: "string" }, name: { type: "string" } } });
       if (!values.dir || !values.name) throw new Error("keygen needs --dir and --name");
