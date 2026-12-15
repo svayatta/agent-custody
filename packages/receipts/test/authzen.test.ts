@@ -451,6 +451,17 @@ describe("a gateway that asks an AuthZEN service", () => {
     expect(GatewayConfigSchema.safeParse({ ...bare, authzen: { ...authzen, timeoutMs: 0 } }).success).toBe(false);
   });
 
+  it("refuses a decision on the result: the service is asked about the call, and no policy file is there to decide on the result", async () => {
+    const svc = await service();
+    const fx = fixture({ url: svc.url }, (cfg) => { cfg.resultPolicy = { "customer.lookup": {} }; });
+    const refusal = "resultPolicy needs policyFile or opa: an AuthZEN service decides the call, and the gateway does not ask it about the result";
+    expect(() => loadConfig(fx.configFile)).toThrow(refusal);
+    expect((await checkConfig(fx.configFile)).filter((f) => f.level === "error").map((f) => f.message).join("\n")).toContain(refusal);
+    // an empty map names no tool, so nothing is left without a decision
+    expect(() => loadConfig(fixture({ url: svc.url }, (cfg) => { cfg.resultPolicy = {}; }).configFile)).not.toThrow();
+    expect(svc.seen).toEqual([]);
+  });
+
   it("is checked by agent-custody check without being asked: a question to the service is a decision", async () => {
     const svc = await service();
     const fx = fixture({ url: svc.url, keyFile: "keys/principal.pub" });

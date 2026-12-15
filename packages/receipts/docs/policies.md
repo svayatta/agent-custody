@@ -308,6 +308,8 @@ The context is the one a Cedar policy reads: the call's arguments, the facts the
 
 **Not asked at start.** The gateway does not probe the service when it starts, because a question to the service is a decision about a call. A call the service does not answer is denied. `agent-custody check` checks the URL, the key file, and the token variable, and does not ask the service either.
 
+**No decision on the result.** A gateway with `authzen` refuses [`resultPolicy`](#deciding-on-the-result) at start. The service is asked about the call, and the gateway does not ask it about the result, so no policy would be there to decide the second time. Decide on results with a policy file or an OPA server.
+
 **What a receipt can prove.** As with an OPA server, the receipt records what the service said, not the rules behind it. An observed decision is the gateway's account of the answer. An attested decision is the service's own statement, bound to the receipt, the tool, and the request. A reader who holds the service's logs can match `requestDigest` to the request that the service received.
 
 **What a chain's receipt cannot show.** For an allowed call under a delegation chain, the receipt evidences only the last agent's exchange. The earlier agents' answers are not in it. A gateway that set aside an earlier agent's refusal and recorded the last agent's allow would still pass `policy signature (policy key)`. Only the service's own records of the requests under the receipt's `X-Request-ID` would show the refusal. With a service that gives the same answer to the same request, this is the one way left for a gateway to set aside the service's refusal without the receipt showing it. A service whose answer to the same request can change could also be asked again until it allows, and the receipt would not show that either.
@@ -433,7 +435,7 @@ Two more rules apply to a delegated grant at the gateway:
 
 ## Deciding on the result
 
-A decision before the call cannot know what the upstream will answer: a customer lookup that returns an email the agent must not see, or an export with a field it may not hold. For a tool named in the gateway's [`resultPolicy`](../../../site/reference/gateway.md#a-decision-on-the-result), the same policy decides a second time, after the upstream answers and before the agent gets the answer, with the answer in `context.result`: `isError`, and `value`, the answer's one text item parsed as JSON when it parses, or its structured content. On a deny the agent gets an error; with `redact`, it gets the answer without the named fields, when the policy allows what is left.
+A decision before the call cannot know what the upstream will answer: a customer lookup that returns an email the agent must not see, or an export with a field it may not hold. For a tool named in the gateway's [`resultPolicy`](../../../site/reference/gateway.md#a-decision-on-the-result), the same policy decides a second time, after the upstream answers and before the agent gets the answer, with the answer in `context.result`: `isError`, and `value`, the answer's one text item parsed as JSON when it parses, or its structured content. On a deny the agent gets an error; with `redact`, it gets the answer without the named fields, when the policy allows what is left. The policy is a Cedar or Rego file or an OPA server; a gateway that asks an [AuthZEN service](#an-authzen-decision-service) refuses `resultPolicy`.
 
 ```cedar
 permit(principal, action == Action::"customer.lookup", resource);
