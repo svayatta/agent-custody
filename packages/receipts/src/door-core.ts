@@ -11,7 +11,7 @@ import { digestOf, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } f
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { decodeDelegation, delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { parseGrantHeader, GRANT_HEADER } from "./grant-header.ts";
-import { accessTokenIssuer, bearerAccessToken, createAccessTokenVerifier, OAUTH_ID_PREFIX, scopeOf, type AccessTokenCheck, type AccessTokenRecord, type AccessTokenVerifier } from "./access-token.ts";
+import { accessTokenIssuer, bearerAccessToken, bearerChallenge, createAccessTokenVerifier, OAUTH_ID_PREFIX, resourceMetadata, scopeOf, type AccessTokenCheck, type AccessTokenRecord, type AccessTokenVerifier, type ResourceMetadata } from "./access-token.ts";
 import { MAX_PASSPORT_HEADER, PASSPORT_HEADER, parsePassportHeader, passportSignedBy, verifyPassport } from "./passport.ts";
 import { canonicalRegistry, compileAdmissionLists, type AdmissionLists } from "./admission.ts";
 import type { Issuer } from "./issue.ts";
@@ -182,6 +182,8 @@ export interface RateTrackerLimits {
 
 export interface RateTracker {
   hit(source: string): { burst: number; minute: number };
+  /** the arrivals from `source` in each window now, recording none: what `hit` would return, less the arrival it records */
+  count(source: string): { burst: number; minute: number };
   /** sources kept now */
   size(): number;
   /** stops the sweep */
@@ -220,16 +222,20 @@ export function createRateTracker(now: () => number = () => performance.now(), l
   };
   const timer = limits.sweepTimer === false ? undefined : setInterval(sweep, RATE_MINUTE_MS);
   timer?.unref();
+  const keyOf = (source: string) => (source.length > maxKeyLength ? `sha256:${sha256Hex(source)}` : source);
+  const advance = (s: SourceTimes, t: number) => {
+    while (s.times[s.minuteHead]! <= t - RATE_MINUTE_MS) s.minuteHead += 1;
+    if (s.burstHead < s.minuteHead) s.burstHead = s.minuteHead;
+    while (s.times[s.burstHead]! <= t - RATE_BURST_MS) s.burstHead += 1;
+  };
   return {
     hit(source) {
-      const key = source.length > maxKeyLength ? `sha256:${sha256Hex(source)}` : source;
+      const key = keyOf(source);
       const t = clock();
       if (!timer && t - swept >= RATE_MINUTE_MS) sweep();
       const s = seen.get(key) ?? { times: [], minuteHead: 0, burstHead: 0 };
       s.times.push(t);
-      while (s.times[s.minuteHead]! <= t - RATE_MINUTE_MS) s.minuteHead += 1;
-      if (s.burstHead < s.minuteHead) s.burstHead = s.minuteHead;
-      while (s.times[s.burstHead]! <= t - RATE_BURST_MS) s.burstHead += 1;
+      advance(s, t);
       if (s.minuteHead > 64 && s.minuteHead * 2 > s.times.length) {
         s.times = s.times.slice(s.minuteHead);
         s.burstHead -= s.minuteHead;
@@ -239,6 +245,12 @@ export function createRateTracker(now: () => number = () => performance.now(), l
       seen.set(key, s);
       if (seen.size > maxSources) sweep();
       while (seen.size > maxSources) seen.delete(seen.keys().next().value!);
+      return { burst: s.times.length - s.burstHead, minute: s.times.length - s.minuteHead };
+    },
+    count(source) {
+      const s = seen.get(keyOf(source));
+      if (!s) return { burst: 0, minute: 0 };
+      advance(s, clock());
       return { burst: s.times.length - s.burstHead, minute: s.times.length - s.minuteHead };
     },
     size: () => seen.size,
@@ -658,8 +670,8 @@ export interface DoorDecision {
   relay?: string;
   /** the body, or null when it passed `maxBodyBytes` */
   body: Buffer | null;
-  /** set when the door refuses the arrival: what the receipt records, and the status the arrival is answered */
-  refused?: { execution: Execution; status: number };
+  /** set when the door refuses the arrival: what the receipt records, the status the arrival is answered, and with `oauth` the `WWW-Authenticate` of a denial that a token could change */
+  refused?: { execution: Execution; status: number; challenge?: string };
   head: ReceiptHead;
   authorization?: AuthorizationBundle;
 }
@@ -701,6 +713,8 @@ export interface DoorCore {
   mark(d: DoorDecision, logPending: boolean): Record<string, string>;
   /** the answer to an arrival the door refused */
   refusal(d: DoorDecision, logPending: boolean): DoorAnswer;
+  /** with `oauth`: the RFC 9728 metadata, which the runtime serves at `path` to anyone, without deciding or receipting; null without `oauth` */
+  resourceMetadata(): { url: string; path: string; metadata: ResourceMetadata } | null;
   /** the answer when the receipt could not be written: what happened, so that nobody retries a refund that went through */
   unrecorded(d: DoorDecision, execution: Execution, notSent: boolean): DoorAnswer;
   flushOutbox(): Promise<FlushResult>;
@@ -713,6 +727,19 @@ export interface DoorCore {
 /** A JSON answer the door gives itself, with the headers every such answer carries. */
 export const jsonAnswer = (status: number, headers: Record<string, string>, body: unknown): DoorAnswer => ({ status, headers: { "content-type": "application/json", "cache-control": "no-store", ...headers }, body: JSON.stringify(body) });
 const json = jsonAnswer;
+
+/**
+ * The OAuth challenge on a policy refusal at a door with `oauth` (RFC 6750, RFC 9728): 401 for an arrival that sent no
+ * credential, and for a token from the configured issuer that failed its check; 403 with `insufficient_scope` for a
+ * token without the route's scope. A credential that was sent and could not be used (a grant, any other `Authorization`,
+ * a signature, a passport, a challenge token) keeps its plain 403. A name declared in a header is no credential.
+ */
+function tokenChallenge(a: Arrival, headers: IncomingHttpHeaders, scope: string, metadataUrl: string): { status: 401 | 403; header: string } | undefined {
+  if (a.token === "invalid") return { status: 401, header: bearerChallenge(metadataUrl, "invalid_token") };
+  if (a.token === "out-of-scope") return { status: 403, header: bearerChallenge(metadataUrl, "insufficient_scope", scope) };
+  const nothing = headers.authorization === undefined && headers[GRANT_HEADER] === undefined && a.signature === "absent" && a.passport === undefined && (a.challenge === undefined || a.challenge.outcome === "absent");
+  return nothing ? { status: 401, header: bearerChallenge(metadataUrl) } : undefined;
+}
 
 /** What the door core needs from where it runs. The Node door reads its files and environment; a Worker reads its bindings. */
 export interface DoorIO {
@@ -784,6 +811,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const bearer = cfg.oauth ? bearerAccessToken(authorization) : null;
     return bearer !== null && accessTokenIssuer(bearer) === cfg.oauth!.issuer ? bearer : null;
   };
+  // a token's scopes name routes: those of the config, and the unmatched route
+  const discovery = cfg.oauth ? resourceMetadata(cfg.oauth, [...cfg.routes.map((r) => r.name), cfg.unmatchedRoute]) : null;
   const partner = cfg.partner ? createPartnerEngine(cfg.partner, f) : undefined;
 
   // The policy, re-read on every arrival, as the gateway does; a text that does not parse is refused and the policy in
@@ -985,7 +1014,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     if (unreadBody && cfg.mode === "observe") console.error(`agent-custody door (observe mode): the policy reads the body, and ${unreadBody}; not enforced, receipt ${receiptId}`);
 
     if (!forward) {
-      decision.refused = { status: 403, execution: { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" } };
+      const asked = discovery ? tokenChallenge(arrival, req.headers, scopeOf(route, cfg.oauth!.scopePrefix), discovery.url) : undefined;
+      decision.refused = { status: asked?.status ?? 403, ...(asked ? { challenge: asked.header } : {}), execution: { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" } };
     } else if (partnerRefusal && cfg.mode !== "observe") {
       decision.refused = { status: 503, execution: { status: "withheld", reason: `not relayed: ${partnerRefusal}`, provenance: "observed" } };
     } else if ("problem" in norm) {
@@ -1058,9 +1088,10 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     refusal(d, logPending) {
       const execution = d.refused!.execution as { status: "denied" | "withheld"; reason: string };
       // A refused arrival that could have passed a challenge is told how: the provider, the public site key, and the header
-      if (execution.status === "denied") return json(403, mark(d, logPending), { error: "refused by the door's policy", reason: execution.reason, receipt: d.receiptId, ...(cfg.challenge && d.arrival.challenge?.outcome !== "passed" ? { challenge: { provider: cfg.challenge.provider, siteKey: cfg.challenge.siteKey, header: cfg.challenge.header } } : {}) });
+      if (execution.status === "denied") return json(d.refused!.status, { ...mark(d, logPending), ...(d.refused!.challenge ? { "www-authenticate": d.refused!.challenge } : {}) }, { error: "refused by the door's policy", reason: execution.reason, receipt: d.receiptId, ...(cfg.challenge && d.arrival.challenge?.outcome !== "passed" ? { challenge: { provider: cfg.challenge.provider, siteKey: cfg.challenge.siteKey, header: cfg.challenge.header } } : {}) });
       return json(d.refused!.status, mark(d, logPending), { error: "not relayed", reason: execution.reason, receipt: d.receiptId });
     },
+    resourceMetadata: () => discovery,
     unrecorded(d, execution, notSent) {
       // The decision was carried out and the receipt of it could not be written. The client is told what happened
       // rather than "not relayed", which would invite a retry of a refund that went through.

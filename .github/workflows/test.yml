@@ -119,6 +119,46 @@ jobs:
           echo "databases made by the tests: $n"
           test "$n" -ge 19
 
+  # The S3 store (packages/receipts/src/aws.ts) against MinIO, which checks each request's signature itself: the
+  # stand-in in test/aws-stand-in.ts re-signs with the same signer, so it cannot find a fault in it. MinIO no longer
+  # serves its own image to anonymous pulls, so the image is Bitnami's build of MinIO RELEASE.2025-07-23T15-54-02Z, which
+  # answers a write with `If-None-Match: *` to a key that is there with 412. This job is not a required check.
+  minio:
+    runs-on: ubuntu-latest
+    services:
+      minio:
+        image: bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20
+        env:
+          MINIO_ROOT_USER: agent-custody
+          MINIO_ROOT_PASSWORD: agent-custody-test
+        ports:
+          - 9000:9000
+    env:
+      TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      TEST_S3_ACCESS_KEY: agent-custody
+      TEST_S3_SECRET_KEY: agent-custody-test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.2
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - run: bun install --frozen-lockfile
+      - name: MinIO is up
+        run: |
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:9000/minio/health/live && exit 0; sleep 2; done
+          exit 1
+      - name: the S3 store on MinIO
+        working-directory: packages/receipts
+        run: bunx vitest run test/s3-minio.test.ts --reporter=default --reporter=json --outputFile=minio.json
+      # the file skips without TEST_S3_ENDPOINT, and a skip passes: every test must have run
+      - name: the tests used the server
+        working-directory: packages/receipts
+        run: |
+          node -e 'const r = require("./minio.json"); console.log(`passed ${r.numPassedTests}, skipped ${r.numPendingTests}`); process.exit(r.numPassedTests === 5 && r.numPendingTests === 0 ? 0 : 1)'
+
   # Measures test coverage and writes it to the job summary, with the full HTML reports as an artifact. It is a
   # separate job, not part of the required `test` check, so instrumentation never slows or flakes a merge.
   coverage:

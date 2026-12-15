@@ -6,9 +6,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import type { ResourceMetadata } from "./access-token.ts";
 import { loadDoorConfig, type DoorConfig } from "./config.ts";
 import { digestOf } from "./crypto.ts";
-import { CLASS_HEADER, RECEIPT_HEADER, createDoorCore, readBody, readStream, sendAnswer, type Arrival, type DoorAnswer, type DoorCore, type DoorDecision, type DoorOptions, type DoorRequest } from "./door.ts";
+import { CLASS_HEADER, RECEIPT_HEADER, createDoorCore, jsonAnswer, readBody, readStream, sendAnswer, type Arrival, type DoorAnswer, type DoorCore, type DoorDecision, type DoorOptions, type DoorRequest } from "./door.ts";
 import { FORM_SCRIPT_PATH, formScript } from "./door-form.ts";
 import type { FlushResult } from "./issue.ts";
 
@@ -40,6 +41,8 @@ export interface InProcessDoor {
   refusedReceipts(): number;
   /** the form protector script for the config's challenge, or null without one; the middleware serves it at FORM_SCRIPT_PATH */
   formScript(): string | null;
+  /** with `oauth`, the RFC 9728 metadata and the path it belongs at, or null without; the middleware serves it there */
+  resourceMetadata(): { url: string; path: string; metadata: ResourceMetadata } | null;
   close(): void;
 }
 
@@ -144,14 +147,16 @@ export function door(config: string | DoorConfig, options: DoorAppOptions = {}):
   const core = createDoorCore(cfg, { ...options, autoFlush: options.autoFlush ?? true }, MIDDLEWARE_FRAMEWORK);
 
   const script = cfg.challenge ? formScript(cfg.challenge, !!cfg.behaviour) : null;
+  const discovery = core.resourceMetadata();
 
   const middleware = (req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void): void => {
-    // the script is public and the same for every arrival: served, not decided or receipted
+    // the script and the metadata are public and the same for every arrival: served, not decided or receipted
     if (script && req.method === "GET" && (req.url ?? "").split("?")[0] === FORM_SCRIPT_PATH) {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" });
       res.end(script);
       return;
     }
+    if (discovery && req.method === "GET" && (req.url ?? "").split("?")[0] === discovery.path) return sendAnswer(res, jsonAnswer(200, {}, discovery.metadata));
     if (!core.admit()) {
       req.resume();
       return sendAnswer(res, core.busy());
@@ -270,6 +275,7 @@ export function door(config: string | DoorConfig, options: DoorAppOptions = {}):
     pendingReceipts: core.pendingReceipts,
     refusedReceipts: core.refusedReceipts,
     formScript: () => script,
+    resourceMetadata: () => discovery,
     close: core.close,
   });
 }

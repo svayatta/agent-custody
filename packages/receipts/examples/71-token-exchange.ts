@@ -1,5 +1,5 @@
 // Aspect: a credential per user for a REST upstream, by OAuth token exchange (RFC 8693). Source: src/token-exchange.ts, src/rest.ts, src/gateway.ts
-// Run:    node examples/66-token-exchange.ts
+// Run:    node examples/71-token-exchange.ts
 //
 // A stand-in authorisation server mints access tokens for two users' agents, and exchanges one for a token whose
 // audience is a CRM API. The gateway names the server in `oauth`, and gives the CRM upstream `credential.exchange`:
@@ -28,7 +28,7 @@ const CRM = "https://crm.example/api";
 process.env.EXAMPLE_EXCHANGE_SECRET = randomBytes(16).toString("hex");
 const as = await startIssuer(AUDIENCE, { client: { id: "agent-gateway", secret: process.env.EXAMPLE_EXCHANGE_SECRET } });
 const crm = await startTokenApi(as.issuer, CRM);
-const dir = out("66-token-exchange");
+const dir = out("71-token-exchange");
 const predicate = (b: ReceiptBundle) => (JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement).predicate;
 
 step(1, "the CRM upstream takes each caller's own credential, by exchange at the oauth issuer's token endpoint");

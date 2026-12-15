@@ -6,6 +6,7 @@
 // holds the token. The tokens come from a stand-in authorisation server on a loopback port with keys of its own.
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { inspect } from "node:util";
@@ -276,6 +277,42 @@ describe("an access token at the HTTP gateway", () => {
     }
   });
 
+  it("checks the Origin and the Host before it reads the token: a refused request never reaches the issuer", async () => {
+    const fresh = await startIssuer(AUDIENCE);
+    const other = await hostWith("origin-host", (c) => { c.oauth = { issuer: fresh.issuer, audience: AUDIENCE }; });
+    const served = await serveHttp(other, { port: 0, idleMs: 60_000, log: () => {}, allowedOrigins: ["https://app.example.com"] });
+    // fetch cannot set the Host
+    const send = (headers: Record<string, string>) => new Promise<{ status: number; text: string }>((done, fail) => {
+      const u = new URL(served.url);
+      const req = httpRequest({ host: u.hostname, port: u.port, path: u.pathname, method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers } }, (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => done({ status: res.statusCode!, text }));
+      });
+      req.on("error", fail);
+      req.end(JSON.stringify(initialize));
+    });
+    try {
+      const token = fresh.mint({ scope: "customer.lookup" });
+      const badOrigin = await send({ ...bearer(token), origin: "https://evil.example" });
+      expect(badOrigin.status).toBe(403);
+      expect(badOrigin.text).toMatch(/the origin https:\/\/evil\.example may not use this gateway/);
+      const badHost = await send({ ...bearer(token), host: "rebound.example" });
+      expect(badHost.status).toBe(403);
+      expect(badHost.text).toMatch(/the Host rebound\.example is not a name of this gateway/);
+      for (const r of [badOrigin, badHost]) expect(r.text).not.toContain(secretOf(token));
+      expect(fresh.requests).toEqual([]);
+      // the same token from the allowed origin is checked, and admitted
+      expect((await send({ ...bearer(token), origin: "https://app.example.com" })).status).toBe(200);
+      expect(fresh.requests.length).toBeGreaterThan(0);
+      expect(served.sessions().map((x) => x.agent)).toEqual(["oauth:support-agent"]);
+    } finally {
+      await served.close();
+      await other.close();
+      await fresh.close();
+    }
+  });
+
   it("refuses a tool outside the token's scopes, and the refusal's receipt verifies", async () => {
     const client = await connect(bearer(as.mint({ scope: "customer.lookup" })));
     try {
@@ -310,7 +347,9 @@ describe("an access token at the HTTP gateway", () => {
     try {
       vi.setSystemTime(Date.now() + 3601_000);
       const res = await post(running.url, { "mcp-session-id": sid }, { jsonrpc: "2.0", id: 2, method: "tools/list" });
-      expect(res.status).toBe(403);
+      // an expired token is challenged, so that the client fetches a current one (RFC 6750 invalid_token)
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toBe('Bearer error="invalid_token", resource_metadata="https://tools.example/.well-known/oauth-protected-resource/mcp"');
       expect(await res.json()).toMatchObject({ error: { message: "the access token for this session has expired; initialize again with a current token" } });
       expect(running.sessions().map((s) => s.id)).not.toContain(sid);
     } finally {
@@ -533,9 +572,10 @@ describe("an access token at the door", () => {
   });
 
   it("a token out of scope for the route, or expired, is a claim: the refund is refused and the receipt verifies without a token", async () => {
-    for (const [token, outcome] of [[as.mint({ scope: "api" }), "out-of-scope"], [as.mint({ scope: "refund", claims: { exp: seconds() - 120 } }), "invalid"]] as const) {
+    // a token without the route's scope is 403 insufficient_scope; an expired one is challenged with 401 invalid_token
+    for (const [token, outcome, status] of [[as.mint({ scope: "api" }), "out-of-scope", 403], [as.mint({ scope: "refund", claims: { exp: seconds() - 120 } }), "invalid", 401]] as const) {
       const res = await refund({ authorization: `Bearer ${token}` });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(status);
       expect(res.headers.get(CLASS_HEADER)).toBe("claimed");
       const bundle = await receiptOf(res);
       expect(arrivalOf(bundle)).toMatchObject({ class: "claimed", token: outcome });

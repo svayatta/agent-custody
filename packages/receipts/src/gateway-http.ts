@@ -6,17 +6,24 @@
 // authenticate a connection, and a grant that is expired, revoked by time, or signed by a stranger gets 403 with the
 // reason in the body. (Not 401: the MCP client transport treats 401 as an OAuth challenge and hides the body.)
 // With `oauth` in the config, a connection may present a JWT access token from that authorisation server instead,
-// and the session is the token's: its client is the agent, its subject the principal, its scopes the tools.
+// and the session is the token's: its client is the agent, its subject the principal, its scopes the tools. The
+// gateway then publishes RFC 9728 metadata for its resource, and a first request with no credential, or with a token
+// that fails its check, gets 401 with a challenge that points there, so that an MCP client can fetch a token itself.
 // Bind to loopback or put TLS in front; the transport itself is plain HTTP.
+// Against DNS rebinding, a request to the MCP endpoint is refused before its session or its grant is looked at when it
+// carries an Origin that is not allowed or, where the Host is checked, a Host that is not one of the gateway's names.
+// /health is not checked, because health probes reach the gateway by an address that no list names.
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
+import { inRange } from "./addresses.ts";
+import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
-import { bearerAccessToken, OAUTH_ID_PREFIX } from "./access-token.ts";
+import { normalizeAuthority } from "./web-bot-auth.ts";
+import { accessTokenIssuer, bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 
@@ -29,6 +36,16 @@ export interface HttpGatewayOptions {
   idleMs?: number;
   /** where session events are reported; default stderr */
   log?: (message: string) => void;
+  /**
+   * The origins of the browser pages the gateway serves, each `scheme://host[:port]`. A request with any other Origin
+   * header gets 403, and with none listed so does every request that has one. A request without Origin is served.
+   */
+  allowedOrigins?: string[];
+  /**
+   * The Host values the gateway serves, each `host` or `host:port`, checked on any bind once set. Unset, the Host is
+   * checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the bound port are served.
+   */
+  allowedHosts?: string[];
 }
 
 export interface RunningHttpGateway {
@@ -56,12 +73,28 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   const idleMs = opts.idleMs ?? 30 * 60_000;
   const log = opts.log ?? ((m) => console.error(m));
   const sessions = new Map<string, Session>();
+  const origins = new Set((opts.allowedOrigins ?? []).map((o) => new URL(o).origin));
+  // undefined while the Host is not checked; set once the bound address is known
+  let hosts: Set<string> | undefined;
 
-  const json = (res: ServerResponse, status: number, body: unknown) => {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  const originAllowed = (origin: string) => {
+    const o = origin.toLowerCase();
+    // only a serialised origin, as browsers send it: no path, query, fragment, or default port
+    return URL.canParse(o) && new URL(o).origin === o && origins.has(o);
+  };
+  /** why a request's Host is refused, or null when the Host is a name of this gateway or is not checked */
+  const hostRefusal = (name: string | undefined) =>
+    hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config` : null;
+  const oauth = host.oauth;
+  const discovery = oauth ? resourceMetadata(oauth, []) : undefined;
+
+  const json = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
     res.end(JSON.stringify(body));
   };
-  const rpcError = (res: ServerResponse, status: number, message: string) => json(res, status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null });
+  const rpcError = (res: ServerResponse, status: number, message: string, headers?: Record<string, string>) => json(res, status, { jsonrpc: "2.0", error: { code: -32000, message }, id: null }, headers);
+  /** 401 with the challenge an MCP client follows to the metadata, and from there to the authorisation server */
+  const challenge = (res: ServerResponse, url: string, message: string, error?: "invalid_token") => rpcError(res, 401, message, { "www-authenticate": bearerChallenge(url, error) });
 
   const readBody = async (req: IncomingMessage): Promise<unknown> => {
     let text = "";
@@ -84,13 +117,21 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> => {
     const envelope = parseGrantHeader(req);
     const token = envelope || !host.oauth ? null : bearerAccessToken(req.headers.authorization);
-    if (!envelope && !token) return rpcError(res, 403, `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`);
+    if (!envelope && !token) {
+      const required = `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`;
+      // only a request that sent no credential is challenged; one that sent something unusable is told so
+      const nothing = req.headers.authorization === undefined && req.headers[GRANT_HEADER] === undefined;
+      return discovery && nothing ? challenge(res, discovery.url, required) : rpcError(res, 403, required);
+    }
     let gateway: Gateway | TokenGateway;
     try {
       gateway = envelope ? host.open(envelope) : await host.openToken(token!);
     } catch (e) {
       // the answer says what was refused; why an authorisation server could not be used goes to the operator's log only
       if (e instanceof Error && typeof e.cause === "string") log(`agent-custody gateway: ${e.message}: ${e.cause}`);
+      // a token from the configured issuer that failed its check is challenged, so that the client fetches another; a token
+      // from anywhere else, or one refused because the authorisation server could not be read, is not
+      if (discovery && e instanceof AccessTokenRejected && e.outcome === "invalid" && token !== null && accessTokenIssuer(token) === host.oauth?.issuer) return challenge(res, discovery.url, e.message, "invalid_token");
       return rpcError(res, 403, e instanceof Error ? e.message : String(e));
     }
     const transport = new StreamableHTTPServerTransport({
@@ -113,8 +154,17 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : null; // URL.parse needs Node 22.1
     if (!url) return json(res, 400, { error: "the request target is not a path" });
     if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { ok: true, sessions: sessions.size, keyid: host.keyid, pendingReceipts: host.pendingReceipts(), refusedReceipts: host.refusedReceipts() });
+    if (oauth && discovery && req.method === "GET" && url.pathname === discovery.path) {
+      // a page on another origin may read the metadata, so its Origin is not checked; its Host is, against DNS rebinding
+      const refused = hostRefusal(req.headers.host);
+      return refused ? json(res, 403, { error: refused }) : json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
+    }
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {
+      const origin = req.headers.origin;
+      if (origin !== undefined && !originAllowed(origin)) return rpcError(res, 403, `the origin ${origin} may not use this gateway: a browser client's origin must be in allowedOrigins in the gateway config`);
+      const refused = hostRefusal(req.headers.host);
+      if (refused) return rpcError(res, 403, refused);
       const sid = req.headers["mcp-session-id"];
       const existing = typeof sid === "string" ? sessions.get(sid) : undefined;
       if (existing) {
@@ -122,7 +172,9 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
         const problem = existing.gateway.problem();
         if (problem) {
           await closeSession(sid as string, `grant ${problem}`);
-          return rpcError(res, 403, existing.gateway.kind === "token" ? `the access token for this session ${problem}; initialize again with a current token` : `the grant for this session ${problem}; initialize again with a current grant`);
+          if (existing.gateway.kind !== "token") return rpcError(res, 403, `the grant for this session ${problem}; initialize again with a current grant`);
+          const expired = `the access token for this session ${problem}; initialize again with a current token`;
+          return discovery ? challenge(res, discovery.url, expired, "invalid_token") : rpcError(res, 403, expired);
         }
         existing.lastSeen = Date.now();
         const body = req.method === "POST" ? await readBody(req) : undefined;
@@ -160,7 +212,13 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   reaper.unref?.();
 
   await new Promise<void>((resolve) => server.listen(opts.port, bind, resolve));
-  const { port } = server.address() as AddressInfo;
+  const { address, port } = server.address() as AddressInfo;
+  // on any other bind a container or a proxy reaches the gateway under names it cannot know, so only allowedHosts is checked there
+  const loopback = inRange(address, "127.0.0.0/8") || inRange(address, "::1");
+  if (loopback || opts.allowedHosts) {
+    const local = loopback ? ["127.0.0.1", "localhost", "[::1]", address.includes(":") ? `[${address}]` : address].map((h) => `${h}:${port}`) : [];
+    hosts = new Set([...local, ...(opts.allowedHosts ?? [])].map(normalizeAuthority));
+  }
   return {
     url: `http://${bind}:${port}${path}`,
     sessions: () => [...sessions.entries()].map(([id, s]) => ({ id, agent: s.gateway.agentId, principal: authority(s.gateway).principal, since: s.since })),

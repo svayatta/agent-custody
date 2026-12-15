@@ -63,8 +63,8 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
   const view = <P extends AuthorizationPredicate>(predicate: P, ctx?: CaptureContext, prior?: PrivateView<AuthorizationPredicate>) => privateView(predicate, effectiveRule(opts.capture?.rules, predicate.tool.name, ctx?.unknownTool), opts.capture?.key, ctx, prior);
   /** the salts directory, checked before anything is signed or appended, so that a problem with it costs no leaf in the log */
   const saltsDir = join(receiptsDir, SALTS_DIR);
-  const ensureSaltsDir = () => {
-    if (!opts.capture?.rules) return;
+  const ensureSaltsDir = (view?: PrivateView<AuthorizationPredicate>) => {
+    if (!opts.capture?.rules && !Object.keys(view?.salts ?? {}).length) return;
     // mkdir's mode applies only to a directory it creates: one that was there keeps its own, so it is set after
     mkdirSync(saltsDir, { recursive: true, mode: 0o700 });
     // the directory is the issuer's own: a link left at that name would carry every salt elsewhere
@@ -227,6 +227,8 @@ export function createIssuer(key: KeyPair, receiptsDir: string, log: string | Lo
       // the authorization's view stays until the log has taken the receipt: a producer that retries after a refusal gets the same commitments and salts
       const prior = committed.get(predicate.receiptId)?.view ?? (predicate.authorization ? committedView(predicate.authorization.envelope, predicate.receiptId, "the receipt's authorization") : committedOnDisk(predicate.receiptId));
       const candidate = view(predicate, ctx, prior);
+      // a result the policy kept from the agent is withheld with no capture rule too
+      ensureSaltsDir(candidate);
       // A durable producer may retain the first signed view, salts included, before any append. Concurrent and
       // restarted issuers then commit exactly those bytes rather than re-salting the same logical receipt.
       const prepared = retainPrepared ? retainPrepared({ envelope: dsseSign(RECEIPT_TYPE, buildStatement(candidate.predicate), key), view: candidate }) : { envelope: dsseSign(RECEIPT_TYPE, buildStatement(candidate.predicate), key), view: candidate };

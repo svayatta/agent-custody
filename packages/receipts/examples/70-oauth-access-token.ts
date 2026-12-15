@@ -1,5 +1,5 @@
 // Aspect: an OAuth access token in place of a grant, at the gateway over HTTP and at the door. Source: src/access-token.ts, src/gateway.ts, src/gateway-http.ts, src/door-core.ts
-// Run:    node examples/66-oauth-access-token.ts
+// Run:    node examples/70-oauth-access-token.ts
 //
 // A stand-in authorisation server on a loopback port publishes its metadata (RFC 8414) and its keys, and mints JWT
 // access tokens (RFC 9068) for the user user_456 and the client support-agent. The gateway and the door name it in
@@ -25,7 +25,7 @@ import { out, step } from "./_out.ts";
 
 const AUDIENCE = "https://tools.example/mcp";
 const as = await startIssuer(AUDIENCE);
-const dir = out("66-oauth-access-token");
+const dir = out("70-oauth-access-token");
 const read = (receiptsDir: string, id: string) => JSON.parse(readFileSync(`${receiptsDir}/${id}.json`, "utf8")) as ReceiptBundle;
 const predicate = (b: ReceiptBundle) => (JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement).predicate;
 
@@ -62,7 +62,7 @@ await client.close();
 await gateway.close();
 await host.close();
 
-step(4, "at the door: a token whose scope tools:refund names the refund route is verified; an expired one is a claim");
+step(4, "at the door: a token whose scope tools:refund names the refund route is verified; an expired one is a claim, refused with 401 invalid_token");
 const origin = await startOrigin();
 const dfx = buildDoorFixture(`${dir}/door`, origin.url, { oauth });
 const doorHost = await createDoorHost(loadDoorConfig(dfx.configFile));
@@ -86,7 +86,7 @@ await as.close();
 
 if (tools.join() !== "customer.lookup" || calls[0]!.status !== "executed" || calls[1]!.status !== "denied" || !calls.every((c) => c.verified) ||
   first.principal.id !== "oauth:user_456" || first.agent.id !== "oauth:support-agent" || first.principal.provenance !== "observed" || first.token?.subject !== "user_456" || JSON.stringify(calls).includes(token) ||
-  arrivals[0]!.status !== 200 || arrivals[0]!.arrival.token !== "verified" || arrivals[1]!.status !== 403 || arrivals[1]!.arrival.token !== "invalid" || !arrivals.every((a) => a.verified) || relayed !== 0) {
+  arrivals[0]!.status !== 200 || arrivals[0]!.arrival.token !== "verified" || arrivals[1]!.status !== 401 || arrivals[1]!.arrival.token !== "invalid" || !arrivals.every((a) => a.verified) || relayed !== 0) {
   throw new Error("the access token did not behave as described");
 }
 console.log("\nOK");

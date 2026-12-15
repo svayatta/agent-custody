@@ -61,7 +61,7 @@ Then:
 | the door | the middleware |
 | --- | --- |
 | 200 with `X-Agent-Custody-Receipt` | runs your code. The request has the door's `X-Agent-Custody-Receipt` and `X-Agent-Custody-Class` in place of any the client sent, and no `X-Agent-Custody-Grant` or `X-Agent-Custody-Agent`, and no header that the door names in `X-Envoy-Auth-Headers-To-Remove` (a grant in `Authorization`, the passport, the challenge token, the form report). The response gets the receipt and class headers, and `X-Agent-Custody-Log-Pending` when the door sent it |
-| any other status: 403 refused, 400, 503 when the log would not commit a POST, 500 | answers with the door's status, body, `Content-Type`, `Retry-After`, and receipt headers. Your code does not run |
+| any other status: 403 refused, 400, 503 when the log would not commit a POST, 500, and with `oauth` in the door config the 401 or 403 of [the OAuth challenge](door.md#how-an-agent-finds-the-authorisation-server) | answers with the door's status, body, `Content-Type`, `Retry-After`, and receipt headers. Your code does not run. The door's `WWW-Authenticate` is not passed on, so an OAuth client cannot follow the challenge through these middlewares |
 | cannot be reached, no answer within the timeout (5 seconds by default), or a 200 without a receipt | answers 503 `{"error": "not passed on: ..."}`. Your code does not run, and there is no receipt: nothing was decided |
 
 The request body stays where it is: the door never reads it, and your code reads it as it would without the middleware.

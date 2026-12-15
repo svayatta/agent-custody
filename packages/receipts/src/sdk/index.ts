@@ -5,6 +5,7 @@ import { captureKeyFrom } from "../capture.ts";
 import { readFileSync } from "node:fs";
 import type { SdkConfig } from "../config.ts";
 import { canonicalize, digestOf, loadPrivateKey, sha256Hex } from "../crypto.ts";
+import { denies } from "../denies.ts";
 import { createIssuer } from "../issue.ts";
 import { openExporter } from "../otel.ts";
 import { openLog, type LogSink } from "../log-sink.ts";
@@ -41,10 +42,7 @@ export interface SdkIssuer {
   wrap<A extends Record<string, unknown>, R>(tool: string, fn: (args: A) => R | Promise<R>, meta?: Omit<ToolEvent, "tool" | "args">): (args: A) => Promise<R>;
 }
 
-/** True when a decision is a deny that must be enforced: a deny made in observe mode (`enforced: false`) is recorded, not acted on. */
-export function denies(policy: PolicyDecision | null | undefined): policy is PolicyDecision & { decision: "deny" } {
-  return !!policy && policy.decision === "deny" && policy.enforced !== false;
-}
+export { denies };
 
 export class PolicyDeniedError extends Error {
   readonly tool: string;

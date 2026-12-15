@@ -10,6 +10,7 @@ const principalPem = ref("");
 const approvalPem = ref("");
 const logPem = ref("");
 const upstreamPem = ref("");
+const policyPem = ref("");
 const stripeSecret = ref("");
 const githubSecret = ref("");
 const logText = ref("");
@@ -38,7 +39,7 @@ const failed = computed(() => (result.value ? result.value.checks.filter((c) => 
 // drops its result, so an old verdict never sits beside new input. The watcher is synchronous, so the version moves
 // before a verify started in the same tick reads it.
 let inputVersion = 0;
-watch([bundleText, issuerPem, principalPem, approvalPem, logPem, upstreamPem, stripeSecret, githubSecret, logText], () => {
+watch([bundleText, issuerPem, principalPem, approvalPem, logPem, upstreamPem, policyPem, stripeSecret, githubSecret, logText], () => {
   inputVersion++;
   result.value = null;
   report.value = "";
@@ -62,10 +63,11 @@ function load(c: any) {
   approvalPem.value = pem(c.approvalKeys ?? []);
   logPem.value = pem(c.logKeys);
   upstreamPem.value = pem(c.upstreamKeys ?? []);
+  policyPem.value = pem(c.policyKeys ?? []);
   stripeSecret.value = c.providerSecrets?.stripe ?? "";
   githubSecret.value = c.providerSecrets?.github ?? "";
   logText.value = c.log ? (c.log as string[]).map((l) => JSON.stringify(l)).join("\n") : "";
-  optionalOpen.value = [principalPem.value, approvalPem.value, logPem.value, upstreamPem.value, stripeSecret.value, githubSecret.value, logText.value].some((v) => v.trim() !== "");
+  optionalOpen.value = [principalPem.value, approvalPem.value, logPem.value, upstreamPem.value, policyPem.value, stripeSecret.value, githubSecret.value, logText.value].some((v) => v.trim() !== "");
   report.value = "";
   result.value = null;
   error.value = "";
@@ -122,7 +124,7 @@ async function verify() {
     const issuerKeys = await keys(issuerPem.value);
     if (issuerKeys.length === 0) throw new Error("at least one issuer public key (SPKI PEM) is required");
     const logLeaves = logText.value.trim() ? logText.value.trim().split("\n").map((l) => JSON.parse(l) as string) : undefined;
-    const r = await verifyBundle(bundle, { issuerKeys, principalKeys: await keys(principalPem.value), approvalKeys: await keys(approvalPem.value), logKeys: await keys(logPem.value), upstreamKeys: await keys(upstreamPem.value), ...(stripeSecret.value || githubSecret.value ? { providerSecrets: { ...(stripeSecret.value ? { stripe: stripeSecret.value } : {}), ...(githubSecret.value ? { github: githubSecret.value } : {}) } } : {}), ...(logLeaves ? { logLeaves } : {}) });
+    const r = await verifyBundle(bundle, { issuerKeys, principalKeys: await keys(principalPem.value), approvalKeys: await keys(approvalPem.value), logKeys: await keys(logPem.value), upstreamKeys: await keys(upstreamPem.value), policyKeys: await keys(policyPem.value), ...(stripeSecret.value || githubSecret.value ? { providerSecrets: { ...(stripeSecret.value ? { stripe: stripeSecret.value } : {}), ...(githubSecret.value ? { github: githubSecret.value } : {}) } } : {}), ...(logLeaves ? { logLeaves } : {}) });
     if (version !== inputVersion) return; // the input changed while this ran: its verdict is for input no longer shown
     result.value = r;
     report.value = formatReport(r);
@@ -158,6 +160,7 @@ async function verify() {
         <div><label for="vf-approval">Approver public keys, for approved actions</label><textarea id="vf-approval" v-model="approvalPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-log">Log public keys, for receipts in a remote log</label><textarea id="vf-log" v-model="logPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-upstream">Upstream public keys, when the tool signed its result</label><textarea id="vf-upstream" v-model="upstreamPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
+        <div><label for="vf-policy">Decision service public keys, when an AuthZEN service signed the decision</label><textarea id="vf-policy" v-model="policyPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-stripe">Stripe webhook signing secret, when a Stripe event is attached (stays in your browser)</label><input id="vf-stripe" v-model="stripeSecret" type="password" autocomplete="off" placeholder="whsec_…" /></div>
         <div><label for="vf-github">GitHub webhook secret, when a GitHub delivery is attached (stays in your browser)</label><input id="vf-github" v-model="githubSecret" type="password" autocomplete="off" /></div>
         <div class="wide"><label for="vf-logcopy">A copy of the log (<code>log.jsonl</code>, one JSON string per line)</label><textarea id="vf-logcopy" v-model="logText" rows="4" spellcheck="false" placeholder='"eyJ..."'></textarea></div>
