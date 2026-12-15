@@ -161,7 +161,7 @@ const USAGE = `agent-custody <command>
                                                    session under it or under a grant delegated from it refuses its next call, and no new session opens for them;
                                                    at a door, an arrival carrying it, or a grant delegated from it, is claimed with grant "revoked"
   reconcile --config <gateway.json> --operation <uuid>   operator-only provider lookup; commits a receipt before closing an unknown/pending financial operation
-  vault put|connect|list|remove|rekey --config <gateway.json> [--upstream <name> --subject <sub>] [--value-env NAME] [--expires 15m] [--json]
+  vault put|connect|list|remove|rekey --config <gateway.json> [--upstream <name> --subject <sub>] [--value-env NAME] [--name "Alex Doe"] [--expires 15m] [--json]
                                                    each user's own credential for an upstream, kept encrypted in the vault: put stores a
                                                    token from an environment variable, connect prints a single-use link for the user's
                                                    consent at the upstream; values are never printed

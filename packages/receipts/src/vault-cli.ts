@@ -29,7 +29,8 @@ function linkSeconds(text: string): number {
 
 function linkName(text: string): string {
   if ([...text].length > MAX_NAME_LENGTH) throw new Error(`--name is at most ${MAX_NAME_LENGTH} characters`);
-  if (!text.trim() || /[\p{C}\p{Zl}\p{Zp}]/u.test(text)) throw new Error("--name is not empty and has no control characters");
+  // U+200C and U+200D stay: names in Sinhala, Persian and other scripts need them
+  if (!text.trim() || /[\p{Cc}\p{Cs}\p{Co}\p{Zl}\p{Zp}\u061C\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/u.test(text)) throw new Error("--name is not empty, and has no control, text-direction, or zero-width-space characters");
   return text;
 }
 

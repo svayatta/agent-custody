@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { request } from "node:http";
+import net from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { checkConfig } from "../src/check.ts";
@@ -16,6 +17,7 @@ import { loadPrivateKey } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { loadConfig } from "../src/config.ts";
 import { openVault } from "../src/vault.ts";
+import { createVaultConsent, upstreamOAuth } from "../src/vault-oauth.ts";
 import { createGatewayHost, type GatewayHost } from "../src/gateway.ts";
 import { serveHttp, type RunningHttpGateway } from "../src/gateway-http.ts";
 import type { Fixture } from "../scripts/fixture.ts";
@@ -264,6 +266,7 @@ describe("a credential per user kept in the vault", () => {
         expect(csp).not.toMatch(/script-src/);
         const html = await page.text();
         expect(html).toContain('<meta name="referrer" content="strict-origin">');
+        expect(html).toContain("h1{overflow-wrap:anywhere}");
         expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;&#39;");
         expect(html).not.toContain("<script");
         expect(html).toContain("wiki");
@@ -346,23 +349,38 @@ describe("a credential per user kept in the vault", () => {
       // Mallory presses the button on her link and sends the address that it leads to to Alice, who has no cookie for it
       const without = await fetch(alice.back);
       expect(without.status).toBe(400);
-      expect(await without.text()).toContain("did not start in this browser");
-      expect((await fetch(alice.back, { headers: { cookie: bob.cookie } })).status).toBe(400);
-      expect((await fetch(alice.back, { headers: { cookie: `${alice.cookie.split("=")[0]}=${"A".repeat(43)}` } })).status).toBe(400);
+      const text = await without.text();
+      expect(text).toContain("did not start in this browser");
+      expect(text).toContain("nothing was stored");
+      expect(text).toContain("can no longer be used");
+      expect(text).not.toContain("mallory");
       expect(redeemed()).toBe(before);
       expect(entries(s)).toEqual([]);
-      expect(pending(s)).toBe(2);
-      // one browser holds both cookies
-      const jar = `${alice.cookie}; ${bob.cookie}`;
-      const done = await fetch(alice.back, { headers: { cookie: jar } });
+      expect(pending(s)).toBe(1);
+      // the link is spent by the refusal: the address opened in the browser that has the cookie is refused too
+      const handed = await fetch(alice.back, { headers: { cookie: alice.cookie } });
+      expect(handed.status).toBe(400);
+      expect(await handed.text()).toContain("This link is not valid, was used already, or has expired");
+      expect(redeemed()).toBe(before);
+      expect(entries(s)).toEqual([]);
+      // another link's cookie, and a wrong value, are no better
+      const carol = await consent(s, "carol", "carol@wiki");
+      expect((await fetch(carol.back, { headers: { cookie: bob.cookie } })).status).toBe(400);
+      const dave = await consent(s, "dave", "dave@wiki");
+      expect((await fetch(dave.back, { headers: { cookie: `${dave.cookie.split("=")[0]}=${"A".repeat(43)}` } })).status).toBe(400);
+      expect(redeemed()).toBe(before);
+      expect(entries(s)).toEqual([]);
+      // one browser holds the cookies of two links
+      const jar = `${bob.cookie}; ${alice.cookie}`;
+      const done = await fetch(bob.back, { headers: { cookie: jar } });
       expect(done.status).toBe(200);
       expect(done.headers.getSetCookie()[0]).toMatch(/^vault-consent-[0-9a-f]{16}=; .*Max-Age=0/);
-      expect((await fetch(bob.back, { headers: { cookie: jar } })).status).toBe(200);
-      expect(entries(s).map((e) => e.subject).sort()).toEqual(["alice", "bob"]);
-      expect(pending(s)).toBe(0);
+      const erin = await consent(s, "erin", "erin@wiki");
+      expect((await fetch(erin.back, { headers: { cookie: `${erin.cookie}; ${bob.cookie}` } })).status).toBe(200);
+      expect(entries(s).map((e) => e.subject).sort()).toEqual(["bob", "erin"]);
     }, 60_000);
 
-    it("the cookie is for the browser only, lasts no longer than the link, and a link refused for its cookie can still be completed", async () => {
+    it("the cookie is for the browser only, lasts no longer than the link, and is removed when the link ends, however it ends", async () => {
       const s = await setup();
       await serve(s);
       const link = connect(s, "alice");
@@ -376,12 +394,91 @@ describe("a credential per user kept in the vault", () => {
       expect(age).toBeLessThanOrEqual(900);
       expect(attributes).not.toContain("Secure");
       auth.signedIn = "alice@wiki";
+      const cleared = (r: Response) => expect(r.headers.getSetCookie()[0]).toMatch(/^vault-consent-[0-9a-f]{16}=; .*Max-Age=0/);
       const back = (await fetch(confirmed.headers.get("location")!, { redirect: "manual" })).headers.get("location")!;
-      expect((await fetch(back)).status).toBe(400);
-      expect((await fetch(back, { headers: { cookie: cookieOf(confirmed) } })).status).toBe(200);
-      // the link is spent: the same cookie does nothing a second time
+      // refused, for want of the cookie: the cookie of that link is removed, and the link is spent
+      const refused = await fetch(back);
+      expect(refused.status).toBe(400);
+      cleared(refused);
       expect((await fetch(back, { headers: { cookie: cookieOf(confirmed) } })).status).toBe(400);
+      // a consent that the upstream refuses, and one that fails at the token endpoint, remove it as well
+      const denied = await consent(s, "bob", undefined);
+      const deniedAnswer = await denied.callback();
+      expect(deniedAnswer.status).toBe(400);
+      cleared(deniedAnswer);
+      const broken = await consent(s, "carol", "carol@wiki");
+      auth.answer = () => ({ status: 500, body: "{}" });
+      const brokenAnswer = await broken.callback();
+      auth.answer = undefined;
+      expect(brokenAnswer.status).toBe(502);
+      cleared(brokenAnswer);
+      const fine = await consent(s, "dave", "dave@wiki");
+      const fineAnswer = await fine.callback();
+      expect(fineAnswer.status).toBe(200);
+      cleared(fineAnswer);
+      expect(entries(s).map((e) => e.subject)).toEqual(["dave"]);
     }, 60_000);
+
+    it("a cookie that a sibling host could plant, hidden by a raw 0xA0 byte before its name, is not read", async () => {
+      const s = await setup();
+      await serve(s);
+      const c = await consent(s, "alice", "alice@wiki");
+      const target = new URL(c.back).pathname + new URL(c.back).search;
+      const raw = (cookie: Buffer) => new Promise<number>((done, fail) => {
+        const sock = net.connect(s.port, "127.0.0.1", () => sock.write(Buffer.concat([Buffer.from(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nConnection: close\r\nCookie: a=1; `), cookie, Buffer.from("\r\n\r\n")])));
+        let text = "";
+        sock.on("data", (d) => (text += d.toString("latin1")));
+        sock.on("error", fail);
+        sock.on("close", () => done(Number(/^HTTP\/1.1 (\d+)/.exec(text)![1])));
+      });
+      const hidden = await raw(Buffer.concat([Buffer.from([0xa0]), Buffer.from(c.cookie)]));
+      expect(hidden).toBe(400);
+      expect(entries(s)).toEqual([]);
+    }, 60_000);
+
+    it("a callback at the redirect path of another upstream is refused and spends nothing", async () => {
+      const second = (cfg: Record<string, any>) => {
+        const other = structuredClone(cfg.upstreams[0]);
+        other.name = "wiki2";
+        other.tools = [{ name: "wiki2.whoami" }];
+        other.credential.vault.oauth.redirectUri = other.credential.vault.oauth.redirectUri.replace("/vault/wiki", "/vault/wiki2");
+        cfg.upstreams.push(other);
+      };
+      const s = await setup({ extra: second });
+      await serve(s);
+      const c = await consent(s, "alice", "alice@wiki");
+      const elsewhere = c.back.replace("/vault/wiki?", "/vault/wiki2?");
+      expect((await fetch(elsewhere, { headers: { cookie: c.cookie } })).status).toBe(400);
+      expect(pending(s)).toBe(1);
+      expect((await c.callback()).status).toBe(200);
+    }, 60_000);
+
+    it("the cookie is a MAC of the state under the vault key, and only on https is it Secure and __Host-", () => {
+      const dir = () => join(mkdtempSync(join(tmpdir(), "agent-custody-vault-mac-")), "vault");
+      const [k1, k2] = [key(), key()];
+      const v1 = openVault({ dir: dir(), keyEnv: "K" }, { K: k1 }, () => Date.now());
+      const again = openVault({ dir: dir(), keyEnv: "K" }, { K: k1 }, () => Date.now());
+      const other = openVault({ dir: dir(), keyEnv: "K" }, { K: k2 }, () => Date.now());
+      const [a, b] = ["A".repeat(43), "B".repeat(43)];
+      expect(v1.consentProof(a)).toBe(again.consentProof(a));
+      expect(v1.consentProof(a)).not.toBe(v1.consentProof(b));
+      expect(v1.consentProof(a)).not.toBe(other.consentProof(a));
+      const consentAt = (redirectUri: string) => {
+        const vault = openVault({ dir: dir(), keyEnv: "K" }, { K: k1 }, () => Date.now());
+        const oauth = upstreamOAuth("wiki", { authorizationEndpoint: redirectUri.replace(/vault.*/, "authorize"), tokenEndpoint: redirectUri.replace(/vault.*/, "token"), clientId: "c", clientSecretEnv: "S", clientAuth: "basic", redirectUri, timeoutMs: 1000 }, undefined, fetch, { S: "secret" });
+        const consent = createVaultConsent(vault, new Map([["wiki", oauth]]));
+        const state = vault.beginConsent({ upstream: "wiki", issuer: "https://idp", subject: "alice" }, "verifier", Date.now() + 60_000);
+        return consent.confirm(new URL(redirectUri).pathname, new URLSearchParams({ link: state })).setCookie!;
+      };
+      const secure = consentAt("https://gateway.example/vault/wiki");
+      expect(secure).toMatch(/^__Host-vault-consent-[0-9a-f]{16}=/);
+      expect(secure).toContain("; Secure");
+      expect(secure).toContain("; Path=/;");
+      const plain = consentAt("http://127.0.0.1:8793/vault/wiki");
+      expect(plain).toMatch(/^vault-consent-[0-9a-f]{16}=/);
+      expect(plain).not.toContain("Secure");
+      expect(plain).not.toContain("__Host-");
+    });
 
     it("shows the name that the operator gave beside the ID, escaped, and refuses a name that is too long or has a control character", async () => {
       const s = await setup();
@@ -402,7 +499,12 @@ describe("a credential per user kept in the vault", () => {
       expect(cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "x".repeat(100)]).status).toBe(0);
       const control = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "Al\u202eex\nDoe"]);
       expect(control.status).not.toBe(0);
-      expect(control.stderr).toContain("--name is not empty and has no control characters");
+      expect(control.stderr).toContain("--name is not empty, and has no control, text-direction, or zero-width-space characters");
+      for (const bad of ["a\u200bb", "a\u2060b", "\ufeffab", "a\u200fb"]) expect(cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", bad]).status).not.toBe(0);
+      // a name that needs a zero-width joiner is a name
+      const sinhala = cli(s, ["connect", "--upstream", "wiki", "--subject", "alice", "--name", "ශ්\u200dරී ලංකා"]);
+      expect(sinhala.status, sinhala.stderr).toBe(0);
+      expect(await (await fetch(sinhala.stdout.trim())).text()).toContain("ශ්\u200dරී ලංකා");
       // no name: the ID stands alone
       expect(await (await fetch(connect(s, "alice"))).text()).toContain("<h1>Give the AI agents of alice access to your account at wiki?</h1>");
     }, 60_000);

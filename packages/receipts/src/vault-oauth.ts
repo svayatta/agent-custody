@@ -165,7 +165,7 @@ function confirmationPage(upstream: string, subject: string, name: string | unde
   const who = name === undefined ? `<strong>${escapeHtml(subject)}</strong>` : `<strong>${escapeHtml(name)}</strong> (<code>${escapeHtml(subject)}</code>)`;
   const heading = escapeHtml(name === undefined ? subject : `${name} (${subject})`);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>Give access to your account at ${u}</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.warn{border-left:4px solid #b45309;padding:.5rem 1rem;background:#fef3c7;color:#1c1917}button{font:inherit;padding:.6rem 1.2rem}</style></head><body>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.warn{border-left:4px solid #b45309;padding:.5rem 1rem;background:#fef3c7;color:#1c1917}h1{overflow-wrap:anywhere}button{font:inherit;padding:.6rem 1.2rem}</style></head><body>
 <h1>Give the AI agents of ${heading} access to your account at ${u}?</h1>
 <p>This link was made for ${who}. If you go on and sign in at ${u}, the AI agents that act for ${who} through this gateway will be able to use the account you sign in with.</p>
 <p>Go on only if you are ${who} and you asked for this link. If you do not recognise this name or ID as yours, stop.</p>
@@ -195,12 +195,12 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
     return { found, client, state };
   };
   const secureOf = (c: UpstreamOAuth) => c.pageOrigin.startsWith("https:");
-  /** one cookie for each link, so that two links confirmed in one browser do not meet; `__Host-` on https keeps a sibling host from planting it */
+  /** one cookie for each link, so that two links confirmed in one browser do not meet. On https the browser keeps a sibling host from setting a name with the `__Host-` prefix, and the header is read as the browser wrote it: split on `; ` only, because `\s` would also match a raw 0xA0 byte that hides the prefix from the browser */
   const cookieNameOf = (c: UpstreamOAuth, state: string) => `${secureOf(c) ? "__Host-" : ""}vault-consent-${createHash("sha256").update(state).digest("hex").slice(0, 16)}`;
   const cookie = (c: UpstreamOAuth, state: string, value: string, seconds: number) => `${cookieNameOf(c, state)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${secureOf(c) ? "; Secure" : ""}`;
   const sameBrowser = (c: UpstreamOAuth, state: string, cookies: string | undefined) => {
     const name = cookieNameOf(c, state);
-    const sent = cookies?.split(/;\s*/).map((kv) => kv.split(/=(.*)/s)).find(([k]) => k === name)?.[1];
+    const sent = cookies?.split(/; */).map((kv) => kv.split(/=(.*)/s)).find(([k]) => k === name)?.[1];
     const want = Buffer.from(vault.consentProof(state));
     const got = Buffer.from(sent ?? "");
     return got.length === want.length && timingSafeEqual(got, want);
@@ -228,7 +228,8 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
       const pending = vault.peekConsent(state);
       const via = pending.ok ? clients.get(pending.owner.upstream) : undefined;
       if (pending.ok && (!via || via.redirectPath !== path)) return refused(invalid, `vault consent refused: the link is for upstream ${pending.owner.upstream}, whose redirect is another path`);
-      if (pending.ok && via && !sameBrowser(via, state, cookies)) return refused("This sign-in did not start in this browser, so nothing was stored. Open your own link in this browser and press the button there.", `vault consent refused: the browser that came back did not confirm the link for upstream ${pending.owner.upstream}, subject ${pending.owner.subject}`);
+      const stray = pending.ok && via && !sameBrowser(via, state, cookies);
+      // the link is spent in either case: the address of this page holds a live code, and it must not be opened again elsewhere
       const taken = vault.takeConsent(state);
       if (!taken.ok) return refused(invalid, `vault consent refused: the link is ${taken.why}`);
       const { owner, verifier } = taken;
@@ -236,6 +237,7 @@ export function createVaultConsent(vault: Vault, clients: ReadonlyMap<string, Up
       const client = via!;
       // the link is spent: the cookie that tied it to this browser goes too
       const end = (a: ConsentAnswer): ConsentAnswer => ({ ...a, setCookie: cookie(client, state, "", 0) });
+      if (stray) return end({ status: 400, text: "This sign-in did not start in this browser, so nothing was stored, and this link can no longer be used. Ask for a new link, and finish it in the one browser where you press its button.", log: `vault consent refused: the browser that came back did not confirm the link for ${who}; the link is spent` });
       if (error !== null || code === null) return end({ status: 400, text: "Consent was not given, so nothing was stored.", log: `vault consent for ${who}: the authorisation server answered ${error !== null && OAUTH_ERRORS.has(error) ? error : "an error"}` });
       let secret: VaultSecret;
       try {
