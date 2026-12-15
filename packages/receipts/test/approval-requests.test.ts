@@ -7,8 +7,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { APPROVAL_TYPE, approvalStatement, createApproval, type ApprovalBinding } from "../src/approval.ts";
-import { APPROVAL_REQUEST_META_KEY, approvalRequestId, approvalRequestPayload, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, pickupApproval, readApprovalRequest, signApprovalRequest } from "../src/approval-requests.ts";
+import { APPROVAL_TYPE, approvalStatement, consumeApproval, createApproval, type ApprovalBinding } from "../src/approval.ts";
+import { APPROVAL_REQUEST_META_KEY, approvalRequestId, channelRound, pickupChannelRound, approvalRequestPayload, approvalRequestSigners, approveApprovalRequest, denyApprovalRequest, listApprovalRequests, pickupApproval, readApprovalRequest, signApprovalRequest } from "../src/approval-requests.ts";
 import { loadConfig, type GatewayConfig } from "../src/config.ts";
 import { digestOf, generateKeyPair, loadPublicKey, pae, writeKeyPair, type Envelope } from "../src/crypto.ts";
 import { createGatewayHost, RECEIPT_META_KEY, type Gateway, type GatewayHost } from "../src/gateway.ts";
@@ -323,5 +323,94 @@ describe("human in the loop: approval requests", () => {
     expect(readApprovalRequest(dir, requestId)!.status).toBe("approved");
     const last = await send();
     expect(last.isError, textOf(last)).toBeFalsy();
+  });
+});
+
+describe("requests asked in a channel: the nonce and the round", () => {
+  const at = "2026-12-15T10:00:00.000Z";
+  const fresh = () => mkdtempSync(join(tmpdir(), "agent-custody-rounds-"));
+  const never = () => ({ ok: false as const, error: "no" });
+
+  it("gives a pending request a fresh nonce only when a channel asks for one, and keeps every other field", () => {
+    const dir = fresh();
+    const plain = pickupApproval(dir, join(dir, "used"), binding(), 1, "r1", at, never);
+    expect(plain).toEqual({ requestId: approvalRequestId(binding()), status: "pending" });
+    const before = readApprovalRequest(dir, plain.requestId)!;
+    expect(before.nonce).toBeUndefined();
+    const withNonce = pickupApproval(dir, join(dir, "used"), binding(), 1, "r2", at, never, { nonce: true });
+    const after = readApprovalRequest(dir, plain.requestId)!;
+    expect(after).toEqual({ ...before, nonce: (withNonce as { nonce: string }).nonce });
+    expect(after.nonce).toMatch(/^[0-9a-f]{64}$/);
+    // the same nonce on the next call
+    expect((pickupApproval(dir, join(dir, "used"), binding(), 1, "r3", at, never, { nonce: true }) as { nonce: string }).nonce).toBe(after.nonce);
+  });
+
+  it("keeps the nonce through a signature and through a denial", () => {
+    const dir = fresh();
+    const { nonce } = pickupApproval(dir, join(dir, "used"), binding(), 1, "r1", at, never, { nonce: true }) as { nonce: string };
+    const id = approvalRequestId(binding());
+    expect(approveApprovalRequest(dir, id, approver, { expiresAt: in10m(), trusted }).nonce).toBe(nonce);
+    const other = fresh();
+    pickupApproval(other, join(other, "used"), binding(), 1, "r1", at, never, { nonce: true });
+    expect(denyApprovalRequest(other, id).nonce).toBeDefined();
+  });
+
+  it("takes an open round as it is, and opens a new one, with the reason, when the round is over or the request is not a round's", () => {
+    const dir = fresh();
+    const pick = (over: (round: string) => string | undefined = () => undefined, min: 1 | 2 = 1) => pickupChannelRound(dir, binding(), min, "r1", at, over);
+    const first = pick() as { requestId: string; status: "pending"; round: string; previous?: string };
+    expect(first.status).toBe("pending");
+    const file = readApprovalRequest(dir, first.requestId)!;
+    expect(first.round).toBe(channelRound(first.requestId, file.nonce!));
+    // an open round is returned as it is, with no write
+    expect(pick()).toEqual({ requestId: first.requestId, status: "pending", round: first.round });
+    expect(readApprovalRequest(dir, first.requestId)).toEqual(file);
+    // a round that is over starts another, and says why
+    const second = pick((r) => (r === first.round ? "has been used" : undefined)) as typeof first;
+    expect(second.round).not.toBe(first.round);
+    expect(second.previous).toBe("has been used");
+    // another number of approvers is another request
+    const third = pick(() => undefined, 2) as typeof first;
+    expect(third.round).not.toBe(second.round);
+    expect(third.previous).toBeUndefined();
+    expect(readApprovalRequest(dir, first.requestId)!.requiredApprovers).toBe(2);
+  });
+
+  it("reports a denial as it is, and counts no signature as an answer", async () => {
+    const dir = fresh();
+    const first = pickupChannelRound(dir, binding(), 1, "r1", at, () => undefined) as { requestId: string; round: string };
+    approveApprovalRequest(dir, first.requestId, approver, { expiresAt: in10m(), trusted, at: new Date().toISOString() });
+    expect(readApprovalRequest(dir, first.requestId)!.status).toBe("approved");
+    const again = pickupChannelRound(dir, binding(), 1, "r2", new Date().toISOString(), () => undefined) as { round: string };
+    expect(again.round).not.toBe(first.round);
+    expect(readApprovalRequest(dir, first.requestId)!.status).toBe("pending");
+    denyApprovalRequest(dir, first.requestId);
+    expect(pickupChannelRound(dir, binding(), 1, "r3", at, () => undefined)).toEqual({ requestId: first.requestId, status: "denied" });
+  });
+
+  it("the approvals command marks a channel request, shows its round, and refuses to sign one answered in the channel", async () => {
+    const fx = buildFixture(mkdtempSync(join(tmpdir(), "agent-custody-channel-cli-")));
+    writeKeyPair(approver, join(fx.dir, "keys"), "approver");
+    const raw = JSON.parse(readFileSync(fx.configFile, "utf8"));
+    raw.approvals = {
+      trustedKeys: ["keys/approver.pub"], usedDir: "used", requests: { dir: "requests" },
+      channels: { consoleUrl: "https://console.example.com/", slack: { tokenEnv: "T", signingSecretEnv: "S", teamId: "T0TEAM1" } },
+      tools: [{ tool: "stripe.refund", channel: { slack: { to: "C0APPROVE", approvers: ["U0ALICE"] }, mode: "answer" } }],
+    };
+    writeFileSync(fx.configFile, JSON.stringify(raw));
+    const cfg = loadConfig(fx.configFile);
+    const picked = pickupChannelRound(cfg.approvals!.requests!.dir, binding(), 1, "r1", new Date().toISOString(), () => undefined) as { requestId: string; round: string };
+    const cli = (...a: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "../src/cli.ts"), "approvals", ...a], { encoding: "utf8", timeout: 30_000 });
+    expect(cli("list", "--config", fx.configFile).stdout).toContain("(answer in Slack)");
+    expect(JSON.parse(cli("show", picked.requestId, "--config", fx.configFile).stdout).channel).toEqual({ via: "slack", mode: "answer", round: picked.round });
+    const refused = cli("approve", picked.requestId, "--config", fx.configFile, "--key", join(fx.dir, "keys/approver.key"));
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain(`request ${picked.requestId} is answered in Slack: the gateway takes no signature for it`);
+    expect(readApprovalRequest(cfg.approvals!.requests!.dir, picked.requestId)!.status).toBe("pending");
+    // once the gateway has consumed the round, the request is shown as used: not waiting, and not listed as pending
+    consumeApproval(cfg.approvals!.usedDir, picked.round, "r1", new Date().toISOString());
+    expect(JSON.parse(cli("show", picked.requestId, "--config", fx.configFile).stdout).status).toBe("used");
+    expect(cli("list", "--config", fx.configFile).stdout).toContain("no approval requests waiting");
+    expect(cli("list", "--all", "--config", fx.configFile).stdout).toMatch(/used +\d{4}-/);
   });
 });

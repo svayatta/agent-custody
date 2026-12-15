@@ -16,8 +16,9 @@ import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "./door-core.ts";
 import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, approvalActionDigest, consumeApproval, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
+import { createChannels, verifyChannelApproval, type ChannelResult } from "./approval-channels.ts";
 import { approverIsCaller, createIdpClient, verifyIdpApproval, type IdpKey } from "./approval-idp.ts";
-import { APPROVAL_REQUEST_META_KEY, pickupApproval, type ApprovalPickup } from "./approval-requests.ts";
+import { APPROVAL_REQUEST_META_KEY, channelRound, denyApprovalRequest, pickupApproval, pickupChannelRound, type ApprovalPickup } from "./approval-requests.ts";
 import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } from "./issue.ts";
 import { refusedLines } from "./receipt-pending.ts";
 import { openLog, type LogSink } from "./log-sink.ts";
@@ -26,7 +27,7 @@ import { upstreamEvidenceOf } from "./upstream.ts";
 import { RestRequestRefused, restUpstream, type RestUpstreamClient, type UpstreamClient } from "./rest.ts";
 import { createTokenExchange, sessionCredentials, tokenEndpointOf, type CredentialRecord, type TokenExchange } from "./token-exchange.ts";
 import { a2aUpstream } from "./a2a.ts";
-import { captureKeyFrom, effectiveRule } from "./capture.ts";
+import { argsInClear, captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, couldAllow, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
@@ -298,6 +299,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const idpSettings = cfg.approvals?.idp;
   const idpSecret = idpSettings ? process.env[idpSettings.clientSecretEnv] : undefined;
   if (idpSettings && !idpSecret) throw new Error(`approvals.idp: environment variable ${idpSettings.clientSecretEnv} is not set`);
+  const channels = cfg.approvals?.channels && cfg.approvals.tools.some((t) => t.channel) ? createChannels(cfg.approvals, { ...(options.fetch ? { fetch: options.fetch } : {}), signal: closing.signal }) : undefined;
   const idpClient = idpSettings && idpSecret ? createIdpClient(idpSettings, idpSecret, { signal: closing.signal }) : undefined;
   // The policy file, Cedar or Rego, re-read whenever the file changes, like the revocation list. A Rego file is compiled
   // with the opa binary each time it changes, and a compile failure is refused like a Cedar file that does not parse.
@@ -786,7 +788,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const rule = approvalRule(tool);
       const approvalBinding = { principal: a.principal, agent: a.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
       // Under an approval through the IdP, only the IdP's answer to the gateway's own request counts.
-      if (rule?.idp) approvalEnvelope = undefined;
+      const channelRule = rule?.channel;
+      const answered = channelRule?.mode === "answer";
+      const channelVia = channelRule?.slack ? "slack" as const : channelRule?.jira ? "jira" as const : "servicenow" as const;
+      const channelName = { slack: "Slack", jira: "Jira", servicenow: "ServiceNow" }[channelVia];
+      // A rule answered in a channel takes no signed approval from the call, and the IdP's rule takes none either.
+      if (rule?.idp || answered) approvalEnvelope = undefined;
       // Human in the loop: a protected call without an approval either takes the envelope an approver signed for
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
@@ -805,12 +812,48 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           idp = { keys: [], problem: `the approver was not asked: ${e instanceof Error ? e.message : String(e)}` };
         }
       } : undefined;
-      if (rule && !rule.idp && cfg.approvals?.requests && approvalEnvelope === undefined && askable) {
+      // Through a channel in answer mode, the request names a round, and the gateway asks it once the policy allows the call.
+      let round: string | undefined;
+      let chan: { result?: ChannelResult; text?: string } = {};
+      if (answered && channels && cfg.approvals?.requests && askable) {
+        try {
+          const pickup = pickupChannelRound(cfg.approvals.requests.dir, approvalBinding, rule!.minApprovers, receiptId, timestamp, (r) => channels.over(r, channelVia, timestamp));
+          requested = pickup;
+          if (pickup.status === "pending") round = pickup.round;
+        } catch (e) {
+          console.error(`agent-custody gateway: approval request not recorded: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      const askAnswer = answered && channels && round !== undefined && askable;
+      const askChannel = async () => {
+        const r = rule!;
+        const result = await channels!.run({ rule: r, binding: approvalBinding, round: round!, minApprovers: r.minApprovers, toolKnown: owner.has(tool), clear: argsInClear(effectiveRule(cfg.capture, tool, !owner.has(tool))), at: timestamp });
+        const id = requested?.requestId ?? "";
+        // the agent's view of the request follows the answer: a denied call is not waiting, and an approved one is forwarded
+        if (requested && result.state === "denied") requested = { ...requested, status: "denied" };
+        else if (result.state === "approved") requested = undefined;
+        if (result.state === "denied") {
+          try { denyApprovalRequest(cfg.approvals!.requests!.dir, id); } catch (e) { console.error(`agent-custody gateway: denial not recorded: ${e instanceof Error ? e.message : String(e)}`); }
+        }
+        const previous = requested && "previous" in requested && requested.previous ? ` (the last approval for this call ${requested.previous})` : "";
+        chan = {
+          result,
+          ...(result.state === "waiting" ? { text: `approval required: request ${id} is waiting for an approver in ${channelName}${previous}; send the same call again once it is approved` }
+            : result.state === "denied" ? { text: `an approver denied request ${id}` }
+            : result.state === "failed" ? { text: result.problem } : {}),
+        };
+      };
+      // In link mode the approver signs in the console, so the call is checked as a signed one; the message is posted after the policy.
+      const linked = !!channelRule && !answered && !!channels;
+      if (rule && !rule.idp && !answered && cfg.approvals?.requests && approvalEnvelope === undefined && askable) {
         try {
           const maxLifetimeSeconds = cfg.approvals.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
-          const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }));
+          const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }), { nonce: !!channelRule });
           if ("envelope" in pickup) approvalEnvelope = pickup.envelope;
-          else requested = pickup;
+          else {
+            requested = pickup;
+            if (channelRule && pickup.status === "pending" && pickup.nonce) round = channelRound(pickup.requestId, pickup.nonce);
+          }
         } catch (e) {
           console.error(`agent-custody gateway: approval request not recorded: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -832,16 +875,23 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           ? { ok: false as const, error: "the grant is delegated, and a tool under an approval rule needs a grant that the principal signed" }
           : rule.idp
             ? idp?.problem !== undefined ? { ok: false as const, error: idp.problem } : idp ? verifyIdpApproval(idp.record, idp.keys, approvalBinding, at) : { ok: false as const, error: "the approver was not asked: the call is denied" }
-            : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
-        approval = { ...(envelope ? { envelope } : {}), ...(idp?.record ? { idp: idp.record } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated || rule.idp ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
+            : answered
+              ? chan.text !== undefined ? { ok: false as const, error: chan.text }
+                : round !== undefined && chan.result?.state === "approved" ? verifyChannelApproval(chan.result.record, round, rule.minApprovers, at)
+                : { ok: false as const, error: "the approver was not asked: the call is denied" }
+              : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
+        const channelRecord = chan.result && "record" in chan.result ? chan.result.record : undefined;
+        approval = { ...(envelope ? { envelope } : {}), ...(idp?.record ? { idp: idp.record } : {}), ...(channelRecord ? { channel: channelRecord } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated || rule.idp || answered ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
         return checked;
       };
       // an approval through the IdP is checked below, after the policy
-      const initialApproval = askIdp ? undefined : checkApproval(timestamp);
+      const initialApproval = askIdp || askAnswer ? undefined : checkApproval(timestamp);
       const approvalProblem = !initialApproval || initialApproval.ok ? undefined
         : requested?.status === "denied" ? `an approver denied request ${requested.requestId}`
         : requested ? `approval required: request ${requested.requestId} is waiting for an approver${requested.previous ? ` (the last approval for this call ${requested.previous})` : ""}; send the same call again once it is approved`
         : initialApproval.error;
+      // A signed approval that is not there yet does not stop the facts and the policy: nobody is asked about a call they refuse.
+      const deferred = linked && requested?.status === "pending" && !!approvalProblem;
       let operation: OperationRecord | undefined;
       let createdOperation = false;
       let attemptedOperation = false;
@@ -854,7 +904,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the ${a.scopesName}`], policyDigest: pDigest };
       } else if (rate?.over.length) {
         policy = { decision: "deny", reasons: [], errors: rate.over, policyDigest: pDigest };
-      } else if (approvalProblem) {
+      } else if (approvalProblem && !deferred) {
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
         try {
@@ -873,7 +923,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
       // Observe mode: the decision is recorded, never enforced. The receipt says so on every call, so a verifier can
       // tell a policy that was being tested from one that was in force.
-      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !approvalProblem) policy = { ...policy, enforced: false };
+      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && (!approvalProblem || deferred)) policy = { ...policy, enforced: false };
       let forward = policy.decision === "allow" || policy.enforced === false;
       if (askIdp) {
         // Nobody is asked to approve a call that the policy denies. The facts and the decision are the ones from before the hold.
@@ -885,6 +935,21 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           policy = { decision: "deny", reasons: [], errors: [`approval rejected: ${checked.error}`], policyDigest: pDigest };
           forward = false;
         }
+      }
+      if (askAnswer) {
+        // Nobody is asked about a call that the policy denies.
+        if (forward) await askChannel();
+        else chan = { text: "approval rejected: the approver was not asked: the call is denied" };
+        const checked = checkApproval(new Date().toISOString())!;
+        if (!checked.ok && forward) {
+          policy = { decision: "deny", reasons: [], errors: [chan.text ?? `approval rejected: ${checked.error}`], policyDigest: pDigest };
+          forward = false;
+        }
+      } else if (deferred && forward) {
+        if (round !== undefined) await askChannel();
+        if (chan.result?.state === "failed") console.error(`agent-custody gateway: ${chan.result.problem}`);
+        policy = { decision: "deny", reasons: [], errors: [approvalProblem!], policyDigest: pDigest };
+        forward = false;
       }
       // attested only when the AuthZEN service signed its answer for this call, and the signature held under authzen.keyFile
       const recordedPolicy = { ...policy, provenance: policy.authzen?.attestation ? "attested" as const : "observed" as const };

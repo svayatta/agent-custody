@@ -395,6 +395,15 @@ describe("agent-custody check", () => {
     { name: "an unset upstream token", bad: (fx) => edit(fx.configFile, (c) => { c.upstream = { url: "http://127.0.0.1:9/mcp", tokenEnv: "CHECK_TEST_UPSTREAM_TOKEN_UNSET" }; }), level: "error", check: "environment", text: "upstream upstream: the variable CHECK_TEST_UPSTREAM_TOKEN_UNSET" },
     { name: "an unset A2A header variable", bad: (fx) => edit(fx.configFile, (c) => { c.upstream = { a2a: { url: "http://127.0.0.1:9", headerEnv: { authorization: "CHECK_TEST_A2A_UNSET" } } }; }), level: "error", check: "environment", text: "CHECK_TEST_A2A_UNSET" },
     { name: "an unset capture key variable", bad: (fx) => edit(fx.configFile, (c) => { c.captureKeyEnv = "CHECK_TEST_CAPTURE_KEY_UNSET"; }), level: "error", check: "environment", text: "capture: the variable CHECK_TEST_CAPTURE_KEY_UNSET" },
+    ...(["slack", "jira", "servicenow"] as const).map((vendor) => ({
+      name: `an unset ${vendor} channel secret`,
+      bad: (fx: ReturnType<typeof fresh>) => edit(fx.configFile, (c) => {
+        const channel = { slack: { to: "C0APPROVE", approvers: ["U0ALICE"] }, jira: { serviceDeskId: "1", requestTypeId: "2" }, servicenow: {} }[vendor];
+        const settings = { slack: { tokenEnv: "CHECK_TEST_SLACK_TOKEN_UNSET", signingSecretEnv: "CHECK_TEST_SLACK_SIGNING_UNSET", teamId: "T0TEAM1" }, jira: { url: "https://jira.example.com", tokenEnv: "CHECK_TEST_JIRA_TOKEN_UNSET" }, servicenow: { url: "https://snow.example.com", user: "u", passwordEnv: "CHECK_TEST_SNOW_PASSWORD_UNSET", table: "u_t" } }[vendor];
+        c.approvals = { trustedKeys: ["keys/principal.pub"], usedDir: "used", requests: { dir: "requests" }, channels: { consoleUrl: "https://console.example.com/", [vendor]: settings }, tools: [{ tool: "stripe.refund", channel: { [vendor]: channel, mode: "link" }, ...{} }] };
+      }),
+      level: "error" as const, check: "environment", text: `approvals.channels.${vendor}: the variable CHECK_TEST_${{ slack: "SLACK_TOKEN", jira: "JIRA_TOKEN", servicenow: "SNOW_PASSWORD" }[vendor]}_UNSET`,
+    })),
     { name: "a revokedGrants file that is not an array", bad: (fx) => { writeFileSync(join(fx.dir, "revoked.json"), "{}"); edit(fx.configFile, (c) => { c.revokedGrants = "revoked.json"; }); }, level: "error", check: "revokedGrants", text: "denies every call" },
     { name: "a grant no trusted principal signed", bad: (fx) => edit(fx.configFile, (c) => { c.trustedPrincipalKeys = ["keys/upstream.pub"]; }), level: "error", check: "grant", text: "grant.json" },
     { name: "a grant file that is not JSON", bad: (fx) => writeFileSync(join(fx.dir, "grant.json"), "{"), level: "error", check: "grant", text: "JSON" },

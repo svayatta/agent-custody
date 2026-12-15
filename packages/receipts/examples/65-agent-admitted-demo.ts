@@ -32,8 +32,7 @@ import { out, step } from "./_out.ts";
 
 const MARKETPLACE = "bazaar.example";
 const REGISTRY = "https://app.example.test/";
-// one directory per run: the run of every example and the cold-twice test may run this at the same time
-const dir = out(`65-agent-admitted-demo/${process.pid}`);
+const dir = out("65-agent-admitted-demo");
 
 // The marketplace's order API: every order that reaches it is kept, so the run can show what got through.
 const orders: { path: string; body: string }[] = [];

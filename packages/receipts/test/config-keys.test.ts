@@ -190,3 +190,55 @@ describe("every config schema", () => {
     expect(lenientObjects(schema)).toEqual([]);
   });
 });
+
+describe("an approval rule asked in a channel", () => {
+  const base = () => {
+    const fx = buildFixture(tmp("channels"));
+    const raw = read(fx.configFile);
+    const channels = { consoleUrl: "https://console.example.com/", slack: { tokenEnv: "T", signingSecretEnv: "S", teamId: "T0TEAM1" } };
+    const rule = { tool: "stripe.refund", channel: { slack: { to: "C0APPROVE", approvers: ["U0ALICE", "U0BOB"] }, mode: "answer" } };
+    return { fx, raw, approvals: { trustedKeys: [], usedDir: "used", requests: { dir: "requests" }, channels, tools: [rule] } as Record<string, any> };
+  };
+  const messages = (approvals: Record<string, any>) => {
+    const { raw } = base();
+    const r = GatewayConfigSchema.safeParse({ ...raw, approvals });
+    return r.success ? [] : r.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`);
+  };
+  const withRule = (edit: (a: Record<string, any>) => void) => { const { approvals } = base(); edit(approvals); return approvals; };
+
+  it("accepts a rule answered in Slack, and one that only links", () => {
+    expect(messages(base().approvals)).toEqual([]);
+    expect(messages(withRule((a) => { a.tools[0].channel.mode = "link"; a.trustedKeys = ["keys/principal.pub"]; delete a.channels.slack.signingSecretEnv; delete a.channels.slack.teamId; }))).toEqual([]);
+  });
+
+  it("accepts a Jira rule in link mode without a user, for Data Center, and in answer mode with one", () => {
+    const jira = (user: boolean, mode: string) => withRule((a) => { a.trustedKeys = ["keys/principal.pub"]; a.tools[0].channel = { mode, jira: { serviceDeskId: "1", requestTypeId: "2", approvers: ["acc-1"] } }; a.channels = { consoleUrl: "https://console.example.com/", jira: { url: "https://jira.example.com", tokenEnv: "J", ...(user ? { user: "bot@example.com" } : {}) } }; });
+    expect(messages(jira(false, "link"))).toEqual([]);
+    expect(messages(jira(true, "answer"))).toEqual([]);
+  });
+
+  it("names the path of a key it does not know, under the channel", () => {
+    const m = messages(withRule((a) => { a.tools[0].channel.slack.aprovers = ["U0ALICE"]; }));
+    expect(m.join("\n")).toMatch(/tools\.0\.channel\.slack/);
+    expect(messages(withRule((a) => { a.channels.slack.tokenEnvv = "x"; })).join("\n")).toMatch(/channels\.slack/);
+  });
+
+  it.each<[string, (a: Record<string, any>) => void, RegExp]>([
+    ["link mode without a trusted key", (a) => { a.tools[0].channel.mode = "link"; }, /trustedKeys needs a key/],
+    ["a rule that asks through the IdP and a channel", (a) => { a.tools[0].idp = { approver: "x" }; }, /the IdP or in a channel, not both/],
+    ["a channel without a request directory", (a) => { delete a.requests; }, /needs approvals.requests/],
+    ["a channel without its vendor's settings", (a) => { delete a.channels.slack; }, /settings of its vendor/],
+    ["a channel that names two vendors", (a) => { a.tools[0].channel.jira = { serviceDeskId: "1", requestTypeId: "2" }; }, /exactly one of slack, jira, or servicenow/],
+    ["an approver listed twice", (a) => { a.tools[0].channel.slack.approvers = ["U0ALICE", "U0ALICE"]; }, /each approver is listed once/],
+    ["fewer approvers than minApprovers in answer mode", (a) => { a.tools[0].minApprovers = 2; a.tools[0].channel.slack.approvers = ["U0ALICE"]; }, /at least minApprovers approvers/],
+    ["a Slack rule in answer mode without a signing secret", (a) => { delete a.channels.slack.signingSecretEnv; }, /signingSecretEnv and teamId/],
+    ["a Slack rule in answer mode without a team", (a) => { delete a.channels.slack.teamId; }, /signingSecretEnv and teamId/],
+    ["a Jira rule in answer mode against Data Center (a Bearer token, no user)", (a) => { a.tools[0].channel = { mode: "answer", jira: { serviceDeskId: "1", requestTypeId: "2", approvers: ["acc-1"] } }; a.channels = { consoleUrl: "https://console.example.com/", jira: { url: "https://jira.example.com", tokenEnv: "J" } }; }, /Jira rule in answer mode needs channels.jira.user, the Jira Cloud account.s email; answer mode does not work with Data Center/],
+    ["a window longer than the approval lifetime", (a) => { a.channels.expiresSeconds = 7200; }, /expiresSeconds is at most maxLifetimeSeconds/],
+    ["a console URL with a query", (a) => { a.channels.consoleUrl = "https://console.example.com/?x=1"; }, /no user name, password, query, or fragment/],
+    ["a console URL over plain http to another host", (a) => { a.channels.consoleUrl = "http://console.example.com/"; }, /https, or http to localhost/],
+    ["a Slack channel id that is not one", (a) => { a.tools[0].channel.slack.to = "general"; }, /Invalid string|regex|pattern/i],
+  ])("refuses %s", (_name, edit, expected) => {
+    expect(messages(withRule(edit)).join("\n")).toMatch(expected);
+  });
+});

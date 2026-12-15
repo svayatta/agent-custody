@@ -119,7 +119,7 @@ What each part does:
 | --- | --- |
 | `identity.keyFile` | the gateway's signing key, in `/data` because the gateway writes and keeps it. Verifiers check receipts against its public half. |
 | `upstreams` | four tool sources behind one gateway: a REST API described as tools, an MCP server over HTTP, an MCP server the gateway starts, and another agent over A2A. |
-| `…headerEnv`, `tokenEnv` | the **name** of an environment variable holding the credential. The gateway reads it at startup and refuses to start without it. The secret is never in the file. |
+| `…headerEnv`, `tokenEnv`, `signingSecretEnv`, `passwordEnv` | the **name** of an environment variable holding the credential. The gateway reads it at startup and refuses to start without it. The secret is never in the file. The approval channels (`approvals.channels`) use `tokenEnv`, `signingSecretEnv`, and `passwordEnv`. |
 | `kb.env` | what the started MCP server gets. A stdio upstream gets a minimal environment and nothing of the gateway's own, so it cannot read the other upstreams' tokens. |
 | `trustedPrincipalKeys` | the public keys whose grants this gateway accepts. Only public keys go here. |
 | `facts` | before a refund, the gateway calls `customer.lookup` itself with the customer id from the call, and the policy reads the answer as `context.facts.customer`. |

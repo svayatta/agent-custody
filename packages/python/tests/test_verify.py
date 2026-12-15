@@ -182,6 +182,16 @@ def test_cli_reads_provider_secrets_from_the_environment(tmp_path, monkeypatch, 
     assert "PASS  upstream signature (provider secret)" in capsys.readouterr().out
 
 
+def test_cli_labels_a_channel_approval_as_observed_by_the_gateway(tmp_path, capsys):
+    case = next(c for c in RECEIPTS["cases"] if c["name"] == "gateway-channel-approved")
+    (tmp_path / "bundle.json").write_text(json.dumps(case["bundle"]))
+    for name in case["issuerKeys"] + case["principalKeys"]:
+        (tmp_path / f"{name}.pub").write_text(RECEIPTS["keys"][name]["publicKeyPem"])
+    args = [str(tmp_path / "bundle.json"), "--issuer-key", str(tmp_path / f"{case['issuerKeys'][0]}.pub"), "--principal-key", str(tmp_path / f"{case['principalKeys'][0]}.pub")]
+    assert v.main(args) == 0
+    assert "PASS  approval answer (observed by the gateway)  (answered in Slack by U0ALICE; observed by the gateway only: no approver's or IdP's signature attests it)" in capsys.readouterr().out
+
+
 def test_cli_trusts_an_idp_by_its_issuer_and_key_set(tmp_path, capsys):
     case = next(c for c in RECEIPTS["cases"] if c["name"] == "gateway-idp-approved")
     (tmp_path / "bundle.json").write_text(json.dumps(case["bundle"]))
