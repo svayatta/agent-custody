@@ -4,6 +4,10 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: the door no longer repeats text from a partner engine's answer that did not verify.** When the signature of a verdict did not hold, `arrival.partner.error` ended with the error of the shared signature check, which quotes the answer: the first 12 characters of each key id, the payload type, or the tool name. That text went into the signed receipt, into the body of the 503 that a visitor gets under `partner.onFailure: "deny"`, and, in observe mode, to stderr. Only someone who can answer in the engine's place could use this, so the risk was low.
+  - **Change:** every signature that does not hold now gives one fixed sentence: `the verdict's signature does not verify under the engine's key for this receipt and route`. It no longer says which check failed. An alert or a search on the old text, `the verdict's signature does not hold`, needs the new one. The door's other partner errors, and what the verifiers report, stay as they were.
+  - New test in `packages/receipts/test/door-partner.test.ts`. A sentence is put in each part of an answer that can hold text: the key ids, the payload type, the tool name, the engine name, the verdict, a field name, the body, the reason phrase, the `Location`, and the status line. None of it reaches the receipt, the refusal, or stderr. On main, the test fails for the first three.
+
 ## 0.19.0 — 2026-12-15
 
 - **Security: the HTTP gateway checks `Origin` and `Host` before a request reaches a session** (#506). **Change for an operator whose MCP client runs in a browser.** The MCP transport says that a Streamable HTTP server must check the `Origin` header of every incoming connection, against DNS rebinding, and answer 403 when it is present and not allowed. `gateway --http` checked neither `Origin` nor `Host`. Every call still needed a grant, so the risk was low.
