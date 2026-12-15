@@ -33,7 +33,7 @@ The same hash is what a verifier checks: the inclusion proof ties the receipt yo
 
 ## Does the gateway see my API keys and secrets?
 
-It holds the credentials it needs to reach your tools, the same way any process that calls them does, and it reads them from the environment at startup: an upstream's header token, the log's API key, a webhook secret. They are never written into the configuration file, never written into a receipt, and never sent anywhere but to the service they belong to.
+It holds the credentials it needs to reach your tools, the same way any process that calls them does, and it reads them from the environment at startup: an upstream's header token, the log's API key, a webhook secret. They are never written into the configuration file, never written into a receipt, and never sent anywhere but to the service they belong to. A user's own credential for an upstream, when the gateway is configured to keep one, is the one exception: it is written to the gateway's vault directory, encrypted under a key from the environment, and it too never reaches a receipt, a log, or the agent.
 
 What a receipt does record is what the agent sent as arguments. If an agent passes a secret as a tool argument, it is in the receipt, exactly as it would be in any log of that call. The fix is the same as for any logging: do not hand secrets to agents as arguments; give the tool its credentials and let the agent ask for the action.
 

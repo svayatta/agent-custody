@@ -32,7 +32,19 @@ const SPELLINGS: Record<string, string> = {
   "=": String.raw`=|\\u003[dD]|%3[dD]|&#0*61;|&#[xX]0*3[dD];|&equals;`,
 };
 /** Every copy of a bearer token in an answer: each `+`, `/` and `=` in any of its spellings, every other character as it is. */
-const copiesOf = (token: string) => new RegExp([...token].map((c) => (SPELLINGS[c] ? `(?:${SPELLINGS[c]})` : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join(""), "g");
+export const copiesOf = (token: string) => new RegExp([...token].map((c) => (SPELLINGS[c] ? `(?:${SPELLINGS[c]})` : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join(""), "g");
+
+/** `value` with every copy of `token` in any string, key or value, at any depth, replaced with CREDENTIAL_WITHHELD */
+export function withheldCopies<T>(value: T, token: string): T {
+  const copies = copiesOf(token);
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string") return v.replace(copies, CREDENTIAL_WITHHELD);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, item]) => [k.replace(copies, CREDENTIAL_WITHHELD), walk(item)]));
+    return v;
+  };
+  return walk(value) as T;
+}
 
 export interface RestOptions {
   fetch?: typeof fetch;
@@ -128,7 +140,7 @@ export function buildRequest(base: string, tool: RestToolConfig, args: Record<st
   return { url, method, body };
 }
 
-/** A REST API as an upstream. Tools are what the config declares; credentials come from the environment at startup, or for each caller by exchange, never from the agent. */
+/** A REST API as an upstream. Tools are what the config declares; credentials come from the environment at startup, or for each caller by exchange or from the vault, never from the agent. */
 export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOptions = {}): RestUpstreamClient {
   const f = opts.fetch ?? fetch;
   const env = opts.env ?? process.env;
@@ -160,7 +172,7 @@ export function restUpstream(name: string, cfg: RestUpstreamConfig, opts: RestOp
       // The caller's own credential, or nothing sent: never the gateway's credentials in its place.
       let bearer: string | undefined;
       if (cfg.credential) {
-        if (!credential) throw new RestRequestRefused(`upstream ${name} takes a credential exchanged for the caller's access token, and this call has no access token to exchange`);
+        if (!credential) throw new RestRequestRefused(cfg.credential.vault ? `upstream ${name} takes the caller's own credential from the vault, and this call has none` : `upstream ${name} takes a credential exchanged for the caller's access token, and this call has no access token to exchange`);
         try {
           bearer = await credential();
         } catch (e) {

@@ -87,6 +87,8 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config` : null;
   const oauth = host.oauth;
   const discovery = oauth ? resourceMetadata(oauth, []) : undefined;
+  const consent = host.vaultConsent;
+  if (consent) for (const p of consent.paths) if (p === path || p === "/health" || p === discovery?.path) throw new Error(`vault: the redirect path ${p} is the path of the gateway's own route; give the upstream another redirectUri path`);
 
   const json = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
@@ -158,6 +160,15 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       // a page on another origin may read the metadata, so its Origin is not checked; its Host is, against DNS rebinding
       const refused = hostRefusal(req.headers.host);
       return refused ? json(res, 403, { error: refused }) : json(res, 200, resourceMetadata(oauth, host.tools()).metadata);
+    }
+    if (consent && req.method === "GET" && consent.paths.has(url.pathname)) {
+      // a browser navigation from the upstream's authorisation server: no Origin, so only the Host is checked, against DNS rebinding
+      const refused = hostRefusal(req.headers.host);
+      if (refused) return json(res, 403, { error: refused });
+      const done = await consent.complete(url.pathname, url.searchParams);
+      log(`agent-custody gateway: ${done.log}`);
+      res.writeHead(done.status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" });
+      return void res.end(done.text);
     }
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {

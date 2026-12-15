@@ -1,0 +1,381 @@
+// A credential per user that cannot be exchanged, kept in the gateway's vault: an upstream with its own OAuth, or one that
+// takes an API key. An operator puts a token there, or the user consents at the upstream through a single-use link; either
+// way the credential is encrypted at rest, bound to its owner, refreshed before it expires, and sent for its user only.
+// A call with no credential, or one that cannot be used, sends nothing and is withheld with a receipt that names the entry.
+// The authorisation servers and the upstreams are stand-ins on loopback ports.
+import { createHash, randomBytes } from "node:crypto";
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { checkConfig } from "../src/check.ts";
+import { loadPrivateKey } from "../src/crypto.ts";
+import { createDelegation } from "../src/delegation.ts";
+import { loadConfig } from "../src/config.ts";
+import { createGatewayHost, type GatewayHost } from "../src/gateway.ts";
+import { serveHttp, type RunningHttpGateway } from "../src/gateway-http.ts";
+import type { Fixture } from "../scripts/fixture.ts";
+import { startIssuer, type FixtureIssuer } from "../scripts/oauth-issuer.ts";
+import { startUpstreamAuth, startUserA2aAgent, startUserMcpServer, startUserRestApi, type UpstreamAuth, type UserApi, type UserMcpServer } from "../scripts/user-upstreams.ts";
+import { edit, expectVerifies, freePort, gatewayConfig, predicateOf, receiptOf, textOf } from "./helpers-credentials.ts";
+import { financialFixture } from "../scripts/financial-fixture.ts";
+
+const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
+const KEY_ENV = "VAULT_TEST_KEY";
+const OLD_KEY_ENV = "VAULT_TEST_OLD_KEY";
+const CLIENT_SECRET_ENV = "VAULT_TEST_CLIENT_SECRET";
+const key = () => randomBytes(32).toString("hex");
+
+type Setup = { fx: Fixture; host: GatewayHost; port: number; vaultDir: string };
+
+describe("a credential per user kept in the vault", () => {
+  let as: FixtureIssuer;
+  let auth: UpstreamAuth;
+  let wiki: UserMcpServer;
+  const operator = new Map<string, string>();
+  const opened: { close(): Promise<void> }[] = [];
+
+  beforeAll(async () => {
+    process.env[KEY_ENV] = key();
+    process.env[CLIENT_SECRET_ENV] = "unset";
+    as = await startIssuer("https://tools.example/mcp");
+    auth = await startUpstreamAuth();
+    process.env[CLIENT_SECRET_ENV] = auth.client.secret;
+    wiki = await startUserMcpServer({ resolve: (token) => operator.get(token) ?? auth.subjectOf(token), tools: ["wiki.whoami"] });
+  }, 60_000);
+  afterAll(async () => {
+    for (const o of opened.reverse()) await o.close().catch(() => undefined);
+    await wiki?.close();
+    await auth?.close();
+    await as?.close();
+    for (const k of [KEY_ENV, OLD_KEY_ENV, CLIENT_SECRET_ENV]) delete process.env[k];
+  });
+  afterEach(() => {
+    auth.answer = undefined;
+    auth.signedIn = undefined;
+    auth.accessSeconds = 3600;
+    auth.rotate = true;
+  });
+
+  /** a gateway whose `wiki` upstream takes each caller's credential from the vault, its redirect at `port` */
+  async function setup(opts: { timeoutMs?: number; previousKeyEnvs?: string[]; extra?: (c: Record<string, any>) => void; port?: number } = {}): Promise<Setup> {
+    const port = opts.port ?? (await freePort());
+    auth.redirectUris.push(`http://127.0.0.1:${port}/vault/wiki`);
+    const { fx } = gatewayConfig(as, [{
+      name: "wiki",
+      url: wiki.url,
+      tools: [{ name: "wiki.whoami" }],
+      credential: { vault: { oauth: { authorizationEndpoint: auth.authorizationEndpoint, tokenEndpoint: auth.tokenEndpoint, clientId: auth.client.id, clientSecretEnv: CLIENT_SECRET_ENV, redirectUri: `http://127.0.0.1:${port}/vault/wiki`, timeoutMs: opts.timeoutMs ?? 1000 } } },
+    }], (c) => {
+      c.vault = { dir: "vault", keyEnv: KEY_ENV, ...(opts.previousKeyEnvs ? { previousKeyEnvs: opts.previousKeyEnvs } : {}) };
+      opts.extra?.(c);
+    });
+    const host = await createGatewayHost(loadConfig(fx.configFile));
+    opened.push(host);
+    return { fx, host, port, vaultDir: join(fx.dir, "vault") };
+  }
+
+  const cli = (s: { fx: Fixture }, args: string[], env: Record<string, string> = {}) =>
+    spawnSync(process.execPath, ["--import", "tsx", CLI, "vault", ...args, "--config", s.fx.configFile], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } });
+  const put = (s: Setup, subject: string, account: string) => {
+    const token = `op_${randomBytes(12).toString("hex")}`;
+    operator.set(token, account);
+    const r = cli(s, ["put", "--upstream", "wiki", "--subject", subject, "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
+    return { r, token };
+  };
+  const entries = (s: Setup) => JSON.parse(cli(s, ["list", "--json"]).stdout) as { id: string; source: string; subject: string; opens: boolean }[];
+  const call = async (s: Setup, subject: string, tool = "wiki.whoami") => (await s.host.openToken(as.mint({ scope: tool, claims: { sub: subject } }))).handleCall({ name: tool, arguments: {} });
+  const tokenOf = (r: CallToolResult) => JSON.parse(textOf(r)) as { subject: string };
+  const grantCall = (s: Setup) => s.host.open(createDelegation(loadPrivateKey(join(s.fx.dir, "keys", "principal.key")), { version: "0.1", principal: "user_456", agent: "support-agent", scopes: ["wiki.whoami"], issuedAt: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() })).handleCall({ name: "wiki.whoami", arguments: {} });
+  const files = (dir: string) => readdirSync(dir).filter((f) => /^[0-9a-f]{64}\.json$/.test(f));
+  const fileFor = (s: Setup, subject: string) => join(s.vaultDir, `${createHash("sha256").update(JSON.stringify(["wiki", as.issuer, subject])).digest("hex")}.json`);
+  const consent = async (s: Setup, subject: string, account: string | undefined, extra: string[] = []) => {
+    auth.signedIn = account;
+    const c = cli(s, ["connect", "--upstream", "wiki", "--subject", subject, ...extra]);
+    expect(c.status, c.stderr).toBe(0);
+    const link = c.stdout.trim();
+    const toGateway = await fetch(link, { redirect: "manual" });
+    const back = toGateway.headers.get("location")!;
+    return { link, back, stderr: c.stderr, callback: () => fetch(back) };
+  };
+  const serve = async (s: Setup) => {
+    const logs: string[] = [];
+    const running: RunningHttpGateway = await serveHttp(s.host, { port: s.port, idleMs: 60_000, log: (m) => logs.push(m) });
+    opened.push(running);
+    return logs;
+  };
+
+  it("a credential an operator puts in the vault reaches the upstream for its user only, and the receipts name the entry", async () => {
+    const s = await setup();
+    const { r: stored, token } = put(s, "alice", "alice@wiki");
+    expect(stored.status, stored.stderr).toBe(0);
+    expect(stored.stdout).toMatch(/^stored a credential for upstream wiki, subject alice \(entry [0-9a-f-]{36}, put by an operator\); the value is not printed/);
+    expect(stored.stdout + stored.stderr).not.toContain(token);
+    for (const f of files(s.vaultDir)) expect(readFileSync(join(s.vaultDir, f), "utf8")).not.toContain(token);
+    const before = wiki.calls.length;
+    const alice = await call(s, "alice");
+    expect(tokenOf(alice).subject).toBe("alice@wiki");
+    const bobRequests = wiki.requests.length;
+    const bob = await call(s, "bob");
+    expect(bob.isError).toBe(true);
+    expect(wiki.requests.length).toBe(bobRequests);
+    expect(wiki.calls.length).toBe(before + 1);
+    const granted = await grantCall(s);
+    expect(granted.isError).toBe(true);
+    const id = /entry ([0-9a-f-]{36})/.exec(stored.stdout)![1];
+    expect(predicateOf(s.fx, alice).credentials).toEqual([{ upstream: "wiki", kind: "vault", issuer: as.issuer, subject: "alice", id, source: "operator", provenance: "observed" }]);
+    expect(predicateOf(s.fx, bob).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the vaulted credential for upstream wiki cannot be used: the vault holds none for this caller; ") });
+    expect(predicateOf(s.fx, bob).credentials).toEqual([{ upstream: "wiki", kind: "vault", issuer: as.issuer, subject: "bob", provenance: "observed" }]);
+    expect(predicateOf(s.fx, granted).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("takes the caller's own credential from the vault, and this call has no access token that names the caller") });
+    expect(predicateOf(s.fx, granted).credentials).toBeUndefined();
+    for (const r of [alice, bob, granted]) await expectVerifies(s.fx, receiptOf(s.fx, r));
+    const listed = cli(s, ["list"]);
+    expect(listed.stdout).toContain(id);
+    expect(listed.stdout + cli(s, ["list", "--json"]).stdout).not.toContain(token);
+    expect(entries(s)).toMatchObject([{ id, source: "operator", subject: "alice", opens: true }]);
+  }, 60_000);
+
+  it("an entry opens only for its owner and under a key that the vault holds", async () => {
+    const oldKey = key();
+    process.env[OLD_KEY_ENV] = oldKey;
+    const current = process.env[KEY_ENV]!;
+    process.env[KEY_ENV] = oldKey;
+    const s = await setup();
+    put(s, "alice", "alice@wiki");
+    // the host that wrote it has read its key already, and the CLI below runs with the new key
+    process.env[KEY_ENV] = current;
+    expect(tokenOf(await call(s, "alice")).subject).toBe("alice@wiki");
+
+    // alice's entry copied to bob's file name does not open for bob; with its header edited to name bob, it does not authenticate
+    copyFileSync(fileFor(s, "alice"), fileFor(s, "bob"));
+    const copied = await call(s, "bob");
+    expect(predicateOf(s.fx, copied).execution).toMatchObject({ reason: expect.stringContaining("its vault entry does not open: it names another upstream or user") });
+    const header = JSON.parse(readFileSync(fileFor(s, "bob"), "utf8"));
+    writeFileSync(fileFor(s, "bob"), JSON.stringify({ ...header, subject: "bob" }));
+    const edited = await call(s, "bob");
+    expect(predicateOf(s.fx, edited).execution).toMatchObject({ reason: expect.stringContaining("it does not authenticate under its key") });
+
+    // a host that does not hold the key it was written under
+    const stranger = await createGatewayHost(loadConfig(s.fx.configFile));
+    opened.push(stranger);
+    const unknown = await (await stranger.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }))).handleCall({ name: "wiki.whoami", arguments: {} });
+    expect(predicateOf(s.fx, unknown).execution).toMatchObject({ reason: expect.stringContaining("it was written under a key that the vault does not hold") });
+
+    // the old key, kept as a previous one, still opens it; rekey rewrites it under the new key; then the old key can go
+    edit(s.fx.configFile, (c) => { c.vault.previousKeyEnvs = [OLD_KEY_ENV]; });
+    const rotating = await createGatewayHost(loadConfig(s.fx.configFile));
+    opened.push(rotating);
+    expect(tokenOf(await (await rotating.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }))).handleCall({ name: "wiki.whoami", arguments: {} })).subject).toBe("alice@wiki");
+    const rekeyed = cli(s, ["rekey"]);
+    expect(rekeyed.status, rekeyed.stderr).toBe(1);
+    expect(rekeyed.stdout).toContain("rewrote 1 entry");
+    rmSync(fileFor(s, "bob"));
+    expect(cli(s, ["rekey"]).stdout).toContain("rewrote 0 entries under the current key; 1 already were");
+    edit(s.fx.configFile, (c) => { delete c.vault.previousKeyEnvs; });
+    const last = await createGatewayHost(loadConfig(s.fx.configFile));
+    opened.push(last);
+    expect(tokenOf(await (await last.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }))).handleCall({ name: "wiki.whoami", arguments: {} })).subject).toBe("alice@wiki");
+    delete process.env[OLD_KEY_ENV];
+  }, 60_000);
+
+  it("a user's consent at the upstream fills the vault once, for the subject that the link names", async () => {
+    const s = await setup();
+    const logs = await serve(s);
+    const { link, back, stderr, callback } = await consent(s, "alice", "alice@wiki");
+    const url = new URL(link);
+    expect(url.origin + url.pathname).toBe(auth.authorizationEndpoint);
+    expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(url.searchParams.get("resource")).toBe(wiki.url);
+    expect(url.searchParams.get("state")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(stderr).toContain("send this link to alice only");
+    expect(stderr).not.toContain(url.searchParams.get("state")!);
+    expect(new URL(back).pathname).toBe("/vault/wiki");
+    const done = await callback();
+    expect(done.status).toBe(200);
+    expect(done.headers.get("cache-control")).toBe("no-store");
+    expect(done.headers.get("referrer-policy")).toBe("no-referrer");
+    const redeemed = auth.requests.filter((r) => r.form?.grant_type === "authorization_code").at(-1)!;
+    expect(redeemed.form!.code_verifier && createHash("sha256").update(redeemed.form!.code_verifier).digest("base64url")).toBe(url.searchParams.get("code_challenge"));
+    expect(redeemed.form!.redirect_uri).toBe(`http://127.0.0.1:${s.port}/vault/wiki`);
+    expect(redeemed.authorization).toMatch(/^Basic /);
+    const first = entries(s);
+    expect(first).toMatchObject([{ source: "consent", subject: "alice", opens: true }]);
+    const alice = await call(s, "alice");
+    expect(tokenOf(alice).subject).toBe("alice@wiki");
+    expect(predicateOf(s.fx, alice).credentials).toEqual([{ upstream: "wiki", kind: "vault", issuer: as.issuer, subject: "alice", id: first[0]!.id, source: "consent", provenance: "observed" }]);
+    await expectVerifies(s.fx, receiptOf(s.fx, alice));
+    // the link works once
+    expect((await callback()).status).toBe(400);
+    expect(entries(s)[0]!.id).toBe(first[0]!.id);
+    const code = new URL(back).searchParams.get("code")!;
+    const state = new URL(back).searchParams.get("state")!;
+    const logged = logs.join("\n");
+    expect(logged).toContain("upstream wiki, subject alice");
+    for (const secret of [code, state, auth.requests.at(-1)?.authorization ?? "-"]) expect(logged).not.toContain(secret);
+  }, 60_000);
+
+  it("a consent that is refused, expired, made up, or not redeemed stores nothing, and the next call is refused with a receipt", async () => {
+    const s = await setup();
+    const logs = await serve(s);
+    const base = `http://127.0.0.1:${s.port}/vault/wiki`;
+    const denied = await consent(s, "alice", undefined);
+    expect(new URL(denied.back).searchParams.get("error")).toBe("access_denied");
+    expect((await denied.callback()).status).toBe(400);
+    expect(logs.join("\n")).toContain("access_denied");
+    const short = await consent(s, "alice", "alice@wiki", ["--expires", "1s"]);
+    await new Promise((r) => setTimeout(r, 1300));
+    expect((await short.callback()).status).toBe(400);
+    expect((await fetch(`${base}?code=x&state=${randomBytes(32).toString("base64url")}`)).status).toBe(400);
+    expect((await fetch(`${base}?code=x&state=short`)).status).toBe(400);
+    auth.answer = () => ({ status: 500, body: "{}" });
+    const broken = await consent(s, "alice", "alice@wiki");
+    expect((await broken.callback()).status).toBe(502);
+    auth.answer = undefined;
+    expect(entries(s)).toEqual([]);
+    const r = await call(s, "alice");
+    expect(predicateOf(s.fx, r).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the vault holds none") });
+    await expectVerifies(s.fx, receiptOf(s.fx, r));
+  }, 60_000);
+
+  it("a refresh keeps the entry, stores the rotated refresh token, and runs once for calls at the same time", async () => {
+    const s = await setup();
+    await serve(s);
+    auth.accessSeconds = 1;
+    const c = await consent(s, "alice", "alice@wiki");
+    expect((await c.callback()).status).toBe(200);
+    const refreshes = () => auth.requests.filter((r) => r.form?.grant_type === "refresh_token").length;
+    const gw = await s.host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }));
+    const both = await Promise.all([gw.handleCall({ name: "wiki.whoami", arguments: {} }), gw.handleCall({ name: "wiki.whoami", arguments: {} })]);
+    expect(both.map((r) => !!r.isError)).toEqual([false, false]);
+    expect(refreshes()).toBe(1);
+    const third = await gw.handleCall({ name: "wiki.whoami", arguments: {} });
+    expect(third.isError).toBeFalsy();
+    expect(refreshes()).toBe(2);
+    const ids = [...both, third].map((r) => predicateOf(s.fx, r).credentials![0]!.id);
+    expect(new Set(ids).size).toBe(1);
+    expect(entries(s)[0]!.id).toBe(ids[0]);
+  }, 60_000);
+
+  it("a failed refresh is a refused call with a receipt, and the stale token is not sent", async () => {
+    const s = await setup({ timeoutMs: 300 });
+    await serve(s);
+    auth.accessSeconds = 1;
+    expect((await (await consent(s, "alice", "alice@wiki")).callback()).status).toBe(200);
+    const calls = wiki.calls.length;
+    auth.answer = (form) => (form.get("grant_type") === "refresh_token" ? { status: 400, body: JSON.stringify({ error: "invalid_grant" }) } : undefined);
+    const refused = await call(s, "alice");
+    expect(refused.isError).toBe(true);
+    const p = predicateOf(s.fx, refused);
+    expect(p.execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("cannot be used: the refresh failed: the token endpoint answered 400 (invalid_grant)") });
+    expect(p.credentials![0]).toMatchObject({ source: "consent", id: expect.any(String) });
+    expect(wiki.calls.length).toBe(calls);
+    await expectVerifies(s.fx, receiptOf(s.fx, refused));
+    auth.answer = (form) => (form.get("grant_type") === "refresh_token" ? { status: 200, body: "{}", delayMs: 1000 } : undefined);
+    const slow = await call(s, "alice");
+    expect(predicateOf(s.fx, slow).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the refresh failed: the token endpoint did not answer within 300 ms") });
+    expect(wiki.calls.length).toBe(calls);
+  }, 60_000);
+
+  it("vault remove takes effect on the next call, without a restart", async () => {
+    const s = await setup();
+    put(s, "alice", "alice@wiki");
+    const gw = await s.host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: "alice" } }));
+    const first = await gw.handleCall({ name: "wiki.whoami", arguments: {} });
+    expect(textOf(first)).toContain("alice@wiki");
+    const removed = cli(s, ["remove", "--upstream", "wiki", "--subject", "alice"]);
+    expect(removed.status, removed.stderr).toBe(0);
+    const calls = wiki.calls.length;
+    const after = await gw.handleCall({ name: "wiki.whoami", arguments: {} });
+    expect(after.isError).toBe(true);
+    expect(predicateOf(s.fx, after).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the vault holds none") });
+    expect(wiki.calls.length).toBe(calls);
+  }, 60_000);
+
+  it("the gateway does not start with a vault it cannot use, and check says so first", async () => {
+    const keep = process.env[KEY_ENV]!;
+    const s = await setup();
+    delete process.env[KEY_ENV];
+    await expect(createGatewayHost(loadConfig(s.fx.configFile))).rejects.toThrow(`vault: environment variable ${KEY_ENV} is not set`);
+    const short = randomBytes(31).toString("hex");
+    process.env[KEY_ENV] = short;
+    const bad = await createGatewayHost(loadConfig(s.fx.configFile)).catch((e: Error) => e);
+    expect((bad as Error).message).toContain("vault: the variable VAULT_TEST_KEY does not hold a 32-byte key, as 64 hex characters or 44 characters of base64");
+    expect((bad as Error).message).not.toContain(short);
+    process.env[KEY_ENV] = keep;
+
+    await expect(setup({ extra: (c) => { c.vault.dir = "receipts/vault"; } })).rejects.toThrow(/vault: the directory .* is inside receiptsDir/);
+    // a link left at the vault's name would carry every entry elsewhere
+    const linked = await setup();
+    rmSync(linked.vaultDir, { recursive: true });
+    const elsewhere = mkdtempSync(join(tmpdir(), "agent-custody-vault-elsewhere-"));
+    symlinkSync(elsewhere, linked.vaultDir);
+    await expect(createGatewayHost(loadConfig(linked.fx.configFile))).rejects.toThrow(/vault: .* is a symbolic link; the vault is not kept through it/);
+    // each upstream has its own redirect path
+    const twice = (c: Record<string, any>) => {
+      const second = structuredClone(c.upstreams[0]);
+      second.name = "wiki2";
+      second.tools = [{ name: "wiki2.whoami" }];
+      c.upstreams.push(second);
+    };
+    await expect(setup({ extra: twice })).rejects.toThrow(/vault: two upstreams share the redirect path \/vault\/wiki/);
+
+    // check names the variables and the directory before anything starts
+    const unset = "VAULT_TEST_UNSET_SECRET";
+    const c = await setup({ extra: (cfg) => { cfg.upstreams[0].credential.vault.oauth.clientSecretEnv = unset; } }).catch((e: Error) => e);
+    expect((c as Error).message).toContain(`upstream wiki: environment variable ${unset} is not set`);
+    const made = await setup();
+    edit(made.fx.configFile, (cfg) => { cfg.vault.previousKeyEnvs = [OLD_KEY_ENV]; cfg.upstreams[0].credential.vault.oauth.clientSecretEnv = unset; });
+    const findings = await checkConfig(made.fx.configFile);
+    const messages = findings.filter((f) => f.level === "error").map((f) => f.message).join("\n");
+    expect(messages).toContain(`vault: the variable ${OLD_KEY_ENV} is not set here`);
+    expect(messages).toContain(`upstream wiki: the variable ${unset} is not set here`);
+    edit(made.fx.configFile, (cfg) => { cfg.vault.dir = "receipts/vault"; });
+    expect((await checkConfig(made.fx.configFile)).map((f) => f.message).join("\n")).toContain("vault.dir ");
+    expect((await checkConfig(made.fx.configFile)).map((f) => f.message).join("\n")).toContain("is inside receiptsDir, which reviewers and exports read; keep the vault apart");
+  }, 60_000);
+
+  it("refuses a reconciliation read on an upstream that takes the caller's credential from the vault", async () => {
+    const fx = await financialFixture(mkdtempSync(join(tmpdir(), "agent-custody-vault-reconcile-")));
+    try {
+      fx.config.upstream.rest.credential = { vault: {} };
+      fx.config.oauth = { issuer: as.issuer, audience: "https://tools.example/mcp" };
+      fx.config.vault = { dir: "vault", keyEnv: KEY_ENV };
+      writeFileSync(fx.configFile, JSON.stringify(fx.config));
+      await expect(createGatewayHost(loadConfig(fx.configFile))).rejects.toThrow("which takes the caller's credential from the vault, and a reconciliation runs with no caller");
+    } finally {
+      await fx.close();
+    }
+  }, 60_000);
+
+  it("a vaulted credential serves a REST upstream and an A2A upstream the same way", async () => {
+    const rest: UserApi = await startUserRestApi({ resolve: (t) => operator.get(t) ?? null });
+    const agent: UserApi = await startUserA2aAgent({ resolve: (t) => operator.get(t) ?? null });
+    opened.push(rest, agent);
+    const s = await setup({ extra: (c) => {
+      c.upstreams.push({ name: "crm", rest: { baseUrl: rest.url, credential: { vault: {} }, tools: [{ name: "crm.me", method: "GET", path: "/v1/me" }] } });
+      c.upstreams.push({ name: "helpdesk", a2a: { url: agent.url, prefix: "helpdesk", credential: { vault: {} } } });
+    } });
+    for (const upstream of ["crm", "helpdesk"]) {
+      const token = `op_${randomBytes(12).toString("hex")}`;
+      operator.set(token, `alice@${upstream}`);
+      const r = cli(s, ["put", "--upstream", upstream, "--subject", "alice", "--value-env", "VAULT_TEST_PUT"], { VAULT_TEST_PUT: token });
+      expect(r.status, r.stderr).toBe(0);
+    }
+    const scopes = "crm.me helpdesk.send";
+    const alice = await s.host.openToken(as.mint({ scope: scopes, claims: { sub: "alice" } }));
+    const bob = await s.host.openToken(as.mint({ scope: scopes, claims: { sub: "bob" } }));
+    const a = await alice.handleCall({ name: "crm.me", arguments: {} });
+    expect(JSON.parse(textOf(a)).subject).toBe("alice@crm");
+    const b = await bob.handleCall({ name: "crm.me", arguments: {} });
+    expect(predicateOf(s.fx, b).execution.status).toBe("withheld");
+    const ha = await alice.handleCall({ name: "helpdesk.send", arguments: { text: "hi" } });
+    expect(textOf(ha)).toContain("you are alice@helpdesk");
+    const hb = await bob.handleCall({ name: "helpdesk.send", arguments: { text: "hi" } });
+    expect(predicateOf(s.fx, hb).execution.status).toBe("withheld");
+    expect(rest.requests.every((r) => r.subject === "alice@crm")).toBe(true);
+    expect(agent.requests.filter((r) => r.method === "POST").every((r) => r.subject === "alice@helpdesk")).toBe(true);
+    for (const r of [a, b, ha, hb]) await expectVerifies(s.fx, receiptOf(s.fx, r));
+  }, 60_000);
+});
