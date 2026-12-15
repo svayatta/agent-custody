@@ -330,7 +330,9 @@ describe("the console, under the review's cases", () => {
       };
       const read = await send("GET", "/api/policy");
       const save = await send("PUT", "/api/policy", { text: "permit(principal, action, resource);", expectDigest: "", confirm: true });
-      for (const r of [read, save]) expect(r).toEqual({ status: 409, body: { error: `this gateway asks the AuthZEN service at ${svc.url} for its decisions; edit the policy in that service` } });
+      // nor is there a local policy to check a draft against
+      const check = await send("POST", "/api/policy/validate", { text: "permit(principal, action, resource);" });
+      for (const r of [read, save, check]) expect(r).toEqual({ status: 409, body: { error: `this gateway asks the AuthZEN service at ${svc.url} for its decisions; edit the policy in that service` } });
       expect(readFileSync(join(other.dir, "policy.cedar"), "utf8")).toBe(before);
       // a question to the service is a decision about a call; the console makes none
       await send("GET", "/api/overview");

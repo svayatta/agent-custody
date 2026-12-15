@@ -196,7 +196,7 @@ describe("policy check", () => {
     expect(flagged(forbidGet('context.grant.chain.contains("oauth:client-1")'))).toEqual([{ level: "warn", check: "ids", message: expect.stringContaining("a grant never names an id that starts with oauth:") }]);
   });
 
-  it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego, or an OPA config with no draft, is refused", () => {
+  it("is a command: exit 1 when the draft does not validate, 0 otherwise, and Rego, an OPA config with no draft, or an AuthZEN config, is refused", () => {
     const dir = mkdtempSync(join(tmpdir(), "policy-check-cli-"));
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, "policy", "check", "--config", join(example, "gateway.json"), ...args], { encoding: "utf8", timeout: 30_000 });
     const clean = run();
@@ -225,6 +225,16 @@ describe("policy check", () => {
     expect(asksOpa.status).toBe(1);
     expect(asksOpa.stderr).toContain("asks an OPA server: give a Cedar draft with --policy");
     expect(opaRun("--policy", join(example, "policy.cedar")).status).toBe(0);
+    // a config that asks an AuthZEN service runs no local policy, so there is nothing to check a draft against either
+    const authzen = { ...opa, authzen: { url: "http://127.0.0.1:9" } };
+    delete authzen.opa;
+    writeFileSync(join(dir, "authzen.json"), JSON.stringify(authzen));
+    for (const draft of [[], ["--policy", join(example, "policy.cedar")]]) {
+      const asksAuthzen = spawnSync(process.execPath, [cli, "policy", "check", "--config", join(dir, "authzen.json"), ...draft], { encoding: "utf8", timeout: 30_000 });
+      expect(asksAuthzen.status).toBe(1);
+      expect(asksAuthzen.stdout).toBe("");
+      expect(asksAuthzen.stderr).toContain("asks the AuthZEN service at http://127.0.0.1:9 for its decisions, so there is no local policy to check; edit the policy in that service");
+    }
     const none = spawnSync(process.execPath, [cli, "policy", "check"], { encoding: "utf8", timeout: 30_000 });
     expect(none.status).toBe(1);
     expect(none.stderr).toContain("--config");

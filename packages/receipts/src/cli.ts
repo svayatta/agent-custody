@@ -1234,6 +1234,7 @@ async function main(argv: string[]): Promise<number> {
         const { values } = parseArgs({ args, options: { config: { type: "string" }, policy: { type: "string" }, json: { type: "boolean", default: false } } });
         if (!values.config) throw new Error("policy check needs --config <gateway.json>");
         const cfg = loadConfig(values.config);
+        if (cfg.authzen) throw new Error(`policy check: ${values.config} asks the AuthZEN service at ${cfg.authzen.url} for its decisions, so there is no local policy to check; edit the policy in that service`);
         const file = values.policy ?? cfg.policyFile;
         if (!file) throw new Error(`policy check reads a Cedar policy, and ${values.config} asks an OPA server: give a Cedar draft with --policy <draft.cedar>`);
         if (isRegoFile(file)) throw new Error(`policy check reads a Cedar policy, and ${file} is Rego`);
