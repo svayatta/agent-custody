@@ -235,7 +235,10 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
       signal: AbortSignal.timeout(cfg.timeoutMs),
     });
     const body = await res.text();
-    if (!res.ok) return text({ code: -32000, message: `HTTP ${res.status} from ${r.endpoint}`, data: body.slice(0, 2000) }, true);
+    // a token is cut out before the body is cut short, or the part of it before the cut would stay
+    const sentToken = /^Bearer (.+)$/.exec(sentHeaders.authorization ?? "")?.[1];
+    const shortened = () => (sentToken ? body.replace(copiesOf(sentToken), CREDENTIAL_WITHHELD) : body).slice(0, 2000);
+    if (!res.ok) return text({ code: -32000, message: `HTTP ${res.status} from ${r.endpoint}`, data: shortened() }, true);
     if (stream) {
       const envelopes = parseSse(body) as { result?: unknown; error?: unknown }[];
       const failed = envelopes.find((e) => e.error);
@@ -247,7 +250,7 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
     try {
       parsed = JSON.parse(body) as { result?: unknown; error?: unknown };
     } catch {
-      return text({ code: -32700, message: "the agent did not answer with JSON", data: body.slice(0, 2000) }, true);
+      return text({ code: -32700, message: "the agent did not answer with JSON", data: shortened() }, true);
     }
     if (parsed.error) return text(parsed.error, true);
     return text(parsed.result ?? null);

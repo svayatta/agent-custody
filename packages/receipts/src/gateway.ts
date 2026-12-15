@@ -557,18 +557,25 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     throw e;
   }
 
-  for (const rule of cfg.operations?.tools ?? []) {
-    const via = upstreamConfigs.find((u) => u.name === owner.get(rule.tool));
-    const readVia = upstreamConfigs.find((u) => u.name === owner.get(rule.reconcile.tool));
-    // A REST read makes the provider lookup contract explicit. MCP payment providers must honor the operation
-    // metadata; A2A has no payment idempotency contract and cannot be used here.
-    if (!via || "a2a" in via.cfg) throw new Error(`operation tool ${rule.tool} needs an MCP or REST upstream`);
-    if (!readVia || operationRule(rule.reconcile.tool) || precommit.has(rule.reconcile.tool)) throw new Error(`operation ${rule.tool}: reconciliation must name an advertised read tool`);
-    if (exchanges.has(readVia.name) || vaulted.has(readVia.name)) throw new Error(`operation ${rule.tool}: reconciliation tool ${rule.reconcile.tool} is on upstream ${readVia.name}, which takes the caller's ${exchanges.has(readVia.name) ? "exchanged credential" : "credential from the vault"}, and a reconciliation runs with no caller`);
-    if ("rest" in readVia.cfg && readVia.cfg.rest.tools.find((t) => t.name === rule.reconcile.tool)?.method !== "GET") throw new Error(`operation ${rule.tool}: REST reconciliation must use GET`);
+  let vaultCredentials: ReturnType<typeof createVaultCredentials> | undefined;
+  let vaultConsent: ReturnType<typeof createVaultConsent> | undefined;
+  try {
+    for (const rule of cfg.operations?.tools ?? []) {
+      const via = upstreamConfigs.find((u) => u.name === owner.get(rule.tool));
+      const readVia = upstreamConfigs.find((u) => u.name === owner.get(rule.reconcile.tool));
+      // A REST read makes the provider lookup contract explicit. MCP payment providers must honor the operation
+      // metadata; A2A has no payment idempotency contract and cannot be used here.
+      if (!via || "a2a" in via.cfg) throw new Error(`operation tool ${rule.tool} needs an MCP or REST upstream`);
+      if (!readVia || operationRule(rule.reconcile.tool) || precommit.has(rule.reconcile.tool)) throw new Error(`operation ${rule.tool}: reconciliation must name an advertised read tool`);
+      if (exchanges.has(readVia.name) || vaulted.has(readVia.name)) throw new Error(`operation ${rule.tool}: reconciliation tool ${rule.reconcile.tool} is on upstream ${readVia.name}, which takes the caller's ${exchanges.has(readVia.name) ? "exchanged credential" : "credential from the vault"}, and a reconciliation runs with no caller`);
+      if ("rest" in readVia.cfg && readVia.cfg.rest.tools.find((t) => t.name === rule.reconcile.tool)?.method !== "GET") throw new Error(`operation ${rule.tool}: REST reconciliation must use GET`);
+    }
+    vaultCredentials = vault && vaulted.size ? createVaultCredentials(vault, vaultClients) : undefined;
+    vaultConsent = vault && vaultClients.size ? createVaultConsent(vault, vaultClients) : undefined;
+  } catch (e) {
+    for (const c of upstreams.values()) await c.close().catch(() => {});
+    throw e;
   }
-  const vaultCredentials = vault && vaulted.size ? createVaultCredentials(vault, vaultClients) : undefined;
-  const vaultConsent = vault && vaultClients.size ? createVaultConsent(vault, vaultClients) : undefined;
   const operations = cfg.operations ? new OperationStore(cfg.operations.database) : undefined;
   const providerDigest = (tool: string) => digestOf({ upstream: upstreamConfigs.find((u) => u.name === owner.get(tool)), reconciliationUpstream: upstreamConfigs.find((u) => u.name === owner.get(operationRule(tool)!.reconcile.tool)), rule: operationRule(tool) });
   const lookupFor = (op: OperationRecord) => {

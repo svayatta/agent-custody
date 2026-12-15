@@ -7,7 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { checkConfig } from "../src/check.ts";
@@ -344,6 +344,48 @@ describe("a credential per user kept in the vault", () => {
       fx.config.vault = { dir: "vault", keyEnv: KEY_ENV };
       writeFileSync(fx.configFile, JSON.stringify(fx.config));
       await expect(createGatewayHost(loadConfig(fx.configFile))).rejects.toThrow("which takes the caller's credential from the vault, and a reconciliation runs with no caller");
+    } finally {
+      await fx.close();
+    }
+  }, 60_000);
+
+  it("a start that fails after the upstreams are up leaves no stdio upstream running", async () => {
+    const echoes = () => {
+      try {
+        return execFileSync("pgrep", ["-P", String(process.pid), "-f", "fake-echo"], { encoding: "utf8" }).trim().split("\n").filter(Boolean).length;
+      } catch {
+        return 0;
+      }
+    };
+    const stdio = { name: "echo", command: process.execPath, args: ["--import", "tsx", join(import.meta.dirname, "..", "scripts", "fake-echo.ts")] };
+    const gone = async () => {
+      for (let i = 0; i < 100 && echoes() > 0; i++) await new Promise((r) => setTimeout(r, 50));
+      return echoes();
+    };
+    const before = echoes();
+    // two vault upstreams on one redirect path: found after the stdio upstream is running
+    const shared = (c: Record<string, any>) => {
+      const second = structuredClone(c.upstreams[0]);
+      second.name = "wiki2";
+      second.tools = [{ name: "wiki2.whoami" }];
+      c.upstreams.unshift(stdio);
+      c.upstreams.push(second);
+    };
+    await expect(setup({ extra: shared })).rejects.toThrow(/vault: two upstreams share the redirect path/);
+    expect(await gone()).toBe(before);
+
+    // a reconciliation read that runs with no caller, on a vaulted upstream
+    const fx = await financialFixture(mkdtempSync(join(tmpdir(), "agent-custody-vault-reconcile-")));
+    try {
+      const rest = fx.config.upstream;
+      rest.rest.credential = { vault: {} };
+      delete fx.config.upstream;
+      fx.config.upstreams = [stdio, { name: "stripe", ...rest }];
+      fx.config.oauth = { issuer: as.issuer, audience: "https://tools.example/mcp" };
+      fx.config.vault = { dir: "vault", keyEnv: KEY_ENV };
+      writeFileSync(fx.configFile, JSON.stringify(fx.config));
+      await expect(createGatewayHost(loadConfig(fx.configFile))).rejects.toThrow("a reconciliation runs with no caller");
+      expect(await gone()).toBe(before);
     } finally {
       await fx.close();
     }

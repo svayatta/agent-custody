@@ -3,13 +3,14 @@
 // caller's own token on every request, never the caller's token itself and never the gateway's. A call with no credential
 // sends nothing and is withheld with a receipt. The authorisation server and the upstreams are stand-ins on loopback ports.
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { serveA2a } from "../src/a2a.ts";
+import { a2aUpstream, serveA2a } from "../src/a2a.ts";
 import { checkPolicy } from "../src/policy-check.ts";
 import { loadPrivateKey } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
@@ -352,5 +353,34 @@ describe("the config of a credential per user", () => {
     const { cfg } = gatewayConfig(as, [{ name: "t", url, credential: exchange(TICKETS), tools: [{ name: "tickets.create", inputSchema: { type: "object", properties: { title: { type: "string" } } } }] }]);
     const found = checkPolicy('permit(principal, action == Action::"tickets.create", resource) when { context.args.titel == "x" };', cfg);
     expect(JSON.stringify(found)).toContain("titel");
+  });
+});
+
+describe("an A2A refusal that repeats the token across the cut of a long error body", () => {
+  it("leaves no part of the token in the answer", async () => {
+    const token = `ua_${"Q".repeat(60)}TAIL`;
+    let base = "";
+    const server = createServer((req, res) => {
+      if (req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        return void res.end(JSON.stringify({ name: "helpdesk", supportedInterfaces: [{ url: base, protocolBinding: "JSONRPC", protocolVersion: "1.0" }] }));
+      }
+      // the header's value starts 73 characters before the 2000th, so the cut falls inside the token
+      res.writeHead(401, { "content-type": "text/html" });
+      res.end(`${"x".repeat(1927)}${req.headers.authorization}${"y".repeat(50)}`);
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      const up = a2aUpstream("helpdesk", { url: base, prefix: "helpdesk", timeoutMs: 3000, credential: { exchange: {} } } as unknown as A2aUpstreamConfig);
+      const r = await up.callTool({ name: "helpdesk.send", arguments: { text: "hi" } }, async () => token);
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toContain("[credential withheld]");
+      expect(textOf(r)).not.toContain("QQQQ");
+      expect(textOf(r)).not.toContain(token.slice(0, 12));
+    } finally {
+      server.closeAllConnections();
+      await new Promise((done) => server.close(done));
+    }
   });
 });
