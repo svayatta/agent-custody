@@ -185,6 +185,94 @@ describe("an MCP answer that repeats the exchanged token", () => {
   });
 });
 
+describe("calls of one session at the same time on one MCP connection", () => {
+  const idOf = (r: CallToolResult) => String(r._meta?.["agent-custody/receipt"]);
+  const secrets = (as: FixtureIssuer) => as.exchanges.map((e) => e.issued!).filter(Boolean).map((t) => t.split(".")[2]);
+
+  it("no exchanged token reaches an answer or a receipt, whichever call it was sent with", async () => {
+    const as = await startIssuer("https://tools.example/mcp", { client: { id: CLIENT, secret: SECRET } });
+    const echo = await startUserMcpServer({ resolve: jwtSubjects(as.issuer, TICKETS), echo: true });
+    const made = gatewayConfig(as, [mcpUpstream("tickets", echo.url, TICKETS)]);
+    const host = await createGatewayHost(made.cfg);
+    try {
+      for (let round = 0; round < 3; round++) {
+        const caller = await host.openToken(as.mint({ scope: "tickets.whoami", claims: { sub: "alice" } }));
+        const results = await Promise.all([0, 1, 2].map(() => caller.handleCall({ name: "tickets.whoami", arguments: {} })));
+        await caller.close();
+        const files = results.map((r) => readFileSync(join(made.fx.receiptsDir, `${idOf(r)}.json`), "utf8") + Buffer.from(receiptOf(made.fx, r).envelope.payload, "base64").toString());
+        for (const [i, r] of results.entries()) {
+          expect(textOf(r)).toContain("Bearer [credential withheld]");
+          for (const t of secrets(as)) {
+            expect(JSON.stringify(r)).not.toContain(t);
+            expect(files[i]).not.toContain(t);
+          }
+        }
+      }
+      // the calls were sent with more than one token, or the test shows nothing
+      expect(new Set(secrets(as)).size).toBeGreaterThan(1);
+    } finally {
+      await host.close();
+      await echo.close();
+      await as.close();
+    }
+  });
+
+  it("a call the server refuses does not cut off a call it is running: that one is recorded as executed", async () => {
+    const as = await startIssuer("https://tools.example/mcp", { client: { id: CLIENT, secret: SECRET } });
+    const server = await startUserMcpServer({ resolve: jwtSubjects(as.issuer, TICKETS), tools: ["tickets.fast", "tickets.slow"], refuse: "tickets.fast", slow: { tool: "tickets.slow", ms: 300 } });
+    const made = gatewayConfig(as, [mcpUpstream("tickets", server.url, TICKETS, ["tickets.fast", "tickets.slow"])]);
+    const host = await createGatewayHost(made.cfg);
+    try {
+      const caller = await host.openToken(as.mint({ scope: "tickets.fast tickets.slow", claims: { sub: "alice" } }));
+      await caller.handleCall({ name: "tickets.slow", arguments: {} });
+      const slow = caller.handleCall({ name: "tickets.slow", arguments: {} });
+      await new Promise((done) => setTimeout(done, 50));
+      const fast = await caller.handleCall({ name: "tickets.fast", arguments: {} });
+      const ran = await slow;
+      expect(predicateOf(made.fx, fast).execution).toMatchObject({ status: "error", error: expect.stringContaining("title is required") });
+      expect(ran.isError).toBeFalsy();
+      expect(predicateOf(made.fx, ran).execution.status).toBe("executed");
+      // the refusal ended nothing: one MCP session served all three calls
+      expect(new Set(server.calls.map((c) => c.session)).size).toBe(1);
+      await expectVerifies(made.fx, receiptOf(made.fx, ran));
+      await caller.close();
+    } finally {
+      await host.close();
+      await server.close();
+      await as.close();
+    }
+  }, 30_000);
+
+  it("a call that finds the MCP session gone is an error without the token, and the next call opens a new session", async () => {
+    const as = await startIssuer("https://tools.example/mcp", { client: { id: CLIENT, secret: SECRET } });
+    const server = await startUserMcpServer({ resolve: jwtSubjects(as.issuer, TICKETS), tools: ["tickets.whoami", "tickets.gone"], forget: "tickets.gone" });
+    const made = gatewayConfig(as, [mcpUpstream("tickets", server.url, TICKETS, ["tickets.whoami", "tickets.gone"])]);
+    const host = await createGatewayHost(made.cfg);
+    try {
+      const caller = await host.openToken(as.mint({ scope: "tickets.whoami tickets.gone", claims: { sub: "alice" } }));
+      const first = await caller.handleCall({ name: "tickets.whoami", arguments: {} });
+      const gone = await caller.handleCall({ name: "tickets.gone", arguments: {} });
+      const e = predicateOf(made.fx, gone).execution;
+      expect(e.status).toBe("error");
+      expect((e as { error: string }).error).toContain("[credential withheld]");
+      for (const t of secrets(as)) {
+        expect(JSON.stringify(gone)).not.toContain(t);
+        expect(JSON.stringify(readFileSync(join(made.fx.receiptsDir, `${idOf(gone)}.json`), "utf8"))).not.toContain(t);
+      }
+      const next = await caller.handleCall({ name: "tickets.whoami", arguments: {} });
+      expect(next.isError).toBeFalsy();
+      expect(textJson(next).session).not.toBe(textJson(first).session);
+      expect(server.requests.filter((r) => r.method === "POST" && !r.session && r.subject === "alice").length).toBeGreaterThanOrEqual(2);
+      await expectVerifies(made.fx, receiptOf(made.fx, next));
+      await caller.close();
+    } finally {
+      await host.close();
+      await server.close();
+      await as.close();
+    }
+  }, 30_000);
+});
+
 describe("an A2A upstream that takes the caller's exchanged credential", () => {
   it("sends each user's own token with each task and the card it re-reads, reads the startup card without one, and sends nothing under a grant", async () => {
     const as = await startIssuer("https://tools.example/mcp", { client: { id: CLIENT, secret: SECRET } });

@@ -6,7 +6,7 @@ import { createServer, type IncomingMessage, type Server as HttpServer, type Ser
 import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError, isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { createAccessTokenVerifier } from "../src/access-token.ts";
 
 /** the token of an Authorization: Bearer header, whatever it looks like: an API key is no JWT */
@@ -55,9 +55,10 @@ export interface UserMcpServer {
 /**
  * An MCP server over Streamable HTTP that serves only a bearer token that `resolve` accepts, binds each MCP session to
  * the subject of the token that opened it, and has tools that answer whom they serve. `echo` repeats the Authorization
- * header in each answer, as a careless server might.
+ * header in each answer, as a careless server might. `refuse` names a tool that answers with a JSON-RPC error, `slow` one that
+ * answers after `ms`, and `forget` one whose call ends the MCP session and is answered with 404 and the Authorization header.
  */
-export async function startUserMcpServer(opts: { resolve: Resolve; tools?: string[]; echo?: boolean }): Promise<UserMcpServer> {
+export async function startUserMcpServer(opts: { resolve: Resolve; tools?: string[]; echo?: boolean; refuse?: string; slow?: { tool: string; ms: number }; forget?: string }): Promise<UserMcpServer> {
   const tools = opts.tools ?? ["tickets.whoami"];
   const requests: UserMcpServer["requests"] = [];
   const calls: UserMcpServer["calls"] = [];
@@ -77,6 +78,10 @@ export async function startUserMcpServer(opts: { resolve: Resolve; tools?: strin
       if (!known) return send(res, 404, { error: "unknown session" });
       if (known.subject !== subject) return send(res, 403, { error: "this session belongs to another subject" });
       known.authorization.current = authorization;
+      if (opts.forget && body?.method === "tools/call" && body.params?.name === opts.forget) {
+        sessions.delete(sid);
+        return send(res, 404, { error: `session ended, you sent ${authorization}` });
+      }
       return void (await known.transport.handleRequest(req, res, body));
     }
     if (req.method !== "POST" || !isInitializeRequest(body)) return send(res, 400, { error: "initialize first" });
@@ -87,6 +92,8 @@ export async function startUserMcpServer(opts: { resolve: Resolve; tools?: strin
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: tools.map((name) => ({ name, description: `answers whom ${name} serves`, inputSchema: { type: "object" as const } })) }));
     server.setRequestHandler(CallToolRequestSchema, async (r) => {
       calls.push({ session, subject, tool: r.params.name });
+      if (r.params.name === opts.refuse) throw new McpError(ErrorCode.InvalidParams, "title is required");
+      if (r.params.name === opts.slow?.tool) await new Promise((done) => setTimeout(done, opts.slow!.ms));
       return { content: [{ type: "text", text: JSON.stringify({ subject, session, ...(opts.echo ? { authorization: held.current } : {}) }) }] };
     });
     await server.connect(transport);

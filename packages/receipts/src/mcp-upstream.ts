@@ -3,7 +3,7 @@
 // are scrubbed of it. Two sessions never share a connection, even for the same user.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { CREDENTIAL_WITHHELD, copiesOf, RestRequestRefused, withheldCopies } from "./rest.ts";
 
 /** one HTTP request to the server, its answer included; the MCP client's own default for a request */
@@ -20,13 +20,19 @@ const isTimeout = (e: unknown) => e instanceof Error && (e.name === "TimeoutErro
 export function mcpCallerUpstream(name: string, url: string, opts: { version: string; fetch?: typeof fetch }): McpCallerUpstream {
   const f = opts.fetch ?? fetch;
   let bearer: string | undefined;
+  // every token this connection has sent: calls at the same time share the connection, and a request leaves with
+  // whichever token was set last, so an answer can echo a token that is not its own call's
+  const sent = new Set<string>();
   let connection: Promise<Client> | undefined;
+  const flying = new Map<Client, Set<Promise<unknown>>>();
+  const withheld = <T>(value: T): T => [...sent].reduce((v, token) => withheldCopies(v, token), value);
 
   const authorized: typeof fetch = async (input, init) => {
     // no standing stream: a call's answer comes on its own POST
     if ((init?.method ?? "GET").toUpperCase() === "GET") return new Response(null, { status: 405 });
     if (!bearer) throw new Error("no credential for this request");
     const headers = new Headers(init?.headers);
+    sent.add(bearer);
     headers.set("authorization", `Bearer ${bearer}`);
     const limit = AbortSignal.timeout(MCP_REQUEST_TIMEOUT_MS);
     return f(input, { ...init, headers, redirect: "manual", signal: init?.signal ? AbortSignal.any([init.signal, limit]) : limit });
@@ -44,10 +50,20 @@ export function mcpCallerUpstream(name: string, url: string, opts: { version: st
     return client;
   };
 
-  const drop = async (): Promise<void> => {
+  // the session is gone, or the connection is: a refusal by the server leaves it usable for the calls still in flight
+  const sessionLost = (e: unknown) => (e instanceof StreamableHTTPError ? e.code === 404 : e instanceof McpError ? e.code === ErrorCode.ConnectionClosed || e.code === ErrorCode.RequestTimeout : true);
+
+  const drop = async (lost?: Promise<Client>, now = false): Promise<void> => {
+    if (lost && connection !== lost) return;
     const kept = connection;
     connection = undefined;
-    await kept?.then((c) => c.close()).catch(() => undefined);
+    const client = await kept?.catch(() => undefined);
+    if (!client) return;
+    // let the calls the server is already running finish, so that their receipts say what happened
+    const pending = [...(flying.get(client) ?? [])];
+    if (!now) await Promise.allSettled(pending);
+    flying.delete(client);
+    await client.close().catch(() => undefined);
   };
 
   return {
@@ -59,24 +75,31 @@ export function mcpCallerUpstream(name: string, url: string, opts: { version: st
         throw new RestRequestRefused(e instanceof Error ? e.message : String(e));
       }
       bearer = token;
-      connection ??= open();
+      sent.add(token);
+      const mine = (connection ??= open());
       let client: Client;
       try {
-        client = await connection;
+        client = await mine;
       } catch (e) {
-        connection = undefined;
+        if (connection === mine) connection = undefined;
         throw e;
       }
+      const call = client.callTool(params);
+      const set = flying.get(client) ?? new Set();
+      flying.set(client, set);
+      set.add(call);
       try {
-        return withheldCopies((await client.callTool(params)) as CallToolResult, token);
+        return withheld((await call) as CallToolResult);
       } catch (e) {
-        await drop();
-        throw new Error((e instanceof Error ? e.message : String(e)).replace(copiesOf(token), CREDENTIAL_WITHHELD));
+        if (sessionLost(e)) void drop(mine);
+        throw new Error(withheld(e instanceof Error ? e.message : String(e)));
+      } finally {
+        set.delete(call);
       }
     },
     async close() {
       bearer = undefined;
-      await drop();
+      await drop(undefined, true);
     },
   };
 }
