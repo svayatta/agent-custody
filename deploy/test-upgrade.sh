@@ -23,9 +23,9 @@ echo "$*" >> "$STUB/log"
 disk() { cat Caddyfile sites.d/*.caddy 2> /dev/null; }
 seen() { if [ -e "$STUB/stale" ]; then cat "$STUB/mounted"; else cat "$STUB/mounted" sites.d/*.caddy 2> /dev/null; fi; }
 case "$*" in
-  *" run "*"caddy start "*) if disk | grep -q refused; then echo "Error: the files are refused" >&2; exit 1; fi ;;
-  *" exec -T caddy sh -c "*) seen ;;
-  *" exec -T caddy caddy reload "*) if seen | grep -q dies; then echo "Error: no answer" >&2; exit 1; fi; seen > "$STUB/loaded" ;;
+  *" run "*"caddy start "*) if disk | grep -q refused; then echo "Error: the files are refused" >&2; exit 1; fi; echo "files: $(disk | cksum)" ;;
+  *" exec -T caddy sh -c "*"caddy reload "*) if seen | grep -q dies; then echo "Error: no answer" >&2; exit 1; fi; seen > "$STUB/loaded" ;;
+  *" exec -T caddy sh -c "*) echo "files: $(seen | cksum)" ;;
   *" up -d --force-recreate "*" caddy") rm -f "$STUB/stale"; cp Caddyfile "$STUB/mounted"; disk > "$STUB/loaded" ;;
   *" ps "*) if [ "${STUB_HEALTHY:-1}" = 1 ]; then printf 'Up (healthy)\nUp (healthy)\nUp (healthy)\n'; else printf 'Up (unhealthy)\n'; fi ;;
 esac

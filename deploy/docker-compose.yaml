@@ -139,15 +139,17 @@ services:
       log:
         condition: service_healthy
     environment:
-      # required only with --profile public; Caddy refuses to start without a host
+      # this host and the next are required with --profile public: Caddy does not start while one of them is empty
       LOG_HOST: ${LOG_HOST:-}
       # the second host: the published checkpoints, served as static files so they survive an outage of the log's API
       CHECKPOINTS_HOST: ${CHECKPOINTS_HOST:-}
-      # every host block in the Caddyfile has a *.localhost default, so an unset host is harmless, never a crash
-      PORTAL_HOST: ${PORTAL_HOST:-}
+      # the next three are off while they are empty. Caddy refuses an empty name, and a default in the Caddyfile counts
+      # only for a variable that is not set, so they get a name here. Its port is not published: on 443, anybody who asks
+      # this machine for portal.localhost would reach the portal
+      PORTAL_HOST: ${PORTAL_HOST:-portal.localhost:18443}
       # the retired docs host: Caddy answers it with a permanent redirect to the website
-      DOCS_HOST: ${DOCS_HOST:-}
-      ADMIN_HOST: ${ADMIN_HOST:-}
+      DOCS_HOST: ${DOCS_HOST:-docs.localhost:18443}
+      ADMIN_HOST: ${ADMIN_HOST:-admin.localhost:18443}
       # who may reach the admin host: addresses or CIDR ranges, space separated; unset, nobody outside this machine
       ADMIN_ALLOW: ${ADMIN_ALLOW:-127.0.0.1/32}
     ports:
