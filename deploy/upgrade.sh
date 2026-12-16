@@ -25,31 +25,8 @@ else
 fi
 echo "checkout: $(git -C .. rev-parse --short HEAD)"
 
-# a proxy that refuses its files takes every host down, so the new one reads them before it replaces the old one. git
-# replaces a mounted Caddyfile rather than editing it, and the container keeps the file it was started with, so the
-# container is recreated whenever its file is not the checkout's: also when an earlier deploy stopped halfway. Compose
-# sees any other change of the proxy itself, such as a new image, and recreates the container for it
-apply_caddy() {
-  compose run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile > /dev/null || return 1
-  if compose exec -T caddy cat /etc/caddy/Caddyfile 2> /dev/null | cmp -s - Caddyfile; then
-    compose up -d --no-deps caddy
-  else
-    compose up -d --force-recreate --no-deps caddy
-  fi
-}
-# up in two looks in a row: a proxy that crashes and is started again is up for a moment, too
-caddy_up() {
-  looks=0
-  for _ in $(seq 7); do
-    if compose ps --format '{{.Status}}' caddy | grep -q '^Up'; then looks=$((looks + 1)); else looks=0; fi
-    [ "$looks" = 2 ] && return 0
-    sleep 5
-  done
-  return 1
-}
-
 if [ "$what" = docs ]; then
-  apply_caddy
+  ./update-docs.sh
 else
   ./backup.sh --local
   old=$(sed -n 's/^AGENT_CUSTODY_VERSION=//p' .env)
@@ -61,13 +38,12 @@ else
     done
     return 1
   }
-  # the new proxy first, then the services, then both checked; any failure rolls the version and the checkout back
+  # the proxy first, then the services; any failure rolls the version and the checkout back
   upgrade() {
-    apply_caddy || return 1
+    ./update-docs.sh || return 1
     compose pull -q log signer portal || return 1
     compose up -d log signer portal || return 1
-    healthy || return 1
-    caddy_up
+    healthy
   }
   echo "upgrading from $old to $what"
   set_version "$what"
@@ -75,12 +51,11 @@ else
     echo "upgrade.sh: $what did not come up healthy; going back to $old" >&2
     set_version "$old"
     git -C .. checkout -q --detach "$old_rev"
-    apply_caddy || echo "upgrade.sh: the proxy did not go back to $old; look at the host" >&2
+    ./update-docs.sh || echo "upgrade.sh: the proxy does not run with the files of $old; look at the host" >&2
     compose up -d log signer portal
     healthy || echo "upgrade.sh: $old is not healthy either; look at the host" >&2
     exit 1
   fi
 fi
 
-./update-docs.sh
 compose ps --format '{{.Service}}\t{{.Image}}\t{{.Status}}'

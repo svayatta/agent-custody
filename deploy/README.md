@@ -68,14 +68,14 @@ For the single-file server (`--profile file`, and the manifests in `k8s/`), the 
 `.github/workflows/deploy.yml` deploys the host over SSH, by hand from the Actions tab. With a version it runs `deploy/upgrade.sh <version>` on the host and then `agent-custody log-check` from outside. Run it with a version once `image.yml` has built that image, which happens after the release workflow publishes. With `docs` it runs `deploy/upgrade.sh docs`. It does nothing until the repository variable `DEPLOY_HOST` is set.
 
 `deploy/upgrade.sh` is also the command an operator runs by hand on the host: `./upgrade.sh docs`, or `./upgrade.sh 0.8.0`.
-- **`docs`:** brings the checkout to main, and recreates Caddy if its Caddyfile, image, or settings changed.
+- **`docs`:** brings the checkout to main, and Caddy to the files there: the Caddyfile, `sites.d/`, and the image and settings in the compose file.
 - **A version:** does the same, and also:
   - backs up the log;
   - sets `AGENT_CUSTODY_VERSION` in `.env`;
   - pulls and restarts log, signer, and portal;
   - waits up to two minutes for all three to be healthy. If they are not, it puts the previous version back and exits 1.
 
-Postgres and Caddy keep running, unless the release changes them in the compose file, for example to a new image. Then they restart in the same deploy, and the log cannot answer until Postgres is back, which takes some seconds. Caddy is replaced only after the new image has read the Caddyfile and the files in `sites.d/` without an error.
+Postgres and Caddy keep running, unless the release changes them in the compose file, for example to a new image. Then they restart in the same deploy, and the log cannot answer until Postgres is back, which takes some seconds. Caddy is replaced only after the new image has read the Caddyfile and the files in `sites.d/` without an error, and the deploy fails if Caddy does not run with them at the end.
 
 Setup, once:
 

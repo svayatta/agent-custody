@@ -23,11 +23,8 @@ What the pieces hold, so the blast radius of each procedure is clear:
 ./backup.sh --local
 git -C .. fetch origin tag v0.8.0 && git -C .. checkout v0.8.0   # the release, here 0.8.0
 sed -i 's/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=0.8.0/' .env
-docker compose --profile public pull
-# the new Caddy reads the Caddyfile and sites.d/ while the old one still runs; go on only if this ends without an error
-docker compose --profile public run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-docker compose --profile public up -d
-docker compose --profile public up -d --force-recreate --no-deps caddy   # only if the release changes the Caddyfile
+./update-docs.sh   # Caddy; go on only if this ends without an error
+docker compose --profile public pull && docker compose --profile public up -d
 docker compose --profile public ps
 ```
 
@@ -48,16 +45,9 @@ docker compose exec signer ls /data/keys       # log.key, log.pub, and retired/ 
 curl -fsS https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' | diff keyids-before.txt -   # prints nothing: the same keys
 ```
 
-**Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and recreates Caddy when the Caddyfile changed; `update-docs.sh` removes a docs container left from before.
+**Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and runs `update-docs.sh`, which brings Caddy to the files there and removes a docs container left from before.
 
-**Caddyfile changes.** The `caddy` service mounts `./Caddyfile` as a single file, and `git pull` replaces that file rather than editing it, so the running container keeps the old one: `caddy reload` then re-reads the old config and reports success. After a pull that touches the Caddyfile, recreate the container instead, which drops every host for a second or two:
-
-```bash
-docker compose --profile public up -d --force-recreate --no-deps caddy
-docker compose exec -T caddy grep -c '<a line you changed>' /etc/caddy/Caddyfile
-```
-
-The second command proves the container sees the new file; a count of 0 means it is still on the old one.
+**Caddyfile changes.** After a change of the Caddyfile or of a file in `sites.d/`, run `./update-docs.sh`. Caddy reads the files first, and if it refuses them, the running one stays as it is. A change in `sites.d/` is loaded without a restart. A Caddyfile that `git pull` replaced needs a new container, which drops every host for a second or two: the `caddy` service mounts `./Caddyfile` as a single file, so the running container keeps the old one, and a plain `caddy reload` re-reads that and reports success. The script ends without an error only when Caddy runs with the files on disk.
 
 **Backups.** One cron entry runs `backup.sh` every night. It writes the key tarball and the database dump to `/var/backups/agent-custody` and keeps thirty days of them. Then it runs `backup-offsite.sh`, which encrypts each file with [age](https://age-encryption.org) and copies the `.age` files off the machine with rclone. The off-site step runs after the local backup, in the same script, and fails with a message when tonight's two files are not there. It sends only age-encrypted files, and it refuses to run without a destination or without a recipient key. `upgrade.sh` runs `./backup.sh --local` before it changes anything, and a failed backup stops the upgrade.
 
