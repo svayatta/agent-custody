@@ -113,7 +113,8 @@ function ibanOk(s: string): boolean {
 }
 
 // Every quantifier is bounded, so the work at each start position is bounded and a rule's time grows linearly with the text.
-// A changed rule is a new RULESET_VERSION.
+// A changed rule is a new RULESET_VERSION. The JSON Web Token rule starts at the dot between a token's two parts and looks
+// back from there, because a start at each "eyJ" of a long run of near misses would read up to 2048 characters ahead each time.
 export const CONTENT_RULES: readonly ContentRule[] = [
   { kind: "secret.aws-access-key", category: "secret", pattern: /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b/, finds: "an AWS access key id" },
   { kind: "secret.github-token", category: "secret", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22})/, finds: "a GitHub personal access, OAuth, app, or fine-grained token" },
@@ -124,7 +125,7 @@ export const CONTENT_RULES: readonly ContentRule[] = [
   { kind: "secret.openai-api-key", category: "secret", pattern: /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20}|\bsk-[A-Za-z0-9]{20}T3BlbkFJ/, finds: "an OpenAI API key" },
   { kind: "secret.anthropic-api-key", category: "secret", pattern: /\bsk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_-]{20}/, finds: "an Anthropic API key" },
   { kind: "secret.private-key", category: "secret", pattern: /-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY(?: BLOCK)?-----/, finds: "the header of a PEM private key" },
-  { kind: "secret.jwt", category: "secret", pattern: /\beyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8}/, finds: "a JSON Web Token" },
+  { kind: "secret.jwt", category: "secret", pattern: /\.eyJ[A-Za-z0-9_-]{8}(?<=\beyJ[A-Za-z0-9_-]{8,2048}\.eyJ[A-Za-z0-9_-]{8})/, finds: "a JSON Web Token" },
   { kind: "secret.url-credentials", category: "secret", pattern: /\b[a-z][a-z0-9+.-]{1,16}:\/\/[^\s:@/]{1,64}:[^\s@/]{1,128}@/i, finds: "a user name and password in a URL" },
   { kind: "personal.card-number", category: "personal", pattern: /(?<![A-Za-z0-9]|\d\.)(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{3,4}(?:\1\d{3})?|\d{4}([ -])\d{6}\2\d{4,5})(?![A-Za-z0-9])/, valid: (m) => cardOk(digitsOf(m)) || (/[ -]\d{3}$/.test(m) && cardOk(digitsOf(m.slice(0, -4)))), finds: "a payment card number of 13 to 19 digits that passes the Luhn check and starts like a card brand's" },
   { kind: "personal.iban", category: "personal", pattern: /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/, valid: ibanCutBack, finds: "an IBAN whose check digits hold" },
