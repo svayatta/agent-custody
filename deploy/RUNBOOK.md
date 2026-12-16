@@ -21,14 +21,14 @@ What the pieces hold, so the blast radius of each procedure is clear:
 
 ```bash
 ./backup.sh --local
-git -C .. fetch origin tag v0.8.0 && git -C .. checkout v0.8.0   # the release, here 0.8.0
-sed -i 's/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=0.8.0/' .env
-./update-docs.sh   # Caddy; go on only if this ends without an error
+git -C .. fetch origin tag v0.21.0 && git -C .. checkout v0.21.0   # the release, here 0.21.0
+sed -i 's/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=0.21.0/' .env
+./update-proxy.sh   # Caddy; go on only if this ends without an error
 docker compose --profile public pull && docker compose --profile public up -d
 docker compose --profile public ps
 ```
 
-`log`, `signer`, and `portal` restart on the new image; Postgres and Caddy restart only if the release changes them. Roll back by checking out the previous tag, setting the previous version, and running the same commands. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
+`log`, `signer`, and `portal` restart on the new image; Postgres and Caddy restart only if the release changes them. Roll back by checking out the previous tag, setting the previous version, and running the same commands. A release before 0.20.0 has no `update-proxy.sh`: leave that line out. Then confirm from outside: `agent-custody log-check --log-url https://log.example.com/ --checkpoints-url https://checkpoints.example.com/ --tenant default`.
 
 **Upgrade to a release where `log` cannot read the key.** From this release, the compose file covers `/data/keys` in the `log` container with an empty read-only tmpfs. The key stays where it is, on the `logdata` volume, and the signer keeps it: no key moves, and no new key is made. Before the upgrade, record the key ids that the log publishes:
 
@@ -45,9 +45,9 @@ docker compose exec signer ls /data/keys       # log.key, log.pub, and retired/ 
 curl -fsS https://log.example.com/.well-known/agent-custody-log.json | jq -r '.keys[].keyid' | diff keyids-before.txt -   # prints nothing: the same keys
 ```
 
-**Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and runs `update-docs.sh`, which brings Caddy to the files there and removes a docs container left from before.
+**Docs.** The docs are the website at agent-custody.dev, built and published by the `site` workflow on every merge to main. This host serves no docs: `docs.<domain>` redirects to the same path there. The `deploy` workflow's `docs` target brings the host's checkout to main and Caddy to the files there; `update-docs.sh` removes a docs container left from before.
 
-**Caddyfile changes.** After a change of the Caddyfile or of a file in `sites.d/`, run `./update-docs.sh`. Caddy reads the files first, and if it refuses them, the running one stays as it is. A change in `sites.d/` is loaded without a restart. A Caddyfile that `git pull` replaced needs a new container, which drops every host for a second or two: the `caddy` service mounts `./Caddyfile` as a single file, so the running container keeps the old one, and a plain `caddy reload` re-reads that and reports success. The script ends without an error only when Caddy runs with the files on disk.
+**Caddyfile changes.** After a change of the Caddyfile or of a file in `sites.d/`, run `./update-proxy.sh`. First a second container starts once with the files. If that fails, the script says why and the running Caddy stays as it is. A change in `sites.d/` is loaded without a restart. A Caddyfile that `git pull` replaced needs a new container, which drops every host for a second or two: the `caddy` service mounts `./Caddyfile` as a single file, so the running container keeps the old one, and a plain `caddy reload` re-reads that and reports success. The script ends without an error only when Caddy runs with the files on disk. It asks Caddy's admin API inside the container, so leave that on.
 
 **Backups.** One cron entry runs `backup.sh` every night. It writes the key tarball and the database dump to `/var/backups/agent-custody` and keeps thirty days of them. Then it runs `backup-offsite.sh`, which encrypts each file with [age](https://age-encryption.org) and copies the `.age` files off the machine with rclone. The off-site step runs after the local backup, in the same script, and fails with a message when tonight's two files are not there. It sends only age-encrypted files, and it refuses to run without a destination or without a recipient key. `upgrade.sh` runs `./backup.sh --local` before it changes anything, and a failed backup stops the upgrade.
 

@@ -75,7 +75,7 @@ For the single-file server (`--profile file`, and the manifests in `k8s/`), the 
   - pulls and restarts log, signer, and portal;
   - waits up to two minutes for all three to be healthy. If they are not, it puts the previous version back and exits 1.
 
-Postgres and Caddy keep running, unless the release changes them in the compose file, for example to a new image. Then they restart in the same deploy, and the log cannot answer until Postgres is back, which takes some seconds. Caddy is replaced only after the new image has read the Caddyfile and the files in `sites.d/` without an error, and the deploy fails if Caddy does not run with them at the end.
+Postgres and Caddy keep running, unless the release changes them in the compose file, for example to a new image. Then they restart in the same deploy, and the log cannot answer until Postgres is back, which takes some seconds. Before Caddy is replaced, a second container starts once with the new image, the Caddyfile, and the files in `sites.d/`. If that fails, the running Caddy stays as it is and the deploy fails with the reason.
 
 Setup, once:
 

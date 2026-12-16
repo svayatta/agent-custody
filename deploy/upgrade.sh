@@ -15,6 +15,10 @@ if [ "$what" != docs ] && ! printf '%s\n' "$what" | grep -Eqx '[0-9]+\.[0-9]+\.[
 fi
 compose() { docker compose --profile public "$@"; }
 
+# the step for the proxy, kept from before the checkout moves: a release before 0.20.0 does not have it
+proxy_step=$(cat update-proxy.sh)
+proxy() { sh -c "$proxy_step" ./update-proxy.sh; }
+
 old_rev=$(git -C .. rev-parse HEAD)
 if [ "$what" = docs ]; then
   git -C .. checkout -q main
@@ -25,9 +29,7 @@ else
 fi
 echo "checkout: $(git -C .. rev-parse --short HEAD)"
 
-if [ "$what" = docs ]; then
-  ./update-docs.sh
-else
+if [ "$what" != docs ]; then
   ./backup.sh --local
   old=$(sed -n 's/^AGENT_CUSTODY_VERSION=//p' .env)
   set_version() { sed -i "s/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=$1/" .env; }
@@ -40,7 +42,7 @@ else
   }
   # the proxy first, then the services; any failure rolls the version and the checkout back
   upgrade() {
-    ./update-docs.sh || return 1
+    proxy || return 1
     compose pull -q log signer portal || return 1
     compose up -d log signer portal || return 1
     healthy
@@ -51,11 +53,12 @@ else
     echo "upgrade.sh: $what did not come up healthy; going back to $old" >&2
     set_version "$old"
     git -C .. checkout -q --detach "$old_rev"
-    ./update-docs.sh || echo "upgrade.sh: the proxy does not run with the files of $old; look at the host" >&2
+    proxy || echo "upgrade.sh: the proxy does not run with the files of $old; look at the host" >&2
     compose up -d log signer portal
     healthy || echo "upgrade.sh: $old is not healthy either; look at the host" >&2
     exit 1
   fi
 fi
 
+./update-docs.sh
 compose ps --format '{{.Service}}\t{{.Image}}\t{{.Status}}'
