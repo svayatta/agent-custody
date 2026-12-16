@@ -143,7 +143,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   };
 
   /** the keys the console verifies receipts with: the gateway's own public key and the trusted principals' */
-  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; problems: string[] } => {
+  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; findingsKeys: PublicKeyRef[]; problems: string[] } => {
     const problems: string[] = [];
     const issuerKeys: PublicKeyRef[] = [];
     try {
@@ -171,7 +171,18 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
         problems.push(`${cfg.authzen.keyFile}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    return { issuerKeys, principalKeys, policyKeys, problems };
+    // the content engine's key, for its findings only: as an upstream key it would also be asked to check the results that an upstream signed
+    const findingsKeys: PublicKeyRef[] = [];
+    // read while the engine is configured, also with the checks off: earlier receipts still carry its findings
+    const engineKeyFile = cfg.contentChecks?.engine?.keyFile;
+    if (engineKeyFile) {
+      try {
+        findingsKeys.push(loadPublicKey(engineKeyFile));
+      } catch (e) {
+        if (cfg.contentChecks?.enabled !== false) problems.push(`${engineKeyFile}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { issuerKeys, principalKeys, policyKeys, findingsKeys, problems };
   };
 
   const revokedList = (cfg: GatewayConfig): string[] => {
@@ -193,6 +204,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     issuerKeys: keys.issuerKeys,
     principalKeys: keys.principalKeys,
     ...(keys.policyKeys.length ? { policyKeys: keys.policyKeys } : {}),
+    ...(keys.findingsKeys.length ? { findingsKeys: keys.findingsKeys } : {}),
     ...(cfg.logFile && existsSync(cfg.logFile) ? { logFile: cfg.logFile } : {}),
   });
 
@@ -372,6 +384,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
           evaluated: report.evaluated,
           unchanged: report.unchanged,
           reconciliations: report.reconciliations,
+          withoutFindings: report.withoutFindings,
           complete: report.complete,
           changes: report.changes.slice(0, 200).map((c) => ({ receiptId: c.receiptId, tool: c.phase ? `${c.tool} (${c.phase})` : c.tool, from: c.previous.decision, to: c.proposed.decision })),
           changeCount: report.changes.length,

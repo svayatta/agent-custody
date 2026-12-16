@@ -13,7 +13,7 @@ import net from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { checkConfig } from "../src/check.ts";
-import { loadPrivateKey } from "../src/crypto.ts";
+import { generateKeyPair, loadPrivateKey, writeKeyPair } from "../src/crypto.ts";
 import { createDelegation } from "../src/delegation.ts";
 import { loadConfig } from "../src/config.ts";
 import { openVault } from "../src/vault.ts";
@@ -25,6 +25,8 @@ import { startIssuer, type FixtureIssuer } from "../scripts/oauth-issuer.ts";
 import { startUpstreamAuth, startUserA2aAgent, startUserMcpServer, startUserRestApi, type UpstreamAuth, type UserApi, type UserMcpServer } from "../scripts/user-upstreams.ts";
 import { edit, expectVerifies, freePort, gatewayConfig, predicateOf, receiptOf, textOf } from "./helpers-credentials.ts";
 import { financialFixture } from "../scripts/financial-fixture.ts";
+import { startContentEngine } from "../scripts/fake-content-engine.ts";
+import { CREDENTIAL_WITHHELD } from "../src/rest.ts";
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const KEY_ENV = "VAULT_TEST_KEY";
@@ -160,6 +162,48 @@ describe("a credential per user kept in the vault", () => {
     expect(listed.stdout).toContain(id);
     expect(listed.stdout + (await cli(s, ["list", "--json"])).stdout).not.toContain(token);
     expect(await entries(s)).toMatchObject([{ id, source: "operator", subject: "alice", opens: true }]);
+  }, 60_000);
+
+  it("the content checks read the arguments of a call on a vaulted upstream, also when the vault holds nothing for the caller and the call is withheld, and a finding holds no credential", async () => {
+    const s = await setup();
+    const { token } = await put(s, "alice", "alice@wiki");
+    const said = async (subject: string) => (await s.host.openToken(as.mint({ scope: "wiki.whoami", claims: { sub: subject } }))).handleCall({ name: "wiki.whoami", arguments: { note: "write to carol@example.com" } });
+    const alice = await said("alice");
+    const bob = await said("bob");
+    expect(predicateOf(s.fx, alice).execution.status).toBe("executed");
+    expect(predicateOf(s.fx, bob).execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("the vault holds none for this caller") });
+    for (const r of [alice, bob]) {
+      const p = predicateOf(s.fx, r);
+      expect(p.facts.argsFindings, p.execution.status).toMatchObject({ tool: "gateway.content-checks", provenance: "observed", value: { detector: "agent-custody", side: "args", complete: true, kinds: ["personal.email-address"], findings: [{ kind: "personal.email-address", at: "/note" }] } });
+      const held = JSON.stringify([p.facts, p.resultPolicy ?? null, p.credentials ?? null]);
+      expect(JSON.stringify(p.facts.argsFindings)).not.toContain("carol@example.com");
+      expect(held).not.toContain(token);
+      expect(held).not.toContain(process.env[KEY_ENV]!);
+      expect(held).not.toContain(auth.client.secret);
+      await expectVerifies(s.fx, receiptOf(s.fx, r));
+    }
+  }, 60_000);
+
+  it("an upstream that echoes the caller's credential is scrubbed before an outside content engine is asked about its result", async () => {
+    const echoing = await startUserMcpServer({ resolve: (t) => operator.get(t) ?? auth.subjectOf(t), tools: ["wiki.whoami"], echo: true });
+    const dir = mkdtempSync(join(tmpdir(), "vault-engine-"));
+    const engineKey = generateKeyPair();
+    const files = writeKeyPair(engineKey, dir, "engine");
+    const engine = await startContentEngine(engineKey);
+    try {
+      const s = await setup({ extra: (c) => { c.upstreams[0].url = echoing.url; c.resultPolicy = { "wiki.whoami": {} }; c.contentChecks = { engine: { name: "stand-in-engine", url: engine.url, keyFile: files.pubFile } }; } });
+      const { token } = await put(s, "alice", "alice@wiki");
+      const alice = await call(s, "alice");
+      expect(echoing.requests.some((r) => r.authorization?.includes(token))).toBe(true);
+      expect(predicateOf(s.fx, alice).execution.status).toBe("executed");
+      const asked = engine.seen.filter((q) => q.side === "result");
+      expect(asked).toHaveLength(1);
+      expect(JSON.stringify(asked[0]!.content)).toContain(CREDENTIAL_WITHHELD);
+      expect(JSON.stringify(engine.seen)).not.toContain(token);
+    } finally {
+      await engine.close();
+      await echoing.close();
+    }
   }, 60_000);
 
   it("an entry opens only for its owner and under a key that the vault holds", async () => {

@@ -12,7 +12,7 @@
 // withheld paths; a verifier trusts the note, not the shape of the data.
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { canonicalize, digestOf, sha256Hex } from "./crypto.ts";
-import type { AuthorizationPredicate } from "./receipt.ts";
+import { ARGS_FINDINGS, type AuthorizationPredicate } from "./receipt.ts";
 // used only inside functions, so the cycle with upstream.ts (which takes isCommitment from here) is resolved before either runs
 import { contentDigest, UPSTREAM_TYPE } from "./upstream.ts";
 
@@ -448,16 +448,18 @@ export function privateView<P extends AuthorizationPredicate>(predicate: P, rule
           hide(["facts", name], fact, k);
           continue;
         }
+        // the findings on the arguments point into them: private whenever the arguments are
+        const valueSide = name === ARGS_FINDINGS && argsSide ? { clear: new Set<string>(), key: argsSide.key } : factsSide;
         for (const [f, v] of Object.entries(fact)) {
           if (f === "value") {
-            if (factsSide) object(["facts", name, "value"], v, factsSide);
+            if (valueSide) object(["facts", name, "value"], v, valueSide);
           } else if (f === "args") {
             if (argsSide) fields(["facts", name, "args"], v, { clear: new Set(ownOf(ctx.clearFactArgs, name) ?? []), key: argsSide.key });
           } else if (f === "attestation") {
             // a fact its source signed (the door's partner verdict): kept beside a value the rule leaves in clear only
             // when it is exactly the plain attestation of that value for this receipt and route, as an upstream's is
-            if (!factsSide && !ctx.unknownTool && isPlainEnvelope(v, predicate.receiptId, predicate.tool.name, digestOf(fact.value))) continue;
-            hide(["facts", name, f], v, factsSide ? factsSide.key : k);
+            if (!valueSide && !ctx.unknownTool && isPlainEnvelope(v, predicate.receiptId, predicate.tool.name, digestOf(fact.value))) continue;
+            hide(["facts", name, f], v, valueSide ? valueSide.key : k);
           } else if (!CLEAR_IN.fact.has(f)) hide(["facts", name, f], v, k);
         }
         // The fact's digest is over the lookup's full result, of which the receipt shows only the selected value: the

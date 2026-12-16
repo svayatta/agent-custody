@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { isAddressRange } from "./addresses.ts";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import { agentOrigin, normalizeAuthority } from "./web-bot-auth.ts";
+import { ARGS_FINDINGS, RESULT_FINDINGS } from "./receipt.ts";
 import { ACCESS_TOKEN_ALGORITHMS, authorizationServerUrlProblem } from "./access-token.ts";
 
 function distance(a: string, b: string): number {
@@ -404,6 +405,32 @@ const RateLimitSchema = strict({ burst: z.number().int().positive().optional(), 
   .refine((limit) => limit.burst !== undefined || limit.minute !== undefined || limit.day !== undefined, { message: "a rate limit names at least one of burst, minute, and day" });
 export type RateLimitConfig = z.infer<typeof RateLimitSchema>;
 
+/** The engine is sent the content of calls: https, or http to this host only, and no credential, query, or fragment in the URL, which `check` and the start line print. */
+const contentEngineUrl = z.string().url().refine((u) => {
+  const url = new URL(u);
+  return !url.username && !url.password && !url.search && !url.hash && (url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)));
+}, { message: "a content engine URL is https, or http to localhost, with no credentials, query, or fragment in it" });
+const ContentChecksSchema = strict({
+  /** false: no detector runs, and receipts carry no findings. Default true */
+  enabled: z.boolean().optional(),
+  /** the most characters of one call's arguments, or of one result, that are read. Default 262144 */
+  maxChars: z.number().int().min(1_024).max(16_777_216).optional(),
+  /** an outside engine in place of the built-in rule set: only a verdict signed under keyFile counts */
+  engine: strict({
+    name: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+    url: contentEngineUrl,
+    keyFile: z.string().min(1),
+    /** one question's budget, the answer's body included. Default 1500 */
+    timeoutMs: z.number().int().positive().max(60_000).optional(),
+    /** no verified verdict: "deny" (default) withholds the call or the result; "absent" lets the policy decide without the findings */
+    onFailure: z.enum(["deny", "absent"]).optional(),
+    /** questions waiting on the engine at once. Default 64 */
+    maxInFlight: z.number().int().positive().max(10_000).optional(),
+    /** the largest answer read. Default 65536 */
+    maxResponseBytes: z.number().int().positive().max(1_048_576).optional(),
+  }).optional(),
+});
+
 /** What strict mode refuses in a config, whether or not it is on: an empty list means the config can run strict. */
 export function strictRefusals(c: { logFile?: string | undefined; log?: { hashOnly?: boolean | undefined; keys?: string[] | undefined } | undefined }): string[] {
   const out: string[] = [];
@@ -543,6 +570,8 @@ export const GatewayConfigSchema = strict({
   resultPolicy: z.record(z.string().min(1), strict({
     redact: z.array(z.string().min(1).max(512).refine((path) => path.split(".").every((part) => part.length > 0), { message: "a redact path must have nonempty dot-separated parts" })).min(1).optional(),
   })).optional(),
+  /** content checks on each call's arguments, and on the result of each tool in resultPolicy: on unless `enabled` is false */
+  contentChecks: ContentChecksSchema.optional(),
   /**
    * "enforce" (the default when absent) denies what the policy denies. "observe" forwards every call the grant and required human approval allow and records the
    * decision the policy would have made, with `enforced: false` on the receipt: the way to run a new policy against
@@ -570,6 +599,9 @@ export const GatewayConfigSchema = strict({
   .superRefine((c, ctx) => {
     for (const fact of c.facts) if (c.resultPolicy && Object.hasOwn(c.resultPolicy, fact.tool)) ctx.addIssue({ code: "custom", path: ["resultPolicy", fact.tool], message: `fact "${fact.name}" looks up ${fact.tool}: its answers reach receipts as a fact, which no decision on the result sees; use a capture rule to keep them out of receipts` });
   })
+  .superRefine((c, ctx) => {
+    for (const fact of c.facts) if (fact.name === ARGS_FINDINGS || fact.name === RESULT_FINDINGS) ctx.addIssue({ code: "custom", path: ["facts"], message: `the fact names ${ARGS_FINDINGS} and ${RESULT_FINDINGS} are the content checks' own: rename the fact` });
+  })
   // the IdP's token carries the action's digest unsalted, which would confirm a guess of withheld arguments
   .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] })
   .refine((c) => !!c.oauth || !upstreamsOf(c).some((u) => !!credentialOf(u)?.exchange), { message: "an upstream's credential.exchange needs oauth: the caller's access token is exchanged at that issuer's token endpoint" })
@@ -592,6 +624,7 @@ export function loadConfig(path: string): GatewayConfig {
     trustedPrincipalKeys: cfg.trustedPrincipalKeys.map(r),
     ...(cfg.policyFile ? { policyFile: r(cfg.policyFile) } : {}),
     ...(cfg.authzen?.keyFile ? { authzen: { ...cfg.authzen, keyFile: r(cfg.authzen.keyFile) } } : {}),
+    ...(cfg.contentChecks?.engine ? { contentChecks: { ...cfg.contentChecks, engine: { ...cfg.contentChecks.engine, keyFile: r(cfg.contentChecks.engine.keyFile) } } } : {}),
     receiptsDir: r(cfg.receiptsDir),
     ...(cfg.vault ? { vault: { ...cfg.vault, dir: r(cfg.vault.dir) } } : {}),
     ...(cfg.logFile ? { logFile: r(cfg.logFile) } : {}),

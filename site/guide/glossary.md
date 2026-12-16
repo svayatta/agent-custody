@@ -36,6 +36,7 @@ One name for each thing. The site, the docs, the dashboard, and the CLI use thes
 | term | meaning |
 | --- | --- |
 | **Cedar** | The policy language the gateway uses by default to allow or deny each call. Rego, from Open Policy Agent, is the other one it reads ([policies](/receipts/policies)). |
+| **Content checks**, **finding** | The gateway's checks of a call's arguments and of a result for secrets, personal data, and instructions aimed at the model. A finding names the kind of thing found and where, never the text, and reaches the policy as a fact; it refuses nothing by itself ([content checks](/receipts/content-checks)). |
 | **Grant** | A statement, signed by the principal, of what an agent may do and until when. The gateway checks it on every call. |
 | **Observe mode** | The policy decides and the decision is recorded, but nothing is blocked. Use it until the policy is right. |
 | **Policy digest** | The SHA-256 of the policy file, written into every receipt, so a verifier knows which policy decided. |

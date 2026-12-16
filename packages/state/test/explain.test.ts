@@ -50,6 +50,41 @@ describe("explain a receipt", () => {
     expect(text).toMatch(/WHO AUTHORIZED IT\s+user_456, grant signed by key/);
     expect(text).toMatch(/WHAT WAS ALLOWED\s+tools memory.write, memory.read, memory.retract/);
     expect(text).toMatch(/WHAT IT DID\s+memory.write .*-> executed/);
+    // the content checks' findings are not a fact the agent saw or the gateway fetched: they have a row of their own
+    expect(text).toMatch(/WHAT THE AGENT SAW\s+no facts fetched for this call/);
+    expect(text).toMatch(/WHAT THE CHECKS FOUND\s+arguments: nothing found/);
+    expect(text).not.toContain("gateway.content-checks");
+    const found = structuredClone(pack);
+    const statement = JSON.parse(Buffer.from(found.receipt.envelope.payload, "base64").toString("utf8"));
+    statement.predicate.facts.argsFindings.value = { ...statement.predicate.facts.argsFindings.value, kinds: ["personal.email-address"], findings: [{ kind: "personal.email-address", at: "/value" }] };
+    found.receipt.envelope.payload = Buffer.from(JSON.stringify(statement)).toString("base64");
+    expect(formatExplain(found, null, true)).toMatch(/WHAT THE CHECKS FOUND\s+arguments: personal.email-address at \/value/);
+    // the row follows the beliefs that belong to the facts row, and does not split them
+    expect(text.indexOf("no beliefs shown before this call")).toBeGreaterThan(text.indexOf("WHAT THE AGENT SAW"));
+    expect(text.indexOf("WHAT THE CHECKS FOUND")).toBeGreaterThan(text.indexOf("no beliefs shown before this call"));
+    // a finding on the result is said too, a withheld one says so, and an edited entry that is not a finding does not stop the page
+    const onResult = structuredClone(found);
+    const st2 = JSON.parse(Buffer.from(onResult.receipt.envelope.payload, "base64").toString("utf8"));
+    st2.predicate.resultPolicy = { decision: "allow", reasons: [], errors: [], policyDigest: "0".repeat(64), provenance: "observed", outcome: "delivered", facts: { resultFindings: { tool: "gateway.content-checks", args: {}, value: { complete: true, kinds: ["secret.jwt"], findings: [{ kind: "secret.jwt", at: "/token" }, null, 7, { kind: 1 }] }, provenance: "observed" } } };
+    onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+    expect(formatExplain(onResult, null, true)).toMatch(/WHAT THE CHECKS FOUND\s+arguments: personal.email-address at \/value; result: secret.jwt at \/token/);
+    // a kind that has no listed place is still said, and a value that cannot be read says so and does not say "nothing found"
+    st2.predicate.resultPolicy.facts.resultFindings.value = { complete: false, kinds: ["personal.email-address", "secret.jwt"], findings: [{ kind: "personal.email-address", at: "/a" }] };
+    onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+    expect(formatExplain(onResult, null, true)).toMatch(/result: personal.email-address at \/a; secret.jwt \(checked in part/);
+    for (const bad of [{ kinds: [null], findings: [] }, { kinds: "x" }, "text"]) {
+      st2.predicate.resultPolicy.facts.resultFindings.value = bad;
+      onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+      const line = formatExplain(onResult, null, true).match(/result: [^\n]*/)?.[0];
+      expect(line, JSON.stringify(bad)).toBe("result: cannot be read");
+    }
+    st2.predicate.resultPolicy.facts = { $custody: "withheld", sha256: "0".repeat(64) };
+    onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+    expect(formatExplain(onResult, null, true)).toMatch(/result: withheld under the capture rule/);
+    // findings on withheld arguments are one commitment at `$rest`, as a capture rule writes them
+    st2.predicate.facts.argsFindings.value = { $rest: { $custody: "withheld", sha256: "0".repeat(64) } };
+    onResult.receipt.envelope.payload = Buffer.from(JSON.stringify(st2)).toString("base64");
+    expect(formatExplain(onResult, null, true)).toMatch(/WHAT THE CHECKS FOUND\s+arguments: withheld under the capture rule; result: withheld under the capture rule/);
     expect(text).toMatch(/authorization committed as leaf \d+, before the call was forwarded/);
     expect(text).toMatch(/CAN I VERIFY IT\s+VERIFIED, \d+ checks/);
     expect(text).toMatch(/DID ANYTHING DEPEND ON THIS\s+1 belief\(s\) written in this call, 1 later call\(s\) made after seeing them, 1 belief\(s\) derived/);

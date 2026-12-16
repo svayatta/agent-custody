@@ -68,7 +68,7 @@ describe("the decision on the result", () => {
     expect(p.resultPolicy).not.toHaveProperty("redaction");
     // no capture rule is configured, and still the result the agent did not get is a commitment, and so is the upstream's
     // signed envelope, whose payload carries an unsalted digest of the result
-    expect(p.capture?.withheld).toEqual([["execution", "result", "$rest"], ["execution", "upstream", "envelope"]]);
+    expect(p.capture?.withheld).toEqual([["execution", "result", "$rest"], ["execution", "upstream", "envelope"], ["resultPolicy", "facts"]]);
     expect(onDisk(fx)).not.toContain(EMAIL);
     const v = verifyBundle(bundle, keysOf(fx));
     expect(v.ok, formatReport(v)).toBe(true);
@@ -113,7 +113,7 @@ describe("the decision on the result", () => {
     expect(Object.keys(r._meta!)).toEqual([RECEIPT_META_KEY]);
     const bundle = bundleOf(fx, r);
     const p = predicateOf(bundle);
-    expect(p.resultPolicy).toEqual({ decision: "allow", reasons: ["policy0"], errors: [], policyDigest: p.policy!.policyDigest, provenance: "observed", outcome: "delivered" });
+    expect(p.resultPolicy).toEqual({ decision: "allow", reasons: ["policy0"], errors: [], policyDigest: p.policy!.policyDigest, provenance: "observed", outcome: "delivered", facts: { resultFindings: expect.objectContaining({ provenance: "observed", value: expect.objectContaining({ kinds: ["personal.email-address"] }) }) } });
     expect(p.capture).toBeUndefined();
     const v = verifyBundle(bundle, keysOf(fx));
     expect(v.ok, formatReport(v)).toBe(true);
@@ -207,7 +207,7 @@ deny contains msg if {
     // a deny that says the result was delivered claims the agent got what the policy refused
     expect(check(forged((p) => { delete p.resultPolicy!.redaction; p.resultPolicy!.outcome = "delivered"; }), "result decision consistent with outcome")?.ok).toBe(false);
     // a redaction that removed nothing
-    expect(check(forged((p) => { p.resultPolicy!.redaction!.fields = {}; p.capture!.withheld = p.capture!.withheld.filter((w) => w[0] !== "resultPolicy"); }), "result decision consistent with outcome")?.ok).toBe(false);
+    expect(check(forged((p) => { p.resultPolicy!.redaction!.fields = {}; p.capture!.withheld = p.capture!.withheld.filter((w) => w[0] !== "resultPolicy" || w[1] === "facts"); }), "result decision consistent with outcome")?.ok).toBe(false);
     // the decision itself may not hide behind a commitment
     expect(check(forged((p) => { (p.resultPolicy as { decision: unknown }).decision = { $custody: "withheld", sha256: "00".repeat(32) }; p.capture!.withheld.push(["resultPolicy", "decision"]); }), "structural parts in clear")?.ok).toBe(false);
     expect(check(forged((p) => { p.capture!.withheld.push(["resultPolicy", "redaction", "decision"]); }), "structural parts in clear")?.ok).toBe(false);

@@ -26,6 +26,10 @@ const webhookSecret = secretArg >= 0 ? process.argv[secretArg + 1]! : null;
 const envelopeArg = process.argv.indexOf("--envelope");
 const envelopeKind = envelopeArg >= 0 ? process.argv[envelopeArg + 1]! : null;
 
+// --card-key <name>: a lookup of cust_card answers a record whose one field, named <name>, holds a card number
+const cardKeyArg = process.argv.indexOf("--card-key");
+const cardKey = cardKeyArg >= 0 ? process.argv[cardKeyArg + 1]! : null;
+
 /** every place a result can carry a value, carrying the same text (and the record's fields, when there is a record) */
 const everywhere = (text: string, isError = false, record: Record<string, unknown> = {}): CallToolResult => ({ content: [{ type: "text", text: JSON.stringify({ ...record, said: text, [`key_${text}`]: true }) }], structuredContent: { ...record, said: text, [`key_${text}`]: true }, _meta: { "fake/trace": text, [`meta_${text}`]: true, "agent-custody/facts": [`fact:${text}`] }, isError, [`top_${text}`]: true } as CallToolResult);
 
@@ -35,6 +39,7 @@ function handle(name: string, a: Record<string, unknown>): CallToolResult {
     case "customer.lookup":
       if (id.startsWith("cust_throw")) throw new Error(`no customer ${id}`);
       if (id.startsWith("cust_error")) return everywhere(`no such customer ${id}`, true);
+      if (cardKey && id === "cust_card") return everywhere("record of cust_card", false, { id, [cardKey]: "4242 4242 4242 4242" });
       return everywhere(`record of ${id}`, false, { id, email: `${id}@example.com`, verified: true });
     case "stripe.refund":
       if (a.reason === "throw") throw new Error(`refund declined for ${id}`);

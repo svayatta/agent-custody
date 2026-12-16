@@ -112,6 +112,7 @@ export default withMermaid(
             { text: "Gateway console", link: "/receipts/console" },
             { text: "Human approvals", link: "/receipts/approvals" },
             { text: "Writing policies", link: "/receipts/policies" },
+            { text: "Content checks", link: "/receipts/content-checks" },
             { text: "Deployment", link: "/guide/deployment" },
             { text: "Verifying receipts on a pull request", link: "/receipts/github-action" },
           ] },

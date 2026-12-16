@@ -89,7 +89,7 @@ describe("a gateway that asks an AuthZEN service", () => {
         subject: { type: "agent", id: "support-agent", properties: { principal: "user_456" } },
         action: { name: "stripe.refund" },
         resource: { type: "tool", id: "stripe.refund" },
-        context: { args: { customer_id: "cust_123", amount: 5000 }, facts: { customer: expect.objectContaining({ id: "cust_123", verified: true }) }, grant: expect.objectContaining({ principal: "user_456", scopes: ["customer.lookup", "stripe.refund"] }) },
+        context: { args: { customer_id: "cust_123", amount: 5000 }, facts: { argsFindings: expect.objectContaining({ complete: true, kinds: [] }), customer: expect.objectContaining({ id: "cust_123", verified: true }) }, grant: expect.objectContaining({ principal: "user_456", scopes: ["customer.lookup", "stripe.refund"] }) },
       });
       expect(sent.headers).toMatchObject({ "content-type": "application/json", "x-request-id": p.receiptId });
       expect(sent.headers).not.toHaveProperty("authorization");

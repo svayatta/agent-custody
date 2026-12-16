@@ -37,6 +37,10 @@ export type Provenance = "attested" | "observed" | "claimed";
  */
 export type IssuerKind = "gateway" | "sdk" | "door" | "egress" | "guardian";
 
+/** the facts the gateway's content checks set: the findings on a call's arguments, and on a tool's result */
+export const ARGS_FINDINGS = "argsFindings";
+export const RESULT_FINDINGS = "resultFindings";
+
 export interface FactRecord {
   tool: string;
   args: Record<string, unknown>;
@@ -164,6 +168,8 @@ export interface ReceiptPredicate {
     provenance: "observed";
     outcome: "delivered" | "withheld" | "redacted";
     redaction?: { fields: Record<string, unknown>; decision: "allow"; reasons: string[]; policyDigest: string };
+    /** the inputs of the decision on the result that the call's own facts do not hold: the content checks' findings on the result (`resultFindings`). One commitment under a capture rule or when the result is kept from the agent */
+    facts?: Record<string, FactRecord> | Commitment;
   };
   /**
    * Private evidence: present when a capture rule, or the decision on the result, withheld anything. Names every path

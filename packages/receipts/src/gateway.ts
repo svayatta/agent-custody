@@ -35,7 +35,8 @@ import { chainDecision, couldAllow, evaluate, hasPermitRule, policyDigest, polic
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import { createAuthzenPolicy } from "./authzen.ts";
-import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, RateEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
+import { createContentChecks, engineFailed, withoutRemoved, type ContentFindings } from "./content-checks.ts";
+import { ARGS_FINDINGS, RESULT_FINDINGS, type ApprovalRecord, type AuthorizationBundle, type AuthorizationPredicate, type FactRecord, type OperationEvidence, type RateEvidence, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
 export { revokeGrant, writeRevokedGrants } from "./revocation.ts";
 import { OPERATION_META_KEY, OperationClosed, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
@@ -390,6 +391,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   if (opaServer) await opaServer.probe();
   // An AuthZEN service is not probed at start: a question to it is a decision about a call. A call it does not answer is denied.
   const authzen = cfg.authzen ? createAuthzenPolicy(cfg.authzen) : undefined;
+  // on unless the config turns them off; an engine's key is loaded here, so a missing key stops the start
+  const contentChecks = createContentChecks(cfg, options.fetch ?? fetch);
   const currentPolicy = (): Policy => {
     if (opaServer) return { text: "", digest: opaServer.digest() };
     if (authzen) return { text: "", digest: authzen.digest };
@@ -856,6 +859,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       };
 
       let facts: Record<string, FactRecord> = {};
+      let argsUnchecked: string | undefined;
       let factTemplates: Record<string, Record<string, string>> = {};
       let factResults: Record<string, unknown> = {};
       let policy: PolicyDecision;
@@ -994,6 +998,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       } else {
         try {
           ({ facts, templates: factTemplates, results: factResults } = await gatherFacts(tool, args, upstreamMeta, caller));
+          if (contentChecks) {
+            const checked = await contentChecks.check({ receiptId, tool, side: "args", content: args });
+            if ("fact" in checked) facts = { ...facts, [ARGS_FINDINGS]: checked.fact };
+            else argsUnchecked = engineFailed(contentChecks, "arguments", checked, receiptId);
+          }
           const factValues = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
           const context = { args, facts: factValues, ...a.context, ...(rate ? { rate: rate.counts } : {}) };
           const decisions: PolicyDecision[] = [];
@@ -1010,6 +1019,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // tell a policy that was being tested from one that was in force.
       if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && (!approvalProblem || deferred)) policy = { ...policy, enforced: false };
       let forward = policy.decision === "allow" || policy.enforced === false;
+      if (argsUnchecked && forward && cfg.mode !== "observe") {
+        execution = { status: "withheld", reason: `${argsUnchecked}, so the call was not forwarded`, provenance: "observed" };
+        forward = false;
+      }
       if (askIdp) {
         // Nobody is asked to approve a call that the policy denies. The facts and the decision are the ones from before the hold.
         if (forward) await askIdp();
@@ -1153,7 +1166,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         try {
           // The upstream learns which receipt this call is, and who the grant says is calling. An upstream that keeps
           // state, such as the memory server, cites the receipt as the source of what it stores.
-          const observed = Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value]));
+          // the findings come from what the agent wrote: an upstream must not take them for what the gateway saw
+          const observed = Object.fromEntries(Object.entries(facts).filter(([k]) => k !== ARGS_FINDINGS).map(([k, f]) => [k, f.value]));
           // Signature checks and revocation-file I/O can themselves take time. Sample once more after all of them,
           // using the authenticated window directly, so this last check does no crypto or storage before forwarding.
           const forwardAt = new Date().toISOString();
@@ -1198,10 +1212,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       if (onResult && forwarded) {
         const upstreamAnswer = forwarded;
         const denied = (e: unknown): PolicyDecision => ({ decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest });
-        const decideOn = async (result: { isError: boolean; value: unknown }): Promise<PolicyDecision> => {
+        const decideOn = async (result: { isError: boolean; value: unknown }, findings?: ContentFindings): Promise<PolicyDecision> => {
           try {
             // the call's context, the same counts included, so that a rule on the call reads the same on the result
-            const context = { args, facts: Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), ...a.context, ...(rate ? { rate: rate.counts } : {}), result };
+            const context = { args, facts: { ...Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), ...(findings ? { [RESULT_FINDINGS]: findings } : {}) }, ...a.context, ...(rate ? { rate: rate.counts } : {}), result };
             const decisions: PolicyDecision[] = [];
             for (const agentId of chainAgents) {
               const request = { agentId, tool, context };
@@ -1215,11 +1229,19 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         let decision: PolicyDecision;
         let outcome: "delivered" | "withheld" | "redacted" = "withheld";
         let redaction: NonNullable<ReceiptPredicate["resultPolicy"]>["redaction"];
+        let found: FactRecord | undefined;
         // an answer the policy cannot read, or a step that throws, is a deny
         try {
           const read = resultInput(upstreamAnswer);
-          decision = "error" in read ? denied(read.error) : await decideOn(read);
-          if (!("error" in read) && cfg.mode !== "observe") {
+          let unchecked: string | undefined;
+          if (!("error" in read) && contentChecks) {
+            const checked = await contentChecks.check({ receiptId, tool, side: "result", content: read.value });
+            if ("fact" in checked) found = checked.fact;
+            else unchecked = engineFailed(contentChecks, "result", checked, receiptId);
+          }
+          const findings = found?.value as ContentFindings | undefined;
+          decision = "error" in read ? denied(read.error) : unchecked ? denied(unchecked) : await decideOn(read, findings);
+          if (!("error" in read) && !unchecked && cfg.mode !== "observe") {
             // what the policy read and nothing else: the text, the structured content, and the error flag, never the upstream's _meta
             const first = Array.isArray(upstreamAnswer.content) ? upstreamAnswer.content[0] : undefined;
             const text = first?.type === "text" ? first.text : undefined;
@@ -1229,7 +1251,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
               answer = rebuilt(read.value, text);
             } else if (onResult.redact) {
               const cut = redactFields(read.value, onResult.redact);
-              const again = Object.keys(cut.removed).length ? await decideOn({ isError: read.isError, value: cut.value }) : undefined;
+              const again = Object.keys(cut.removed).length ? await decideOn({ isError: read.isError, value: cut.value }, findings && withoutRemoved(findings, Object.keys(cut.removed))) : undefined;
               if (again?.decision === "allow") {
                 outcome = "redacted";
                 redaction = { fields: cut.removed, decision: "allow", reasons: again.reasons, policyDigest: again.policyDigest };
@@ -1250,7 +1272,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         }
         // the policy ids only: an error message can quote the result the agent does not get
         if (outcome === "withheld") withheldBecause = decision.reasons.join("; ") || (decision.errors.length ? "the policy could not decide on the result" : "no permit policy matched");
-        resultPolicy = { ...decision, provenance: "observed", outcome, ...(redaction ? { redaction } : {}) };
+        resultPolicy = { ...decision, provenance: "observed", outcome, ...(redaction ? { redaction } : {}), ...(found ? { facts: { [RESULT_FINDINGS]: found } } : {}) };
       }
       // the facts an upstream says it served reach the agent with the result: none with a withheld result, and none with
       // a redacted one, since the gateway cannot tell which of them the redaction removed

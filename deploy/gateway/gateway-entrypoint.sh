@@ -1,5 +1,6 @@
 #!/bin/sh
-# serve (default): starts the shared gateway on 0.0.0.0, creating the gateway key on first start.
+# serve (default): starts the shared gateway on 0.0.0.0, creating the gateway key on first start. GATEWAY_CONTENT_CHECKS=on|off
+# sets the gateway's content checks for this run, over the config's contentChecks.enabled (on by default).
 # console: starts the admin console for that gateway (token from CONSOLE_TOKEN), as a separate container of this image.
 # egress: starts the egress witness on 0.0.0.0, creating its key on first start; extra arguments replace the defaults.
 # door: starts the door on 0.0.0.0, creating its key on first start, after the same config check as serve.
@@ -61,9 +62,15 @@ case "${1:-serve}" in
       echo "gateway: $GATEWAY_CONFIG not found. Mount your config at $config_dir, or write a starter one with: init" >&2
       exit 1
     fi
+    content_checks=""
+    case "${GATEWAY_CONTENT_CHECKS:-}" in
+      "") ;;
+      on|off) content_checks="--content-checks=$GATEWAY_CONTENT_CHECKS" ;;
+      *) echo "gateway: GATEWAY_CONTENT_CHECKS must be on or off" >&2; exit 1 ;;
+    esac
     make_key "$GATEWAY_KEY" gateway
     check_config "$GATEWAY_CONFIG" gateway
-    exec agent-custody gateway --config "$GATEWAY_CONFIG" --http --host 0.0.0.0 --port "$GATEWAY_PORT" --idle-minutes "$GATEWAY_IDLE_MINUTES"
+    exec agent-custody gateway --config "$GATEWAY_CONFIG" --http --host 0.0.0.0 --port "$GATEWAY_PORT" --idle-minutes "$GATEWAY_IDLE_MINUTES" ${content_checks:+"$content_checks"}
     ;;
   door)
     # the door in front of a site: the same image, a container of its own with its own key, which verifiers trust

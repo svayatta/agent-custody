@@ -138,6 +138,7 @@ WHAT WAS ALLOWED             tools customer.lookup, stripe.refund
 WHAT THE AGENT SAW           customer = {"verified":true,"plan":"pro"} (fetched by the gateway via customer.lookup)
                              1 belief(s) shown before this call:
                                acct:42 plan = "enterprise" [0b83d822]
+WHAT THE CHECKS FOUND        arguments: nothing found
 WHAT IT DID                  stripe.refund {"customer_id":"cust_123","amount":845000} -> executed
 WHY                          the policy permitted it
 WHAT EVIDENCE                receipt 7f2e…, leaf 41 of a log whose head is signed by 3a9b0c1d2e3f

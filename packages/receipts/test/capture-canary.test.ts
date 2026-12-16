@@ -805,6 +805,68 @@ describe("the canary", () => {
       delete process.env.CANARY_EXCHANGE_SECRET;
     }
   });
+  it("the findings on the arguments point into them, so under a rule that withholds the arguments they reach nothing in clear, even where the rule leaves facts in clear; the control finds the canary in a pointer", async () => {
+    const run = async (capture?: Record<string, unknown>) => {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-findings-")));
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.facts = [];
+      if (capture) cfg.capture = capture;
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      writeFileSync(join(fx.dir, "policy.cedar"), "permit(principal, action, resource);\n");
+      const exports = keepExports();
+      const gw = await createGateway(loadConfig(fx.configFile), { exporter: exports.exporter });
+      try {
+        // the argument's name is the secret, and its value is a card number: the finding's pointer is made of the name
+        const r = await gw.handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 2500, [CANARY]: "4242 4242 4242 4242" } });
+        const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+        return { fx, bundle, exports };
+      } finally {
+        await gw.close();
+      }
+    };
+    const control = await run({ "*": { facts: { mode: "clear" } } });
+    expect(decode(control.bundle).predicate.facts.argsFindings!.value).toMatchObject({ kinds: ["personal.card-number"], findings: [{ kind: "personal.card-number", at: `/${CANARY}` }] });
+    const { fx, bundle, exports } = await run({ "*": { args: { mode: "digest" }, facts: { mode: "clear" } } });
+    expect(bundleText(bundle)).not.toContain(CANARY);
+    expect(onDisk(fx.receiptsDir, fx.logFile)).not.toContain(CANARY);
+    expect(decodeAll(exports.seen.join("\n"))).not.toContain(CANARY);
+    const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
+    expect(v.ok, formatReport(v)).toBe(true);
+    expect(formatReport(v)).not.toContain(CANARY);
+  });
+
+  it("the findings on a result a policy keeps from the agent reach nothing in clear, with no capture rule: a name in the result that holds a card number is in a pointer; the control, which delivers the result, finds it", async () => {
+    const run = async (policy: string) => {
+      const fx = buildFixture(mkdtempSync(join(tmpdir(), "canary-result-findings-")));
+      const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+      cfg.upstream.args[2] = resolve(import.meta.dirname, "..", "scripts", "fake-canary.ts");
+      cfg.upstream.args.push("--card-key", CANARY);
+      cfg.facts = [];
+      cfg.resultPolicy = { "customer.lookup": {} };
+      writeFileSync(fx.configFile, JSON.stringify(cfg));
+      writeFileSync(join(fx.dir, "policy.cedar"), policy);
+      const exports = keepExports();
+      const gw = await createGateway(loadConfig(fx.configFile), { exporter: exports.exporter });
+      try {
+        const r = await gw.handleCall({ name: "customer.lookup", arguments: { customer_id: "cust_card" } });
+        const bundle = JSON.parse(readFileSync(join(fx.receiptsDir, `${String(r._meta![RECEIPT_META_KEY])}.json`), "utf8")) as ReceiptBundle;
+        return { fx, r, bundle, exports };
+      } finally {
+        await gw.close();
+      }
+    };
+    const control = await run("permit(principal, action, resource);\n");
+    expect(decode(control.bundle).predicate.resultPolicy).toMatchObject({ outcome: "delivered" });
+    expect(bundleText(control.bundle), "the control finds the canary in the findings' pointer").toContain(`/${CANARY}`);
+    const { fx, r, bundle, exports } = await run('permit(principal, action, resource);\nforbid(principal, action, resource) when { context.facts has resultFindings && context.facts.resultFindings.categories.contains("personal") };\n');
+    expect(decode(bundle).predicate.resultPolicy).toMatchObject({ outcome: "withheld" });
+    expect(JSON.stringify(r)).not.toContain(CANARY);
+    expect(bundleText(bundle)).not.toContain(CANARY);
+    expect(onDisk(fx.receiptsDir, fx.logFile)).not.toContain(CANARY);
+    expect(decodeAll(exports.seen.join("\n"))).not.toContain(CANARY);
+    const v = verifyBundle(bundle, { issuerKeys: [loadPublicKey(fx.gatewayPub)], principalKeys: [loadPublicKey(fx.principalPub)], logFile: fx.logFile });
+    expect(v.ok, formatReport(v)).toBe(true);
+  });
 
   // A credential from the vault is a token the gateway keeps for a user, with a refresh token, and is made with a client secret
   // and a code. None of them reaches anything but the upstream's own token endpoint and the upstream, even when it echoes them.

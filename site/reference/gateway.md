@@ -52,6 +52,7 @@ A separate process between the agent and its tools. The agent connects to it as 
 | `capture` | map of tool name or `"*"` to `{ args?, result?, facts? }`, *optional* | private evidence: what the receipt file carries of each tool's arguments, result, and facts. Each side is `{ "mode": "clear" \| "digest" \| "encrypted", "clear"?: [fields] }`: `clear` records the value (the default); `digest` withholds every top-level field not listed in `clear` and leaves a salted sha256 commitment in its place; `encrypted` does the same and carries the value encrypted under the capture key. Digests and signatures are always over the whole call, and the policy decides on the real values. [Below](#private-evidence) |
 | `captureKeyEnv` | environment variable name, *optional* | the 32-byte key (64 hex characters or base64) that encrypts withheld fields in mode `encrypted`, read at startup and never from the file; a rule in mode `encrypted` without it fails at startup |
 | `resultPolicy` | map of tool name to `{ redact?: string[] }`, *optional* | a decision on the result: for each tool named, the policy decides again on the upstream's answer before the agent gets it. On a deny the agent gets an error; with `redact`, the agent gets the result without the fields at those dot paths, when the policy allows what is left. A name no upstream offers stops the gateway at start, there is no `"*"`, and a [financial operation](#financial-operations) tool is refused. Not with `authzen`: the gateway does not start, since an AuthZEN service is asked about the call and not about its result. [Below](#a-decision-on-the-result) |
+| `contentChecks` | `{ enabled?, maxChars?, engine? }`, *optional* | [content checks](#content-checks): the gateway reads each call's arguments, and the result of each tool in `resultPolicy`, for secrets, personal data, and instructions aimed at the model, and gives what it finds to the policy as facts. **On unless `enabled` is `false`.** `maxChars`: the most characters of one call or result that are read (default 262144). `engine`: an outside engine in place of the built-in rule set, [below](#content-checks). A fact named `argsFindings` or `resultFindings` is refused |
 | `mode` | `"enforce"` (default) or `"observe"` | observe records Cedar decisions with `enforced: false` and forwards calls despite Cedar denial; authorization log failure is printed instead of withholding. Grants and configured human approvals remain enforced, including fresh checks before forwarding, and so do rate limits. The way to run a new policy against real traffic before turning it on |
 | `receiptsDir` | path | one `<receiptId>.json` per receipt, and `<receiptId>.authorization.json` for pre-committed calls |
 | `logFile` | path | a local Merkle log, one leaf per line. Exactly one of `logFile` or `log` |
@@ -242,6 +243,23 @@ The receipt records both decisions: `policy` on the call and `resultPolicy` on t
 
 A tool under `operations` cannot have a decision on the result: a retry answers with the stored result, which no decision would see. Nor can a tool a fact looks up: a fact's answers reach the policy and the receipts of the calls it is for as `facts.<name>`, where no decision on the result sees them. A capture rule on those calls' `facts` keeps them out of receipts in clear.
 
+### Content checks
+
+The gateway's content checks are on by default. They read each call's arguments, after the facts are fetched and before the policy decides, and the result of each tool named in `resultPolicy`, before the decision on the result. What they find reaches the policy as `context.facts.argsFindings` and `context.facts.resultFindings`, and the receipt records it as `facts.argsFindings` and `resultPolicy.facts.resultFindings`. A finding names the detector and its version, the kind of thing found, and where (a JSON Pointer), never the text that matched. A finding alone refuses nothing: a policy that reads it does. The [content checks](/receipts/content-checks) guide has the rule set, the limits, and a worked policy.
+
+```json
+"contentChecks": { "enabled": true, "maxChars": 262144, "engine": { "name": "acme-dlp", "url": "https://dlp.internal/check", "keyFile": "keys/acme-dlp.pub", "timeoutMs": 1500, "onFailure": "deny" } }
+```
+
+| setting | how |
+| --- | --- |
+| off | `"contentChecks": { "enabled": false }`, or `--content-checks off`, or `GATEWAY_CONTENT_CHECKS=off` in the gateway image. The flag and the variable win over the config. Off, no detector runs, no engine is asked, and receipts carry no findings |
+| `engine` | `{ name, url, keyFile, timeoutMs?, onFailure?, maxInFlight?, maxResponseBytes? }`. `url` is https, or http to localhost, with no credential in it. For each call's arguments, and for each result, the gateway POSTs `{ receiptId, tool, side, content }` (`side`: `args` or `result`) within `timeoutMs` (default 1500), never following a redirect, reading at most `maxResponseBytes` (65536); at most `maxInFlight` (64) wait at once. The answer is `{ verdict, signature }`: a verdict of exactly `detector` (equal to `name`), `version`, `side`, `complete`, `categories`, `kinds`, and `findings`, each `at` a pointer that resolves in the content sent, and `signature` the upstream attestation envelope over `{ receiptId, tool, contentDigest: digestOf(verdict) }` (`signFindings`), verifying under `keyFile` with nothing else in it. The fact is then `attested`. A missing key file stops the start |
+| no verified verdict | `onFailure: "deny"` (default): a call the policy would forward is withheld (`execution.status` `withheld`, with the reason), and a result is withheld, never redacted. `"absent"`: the policy decides without the fact. Observe mode never withholds. One line goes to stderr for each failure |
+
+The start line names the setting in force, and `agent-custody check` reports it.
+
+
 ## Grants
 
 A grant is a DSSE envelope over this payload, signed by a principal's key:
@@ -295,6 +313,8 @@ agent-custody gateway --config gateway.json
 ```bash
 agent-custody gateway --config gateway.json --http --port 8790 --host 127.0.0.1 --idle-minutes 30
 ```
+
+`--content-checks on|off` (any form of the gateway) sets the [content checks](#content-checks) for the run, over `contentChecks.enabled`; they are on when neither says. The start line ends with the setting in force.
 
 | route | meaning |
 | --- | --- |
@@ -415,6 +435,8 @@ Each call becomes a Cedar request: principal `Agent::"<agent>"`, action and reso
 
 `args` is what the agent sent (`claimed`); `facts` is what the gateway fetched itself (`observed`); in a session opened with an access token, `token` takes the place of `grant`: `{ issuer, subject, clientId, scopes }` (`observed`, the token's own values), with the principal `Agent::"oauth:<clientId>"`; `grant` is the signed delegation (`attested`), and `grant.chain` holds the agent id of each grant in the chain, root first. With [`rateLimits`](#rate-limits) the context also has `rate`, the gateway's own counts (`observed`), this call included: `{ "agent": { "burst": 3, "minute": 12, "day": 140 }, "tool": { "burst": 1, "minute": 4, "day": 37 } }`, so a rule such as `forbid(principal, action, resource) when { context.rate.agent.minute > 30 };` can decide by the pace of calls, and observe mode can try it before it becomes a limit. For a [delegated grant](#delegation-chains) the policy decides one time for each agent in the chain, and every decision must be an allow. No match is a deny; a `forbid` beats every `permit`; an evaluation error is a deny recorded in the receipt. For a tool with a [decision on the result](#a-decision-on-the-result), a second request adds `result` to the context once the upstream has answered. The decision object in the receipt:
 
+Unless the [content checks](#content-checks) are off, `facts` also holds `argsFindings` (`observed`, or `attested` when an outside engine signed it): `{ detector, version, side, complete, categories, kinds, findings: [{ kind, at }] }`, what the checks found in `args`. In the decision on a result, `facts` also holds `resultFindings`, the same for the result. A rule tests `context.facts has argsFindings` first.
+
 ```json
 { "decision": "allow", "reasons": ["policy1"], "errors": [], "policyDigest": "ba4e4461…", "provenance": "observed" }
 ```
@@ -464,6 +486,9 @@ The statement inside `envelope.payload` is an in-toto Statement whose predicate 
 "resultPolicy": { "decision": "deny", "reasons": ["policy2"], "errors": [], "policyDigest": "ba4e…", "provenance": "observed", "outcome": "redacted",
   "redaction": { "fields": { "email": { "$custody": "withheld", "sha256": "9cae…" } }, "decision": "allow", "reasons": ["policy0"], "policyDigest": "ba4e…" } }
 ```
+
+With the [content checks](#content-checks) on, `facts.argsFindings` is the findings on the arguments, and `resultPolicy.facts` is `{ resultFindings: <a fact> }`, the findings on the result, in clear when the agent got the result and one commitment, named in the `capture` note, under a capture rule or when the result was kept from the agent. The findings on the arguments are withheld whenever the arguments or the facts are. Neither holds the text that matched.
+
  `credentials` appears when the gateway asked for a caller's credential for an upstream by [token exchange](#a-rest-api-as-an-upstream), or from the [vault](/receipts/configuration#a-credential-per-user-kept-in-the-vault): one `{ upstream, kind: "exchange", issuer, audience, subject, provenance: "observed" }`, or `{ upstream, kind: "vault", issuer, subject, id?, source?, provenance: "observed" }` with the entry's `id` and its `source` (`consent` or `operator`) when an entry was found, for each such upstream, the lookups' included, recorded before the exchange so that a failed one is named too, and never the token. Under a [capture rule](#private-evidence), withheld values hold commitments and the statement's `capture` note names their paths; `rate` is withheld whole.
 
 ## Exporters
