@@ -61,7 +61,7 @@ set -- -k -N --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket'
 answers ws.localhost open "$@" -m 2
 ask ws.localhost "$@" -m 60 > ws &
 websocket=$!
-until grep -q open ws; do sleep 1; done
+until grep -q open ws; do kill -0 "$websocket" 2> /dev/null || fail "no WebSocket was opened: $why"; sleep 1; done
 works ./update-proxy.sh
 sleep 1
 kill -0 "$websocket" 2> /dev/null || fail "the WebSocket was closed: $why"
