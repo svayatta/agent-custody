@@ -4,8 +4,9 @@
 # is the website now; the docs host only redirects there). A version, such as
 # 0.8.0, checks out the tag v0.8.0, so the compose file, the Caddyfile, and the scripts are the ones that were released
 # and not whatever main has become, then backs up the log, moves log, signer, and portal to that published image, and
-# puts the previous version and its checkout back if they are not healthy within two minutes. A version deploy leaves
-# the checkout on the tag; "docs" returns it to main. By hand on the host: ./upgrade.sh docs, or ./upgrade.sh 0.8.0.
+# puts the previous version and its checkout back if they are not healthy within two minutes (the portal counts only
+# when .env sets PORTAL_SECRET). A version deploy leaves the checkout on the tag; "docs" returns it to main. By hand
+# on the host: ./upgrade.sh docs, or ./upgrade.sh 0.8.0.
 set -eu
 cd "$(dirname "$0")"
 what="${SSH_ORIGINAL_COMMAND:-${1:-}}"
@@ -33,9 +34,17 @@ if [ "$what" != docs ]; then
   ./backup.sh --local
   old=$(sed -n 's/^AGENT_CUSTODY_VERSION=//p' .env)
   set_version() { sed -i "s/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=$1/" .env; }
+  # the portal does not start without its secret, so a host whose .env has none does not wait for it
+  waits_for="log signer"; count=2
+  if [ -n "$(sed -n 's/^PORTAL_SECRET=//p' .env | tail -n 1)" ]; then
+    waits_for="$waits_for portal"; count=3
+  else
+    echo "upgrade.sh: .env has no PORTAL_SECRET, so the portal cannot start; the deploy does not wait for it" >&2
+  fi
   healthy() {
     for _ in $(seq 24); do
-      [ "$(compose ps --format '{{.Status}}' log signer portal | grep -c '(healthy)')" = 3 ] && return 0
+      # shellcheck disable=SC2086
+      [ "$(compose ps --format '{{.Status}}' $waits_for | grep -c '(healthy)')" = "$count" ] && return 0
       sleep 5
     done
     return 1

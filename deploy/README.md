@@ -73,7 +73,7 @@ For the single-file server (`--profile file`, and the manifests in `k8s/`), the 
   - backs up the log;
   - sets `AGENT_CUSTODY_VERSION` in `.env`;
   - pulls and restarts log, signer, and portal;
-  - waits up to two minutes for all three to be healthy. If they are not, it puts the previous version back and exits 1.
+  - waits up to two minutes for log and signer to be healthy, and for the portal when `.env` sets `PORTAL_SECRET`. If they are not, it puts the previous version back and exits 1.
 
 Postgres and Caddy keep running, unless the release changes them in the compose file, for example to a new image. Then they restart in the same deploy, and the log cannot answer until Postgres is back, which takes some seconds. Before Caddy is replaced, a second container starts once with the new image, the Caddyfile, and the files in `sites.d/`. If that fails, the running Caddy stays as it is and the deploy fails with the reason.
 
@@ -100,12 +100,14 @@ git clone https://github.com/svayatta/agent-custody.git && cd agent-custody/depl
 cp .env.example .env
 sed -i "s/^AGENT_CUSTODY_LOG_TOKEN=.*/AGENT_CUSTODY_LOG_TOKEN=$(openssl rand -hex 32)/" .env
 sed -i "s/^SIGNER_TOKEN=.*/SIGNER_TOKEN=$(openssl rand -hex 32)/; s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env
+sed -i "s/^PORTAL_SECRET=.*/PORTAL_SECRET=$(openssl rand -hex 32)/" .env   # signs the portal's sessions; the portal does not start without it
 sed -i "s/^LOG_HOST=.*/LOG_HOST=log.example.com/; s/^CHECKPOINTS_HOST=.*/CHECKPOINTS_HOST=checkpoints.example.com/" .env   # A records for both hosts must point at the VM
+sed -i "s/^AGENT_CUSTODY_LOG_ID=.*/AGENT_CUSTODY_LOG_ID=$(sed -n 's/^LOG_HOST=//p' .env)/" .env   # the log's id is its host
 docker compose --profile public up -d
 docker compose logs log | grep -A3 "public key"                # hand this to verifiers as --log-key
 ```
 
-Caddy needs the two hosts and does not start while one of them is empty. `PORTAL_HOST`, `ADMIN_HOST`, and `DOCS_HOST` can stay empty: then no client from outside reaches the portal, the admin page, or the redirect.
+Caddy needs the two hosts and does not start while one of them is empty. `PORTAL_HOST`, `ADMIN_HOST`, and `DOCS_HOST` can stay empty: then no client from outside reaches the portal, the admin page, or the redirect. The portal runs either way, and it does not start without `PORTAL_SECRET`. The log writes `AGENT_CUSTODY_LOG_ID` into every head that it signs, and it keeps the id that it had at its first start: a later change in `.env` does not change it.
 
 Caddy obtains the certificate and forwards to the log. The log host and the checkpoints host each answer `/` with a branded page, and Caddy answers its own errors (404 on the checkpoints host, 502, 503, and 504 on both) with a branded page; the `errorpages` snippet in `Caddyfile` holds it. Each page is one static HTML response with inline CSS in the colours of `packages/receipts/src/design.ts` (a test compares them), no script, and no outside request. Answers from the log server pass through unchanged, its own 404 and 401 included, and every other path still reaches the upstream. Check a changed Caddyfile with `caddy validate --config deploy/Caddyfile --adapter caddyfile` (set `LOG_HOST` and `CHECKPOINTS_HOST`) and `caddy fmt --diff deploy/Caddyfile`; recreate the container as `RUNBOOK.md` says. Without `--profile public` the log listens on the VM's loopback only, for a VPN or your own reverse proxy.
 
