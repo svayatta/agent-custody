@@ -12,6 +12,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Ledger } from "./ledger.ts";
+import { BodyRefused, readJsonBody } from "./request-body.ts";
 import { createMemoryServer, type MemoryServerOptions } from "./server.ts";
 
 export interface MemoryHttpOptions extends MemoryServerOptions {
@@ -59,6 +60,15 @@ export function memoryHttpHandler(ledger: Ledger, opts: MemoryHttpOptions): (req
       res.end(JSON.stringify({ error: "method not allowed" }));
       return;
     }
+    // The body is read here and bounded before the SDK's schemas see it.
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (e) {
+      if (!(e instanceof BodyRefused)) throw e;
+      res.writeHead(e.status, { "content-type": "application/json" });
+      return void res.end(JSON.stringify({ error: e.message }));
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     // A direct writer's _meta is dropped: with requireGateway it is then refused outright, without it its writes are claimed.
     const server = createMemoryServer(ledger, { ...opts, trustMeta: caller === "gateway" });
@@ -67,7 +77,7 @@ export function memoryHttpHandler(ledger: Ledger, opts: MemoryHttpOptions): (req
       void server.close();
     });
     await server.connect(transport);
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, body);
   };
   // A request that throws answers 500. A rejection that nothing handles ends the process, and every other request with it.
   return (req, res) =>

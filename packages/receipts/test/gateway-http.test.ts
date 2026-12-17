@@ -217,7 +217,8 @@ describe("the HTTP gateway session reaper and pre-initialize errors", () => {
     const get = await fetch(running.url, { method: "GET" });
     expect(get.status).toBe(400);
     expect(await get.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/initialize first/) } });
-    const post = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+    // with a grant: the credential is checked before the first request is looked at, so with none the answer is 403
+    const post = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${grantHeader(grantFor("early", ["customer.lookup"]))}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
     expect(post.status).toBe(400);
     expect(await post.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/the first request of a session must be initialize/) } });
   });
@@ -227,18 +228,115 @@ describe("the HTTP gateway session reaper and pre-initialize errors", () => {
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: "not found" });
   });
+});
 
-  it("a body over 4 MB and a body that is not JSON are rejected with their messages, and the server stays up", async () => {
-    // Both are client errors, so no status is pinned here: the catch-all
-    // answers 500 today, but the SDK transport answers unparseable JSON with
-    // 400 / -32700 and an oversized body is conventionally 413. Pinning 500
-    // would make that fix look like a regression.
-    const big = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "x".repeat(4_194_305) });
-    expect(await big.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/body larger than 4 MB/) } });
-    const bad = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "not json" });
-    expect(await bad.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/Unexpected token|not valid JSON/) } });
-    // The useful property: the server is still up afterwards.
+/**
+ * What a request may carry before a schema reads it. The credential is looked at first, and a body is read only for a
+ * caller that has one that the gateway accepts; then it is bounded in size and in the number of values it holds.
+ */
+describe("the HTTP gateway's limits on a request body", () => {
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const message = (method: string, id: number, params: Record<string, unknown>) => ({ jsonrpc: "2.0", id, method, params });
+  const initialize = (extra: Record<string, unknown> = {}) => message("initialize", 1, { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "limits", version: "0" }, ...extra });
+  /** every value of a body of plain data, itself included */
+  const count = (v: unknown): number => (v !== null && typeof v === "object" ? 1 + Object.values(v).reduce((n: number, c) => n + count(c), 0) : 1);
+  /** a body of exactly `values` values: the message with one long array under an arbitrary field */
+  const bodyOf = (build: (extra: Record<string, unknown>) => object, values: number) => {
+    const base = count(build({ pad: [] }));
+    return JSON.stringify(build({ pad: new Array(values - base).fill(0) }));
+  };
+  const grant = (agent = "limits-agent") => ({ authorization: `Bearer ${grantHeader(grantFor(agent, ["customer.lookup"]))}` });
+  const ids = () => running.sessions().map((s) => s.id);
+  const post = (body: string, extra: Record<string, string> = {}) => fetch(running.url, { method: "POST", headers: { ...headers, ...extra }, body });
+
+  it("a body that is not JSON, from a caller with no grant or a refused one, is answered as a refused credential and is not read", async () => {
+    const before = ids();
+    const none = await post("not json");
+    expect(none.status).toBe(403);
+    expect(await none.json()).toMatchObject({ error: { message: expect.stringMatching(/a grant is required/) } });
+    const stranger = await post("not json", { authorization: `Bearer ${grantHeader(grantFor("stranger", ["customer.lookup"], generateKeyPair()))}` });
+    expect(stranger.status).toBe(403);
+    expect(await stranger.json()).toMatchObject({ error: { message: expect.stringMatching(/delegation grant rejected/) } });
+    expect(ids()).toEqual(before);
+  });
+
+  it("a refused grant with a body over the value limit gets 403, and so does no grant", async () => {
+    const before = ids();
+    // not an initialize request: a gateway that read the body first would answer 400, not 403
+    const big = bodyOf((extra) => message("tools/list", 2, extra), 100_001);
+    const stranger = await post(big, { authorization: `Bearer ${grantHeader(grantFor("stranger", ["customer.lookup"], generateKeyPair()))}` });
+    expect(stranger.status).toBe(403);
+    expect((await post(big)).status).toBe(403);
+    expect(ids()).toEqual(before);
+  });
+
+  it("a valid grant: a first request with 100,000 values opens a session, and one value more gets 413 and opens none", async () => {
+    const before = ids();
+    const over = await post(bodyOf(initialize, 100_001), grant());
+    expect(over.status).toBe(413);
+    expect(await over.json()).toMatchObject({ error: { message: expect.stringMatching(/more than 100000 values/) } });
+    expect(ids()).toEqual(before);
+    const at = await post(bodyOf(initialize, 100_000), grant());
+    expect(at.status).toBe(200);
+    const sid = at.headers.get("mcp-session-id")!;
+    expect(ids()).toEqual([...before, sid]);
+    await at.text();
+    await fetch(running.url, { method: "DELETE", headers: { ...headers, ...grant(), "mcp-session-id": sid } });
+  });
+
+  it("in an open session a request is bounded the same way, and the session answers an ordinary request afterwards", async () => {
+    const before = ids();
+    const at = await post(JSON.stringify(initialize()), grant());
+    expect(at.status).toBe(200);
+    const sid = at.headers.get("mcp-session-id")!;
+    await at.text();
+    const inSession = { ...grant(), "mcp-session-id": sid };
+    const list = (extra: Record<string, unknown>) => message("tools/list", 2, extra);
+    const over = await post(bodyOf(list, 100_001), inSession);
+    expect(over.status).toBe(413);
+    const bad = await post("{not json", inSession);
+    expect(bad.status).toBe(400);
+    const within = await post(bodyOf(list, 100_000), inSession);
+    expect(within.status).toBe(200);
+    await within.text();
+    const ordinary = await post(JSON.stringify(list({})), inSession);
+    expect(ordinary.status).toBe(200);
+    expect(await ordinary.text()).toMatch(/customer\.lookup/);
+    await fetch(running.url, { method: "DELETE", headers: { ...headers, ...inSession } });
+  });
+
+  it("a body nested deeper than 128 levels gets 413 before a schema reads it, in a first request and in a session, and the gateway stays up", async () => {
+    const before = ids();
+    const nest = (levels: number) => "[".repeat(levels) + "]".repeat(levels);
+    // the message is level 1 and its params level 2, so the field holds the rest
+    const initWith = (levels: number) => `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"limits","version":"0"},"pad":${nest(levels)}}}`;
+    const over = await post(initWith(127), grant());
+    expect(over.status).toBe(413);
+    expect(await over.json()).toMatchObject({ error: { message: expect.stringMatching(/deeper than 128 levels/) } });
+    expect((await post(initWith(5_000), grant())).status).toBe(413);
+    const at = await post(initWith(126), grant());
+    expect(at.status).toBe(200);
+    const sid = at.headers.get("mcp-session-id")!;
+    await at.text();
+    const inSession = { ...grant(), "mcp-session-id": sid };
+    expect((await post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"pad":${nest(5_000)}}}`, inSession)).status).toBe(413);
+    expect((await post(JSON.stringify(message("tools/list", 3, {})), inSession)).status).toBe(200);
+    await fetch(running.url, { method: "DELETE", headers: { ...headers, ...inSession } });
+    expect(ids()).toEqual(before);
     expect((await fetch(new URL("/health", running.url))).status).toBe(200);
+  });
+
+  it("a body over 4 MB gets 413, with a grant; a body that is not JSON gets 400; the server stays up", async () => {
+    const before = ids();
+    const big = await post("x".repeat(4_194_305), grant());
+    expect(big.status).toBe(413);
+    expect(await big.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/body larger than 4 MB/) } });
+    const bad = await post("not json", grant());
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/Unexpected token|not valid JSON/) } });
+    expect((await post(JSON.stringify({ not: "initialize" }), grant())).status).toBe(400);
+    expect((await fetch(new URL("/health", running.url))).status).toBe(200);
+    expect(ids()).toEqual(before);
   });
 });
 
