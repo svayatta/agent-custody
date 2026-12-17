@@ -2,7 +2,9 @@
 # Tests upgrade.sh, update-proxy.sh, and update-docs.sh against a throwaway repository with a stand-in docker: a version
 # deploy checks out the release tag and not the unreleased commits after it, "docs" returns to main, an unhealthy version
 # puts the previous version and its checkout back, and either the proxy ends on the files and the compose file of the
-# checkout, or the deploy fails. Needs git and GNU sed (the host's upgrade.sh uses `sed -i`). Run: ./test-upgrade.sh
+# checkout, or the deploy fails. A host installed as README.md says deploys with no container restarting, and the portal
+# counts only on a host whose .env has its secret. Needs git, openssl, and GNU sed (the host's upgrade.sh uses `sed -i`).
+# Run: ./test-upgrade.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -27,7 +29,15 @@ case "$*" in
   *" exec -T caddy sh -c "*"caddy reload "*) if seen | grep -q dies; then echo "Error: no answer" >&2; exit 1; fi; seen > "$STUB/loaded" ;;
   *" exec -T caddy sh -c "*) echo "files: $(seen | cksum)" ;;
   *" up -d --force-recreate "*" caddy") rm -f "$STUB/stale"; cp Caddyfile "$STUB/mounted"; disk > "$STUB/loaded" ;;
-  *" ps "*) if [ "${STUB_HEALTHY:-1}" = 1 ]; then printf 'Up (healthy)\nUp (healthy)\nUp (healthy)\n'; else printf 'Up (unhealthy)\n'; fi ;;
+  # a line for each service asked about, or for all three. Like the real one, the portal does not start with a secret of
+  # fewer than 32 characters
+  *" ps "*)
+    secret=$(sed -n 's/^PORTAL_SECRET=//p' .env | tail -n 1)
+    for s in $(printf '%s\n' "$@" | grep -x -e log -e signer -e portal || echo log signer portal); do
+      if [ "${STUB_HEALTHY:-1}" != 1 ]; then echo "$s Up (unhealthy)"
+      elif [ "$s" = portal ] && [ "${#secret}" -lt 32 ]; then echo "$s Restarting (1)"
+      else echo "$s Up (healthy)"; fi
+    done ;;
 esac
 exit 0
 STUB
@@ -39,7 +49,7 @@ cd "$work/host/deploy"
 git_ checkout -q -b main
 mkdir sites.d && printf '*\n!.gitignore\n' > sites.d/.gitignore
 printf '#!/bin/sh\necho "backup $*" >> "$STUB/log"\n' > backup.sh
-printf 'AGENT_CUSTODY_VERSION=0.7.0\n' > .env
+printf 'AGENT_CUSTODY_VERSION=0.7.0\nPORTAL_SECRET=a-test-secret-of-at-least-32-characters\n' > .env
 # a release from before update-proxy.sh, whose update-docs.sh leaves a running proxy as it is
 printf 'site-0.6\n' > Caddyfile
 printf '#!/bin/sh\ndocker compose --profile public up -d --no-recreate --remove-orphans caddy\n' > update-docs.sh
@@ -89,6 +99,30 @@ on "$tip"; runs_with site-unreleased; untouched "pull"
 why="an unhealthy version"; at main
 refuses env STUB_HEALTHY=0 ./upgrade.sh 0.8.0
 on "$tip"; version 0.7.0; runs_with site-unreleased; forced 2; untouched "--remove-orphans"
+
+# the README's own lines, with hosts of a test: no container restarts, and the log's id is its host, which verifiers
+# pass to --log-id
+why="a host installed as the README says"; at main
+cp "$here/.env.example" .env
+sed -n '/^cp .env.example .env$/,/^docker compose --profile public up -d$/p' "$here/README.md" | sed '1d;$d;s/example\.com/localhost/g' > "$work/install"
+grep -q '^sed -i ' "$work/install" || fail "the README has no install lines to run: $why"
+sh -e "$work/install"
+works ./upgrade.sh 0.8.0
+on v0.8.0; version 0.8.0
+if grep -q Restarting "$work/out"; then cat "$work/out" >&2; fail "a container restarts: $why"; fi
+grep -qx 'AGENT_CUSTODY_LOG_ID=log.localhost' .env || fail "the log's id is not its host: $why"
+
+# a host installed before the README made the portal's secret: the portal cannot start, and the deploy goes on without it
+why="a host without a portal secret"; at main
+sed -i 's/^PORTAL_SECRET=.*/PORTAL_SECRET=/' .env
+works ./upgrade.sh 0.8.0
+on v0.8.0; version 0.8.0; says 'has no PORTAL_SECRET'
+
+# a host with a portal waits for it, in the deploy and in the rollback
+why="a portal that does not start"; at main
+sed -i 's/^PORTAL_SECRET=.*/PORTAL_SECRET=too-short/' .env
+refuses ./upgrade.sh 0.8.0
+on "$tip"; version 0.7.0; says 'is not healthy either'
 
 # the Caddyfile is the same, so nothing forces a restart, but compose has to see the new image, forward and back
 why="a version with the same Caddyfile"; at v0.8.0
