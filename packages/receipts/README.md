@@ -327,6 +327,7 @@ src/gateway.ts     the MCP proxy: a host (key, policy, upstreams, log) and a ses
 src/operations.ts  SQLite operation claims and daily budget reservations, retained across retries and process crashes
 src/gateway-http.ts the gateway over Streamable HTTP: one process, a session per connection, each under the grant it presents
 src/grant-header.ts how an agent presents a grant over HTTP (`X-Agent-Custody-Grant` or `Authorization: Bearer`), shared by the HTTP gateway and the door
+src/request-body.ts how a request body is read and bounded before a schema sees it: its size, its values, its depth; the memory server keeps a copy
 src/door-core.ts   the door's decision apart from where it runs: classify, decide, relay with fetch, receipt; its key, policy, revocation list, secrets, and issuer come in a `DoorIO`, so the same code runs in Node and at the edge
 src/door.ts        the door in Node: a reverse proxy in front of your own HTTP surface, or the authz check behind nginx and Envoy, over door-core.ts with a `DoorIO` read from the config's files; every arrival classified, decided per route, relayed or refused, receipted as issuer kind door; its decision loop is shared with door-app.ts
 src/door-worker.ts the door as a Cloudflare Worker: its DoorIO from the Worker's bindings (key secret, policy and config variables, R2 and the log), the fetch and cron handlers, Cloudflare Bot Management as an observed fact, and the Durable Object (`DoorNonce`) that keeps Web Bot Auth nonces for every isolate

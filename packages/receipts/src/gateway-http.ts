@@ -18,10 +18,11 @@ import { createServer, type IncomingMessage, type Server as HttpServer, type Ser
 import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, isInitializeRequest, isJSONRPCRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { inRange } from "./addresses.ts";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
+import { BodyRefused, readJsonBody } from "./request-body.ts";
 import { normalizeAuthority } from "./web-bot-auth.ts";
 import type { ConsentAnswer } from "./vault-oauth.ts";
 import { accessTokenIssuer, bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
@@ -99,13 +100,15 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   /** 401 with the challenge an MCP client follows to the metadata, and from there to the authorisation server */
   const challenge = (res: ServerResponse, url: string, message: string, error?: "invalid_token") => rpcError(res, 401, message, { "www-authenticate": bearerChallenge(url, error) });
 
-  const readBody = async (req: IncomingMessage): Promise<unknown> => {
-    let text = "";
-    for await (const chunk of req) {
-      text += chunk;
-      if (text.length > 4_194_304) throw new Error("body larger than 4 MB");
+  /** the body of the request, or null once it has been refused and answered: 413 for one too long or with too many values, 400 for one that is not JSON */
+  const takeBody = async (req: IncomingMessage, res: ServerResponse): Promise<{ body: unknown } | null> => {
+    try {
+      return { body: await readJsonBody(req) };
+    } catch (e) {
+      if (!(e instanceof BodyRefused)) throw e;
+      rpcError(res, e.status, e.message);
+      return null;
     }
-    return text ? JSON.parse(text) : undefined;
   };
 
   const closeSession = async (id: string, why: string) => {
@@ -117,14 +120,17 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     await s.transport.close().catch(() => {});
   };
 
-  const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> => {
+  /** the session of the credential in the request, or null once the request has been answered: it is checked before the body is read */
+  const authenticate = async (req: IncomingMessage, res: ServerResponse): Promise<Gateway | TokenGateway | null> => {
     const envelope = parseGrantHeader(req);
     const token = envelope || !host.oauth ? null : bearerAccessToken(req.headers.authorization);
     if (!envelope && !token) {
       const required = `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`;
       // only a request that sent no credential is challenged; one that sent something unusable is told so
       const nothing = req.headers.authorization === undefined && req.headers[GRANT_HEADER] === undefined;
-      return discovery && nothing ? challenge(res, discovery.url, required) : rpcError(res, 403, required);
+      if (discovery && nothing) challenge(res, discovery.url, required);
+      else rpcError(res, 403, required);
+      return null;
     }
     let gateway: Gateway | TokenGateway;
     try {
@@ -134,12 +140,19 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       if (e instanceof Error && typeof e.cause === "string") log(`agent-custody gateway: ${e.message}: ${e.cause}`);
       // a token from the configured issuer that failed its check is challenged, so that the client fetches another; a token
       // from anywhere else, or one refused because the authorisation server could not be read, is not
-      if (discovery && e instanceof AccessTokenRejected && e.outcome === "invalid" && token !== null && accessTokenIssuer(token) === host.oauth?.issuer) return challenge(res, discovery.url, e.message, "invalid_token");
-      return rpcError(res, 403, e instanceof Error ? e.message : String(e));
+      if (discovery && e instanceof AccessTokenRejected && e.outcome === "invalid" && token !== null && accessTokenIssuer(token) === host.oauth?.issuer) challenge(res, discovery.url, e.message, "invalid_token");
+      else rpcError(res, 403, e instanceof Error ? e.message : String(e));
+      return null;
     }
+    return gateway;
+  };
+
+  const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown, gateway: Gateway | TokenGateway): Promise<void> => {
+    let registered = false;
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
+        registered = true;
         sessions.set(id, { gateway, transport, server, since: new Date().toISOString(), lastSeen: Date.now() });
         const { principal, scopes } = authority(gateway);
         log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${principal} scopes=[${scopes.join(", ")}]${gateway.kind === "token" ? ` by an access token from ${gateway.token.issuer}` : ""}`);
@@ -147,10 +160,19 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       onsessionclosed: (id) => void closeSession(id, "closed by the client"),
     });
     const server = new Server({ name: "agent-custody-gateway", version: GATEWAY_VERSION }, { capabilities: { tools: {} } });
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await gateway.listTools() }));
-    server.setRequestHandler(CallToolRequestSchema, async (r) => gateway.handleCall(r.params as CallParams));
-    await server.connect(transport);
-    await transport.handleRequest(req, res, body);
+    try {
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await gateway.listTools() }));
+      server.setRequestHandler(CallToolRequestSchema, async (r) => gateway.handleCall(r.params as CallParams));
+      await server.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } finally {
+      // the SDK can still refuse the request (a missing Accept header, a wrong content type) before a session exists
+      if (!registered) {
+        await transport.close().catch(() => {});
+        await server.close().catch(() => {});
+        await gateway.close().catch(() => {});
+      }
+    }
   };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -229,15 +251,26 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
           return discovery ? challenge(res, discovery.url, expired, "invalid_token") : rpcError(res, 403, expired);
         }
         existing.lastSeen = Date.now();
-        const body = req.method === "POST" ? await readBody(req) : undefined;
-        await existing.transport.handleRequest(req, res, body);
+        const taken = req.method === "POST" ? await takeBody(req, res) : { body: undefined };
+        if (taken) await existing.transport.handleRequest(req, res, taken.body);
         return;
       }
       if (typeof sid === "string") return rpcError(res, 404, "unknown or expired session; initialize again with your grant");
       if (req.method !== "POST") return rpcError(res, 400, "initialize first: POST an initialize request with your grant");
-      const body = await readBody(req);
-      if (!isInitializeRequest(body)) return rpcError(res, 400, "the first request of a session must be initialize");
-      await openSession(req, res, body);
+      // the credential first: a caller that has none, or whose is refused, is not read
+      const gateway = await authenticate(req, res);
+      if (!gateway) return;
+      let handedOver = false;
+      try {
+        const taken = await takeBody(req, res);
+        if (!taken) return;
+        // an initialize request with an id: one without gets no answer, so the session it opened could never be used
+        if (!isJSONRPCRequest(taken.body) || !isInitializeRequest(taken.body)) return rpcError(res, 400, "the first request of a session must be initialize, with an id");
+        handedOver = true;
+        await openSession(req, res, taken.body, gateway);
+      } finally {
+        if (!handedOver) await gateway.close().catch(() => {});
+      }
     } catch (e) {
       if (!res.headersSent) rpcError(res, 500, e instanceof Error ? e.message : String(e));
     }

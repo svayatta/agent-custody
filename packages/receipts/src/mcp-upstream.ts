@@ -41,7 +41,7 @@ export function mcpCallerUpstream(name: string, url: string, opts: { version: st
   const open = async (): Promise<Client> => {
     const client = new Client({ name: "agent-custody-gateway", version: opts.version });
     try {
-      await client.connect(new StreamableHTTPClientTransport(new URL(url), { fetch: authorized }));
+      await client.connect(new StreamableHTTPClientTransport(new URL(url), { fetch: authorized, requestInit: { redirect: "manual" } }));
     } catch (e) {
       await client.close().catch(() => undefined);
       const reason = e instanceof StreamableHTTPError && typeof e.code === "number" ? `the server answered ${e.code}` : isTimeout(e) ? `no answer within ${MCP_REQUEST_TIMEOUT_MS} ms` : "the server could not be reached";
