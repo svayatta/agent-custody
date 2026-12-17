@@ -18,7 +18,7 @@ import { createServer, type IncomingMessage, type Server as HttpServer, type Ser
 import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, isInitializeRequest, isJSONRPCRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { inRange } from "./addresses.ts";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
@@ -148,9 +148,11 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   };
 
   const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown, gateway: Gateway | TokenGateway): Promise<void> => {
+    let registered = false;
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
+        registered = true;
         sessions.set(id, { gateway, transport, server, since: new Date().toISOString(), lastSeen: Date.now() });
         const { principal, scopes } = authority(gateway);
         log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${principal} scopes=[${scopes.join(", ")}]${gateway.kind === "token" ? ` by an access token from ${gateway.token.issuer}` : ""}`);
@@ -158,10 +160,19 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       onsessionclosed: (id) => void closeSession(id, "closed by the client"),
     });
     const server = new Server({ name: "agent-custody-gateway", version: GATEWAY_VERSION }, { capabilities: { tools: {} } });
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await gateway.listTools() }));
-    server.setRequestHandler(CallToolRequestSchema, async (r) => gateway.handleCall(r.params as CallParams));
-    await server.connect(transport);
-    await transport.handleRequest(req, res, body);
+    try {
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await gateway.listTools() }));
+      server.setRequestHandler(CallToolRequestSchema, async (r) => gateway.handleCall(r.params as CallParams));
+      await server.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } finally {
+      // the SDK can still refuse the request (a missing Accept header, a wrong content type) before a session exists
+      if (!registered) {
+        await transport.close().catch(() => {});
+        await server.close().catch(() => {});
+        await gateway.close().catch(() => {});
+      }
+    }
   };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -249,15 +260,16 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       // the credential first: a caller that has none, or whose is refused, is not read
       const gateway = await authenticate(req, res);
       if (!gateway) return;
-      let opened = false;
+      let handedOver = false;
       try {
         const taken = await takeBody(req, res);
         if (!taken) return;
-        if (!isInitializeRequest(taken.body)) return rpcError(res, 400, "the first request of a session must be initialize");
-        opened = true;
+        // an initialize request with an id: one without gets no answer, so the session it opened could never be used
+        if (!isJSONRPCRequest(taken.body) || !isInitializeRequest(taken.body)) return rpcError(res, 400, "the first request of a session must be initialize, with an id");
+        handedOver = true;
         await openSession(req, res, taken.body, gateway);
       } finally {
-        if (!opened) await gateway.close().catch(() => {});
+        if (!handedOver) await gateway.close().catch(() => {});
       }
     } catch (e) {
       if (!res.headersSent) rpcError(res, 500, e instanceof Error ? e.message : String(e));
