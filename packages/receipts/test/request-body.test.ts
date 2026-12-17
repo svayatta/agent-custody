@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { MAX_BODY_DEPTH, MAX_CALL_VALUES, MAX_MESSAGE_VALUES, onlyToolCalls, scanProblem, shapeProblem } from "../src/request-body.ts";
+import { MAX_BODY_DEPTH, MAX_CALL_VALUES, MAX_MESSAGE_VALUES, onlyKnownMembers, onlyToolCalls, scanProblem, shapeProblem } from "../src/request-body.ts";
 
 const nested = (levels: number) => {
   let v: unknown = [];
@@ -95,6 +95,34 @@ describe("scanProblem", () => {
   it("refuses 4 MB of tiny values on the text, before anything is built", () => {
     const text = `[${"0,".repeat(2_000_000)}0]`;
     expect(scanProblem(text)).toBe("values");
+  });
+});
+
+describe("shapeProblem, and the elements of a long array", () => {
+  it("refuses an array whose length alone is over the limit without a read of one element", () => {
+    let reads = 0;
+    const long = new Proxy(new Array(1_000_000).fill(0), {
+      get(target, key, receiver) {
+        // index gets only: the length is read
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(shapeProblem({ a: long })).toBe("values");
+    expect(reads).toBe(0);
+  });
+});
+
+describe("onlyKnownMembers", () => {
+  it("accepts every member that JSON-RPC defines, in a message and in a batch, and refuses any other", () => {
+    const all = { jsonrpc: "2.0", id: 1, method: "m", params: {}, result: {}, error: {} };
+    expect(onlyKnownMembers(all)).toBe(true);
+    expect(onlyKnownMembers([all, all])).toBe(true);
+    expect(onlyKnownMembers({ ...all, extra: 1 })).toBe(false);
+    expect(onlyKnownMembers([all, { ...all, extra: 1 }])).toBe(false);
+    // not a message: left for the SDK's schema to refuse
+    expect(onlyKnownMembers("x")).toBe(true);
+    expect(onlyKnownMembers(null)).toBe(true);
   });
 });
 

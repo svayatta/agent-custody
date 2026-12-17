@@ -425,6 +425,14 @@ describe("memory server over HTTP: the size of a request body", () => {
     }
   });
 
+  it("a message with a member that JSON-RPC does not define gets 400, alone or in a batch, and one with every defined member is read", async () => {
+    // The SDK refuses it with 400 too, but only after its schema has built an error several times the size of the body.
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+    expect((await post(JSON.stringify({ ...list, extra: 1 }))).status).toBe(400);
+    expect((await post(JSON.stringify([list, { ...list, extra: 1 }]))).status).toBe(400);
+    expect((await post(JSON.stringify(list))).status).toBe(200);
+  });
+
   it("a body nested deeper than 128 levels gets 413", async () => {
     const res = await post(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":${"[".repeat(5_000)}${"]".repeat(5_000)}}}`);
     expect(res.status).toBe(413);

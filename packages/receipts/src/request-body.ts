@@ -26,8 +26,9 @@ export class BodyRefused extends Error {
 
 /**
  * What is wrong with the shape of `value`, or null when it holds at most `values` JSON values, itself included, and
- * nests at most `depth` levels. It walks with a stack of containers, counts the children of a container when it is
- * taken off, and does not read the elements of an array, so a long array costs one addition.
+ * nests at most `depth` levels. It walks with a stack of containers and counts a container's children when it takes
+ * the container off, before it reads any of them: an array is never copied, and one whose length alone is over the
+ * limit is refused without a read of its elements.
  */
 export function shapeProblem(value: unknown, values: number = MAX_CALL_VALUES, depth: number = MAX_BODY_DEPTH): "values" | "depth" | null {
   let seen = 1;
@@ -102,6 +103,15 @@ export function scanProblem(text: string, values: number = MAX_CALL_VALUES, dept
   return null;
 }
 
+/** the members of a JSON-RPC message, the only ones the SDK's schemas accept at the top level */
+const MEMBERS = new Set(["jsonrpc", "id", "method", "params", "result", "error"]);
+
+/** whether every message in a parsed body has only members that JSON-RPC defines: the SDK refuses any other with 400, but only after its schema has built an error several times the size of the body */
+export function onlyKnownMembers(body: unknown): boolean {
+  const plain = (m: unknown) => m === null || typeof m !== "object" || Array.isArray(m) || Object.keys(m).every((k) => MEMBERS.has(k));
+  return Array.isArray(body) ? body.every(plain) : plain(body);
+}
+
 /** whether every message in a parsed body is a `tools/call` request: a single one, or a batch of only those */
 export function onlyToolCalls(body: unknown): boolean {
   const call = (m: unknown) => m !== null && typeof m === "object" && !Array.isArray(m) && (m as { method?: unknown }).method === "tools/call";
@@ -114,13 +124,13 @@ const refuse = (problem: "values" | "depth", values: number) =>
 /** Reads a request body as JSON: no body is `undefined`. Throws BodyRefused for a body that is too long, not JSON, or over a limit. */
 export async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const declared = Number(req.headers["content-length"]);
-  if (declared > MAX_BODY_BYTES) throw new BodyRefused(413, "body larger than 4 MB");
+  if (declared > MAX_BODY_BYTES) throw new BodyRefused(413, "body larger than 4 MiB");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > MAX_BODY_BYTES) throw new BodyRefused(413, "body larger than 4 MB");
+    if (size > MAX_BODY_BYTES) throw new BodyRefused(413, "body larger than 4 MiB");
     chunks.push(buffer);
   }
   if (size === 0) return undefined;
@@ -133,6 +143,7 @@ export async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   } catch (e) {
     throw new BodyRefused(400, e instanceof Error ? e.message : "the body is not JSON");
   }
+  if (!onlyKnownMembers(body)) throw new BodyRefused(400, "a message has a member that JSON-RPC does not define");
   const limit = onlyToolCalls(body) ? MAX_CALL_VALUES : MAX_MESSAGE_VALUES;
   const problem = shapeProblem(body, limit);
   if (problem) throw refuse(problem, limit);

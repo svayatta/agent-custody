@@ -351,7 +351,7 @@ describe("the HTTP gateway's limits on a request body", () => {
     const before = ids();
     const big = await post("x".repeat(4_194_305), grant());
     expect(big.status).toBe(413);
-    expect(await big.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/body larger than 4 MB/) } });
+    expect(await big.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000, message: expect.stringMatching(/body larger than 4 MiB/) } });
     // 2,200,000 characters of two bytes each
     expect((await post(`"${"é".repeat(2_200_000)}"`, grant())).status).toBe(413);
     // the headers say 5 MB and nothing more is sent: the answer comes without the body
@@ -367,6 +367,24 @@ describe("the HTTP gateway's limits on a request body", () => {
     expect(status).toBe(413);
     expect(ids()).toEqual(before);
     expect((await fetch(new URL("/health", running.url))).status).toBe(200);
+  });
+
+  it("a message with a member that JSON-RPC does not define gets 400, as a first request and in a session, alone or in a batch; a message with every defined member passes", async () => {
+    // The SDK refuses such a message with 400 too, but only after its schema has built an error several times the size of the body, so it is refused before the schema sees it.
+    const before = ids();
+    const odd = { ...initialize(), extra: 1 };
+    expect((await post(JSON.stringify(odd), grant())).status).toBe(400);
+    const session = await open();
+    expect((await post(JSON.stringify({ ...list(), extra: 1 }), session)).status).toBe(400);
+    expect((await post(JSON.stringify([list(), { ...list(), extra: 1 }]), session)).status).toBe(400);
+    // jsonrpc, id, method, and params are all the members a request has; a result or an error belongs to a response
+    const whole = await post(JSON.stringify(list()), session);
+    expect(whole.status).toBe(200);
+    await whole.text();
+    const response = await post(JSON.stringify({ jsonrpc: "2.0", id: 99, result: {} }), session);
+    expect(response.status).toBeLessThan(400);
+    await end(session);
+    expect(ids()).toEqual(before);
   });
 
   it("bad JSON gets 400, and a first request that is not an initialize request with an id gets 400 and opens nothing", async () => {
