@@ -6,6 +6,7 @@ import type { InclusionProof } from "./log.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { UpstreamEvidence } from "./upstream.ts";
 import type { ApprovalRecord } from "./approval.ts";
+import type { BuildEvidence } from "./build.ts";
 import type { AccessTokenRecord } from "./access-token.ts";
 import type { CredentialRecord } from "./token-exchange.ts";
 export type { ApprovalRecord } from "./approval.ts";
@@ -120,6 +121,8 @@ export interface ReceiptPredicate {
   consumed?: { factIds: string[] | Commitment; provenance: "observed" };
   /** Present on a gateway receipt when the config has `rateLimits`, for a call under a grant in force and in its scopes: the counts the policy saw as `context.rate`. */
   rate?: RateEvidence;
+  /** Present on a gateway receipt for a tool in `testedBuilds.tools`: the build the grant names, and the evaluator's signed test result for it. */
+  build?: BuildEvidence;
   /**
    * null when the issuer evaluated no policy. Under a capture rule a non-empty `errors` is a commitment: the evaluator's
    * messages can repeat a withheld value; so is `authzen`. `attested` only when the AuthZEN service signed its answer
@@ -180,7 +183,7 @@ export interface ReceiptPredicate {
 }
 
 /** What the gateway commits before a consequential call goes out: everything the receipt will say, except the outcome. */
-export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "token" | "approval" | "tool" | "request" | "facts" | "consumed" | "rate" | "policy" | "capture" | "operation">;
+export type AuthorizationPredicate = Pick<ReceiptPredicate, "receiptId" | "timestamp" | "issuer" | "principal" | "agent" | "delegation" | "token" | "approval" | "tool" | "request" | "facts" | "consumed" | "rate" | "build" | "policy" | "capture" | "operation">;
 
 export interface AuthorizationStatement {
   _type: "https://in-toto.io/Statement/v1";

@@ -143,7 +143,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   };
 
   /** the keys the console verifies receipts with: the gateway's own public key and the trusted principals' */
-  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; findingsKeys: PublicKeyRef[]; problems: string[] } => {
+  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; findingsKeys: PublicKeyRef[]; evaluatorKeys: PublicKeyRef[]; problems: string[] } => {
     const problems: string[] = [];
     const issuerKeys: PublicKeyRef[] = [];
     try {
@@ -182,7 +182,15 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
         if (cfg.contentChecks?.enabled !== false) problems.push(`${engineKeyFile}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    return { issuerKeys, principalKeys, policyKeys, findingsKeys, problems };
+    const evaluatorKeys: PublicKeyRef[] = [];
+    for (const f of cfg.testedBuilds?.evaluatorKeys ?? []) {
+      try {
+        evaluatorKeys.push(loadPublicKey(f));
+      } catch (e) {
+        problems.push(`${f}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { issuerKeys, principalKeys, policyKeys, findingsKeys, evaluatorKeys, problems };
   };
 
   const revokedList = (cfg: GatewayConfig): string[] => {
@@ -205,6 +213,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     principalKeys: keys.principalKeys,
     ...(keys.policyKeys.length ? { policyKeys: keys.policyKeys } : {}),
     ...(keys.findingsKeys.length ? { findingsKeys: keys.findingsKeys } : {}),
+    ...(keys.evaluatorKeys.length ? { evaluatorKeys: keys.evaluatorKeys } : {}),
     ...(cfg.logFile && existsSync(cfg.logFile) ? { logFile: cfg.logFile } : {}),
   });
 

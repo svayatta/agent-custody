@@ -10,6 +10,7 @@ const principalPem = ref("");
 const approvalPem = ref("");
 const logPem = ref("");
 const upstreamPem = ref("");
+const evaluatorPem = ref("");
 const policyPem = ref("");
 const stripeSecret = ref("");
 const githubSecret = ref("");
@@ -30,6 +31,7 @@ const SAMPLE_LABELS: Record<string, string> = {
   "gateway-executed-upstream-attested": "A result the tool signed",
   "gateway-executed-stripe-webhook": "A refund Stripe confirmed",
   "gateway-denied": "A call the policy denied",
+  "gateway-tested-build": "A call by an agent build that passed its tests",
   "sdk-executed": "A call the agent recorded itself",
   "remote-log-with-log-key": "A receipt in a remote log",
 };
@@ -39,7 +41,7 @@ const failed = computed(() => (result.value ? result.value.checks.filter((c) => 
 // drops its result, so an old verdict never sits beside new input. The watcher is synchronous, so the version moves
 // before a verify started in the same tick reads it.
 let inputVersion = 0;
-watch([bundleText, issuerPem, principalPem, approvalPem, logPem, upstreamPem, policyPem, stripeSecret, githubSecret, logText], () => {
+watch([bundleText, issuerPem, principalPem, approvalPem, logPem, upstreamPem, evaluatorPem, policyPem, stripeSecret, githubSecret, logText], () => {
   inputVersion++;
   result.value = null;
   report.value = "";
@@ -53,7 +55,7 @@ async function readFile(f: File | undefined) {
 const onPick = (e: Event) => readFile((e.target as HTMLInputElement).files?.[0]);
 const onDrop = (e: DragEvent) => { over.value = false; readFile(e.dataTransfer?.files?.[0]); };
 
-const samples = computed(() => (vectors.cases as any[]).filter((c) => ["gateway-executed", "gateway-approved-two-humans", "gateway-precommit-executed", "gateway-executed-upstream-attested", "gateway-executed-stripe-webhook", "gateway-denied", "sdk-executed", "remote-log-with-log-key"].includes(c.name)));
+const samples = computed(() => (vectors.cases as any[]).filter((c) => ["gateway-executed", "gateway-approved-two-humans", "gateway-precommit-executed", "gateway-executed-upstream-attested", "gateway-executed-stripe-webhook", "gateway-denied", "gateway-tested-build", "sdk-executed", "remote-log-with-log-key"].includes(c.name)));
 
 function load(c: any) {
   const pem = (names: string[]) => names.map((n) => (vectors.keys as any)[n].publicKeyPem).join("\n");
@@ -63,11 +65,12 @@ function load(c: any) {
   approvalPem.value = pem(c.approvalKeys ?? []);
   logPem.value = pem(c.logKeys);
   upstreamPem.value = pem([...(c.upstreamKeys ?? []), ...(c.findingsKeys ?? [])]);
+  evaluatorPem.value = pem(c.evaluatorKeys ?? []);
   policyPem.value = pem(c.policyKeys ?? []);
   stripeSecret.value = c.providerSecrets?.stripe ?? "";
   githubSecret.value = c.providerSecrets?.github ?? "";
   logText.value = c.log ? (c.log as string[]).map((l) => JSON.stringify(l)).join("\n") : "";
-  optionalOpen.value = [principalPem.value, approvalPem.value, logPem.value, upstreamPem.value, policyPem.value, stripeSecret.value, githubSecret.value, logText.value].some((v) => v.trim() !== "");
+  optionalOpen.value = [principalPem.value, approvalPem.value, logPem.value, upstreamPem.value, evaluatorPem.value, policyPem.value, stripeSecret.value, githubSecret.value, logText.value].some((v) => v.trim() !== "");
   report.value = "";
   result.value = null;
   error.value = "";
@@ -124,7 +127,7 @@ async function verify() {
     const issuerKeys = await keys(issuerPem.value);
     if (issuerKeys.length === 0) throw new Error("at least one issuer public key (SPKI PEM) is required");
     const logLeaves = logText.value.trim() ? logText.value.trim().split("\n").map((l) => JSON.parse(l) as string) : undefined;
-    const r = await verifyBundle(bundle, { issuerKeys, principalKeys: await keys(principalPem.value), approvalKeys: await keys(approvalPem.value), logKeys: await keys(logPem.value), upstreamKeys: await keys(upstreamPem.value), policyKeys: await keys(policyPem.value), ...(stripeSecret.value || githubSecret.value ? { providerSecrets: { ...(stripeSecret.value ? { stripe: stripeSecret.value } : {}), ...(githubSecret.value ? { github: githubSecret.value } : {}) } } : {}), ...(logLeaves ? { logLeaves } : {}) });
+    const r = await verifyBundle(bundle, { issuerKeys, principalKeys: await keys(principalPem.value), approvalKeys: await keys(approvalPem.value), logKeys: await keys(logPem.value), upstreamKeys: await keys(upstreamPem.value), evaluatorKeys: await keys(evaluatorPem.value), policyKeys: await keys(policyPem.value), ...(stripeSecret.value || githubSecret.value ? { providerSecrets: { ...(stripeSecret.value ? { stripe: stripeSecret.value } : {}), ...(githubSecret.value ? { github: githubSecret.value } : {}) } } : {}), ...(logLeaves ? { logLeaves } : {}) });
     if (version !== inputVersion) return; // the input changed while this ran: its verdict is for input no longer shown
     result.value = r;
     report.value = formatReport(r);
@@ -160,6 +163,7 @@ async function verify() {
         <div><label for="vf-approval">Approver public keys, for approved actions</label><textarea id="vf-approval" v-model="approvalPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-log">Log public keys, for receipts in a remote log</label><textarea id="vf-log" v-model="logPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-upstream">Upstream public keys, when the tool signed its result or a content engine signed its findings (an engine's key goes here)</label><textarea id="vf-upstream" v-model="upstreamPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
+        <div><label for="vf-evaluator">Evaluator public keys, when the receipt names a tested build</label><textarea id="vf-evaluator" v-model="evaluatorPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-policy">Decision service public keys, when an AuthZEN service signed the decision</label><textarea id="vf-policy" v-model="policyPem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
         <div><label for="vf-stripe">Stripe webhook signing secret, when a Stripe event is attached (stays in your browser)</label><input id="vf-stripe" v-model="stripeSecret" type="password" autocomplete="off" placeholder="whsec_…" /></div>
         <div><label for="vf-github">GitHub webhook secret, when a GitHub delivery is attached (stays in your browser)</label><input id="vf-github" v-model="githubSecret" type="password" autocomplete="off" /></div>

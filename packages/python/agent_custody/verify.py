@@ -35,6 +35,7 @@ IN_TOTO = "application/vnd.in-toto+json"
 TREEHEAD = "application/vnd.agent-custody.treehead+json"
 DELEGATION = "application/vnd.agent-custody.delegation+json"
 APPROVAL = "application/vnd.agent-custody.approval+json"
+BUILD_RESULT = "application/vnd.agent-custody.build-result+json"
 UPSTREAM = "application/vnd.agent-custody.upstream+json"
 
 FORWARDED = ("executed", "failed", "error")
@@ -470,7 +471,7 @@ def _under(path: list[str], prefix: tuple[str, ...]) -> bool:
 
 # What every check reads. A capture note may not name these, the object above them, or anything inside them.
 # The same rule as `noteProblem` in the TypeScript verifiers.
-STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"}
+STRUCTURAL_TOP = {"receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "build", "capture"}
 STRUCTURAL_IN = {
     "approval": {"status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "channel", "provenance"},
     "request": {"argsDigest", "provenance"},
@@ -570,6 +571,8 @@ class Trust:
     idp: Optional[dict] = None
     # a content engine's key for its findings: the facts argsFindings and resultFindings are checked under these when given, else under upstream. Last, so that a call by position keeps its meaning
     findings: list[PublicKey] = field(default_factory=list)
+    # the evaluators trusted to sign the test results of agent builds
+    evaluator: list[PublicKey] = field(default_factory=list)
 
 
 # Structure
@@ -637,6 +640,10 @@ def _structural(statement: Any) -> str:
         a = p["authorization"]
         if not (isinstance(a, dict) and _is_envelope(a.get("envelope")) and _is_envelope(a.get("treeHead")) and _is_inclusion(a.get("inclusion"))):
             return "authorization has no envelope, tree head, and inclusion proof"
+    if "build" in p:
+        fault = _build_record_fault(p["build"])
+        if fault:
+            return fault
     if "approval" in p:
         fault = _approval_record_fault(p["approval"])
         if fault:
@@ -682,6 +689,75 @@ def _is_token_record(t: Any) -> bool:
         and _is_size(t.get("clockSkewSeconds"))
         and t.get("provenance") == "observed"
     )
+
+
+def _is_sha256(value: Any) -> bool:
+    return _is_str(value) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _build_record_fault(b: Any) -> str:
+    if (
+        not isinstance(b, dict)
+        or b.get("status") not in ("tested", "refused")
+        or ("digest" in b and not _is_sha256(b["digest"]))
+        or ("reason" in b and not _is_str(b["reason"]))
+        or ("result" in b and not isinstance(b["result"], dict))
+        or parse_instant(b.get("checkedAt")) is None
+        or b.get("provenance") != "observed"
+    ):
+        return "build is not a tested build record"
+    if b["status"] == "tested" and ("digest" not in b or "result" not in b):
+        return "a tested build has no digest and result"
+    return ""
+
+
+def _build_result(env: Any, keys: list[PublicKey]) -> tuple[Optional[dict], str]:
+    """The evaluator's signed result, with exactly its own fields (verifyBuildResult in src/build.ts), or the fault."""
+    if not _is_envelope(env) or env["payloadType"] != BUILD_RESULT:
+        return None, "it is not a build result"
+    if not dsse_signers(env, keys):
+        return None, "no trusted evaluator key signed it"
+    r = dsse_payload(env)
+    fields = {"version", "build", "suite", "resultsDigest", "passed", "failed", "issuedAt", "expiresAt"}
+    if not (
+        isinstance(r, dict)
+        and set(r) == fields
+        and r["version"] == "0.1"
+        and _is_sha256(r["build"])
+        and isinstance(r["suite"], dict)
+        and set(r["suite"]) == {"name", "digest"}
+        and _is_str(r["suite"]["name"])
+        and r["suite"]["name"]
+        and _is_sha256(r["suite"]["digest"])
+        and _is_sha256(r["resultsDigest"])
+        and _is_size(r["passed"])
+        and _is_size(r["failed"])
+        and parse_instant(r["issuedAt"]) is not None
+        and parse_instant(r["expiresAt"]) is not None
+        and parse_instant(r["expiresAt"]) > parse_instant(r["issuedAt"])
+    ):
+        return None, "it is malformed"
+    return r, ""
+
+
+def _build_checks(p: dict, trust: Trust, add, forwarded: bool) -> None:
+    """The build the grant names passed its tests (buildChecks in src/verify.ts)."""
+    if "build" not in p:
+        return
+    b = p["build"]
+    tested = b["status"] == "tested"
+    add("tested build consistent with execution", p["issuer"].get("kind") == "gateway" and (not forwarded or tested), "" if tested else f"build refused: {b.get('reason', 'not tested')}")
+    if not tested:
+        return
+    links = _delegation_chain(_at(p, ("delegation", "envelope")), trust.principal)[0] if "delegation" in p and "token" not in p else None
+    add("tested build is the grant's build", links is not None and len(links) == 1 and links[0].get("build") == b["digest"], "what was registered and tested, not what is running")
+    r, fault = _build_result(b["result"], trust.evaluator)
+    add("build result signature (evaluator key)", r is not None, fault if trust.evaluator else "give the evaluator's public key (--evaluator-key) to check it")
+    if r is None:
+        return
+    at, called = parse_instant(b["checkedAt"]), parse_instant(p.get("timestamp"))
+    in_force = called is not None and called <= at and parse_instant(r["issuedAt"]) <= at < parse_instant(r["expiresAt"])
+    add("build result passing and in force", r["build"] == b["digest"] and r["passed"] > 0 and r["failed"] == 0 and in_force, f"{r['passed']} passed, {r['failed']} failed in {r['suite']['name']}")
 
 
 def _approval_record_fault(a: Any) -> str:
@@ -994,6 +1070,7 @@ def _verify(bundle: Any, trust: Trust, report: Report, *, log, log_id, require_s
         add("egress peer matches the destination", not reached or peer_ok, f"{host_s} reached {peer}")
 
     _delegation_checks(p, trust, add, forwarded and not reconciliation)
+    _build_checks(p, trust, add, forwarded)
     approval_withheld = ["approval", "envelope"] in paths
     args_withheld = any(_under(path, ("request", "args")) for path in paths)
     if "approval" in p:
@@ -1813,6 +1890,9 @@ def _authorization_checks(statement: dict, bundle: dict, trust: Trust, add, forw
     if not isinstance(q, dict):
         q = {}
 
+    if "build" in p or "build" in q:
+        pre, final = q.get("build"), p.get("build")
+        add("authorization names this build", isinstance(pre, dict) and isinstance(final, dict) and pre.get("digest") == final.get("digest") and (not forwarded or pre.get("status") == "tested"))
     if "approval" in p or "approval" in q:
         pre, final = q.get("approval"), p.get("approval")
         carries = isinstance(pre, dict) and isinstance(final, dict) and all(pre.get(k, _MISSING) == final.get(k, _MISSING) for k in ("envelope", "idp", "channel", "requiredApprovers", "fields"))
@@ -2061,6 +2141,7 @@ def _verify_authorization_bundle(bundle: dict, trust: Trust, report: Report, log
             t = parse_instant(p.get("timestamp"))
             report.add("delegation valid at receipt time", t is not None and max(parse_instant(x["issuedAt"]) for x in links) <= t < min(parse_instant(x["expiresAt"]) for x in links))
             report.add("executed tool within delegated scope", p["tool"]["name"] in leaf["scopes"])
+        _build_checks(p, trust, report.add, True)
     paths = _note_paths(p)[0] or []
     report.add("captured commitments are well formed", all(is_commitment(_at(p, path)) for path in paths))
     args_withheld = any(_under(path, ("request", "args")) for path in paths)
@@ -2144,6 +2225,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--idp-client", help="the gateway's client id at the IdP, pinned; without it, the receipt's is used")
     parser.add_argument("--upstream-key", action="append", help="PEM public key of a trusted upstream; repeatable")
     parser.add_argument("--findings-key", action="append", help="PEM public key of a content engine that signs its findings; checks the facts argsFindings and resultFindings; repeatable")
+    parser.add_argument("--evaluator-key", action="append", help="PEM public key of an evaluator that signs the test results of agent builds; repeatable")
     parser.add_argument("--policy-key", action="append", help="PEM public key of a trusted decision service (an AuthZEN service that signs its answers); repeatable")
     parser.add_argument("--log-key", action="append", help="PEM public key of a trusted remote log; repeatable")
     parser.add_argument("--provider-secret-env", action="append", default=[], metavar="PROVIDER=VAR", help="environment variable holding a provider's shared secret, e.g. stripe=STRIPE_WEBHOOK_SECRET")
@@ -2169,6 +2251,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         log=_keys(args.log_key),
         policy=_keys(args.policy_key),
         findings=_keys(args.findings_key),
+        evaluator=_keys(args.evaluator_key),
         provider_secrets=secrets,
         idp={"issuer": args.idp_issuer, "keys": [k for path in args.idp_keys for k in _jwks(path)], **({"clientId": args.idp_client} if args.idp_client else {})} if args.idp_issuer else None,
     )

@@ -6,9 +6,10 @@ import { isProviderAttestation } from "./upstream.ts";
 import { parseArgs } from "node:util";
 import { closeSync, constants as fsConstants, createReadStream, existsSync, fchmodSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { loadAcsGuardianConfig, loadConfig, loadDoorConfig, loadEgressConfig, loadSdkConfig, type A2aUpstreamConfig } from "./config.ts";
-import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, writeKeyPair } from "./crypto.ts";
+import { buildFingerprint, buildPassed, DEFAULT_BUILD_RESULT_HOURS, readTestCounts, signBuildResult, writeBuildResult, type BuildResult } from "./build.ts";
+import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, sha256Hex, writeKeyPair } from "./crypto.ts";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import type { IdpKey } from "./approval-idp.ts";
@@ -144,9 +145,14 @@ function loadIdpKeys(path: string): IdpKey[] {
 const USAGE = `agent-custody <command>
 
   keygen  --dir <dir> --name <name>
-  grant   --key <principal.key> --principal <id> --agent <id> --scopes <a,b> [--ttl-hours 24] [--agent-key <agent.pub>] --out <file>
+  grant   --key <principal.key> --principal <id> --agent <id> --scopes <a,b> [--ttl-hours 24] [--agent-key <agent.pub>] [--build <manifest.json>] --out <file>
                                                    --agent-key names the agent's own key in the grant, so the agent may delegate;
                                                    --did-key with --agent-key and no --agent names the agent by that key's did:key
+                                                   --build puts the fingerprint of the agent's build in the grant, for a gateway with testedBuilds
+  build fingerprint <manifest.json>                one sha256 over the build's model, parameters, and files
+  build attest --manifest <manifest.json> --suite <file> --results <file> --key <evaluator.key> --dir <dir> [--ttl-hours 720]
+                                                   signs the test result of the build, from promptfoo's JSON output or {"passed","failed"},
+                                                   and puts it in the gateway's testedBuilds.dir. Exits 1 when a test failed or none ran
   delegate --key <agent.key> --parent <grant.json> --agent <sub-agent> --scopes <a,b> [--ttl-hours N] [--agent-key <sub.pub>] --out <file>
                                                    a narrower grant for a sub-agent, signed by the agent the parent names; the parent travels inside
   reveal <bundle> --capture-key-env NAME --issuer-key <pub> [--out <file>] [--include-salts]   the values a receipt withheld (capture mode encrypted), as a disclosure file
@@ -235,7 +241,7 @@ const USAGE = `agent-custody <command>
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
   log     --file <log.jsonl> --key <log.key> [--port 8787] [--host 127.0.0.1] [--token-env <NAME>]   reference log server
-  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--findings-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
+  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--findings-key <pub>] [--evaluator-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
           verify --markdown <dir|bundle.json>... --issuer-key <pub>   one Markdown table for a directory of bundles; exit 1 when one does not verify or none exists
   verify-perathos <session.jsonl> [--key <hex>]... [--allow-unsigned] [--head <session.head.json>] [--json]
           check another project's record format, a Perathos session log (perathos.receipt/v1), against its spec; exit 1 when it is not valid
@@ -247,7 +253,7 @@ const USAGE = `agent-custody <command>
                                                    validator on a schema built from each tool's inputSchema, the fact lookups, and the grant; then a permit
                                                    with no condition on a precommitted tool, a rule that can never apply, and a tool that no rule reaches.
                                                    Exits 1 when the policy does not validate
-  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--policy-key <pub>]... [--findings-key <pub>]... [--json] [--out <file>]
+  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--policy-key <pub>]... [--findings-key <pub>]... [--evaluator-key <pub>]... [--json] [--out <file>]
   completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
@@ -395,6 +401,7 @@ async function main(argv: string[]): Promise<number> {
           "ttl-hours": { type: "string", default: "24" },
           "agent-key": { type: "string" },
           "did-key": { type: "boolean", default: false },
+          build: { type: "string" },
           out: { type: "string" },
         },
       });
@@ -410,10 +417,35 @@ async function main(argv: string[]): Promise<number> {
         issuedAt: new Date(now).toISOString(),
         expiresAt: new Date(now + Number(values["ttl-hours"]) * 3600_000).toISOString(),
         ...(values["agent-key"] ? { agentKey: readFileSync(values["agent-key"], "utf8") } : {}),
+        ...(values.build ? { build: buildFingerprint(values.build) } : {}),
       });
       writeFileSync(values.out, JSON.stringify(env, null, 2));
       console.log(`wrote ${values.out}${values["did-key"] ? ` for ${agent}` : ""}`);
       return 0;
+    }
+    case "build": {
+      const [sub, ...buildArgs] = rest;
+      if (sub === "fingerprint") {
+        const { positionals } = parseArgs({ args: buildArgs, allowPositionals: true, options: {} });
+        if (positionals.length !== 1) throw new Error("build fingerprint needs <manifest.json>");
+        console.log(buildFingerprint(positionals[0]!));
+        return 0;
+      }
+      if (sub === "attest") {
+        const { values } = parseArgs({ args: buildArgs, options: { manifest: { type: "string" }, suite: { type: "string" }, results: { type: "string" }, key: { type: "string" }, dir: { type: "string" }, "ttl-hours": { type: "string", default: String(DEFAULT_BUILD_RESULT_HOURS) } } });
+        if (!values.manifest || !values.suite || !values.results || !values.key || !values.dir) throw new Error("build attest needs --manifest --suite --results --key --dir");
+        const hours = Number(values["ttl-hours"]);
+        if (!(hours > 0)) throw new Error("--ttl-hours is a number of hours above 0");
+        const build = buildFingerprint(values.manifest);
+        const results = readFileSync(values.results, "utf8");
+        const now = Date.now();
+        const result: BuildResult = { version: "0.1", build, suite: { name: basename(values.suite), digest: sha256Hex(readFileSync(values.suite)) }, resultsDigest: sha256Hex(results), ...readTestCounts(results), issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + hours * 3600_000).toISOString() };
+        const file = writeBuildResult(values.dir, build, signBuildResult(loadPrivateKey(values.key), result));
+        // a failing result is signed too, so that it replaces an earlier pass of the same build
+        console.log(`${buildPassed(result) ? "PASSED" : "NOT PASSED"}  build ${build}: ${result.passed} passed, ${result.failed} failed in ${result.suite.name}; wrote ${file}`);
+        return buildPassed(result) ? 0 : 1;
+      }
+      throw new Error("build needs fingerprint or attest");
     }
     case "delegate": {
       const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, parent: { type: "string" }, agent: { type: "string" }, scopes: { type: "string" }, "ttl-hours": { type: "string" }, "agent-key": { type: "string" }, out: { type: "string" } } });
@@ -1118,6 +1150,7 @@ async function main(argv: string[]): Promise<number> {
           "require-strict": { type: "boolean", default: false },
           "upstream-key": { type: "string", multiple: true },
           "findings-key": { type: "string", multiple: true },
+          "evaluator-key": { type: "string", multiple: true },
           "policy-key": { type: "string", multiple: true },
           "stripe-secret-env": { type: "string" },
           "github-secret-env": { type: "string" },
@@ -1148,6 +1181,7 @@ async function main(argv: string[]): Promise<number> {
         ...(values["upstream-key"] ? { upstreamKeys: values["upstream-key"].map(loadPublicKey) } : {}),
         ...(values["policy-key"] ? { policyKeys: values["policy-key"].map(loadPublicKey) } : {}),
         ...(values["findings-key"] ? { findingsKeys: values["findings-key"].map(loadPublicKey) } : {}),
+        ...(values["evaluator-key"] ? { evaluatorKeys: values["evaluator-key"].map(loadPublicKey) } : {}),
         ...(values["stripe-secret-env"] || values["github-secret-env"] ? { providerSecrets: { ...(values["stripe-secret-env"] ? { stripe: secretFrom(values["stripe-secret-env"]) } : {}), ...(values["github-secret-env"] ? { github: secretFrom(values["github-secret-env"]) } : {}) } } : {}),
         ...(values.log ? { logFile: values.log } : {}),
         ...(captureKey ? { captureKey } : {}),
@@ -1290,6 +1324,7 @@ async function main(argv: string[]): Promise<number> {
           "log-key": { type: "string", multiple: true },
           "policy-key": { type: "string", multiple: true },
           "findings-key": { type: "string", multiple: true },
+          "evaluator-key": { type: "string", multiple: true },
           "capture-key-env": { type: "string" },
           disclose: { type: "string", multiple: true },
           json: { type: "boolean", default: false },
@@ -1305,6 +1340,7 @@ async function main(argv: string[]): Promise<number> {
         logKeys: (values["log-key"] ?? []).map(loadPublicKey),
         ...(values["policy-key"] ? { policyKeys: values["policy-key"].map(loadPublicKey) } : {}),
         ...(values["findings-key"] ? { findingsKeys: values["findings-key"].map(loadPublicKey) } : {}),
+        ...(values["evaluator-key"] ? { evaluatorKeys: values["evaluator-key"].map(loadPublicKey) } : {}),
       };
       const names = readdirSync(values.receipts, { withFileTypes: true })
         .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json"))

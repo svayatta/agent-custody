@@ -244,6 +244,18 @@ The counts also go to the policy as `context.rate`, so a Cedar rule can decide b
 
 The counts live in the memory of one gateway process. They start from zero when the gateway starts, and a policy reload keeps them. Two gateway processes do not share them, and there is no shared store for them yet, so behind a load balancer each process allows the full limit. The fields, what is counted, and the refusal are in [the reference](../../../site/reference/gateway.md#rate-limits).
 
+## Tested builds
+
+Add `testedBuilds` to let an agent call a tool only when its build, meaning its model, parameters, prompt, and tool list, has passed its test suite:
+
+```json
+{
+  "testedBuilds": { "tools": ["stripe.refund"], "evaluatorKeys": ["keys/evaluator.pub"], "dir": "builds" }
+}
+```
+
+The grant names the build, and an evaluator signs the test result. It proves what was registered and tested, not what is running. [tested-builds.md](tested-builds.md) has the steps, what is refused, and the limits.
+
 ## Private evidence
 
 A receipt carries the call as it happened: the arguments, the result, and the facts the policy decided on. Some of that a reviewer has no business seeing: the note on a refund with the caller's phone number, the customer record the policy read, the provider's full answer. `capture` in the config says, per tool, what the receipt file carries of each part:

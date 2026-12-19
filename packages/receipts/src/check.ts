@@ -348,6 +348,20 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   }
   if (principals.length === cfg.trustedPrincipalKeys.length) add("ok", "principal keys", `${principals.length} trusted principal key${principals.length === 1 ? "" : "s"} load`);
 
+  if (cfg.testedBuilds) {
+    let loaded = 0;
+    for (const f of cfg.testedBuilds.evaluatorKeys) {
+      try {
+        loadPublicKey(f);
+        loaded++;
+      } catch (e) {
+        add("error", "tested builds", `${f}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (!existsSync(cfg.testedBuilds.dir)) add("warn", "tested builds", `${cfg.testedBuilds.dir} does not exist, so no build has a test result and every call to ${cfg.testedBuilds.tools.join(", ")} is denied; \`agent-custody build attest\` creates it`);
+    else if (loaded === cfg.testedBuilds.evaluatorKeys.length) add("ok", "tested builds", `${cfg.testedBuilds.tools.join(", ")}: only a build with a passing result in ${cfg.testedBuilds.dir}, under ${loaded} evaluator key(s)`);
+  }
+
   // the policy: an OPA server answers for its package, a Rego file compiles, a Cedar file parses
   if (cfg.opa) {
     let bundles: Record<string, string> = {};
@@ -514,6 +528,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     ...cfg.precommit.filter((t) => t !== "*").map((t): [string, string] => ["precommit", t]),
     ...cfg.facts.flatMap((f): [string, string][] => [["facts", f.tool], ...f.forTools.map((t): [string, string] => ["facts.forTools", t])]),
     ...(cfg.approvals?.tools ?? []).map((t): [string, string] => ["approvals", t.tool]),
+    ...(cfg.testedBuilds?.tools ?? []).map((t): [string, string] => ["testedBuilds", t]),
     ...(cfg.operations?.tools ?? []).flatMap((t): [string, string][] => [["operations", t.tool], ["operations.reconcile", t.reconcile.tool]]),
     ...Object.keys(cfg.resultPolicy ?? {}).map((t): [string, string] => ["resultPolicy", t]),
     ...scopes.map((t): [string, string] => ["grant scope", t]),
