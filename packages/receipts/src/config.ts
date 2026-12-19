@@ -557,6 +557,11 @@ export const GatewayConfigSchema = strict({
    * without an entry of its own. With `{}` the gateway counts the calls and refuses none.
    */
   rateLimits: strict({ agent: RateLimitSchema.optional(), tools: z.record(z.string().min(1), RateLimitSchema).optional() }).optional(),
+  /**
+   * Tools that only a tested build of an agent may call, in every mode; "*" covers all agent calls. The grant names the
+   * build's fingerprint, and `dir` holds the signed test results (`agent-custody build attest`), read on every call.
+   */
+  testedBuilds: strict({ tools: z.array(z.string().min(1)).min(1), evaluatorKeys: z.array(z.string().min(1)).min(1), dir: z.string().min(1) }).optional(),
   /** a JSON file listing digests of revoked grant envelopes (`agent-custody revoke` appends to it); re-read whenever it changes, checked on every call */
   revokedGrants: z.string().min(1).optional(),
   /** private evidence: what the receipt file carries of each tool's arguments, result, and facts */
@@ -631,6 +636,7 @@ export function loadConfig(path: string): GatewayConfig {
     ...(cfg.log?.keys ? { log: { ...cfg.log, keys: cfg.log.keys.map(r) } } : {}),
     ...(cfg.revokedGrants ? { revokedGrants: r(cfg.revokedGrants) } : {}),
     ...(cfg.approvals ? { approvals: { ...cfg.approvals, trustedKeys: cfg.approvals.trustedKeys.map(r), usedDir: r(cfg.approvals.usedDir), ...(cfg.approvals.requests ? { requests: { dir: r(cfg.approvals.requests.dir) } } : {}) } } : {}),
+    ...(cfg.testedBuilds ? { testedBuilds: { ...cfg.testedBuilds, evaluatorKeys: cfg.testedBuilds.evaluatorKeys.map(r), dir: r(cfg.testedBuilds.dir) } } : {}),
     ...(cfg.operations ? { operations: { ...cfg.operations, database: r(cfg.operations.database) } } : {}),
   };
 }

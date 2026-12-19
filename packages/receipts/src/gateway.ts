@@ -15,6 +15,7 @@ import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, typ
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "./door-core.ts";
+import { checkTestedBuild } from "./build.ts";
 import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, approvalActionDigest, consumeApproval, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
 import { createChannels, verifyChannelApproval, type ChannelResult } from "./approval-channels.ts";
 import { approverIsCaller, createIdpClient, verifyIdpApproval, type IdpKey } from "./approval-idp.ts";
@@ -126,6 +127,8 @@ interface Authority {
   chain: string[];
   /** a delegated grant: no approval can count for it */
   delegated: boolean;
+  /** the fingerprint of the agent build that the grant names */
+  build?: string;
   problem(at?: string): string | null;
   validAt(at: string): boolean;
   /** the receipt's principal, agent, and grant or token */
@@ -309,6 +312,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const gatewayKey = loadPrivateKey(cfg.identity.keyFile);
   const trusted = cfg.trustedPrincipalKeys.map(loadPublicKey);
   const approvalKeys = cfg.approvals?.trustedKeys.map(loadPublicKey) ?? [];
+  const evaluatorKeys = cfg.testedBuilds?.evaluatorKeys.map(loadPublicKey) ?? [];
+  const needsTestedBuild = (tool: string) => !!cfg.testedBuilds?.tools.some((t) => t === tool || t === "*");
   const approvalRule = (tool: string) => cfg.approvals?.tools.find((rule) => rule.tool === tool) ?? cfg.approvals?.tools.find((rule) => rule.tool === "*");
   // A call held for an approver is let go when the host closes.
   const closing = new AbortController();
@@ -552,6 +557,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         advertised.push(t);
       }
     }
+    for (const name of cfg.testedBuilds?.tools ?? []) if (name !== "*" && !owner.has(name)) throw new Error(`testedBuilds.tools names "${name}", which no upstream offers, so it protects nothing`);
     for (const name of Object.keys(cfg.rateLimits?.tools ?? {})) if (name !== "*" && !owner.has(name)) throw new Error(`rateLimits.tools names "${name}", which no upstream offers, so its limit would limit nothing`);
     // a name no upstream offers protects nothing: the tool it was meant for would answer with no decision on its result
     const unoffered = Object.keys(cfg.resultPolicy ?? {}).filter((tool) => !owner.has(tool));
@@ -735,6 +741,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         delegated,
         problem: grantProblem,
         validAt: (at) => delegationValidAt(delegation, at),
+        ...(delegation.build ? { build: delegation.build } : {}),
         head: {
           principal: { id: delegation.principal, keyid: principalKeyid, provenance: "attested" },
           agent: { id: delegation.agent, provenance: "attested" },
@@ -874,6 +881,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // Only a call the grant allows is counted. One over a rate limit is refused before it can open an approval request
       // or start a fact lookup. The principal attests only the first agent of a chain, so the agents below count as it.
       const rate = rates && !problem && inScope ? admit(chainAgents[0]!, tool) : undefined;
+      // Only the principal's own word for the build counts: an agent that delegates would choose the one it names below it.
+      const checkBuild = (at: string) => checkTestedBuild(a.build, a.kind === "token" ? "an access token names no build" : delegated ? "the grant is delegated, and the principal signs only the first agent's build" : undefined, cfg.testedBuilds!.dir, evaluatorKeys, at);
+      let build = needsTestedBuild(tool) && !problem && inScope ? checkBuild(timestamp) : undefined;
+      const untested = build?.status === "refused" ? `tested build required: ${build.reason}` : undefined;
       const rule = approvalRule(tool);
       const approvalBinding = { principal: a.principal, agent: a.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
       // Under an approval through the IdP, only the IdP's answer to the gateway's own request counts.
@@ -887,7 +898,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
       // Only for a call the grant and the rate limits allow: nobody is asked to approve a call that would be refused regardless.
-      const askable = !delegated && !problem && inScope && !rate?.over.length;
+      const askable = !delegated && !problem && inScope && !rate?.over.length && !untested;
       // Through the IdP, the call is held while the configured approver is asked, once the grant and the policy allow it.
       let idp: { record?: IdpApprovalRecord; keys: IdpKey[]; problem?: string } | undefined;
       const idpRule = rule?.idp;
@@ -993,6 +1004,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the ${a.scopesName}`], policyDigest: pDigest };
       } else if (rate?.over.length) {
         policy = { decision: "deny", reasons: [], errors: rate.over, policyDigest: pDigest };
+      } else if (untested) {
+        policy = { decision: "deny", reasons: [], errors: [untested], policyDigest: pDigest };
       } else if (approvalProblem && !deferred) {
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
@@ -1017,7 +1030,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
       // Observe mode: the decision is recorded, never enforced. The receipt says so on every call, so a verifier can
       // tell a policy that was being tested from one that was in force.
-      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && (!approvalProblem || deferred)) policy = { ...policy, enforced: false };
+      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !untested && (!approvalProblem || deferred)) policy = { ...policy, enforced: false };
       let forward = policy.decision === "allow" || policy.enforced === false;
       if (argsUnchecked && forward && cfg.mode !== "observe") {
         execution = { status: "withheld", reason: `${argsUnchecked}, so the call was not forwarded`, provenance: "observed" };
@@ -1072,6 +1085,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         facts,
         consumed: { factIds: consumedNow, provenance: "observed" as const },
         ...(rate ? { rate: { ...rate.counts, provenance: "observed" as const } } : {}),
+        ...(build ? { build } : {}),
         ...(approval ? { approval } : {}),
         operation: undefined as OperationEvidence | undefined,
       };
@@ -1130,6 +1144,11 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
 
       let late = execution ? null : forward ? grantProblem() : null;
+      if (!execution && !late && forward && build) {
+        // the call may have waited for an approver: the result may have expired, or a later test run failed
+        build = checkBuild(new Date().toISOString());
+        if (build.status === "refused") execution = { status: "withheld", reason: `tested build required before the call was forwarded: ${build.reason}`, provenance: "observed" };
+      }
       if (!execution && !late && forward && rule) {
         // No awaits between this fresh check, the persistent atomic claim, and entering the upstream call. The
         // claim is shared across sessions and processes, and a storage error withholds the side effect.
@@ -1293,6 +1312,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let logPending = false;
       const predicate: ReceiptPredicate = {
         ...head,
+        ...(build ? { build } : {}),
         ...(approval ? { approval } : {}),
         session: { id: null, toolUseId: null, provenance: "claimed" },
         model: { id: typeof modelClaim === "string" ? modelClaim : null, provenance: "claimed" },

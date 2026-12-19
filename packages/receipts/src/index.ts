@@ -87,6 +87,7 @@ export type { AdmissionEntry, AdmissionLists, ArrivalIdentity } from "./admissio
 export { createErc8004Resolver, decodeAbiString, ERC8004_REGISTRATION_TYPE, ERC8004_REGISTRY, Erc8004LinkSchema } from "./erc8004.ts";
 export type { Erc8004Check, Erc8004Checked, Erc8004Link, Erc8004Resolver, Erc8004ResolverOptions } from "./erc8004.ts";
 export * from "./approval.ts";
+export * from "./build.ts";
 export * from "./approval-requests.ts";
 export * from "./approval-idp.ts";
 export { channelMessage, channelRound, slackSignature, verifyChannelApproval, type ChannelMessage, type ChannelVia, type MessageView } from "./approval-channels.ts";

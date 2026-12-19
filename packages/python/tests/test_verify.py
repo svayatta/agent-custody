@@ -35,6 +35,7 @@ def test_receipt_vector(case):
         log=keys(case["logKeys"]),
         policy=keys(case.get("policyKeys")),
         findings=keys(case.get("findingsKeys")),
+        evaluator=keys(case.get("evaluatorKeys")),
         provider_secrets=case.get("providerSecrets") or {},
         idp={**case["idp"], "keys": [RECEIPTS["idpKeys"][n] for n in case["idp"]["keys"]]} if "idp" in case else None,
     )

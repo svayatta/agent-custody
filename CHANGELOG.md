@@ -4,6 +4,13 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Gateway: protected tools only for an agent build that passed its tests** (#550). With `testedBuilds: { tools, evaluatorKeys, dir }`, the gateway refuses the tools it names unless the build in the agent's grant has a test result that a trusted evaluator signed, that passed, and that is in force. Off unless configured: without it, calls and receipts are as before.
+  - `agent-custody build fingerprint` gives a build (its model, parameters, and files) one sha256, `build attest` signs its test result from promptfoo's JSON output or plain counts, and `grant --build` names the build in the grant.
+  - A grant without a build, a delegated grant, and an access token are refused on a protected tool, in observe mode too. The result is read on every call and again before the call is forwarded.
+  - **Format:** the receipt stays v0.2; `build` is a new optional field, and so is `build` in a grant. An earlier gateway or verifier ignores both: the gateway does not protect the tool, and the verifier accepts the receipt without checking the build. Upgrade them before you rely on it.
+  - All three verifiers check the record. `verify` and `policy simulate` take `--evaluator-key`, and the console reads it from the config. Without the key, a receipt of a tested build does not verify.
+  - **What it does not prove:** which build is running. The gateway sees the agent's calls, not its prompt or model.
+  - Docs: `packages/receipts/docs/tested-builds.md`; tutorial 76; nine new conformance vectors.
 - **Deploy: Caddy starts on a first install of the hosted log.** `PORTAL_HOST`, `ADMIN_HOST`, and `DOCS_HOST` are empty in `deploy/.env.example`, and the compose file passed the empty names on. Caddy refuses them, so on a host installed as `deploy/README.md` says, Caddy restarted for ever and no host answered. The compose file now gives each of the three a name on a port that is not published, so a host that you leave empty still cannot be reached from outside. `LOG_HOST` and `CHECKPOINTS_HOST` stay required. CI now starts Caddy with the settings of `.env.example` (`deploy/test-proxy.sh`).
   - `deploy/update-proxy.sh` now handles three setups that it did not cover. A new certificate file under the name of the old one is loaded, for a site or a CA. An override file that gives Caddy a fixed address no longer makes every deploy fail. A site that listens on a unix socket keeps its socket.
   - **Change for an operator:** if a site of yours has a certificate file of its own, every deploy now reloads Caddy, and a reload closes open WebSockets. Without such a file, a deploy reloads Caddy only when something changed, as before.
