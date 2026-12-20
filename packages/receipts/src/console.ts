@@ -21,6 +21,7 @@ import { checkPolicy } from "./policy-check.ts";
 import { isRegoFile } from "./policy-rego.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { revokeGrant } from "./revocation.ts";
+import { readStops, resumeAgent, stopAgent, stopsFile } from "./stops.ts";
 import { simulatePolicy } from "./simulate.ts";
 import { verifyBundle } from "./verify.ts";
 
@@ -143,7 +144,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
   };
 
   /** the keys the console verifies receipts with: the gateway's own public key and the trusted principals' */
-  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; findingsKeys: PublicKeyRef[]; problems: string[] } => {
+  const keysOf = (cfg: GatewayConfig): { issuerKeys: PublicKeyRef[]; principalKeys: PublicKeyRef[]; policyKeys: PublicKeyRef[]; findingsKeys: PublicKeyRef[]; evaluatorKeys: PublicKeyRef[]; problems: string[] } => {
     const problems: string[] = [];
     const issuerKeys: PublicKeyRef[] = [];
     try {
@@ -182,7 +183,15 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
         if (cfg.contentChecks?.enabled !== false) problems.push(`${engineKeyFile}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
-    return { issuerKeys, principalKeys, policyKeys, findingsKeys, problems };
+    const evaluatorKeys: PublicKeyRef[] = [];
+    for (const f of cfg.testedBuilds?.evaluatorKeys ?? []) {
+      try {
+        evaluatorKeys.push(loadPublicKey(f));
+      } catch (e) {
+        problems.push(`${f}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return { issuerKeys, principalKeys, policyKeys, findingsKeys, evaluatorKeys, problems };
   };
 
   const revokedList = (cfg: GatewayConfig): string[] => {
@@ -205,6 +214,7 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
     principalKeys: keys.principalKeys,
     ...(keys.policyKeys.length ? { policyKeys: keys.policyKeys } : {}),
     ...(keys.findingsKeys.length ? { findingsKeys: keys.findingsKeys } : {}),
+    ...(keys.evaluatorKeys.length ? { evaluatorKeys: keys.evaluatorKeys } : {}),
     ...(cfg.logFile && existsSync(cfg.logFile) ? { logFile: cfg.logFile } : {}),
   });
 
@@ -518,6 +528,22 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const r = decided(() => denyApprovalRequest(dir, requestId, reason ? { reason } : {}));
       audit("approval.deny", { requestId, agent: r.binding.agent, tool: r.binding.tool, ...(reason ? { reason } : {}) }, by);
       return { status: r.status, note: "Denied. The gateway refuses that exact call, and tells the agent so, until the request is deleted." };
+    },
+
+    "GET /api/stops": async () => ({ stops: readStops(stopsFile(loadConfig(options.configFile).receiptsDir)) }),
+
+    "POST /api/stops": async (req, _url, by) => {
+      const body = object(await readBody(req));
+      const { action, agent, reason } = body;
+      if (action !== "stop" && action !== "resume") throw new HttpError(400, 'action is "stop" or "resume"');
+      if (agent !== null && (typeof agent !== "string" || !agent.trim())) throw new HttpError(400, "agent is an agent's id, or null for every agent");
+      if (typeof reason !== "string" || !reason.trim()) throw new HttpError(400, "give a reason");
+      const file = stopsFile(loadConfig(options.configFile).receiptsDir);
+      const order = { agent, reason, by };
+      if (action === "resume" && !readStops(file).some((s) => s.agent === agent)) throw new HttpError(409, "there is no such stop to lift");
+      const { id } = action === "stop" ? stopAgent(file, order).record : resumeAgent(file, order);
+      audit(`agent.${action}`, { agent, reason, stop: id }, by);
+      return { id };
     },
 
     "GET /api/revocations": async () => ({ digests: revokedList(loadConfig(options.configFile)) }),

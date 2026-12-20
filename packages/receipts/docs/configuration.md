@@ -23,13 +23,15 @@ A complete, usable layout, one config directory with a policy, is in [deploy/gat
 
 For each call, in this order, and a refusal at any step is a signed receipt:
 
-1. **The grant** is valid, signed by a trusted principal, inside its window, and not revoked.
+1. **The grant** is valid, signed by a trusted principal, inside its window, and not revoked, and no operator has [stopped the agent](stop-an-agent.md).
 2. **The tool** is one of the grant's scopes.
 3. **The rate limits** in `rateLimits`, when there are any, have room for the call ([usage.md](usage.md#rate-limits)).
-4. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config), and the content checks read the call's arguments ([content checks](content-checks.md)).
-5. **The policy** permits the call: Cedar, a Rego file, an OPA server ([policies.md](policies.md#rego)), or an AuthZEN decision service ([policies.md](policies.md#an-authzen-decision-service)). Nothing permitting it means deny, and so does a service that does not answer.
-6. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
-7. **The call** is forwarded to the upstream that owns the tool.
+4. **The tool's definition** is the one that was reviewed, when `toolPins` is set ([tool checks](tool-checks.md)).
+5. **The build** that the grant names has passed its tests, for a tool in `testedBuilds` ([tested builds](tested-builds.md)).
+6. **Facts** the policy needs are fetched by the gateway from an upstream (`facts` in the config), and the content checks read the call's arguments ([content checks](content-checks.md)).
+7. **The policy** permits the call: Cedar, a Rego file, an OPA server ([policies.md](policies.md#rego)), or an AuthZEN decision service ([policies.md](policies.md#an-authzen-decision-service)). Nothing permitting it means deny, and so does a service that does not answer.
+8. **For `precommit` tools**, the authorization is committed to the log before anything is forwarded.
+9. **The call** is forwarded to the upstream that owns the tool.
 
 The one thing that ties all of it together is the **tool name**. The grant's scopes, the policy's `action == Action::"..."`, `facts`, and `precommit` all name the tools the upstreams offer, so a name that is spelled differently in one place is a rule that never applies.
 
@@ -222,7 +224,7 @@ The body is the JSON-RPC error it always was, with the reason, never the token. 
 
 **Upstreams see the authority.** On each call of a token session, the gateway sets `_meta["agent-custody/authority"]` to `"token"` beside the agent and the receipt id. The memory server of `@agent-custody/state` then records the session's writes as claimed, and refuses `memory.confirm` and any supersede or retract of an attested fact from it, since no principal key signed for it.
 
-**Not supported.** Encrypted tokens (JWE). Opaque tokens and token introspection (RFC 7662). Revoking a token before it expires: the gateway admits a token until its `exp`, and `revokedGrants` does not apply to it. Sender-constrained tokens (DPoP, RFC 9449; mutual TLS, RFC 8705): a token is a bearer credential, and anyone who holds it is its client until it expires. The `act` and `may_act` claims of a token the agent presents. The HMAC algorithms. Scopes given in `scp`, or in any form but the space-separated `scope` string. A replay check on `jti`. Tokens through the A2A server and the stdio gateway, which take grants only. CORS: the metadata, like the MCP endpoint, carries no CORS headers, so a client in a web page on another origin cannot read it. The gateway config still needs `trustedPrincipalKeys`, even when every agent presents a token.
+**Not supported.** Encrypted tokens (JWE). Opaque tokens and token introspection (RFC 7662). Revoking a token before it expires: the gateway admits a token until its `exp`, and `revokedGrants` does not apply to it. [`agent-custody stop`](stop-an-agent.md) refuses every call of the client, with each token it has. Sender-constrained tokens (DPoP, RFC 9449; mutual TLS, RFC 8705): a token is a bearer credential, and anyone who holds it is its client until it expires. The `act` and `may_act` claims of a token the agent presents. The HMAC algorithms. Scopes given in `scp`, or in any form but the space-separated `scope` string. A replay check on `jti`. Tokens through the A2A server and the stdio gateway, which take grants only. CORS: the metadata, like the MCP endpoint, carries no CORS headers, so a client in a web page on another origin cannot read it. The gateway config still needs `trustedPrincipalKeys`, even when every agent presents a token.
 
 ## A credential per user, by token exchange
 

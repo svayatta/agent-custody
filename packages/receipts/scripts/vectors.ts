@@ -41,6 +41,7 @@ import { loadEgressConfig } from "../src/config.ts";
 import { EGRESS_AGENT, EGRESS_SECRET, buildEgressFixture, connectThrough, proxyAuth, startEcho } from "./egress-fixture.ts";
 import { ACS_RECEIPT_KEY, createAcsGuardian, type AcsResponse } from "../src/acs.ts";
 import { startIssuer } from "./oauth-issuer.ts";
+import { signBuildResult, writeBuildResult, type BuildResult } from "../src/build.ts";
 
 const out = join(import.meta.dirname, "..", "vectors");
 const decode = (b: ReceiptBundle) => JSON.parse(Buffer.from(b.envelope.payload, "base64").toString()) as ReceiptStatement;
@@ -59,6 +60,8 @@ interface Case {
   policyKeys?: string[];
   /** keys of a content engine that signs its findings; the facts argsFindings and resultFindings are checked under these when given */
   findingsKeys?: string[];
+  /** keys of evaluators that sign the test results of agent builds */
+  evaluatorKeys?: string[];
   approvalKeys?: string[];
   /** the IdP trusted to attest approvals: its issuer, its keys (see `idpKeys`), and the gateway's client id there, pinned */
   idp?: { issuer: string; keys: string[]; clientId?: string };
@@ -111,6 +114,7 @@ function addCase(c: Omit<Case, "expected">, opts?: Partial<VerifyOptions>) {
     ...(c.upstreamKeys ? { upstreamKeys: c.upstreamKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.policyKeys ? { policyKeys: c.policyKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.findingsKeys ? { findingsKeys: c.findingsKeys.map((k) => keyFrom(k)) } : {}),
+    ...(c.evaluatorKeys ? { evaluatorKeys: c.evaluatorKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.approvalKeys ? { approvalKeys: c.approvalKeys.map((k) => keyFrom(k)) } : {}),
     ...(c.idp ? { idp: { ...c.idp, keys: c.idp.keys.map((k) => idpKeys[k]!) } } : {}),
     ...(c.providerSecrets ? { providerSecrets: c.providerSecrets } : {}),
@@ -986,6 +990,45 @@ addCase({ name: "resigned-content-engine-result-verdict-changed", description: "
 addCase({ name: "resigned-content-result-facts-in-clear", description: "The redacted receipt with `resultPolicy.facts` replaced by the findings in clear, and the note no longer naming it, re-signed. The findings point at fields of a result kept from the agent: `result kept from the agent is withheld` fails, as does the log inclusion proof.", bundle: resigned(ctRedacted, ct.gatewayKey, (st) => { const value = { detector: "agent-custody", version: "1", side: "result", complete: true, categories: ["personal"], kinds: ["personal.email-address"], findings: [{ kind: "personal.email-address", at: "/email" }] }; (st.predicate.resultPolicy as { facts: unknown }).facts = { resultFindings: { tool: "gateway.content-checks", args: {}, value, resultDigest: digestOf(value), provenance: "observed" } }; st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => !(w[0] === "resultPolicy" && w[1] === "facts")); }), ...ct.K });
 addCase({ name: "resigned-content-result-facts-malformed", description: "The delivered receipt with `resultPolicy.facts` set to a string, re-signed. It is not a map of facts: `structural parts in clear` fails in every verifier.", bundle: resigned(ctDelivered, ct.gatewayKey, (st) => { (st.predicate.resultPolicy as { facts: unknown }).facts = "no findings"; }), ...ct.K });
 addCase({ name: "resigned-content-result-facts-undeclared", description: "The redacted receipt with the capture note no longer naming `resultPolicy.facts`, which is still a commitment, re-signed. A commitment that the note does not name is not a private receipt: `structural parts in clear` fails in every verifier.", bundle: resigned(ctRedacted, ct.gatewayKey, (st) => { st.predicate.capture!.withheld = st.predicate.capture!.withheld.filter((w) => !(w[0] === "resultPolicy" && w[1] === "facts")); }), ...ct.K });
+
+// ---- tested builds: the grant names the agent's build, and an evaluator signed its test result ----
+{
+  const fx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-build-")));
+  const evaluator = generateKeyPair();
+  key("build-evaluator", writeApprovalKeyPair(evaluator, join(fx.dir, "keys"), "evaluator").pubFile);
+  key("build-gateway", fx.gatewayPub);
+  key("build-principal", fx.principalPub);
+  const cfg = JSON.parse(readFileSync(fx.configFile, "utf8"));
+  writeFileSync(fx.configFile, JSON.stringify({ ...cfg, precommit: ["stripe.refund"], testedBuilds: { tools: ["stripe.refund"], evaluatorKeys: ["keys/evaluator.pub"], dir: "builds" } }));
+  const principal = loadPrivateKey(join(fx.dir, "keys", "principal.key"));
+  const issuer = loadPrivateKey(join(fx.dir, "keys", "gateway.key"));
+  const [tested, untested] = ["1".repeat(64), "2".repeat(64)] as const;
+  const now = Date.now();
+  const window = { issuedAt: new Date(now - 60_000).toISOString(), expiresAt: new Date(now + 3600_000).toISOString() };
+  const result: BuildResult = { version: "0.1", build: tested, suite: { name: "refunds.yaml", digest: "3".repeat(64) }, resultsDigest: "4".repeat(64), passed: 12, failed: 0, ...window };
+  writeBuildResult(join(fx.dir, "builds"), tested, signBuildResult(evaluator, result));
+  const host = await createGatewayHost(loadConfig(fx.configFile));
+  const call = async (build: string) => {
+    const grant = createDelegation(principal, { version: "0.1", principal: "user_456", agent: "support-agent", scopes: ["stripe.refund"], build, ...window });
+    return bundleFile(fx.receiptsDir, String((await host.open(grant).handleCall({ name: "stripe.refund", arguments: { customer_id: "cust_123", amount: 4500 } }))._meta?.[RECEIPT_META_KEY]));
+  };
+  const allowed = await call(tested);
+  const refused = await call(untested);
+  await host.close();
+  const B = { issuerKeys: ["build-gateway"], principalKeys: ["build-principal"], logKeys: [] as string[], log: logLines(fx.logFile) };
+  const E = { ...B, evaluatorKeys: ["build-evaluator"] };
+  const edited = (edit: (st: ReceiptStatement) => void) => resigned(allowed, issuer, edit);
+  const withResult = (change: Partial<BuildResult>, signer = evaluator) => edited((st) => { st.predicate.build!.result = signBuildResult(signer, { ...result, ...change }); });
+  addCase({ name: "gateway-tested-build", description: "A refund by an agent whose grant names its build, through a gateway with `testedBuilds`. The receipt's `build` carries the fingerprint and the evaluator's signed result, 12 passed and 0 failed. With the evaluator's key given, every check passes.", bundle: allowed, ...E });
+  addCase({ name: "gateway-tested-build-without-key", description: "The same receipt checked without the evaluator's key: `build result signature (evaluator key)` fails rather than being skipped; everything else passes.", bundle: allowed, ...B });
+  addCase({ name: "gateway-untested-build-refused", description: "The same agent under a grant that names a build with no test result. The call is denied, `build.status` is refused with the reason, and the receipt verifies.", bundle: refused, ...E });
+  addCase({ name: "resigned-untested-build-executed", description: "The executed receipt with its build changed to refused and re-signed. A forwarded call must rest on a tested build: `tested build consistent with execution` fails, as does the log inclusion proof.", bundle: edited((st) => { st.predicate.build = { digest: tested, status: "refused", reason: "the build has no test result", checkedAt: st.predicate.build!.checkedAt, provenance: "observed" }; }), ...E });
+  addCase({ name: "resigned-tested-build-other-digest", description: "The executed receipt naming another build than the grant does, re-signed. `tested build is the grant's build`, `build result passing and in force`, and `authorization names this build` fail, as does the log inclusion proof.", bundle: edited((st) => { st.predicate.build!.digest = untested; }), ...E });
+  addCase({ name: "resigned-tested-build-failed-test", description: "The executed receipt with a signed result in which one test failed, re-signed. `build result passing and in force` fails, as does the log inclusion proof.", bundle: withResult({ failed: 1 }), ...E });
+  addCase({ name: "resigned-tested-build-expired", description: "The executed receipt with a signed result that expired before the call, re-signed. `build result passing and in force` fails, as does the log inclusion proof.", bundle: withResult({ issuedAt: new Date(now - 7200_000).toISOString(), expiresAt: new Date(now - 3600_000).toISOString() }), ...E });
+  addCase({ name: "resigned-tested-build-self-signed", description: "The executed receipt with a result that the gateway's own key signed, re-signed. Only a trusted evaluator's signature counts: `build result signature (evaluator key)` fails, as does the log inclusion proof.", bundle: withResult({}, issuer), ...E });
+  addCase({ name: "resigned-tested-build-without-result", description: "The executed receipt with the signed result removed from a tested build, re-signed: `structural parts in clear` fails in every verifier.", bundle: edited((st) => { delete st.predicate.build!.result; }), ...E });
+}
 
 // ---- a consequential tool: the authorization is committed to the log before the call is forwarded ----
 const cfx = buildFixture(mkdtempSync(join(tmpdir(), "vectors-precommit-")));

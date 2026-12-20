@@ -307,7 +307,7 @@ const ISSUER_NOTE: Record<string, string> = {
 const issuerNote = (issuer: { kind: string; framework?: string }) => (issuer.kind === "door" && issuer.framework === "authz" ? ISSUER_NOTE["door/authz"]! : ISSUER_NOTE[issuer.kind] ?? "unknown issuer kind");
 const short = (s: string) => s.slice(0, 12);
 
-export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; idp?: { issuer: string; keys: IdpKey[]; clientId?: string }; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; findingsKeys?: PublicKey[]; policyKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
+export interface Options { issuerKeys: PublicKey[]; principalKeys: PublicKey[]; approvalKeys?: PublicKey[]; idp?: { issuer: string; keys: IdpKey[]; clientId?: string }; logKeys?: PublicKey[]; upstreamKeys?: PublicKey[]; findingsKeys?: PublicKey[]; evaluatorKeys?: PublicKey[]; policyKeys?: PublicKey[]; providerSecrets?: { stripe?: string; github?: string }; logId?: string; requireStrict?: boolean; logLeaves?: (string | { pruned?: string; hash?: string })[] }
 
 /** Mirrors headKeys in src/verify.ts: a reader who gives log keys accepts a tree head under those keys only; the issuer keys vouch for a tree head only when no log key is given. */
 const headKeys = (opts: Options) => (opts.logKeys?.length ? opts.logKeys : opts.issuerKeys);
@@ -601,6 +601,7 @@ async function verifyOriginalAuthorization(bundle: Bundle, opts: Options): Promi
       add("delegation valid at receipt time", !Number.isNaN(at) && Date.parse(d.issuedAt) <= at && at < Date.parse(d.expiresAt));
       add("executed tool within delegated scope", d.scopes.includes(p.tool.name));
     }
+    await buildChecks(p, true, del?.ok ? { build: del.delegation.build, delegated: del.chain.length > 1 } : null, opts, add);
   }
   const getAt = (root: any, path: string[]) => path.reduce((v, k) => isObj(v) && Object.hasOwn(v, k) ? v[k] : undefined, root);
   const paths: string[][] = p.capture?.withheld ?? [];
@@ -662,6 +663,39 @@ const iso = (v: unknown) => {
   const days = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]!;
 };
+const isSha = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+const BUILD_RESULT_TYPE = "application/vnd.agent-custody.build-result+json";
+/** Mirrors verifyBuildResult in src/build.ts: the evaluator's signed result, with exactly its own fields. */
+async function verifyBuildResult(env: any, keys: PublicKey[]): Promise<{ ok: true; result: any; keyid: string } | { ok: false; error: string }> {
+  try {
+    if (env.payloadType !== BUILD_RESULT_TYPE) return { ok: false, error: "it is not a build result" };
+    const signed = await dsseVerify(env, keys);
+    if (!signed.ok) return { ok: false, error: "no trusted evaluator key signed it" };
+    const r = signed.payload;
+    const only = (o: any, names: string[]) => isObj(o) && Object.keys(o).length === names.length && names.every((k) => Object.hasOwn(o, k));
+    const count = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
+    const ok = only(r, ["version", "build", "suite", "resultsDigest", "passed", "failed", "issuedAt", "expiresAt"]) && r.version === "0.1" && isSha(r.build) && only(r.suite, ["name", "digest"]) && typeof r.suite.name === "string" && r.suite.name.length > 0 && isSha(r.suite.digest) &&
+      isSha(r.resultsDigest) && count(r.passed) && count(r.failed) && iso(r.issuedAt) && iso(r.expiresAt) && Date.parse(r.expiresAt) > Date.parse(r.issuedAt);
+    return ok ? { ok: true, result: r, keyid: signed.keyid } : { ok: false, error: "it is malformed" };
+  } catch {
+    return { ok: false, error: "it is malformed" };
+  }
+}
+/** Mirrors buildChecks in src/verify.ts. */
+async function buildChecks(p: any, forwarded: boolean, grant: { build?: unknown; delegated: boolean } | null, opts: Options, add: (name: string, ok: boolean, detail?: string) => unknown): Promise<void> {
+  const b = p.build;
+  if (!b) return;
+  add("tested build consistent with execution", p.issuer.kind === "gateway" && (!forwarded || b.status === "tested"), b.status === "refused" ? `build refused: ${b.reason ?? "not tested"}` : undefined);
+  if (b.status !== "tested") return;
+  add("tested build is the grant's build", !!grant && !grant.delegated && grant.build === b.digest, !grant ? "no verified grant names a build" : grant.delegated ? "the grant is delegated" : `${short(b.digest)}; what was registered and tested, not what is running`);
+  const signed = await verifyBuildResult(b.result, opts.evaluatorKeys ?? []);
+  add("build result signature (evaluator key)", signed.ok, signed.ok ? `keyid ${short(signed.keyid)}` : opts.evaluatorKeys?.length ? signed.error : "give the evaluator's public key to check it");
+  if (!signed.ok) return;
+  const r = signed.result;
+  const t = Date.parse(b.checkedAt);
+  const ok = r.build === b.digest && r.passed > 0 && r.failed === 0 && t >= Date.parse(r.issuedAt) && t < Date.parse(r.expiresAt) && t >= Date.parse(p.timestamp);
+  add("build result passing and in force", ok, `${r.passed} passed, ${r.failed} failed in ${r.suite.name}; ${r.issuedAt} .. ${r.expiresAt}`);
+}
 /** mirrors isTokenRecord in src/verify.ts: what the issuer checked of an access token, never the token */
 const isTokenRecord = (t: unknown) =>
   isObj(t) && typeof t.issuer === "string" && typeof t.subject === "string" && typeof t.clientId === "string" && typeof t.audience === "string" && typeof t.keyid === "string" &&
@@ -678,7 +712,7 @@ const tokenValidAt = (t: any, at: string): boolean => {
   const skew = t.clockSkewSeconds * 1000;
   return !Number.isNaN(ms) && (t.notBefore === undefined || ms >= Date.parse(t.notBefore) - skew) && ms < Date.parse(t.expiresAt) + skew;
 };
-const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "capture"]);
+const STRUCTURAL_TOP = new Set(["receiptId", "timestamp", "issuer", "principal", "agent", "delegation", "token", "tool", "authorization", "build", "capture"]);
 // The approval record's envelope and reason are withheld under a private rule; its status, times, and signer ids are not.
 const STRUCTURAL_IN: Record<string, Set<string>> = { approval: new Set(["status", "requiredApprovers", "checkedAt", "consumedAt", "approverKeyids", "fields", "channel", "provenance"]), request: new Set(["argsDigest", "provenance"]), execution: new Set(["status", "resultDigest", "provenance"]), policy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance"]), consumed: new Set(["provenance"]), session: new Set(["provenance"]), model: new Set(["provenance"]), operation: new Set(["idempotencyKey", "lookupDigest", "status", "budget", "originalReceiptId", "provenance"]), reconciliation: new Set(["original", "lookup"]), resultPolicy: new Set(["decision", "reasons", "policyDigest", "enforced", "provenance", "outcome"]) };
 const pathTextOf = (w: string[]) => w.map((s) => (/^[A-Za-z0-9_$-]+$/.test(s) ? s : JSON.stringify(s))).join(".");
@@ -722,6 +756,11 @@ export function structuralProblem(p: unknown): string | null {
   if (p.token !== undefined && !isTokenRecord(p.token)) return "token is not an access token record";
   if (p.token !== undefined && p.delegation !== undefined) return "a receipt carries a grant or an access token, not both";
   if (p.authorization !== undefined && (!isObj(p.authorization) || !isObj(p.authorization.envelope) || !isObj(p.authorization.treeHead) || !isObj(p.authorization.inclusion))) return "authorization is not a bundle";
+  if (p.build !== undefined) {
+    const b = p.build;
+    if (!isObj(b) || (b.status !== "tested" && b.status !== "refused") || (b.digest !== undefined && !isSha(b.digest)) || (b.reason !== undefined && typeof b.reason !== "string") || (b.result !== undefined && !isObj(b.result)) || !iso(b.checkedAt) || b.provenance !== "observed") return "build is not a tested build record";
+    if (b.status === "tested" && (b.digest === undefined || b.result === undefined)) return "a tested build has no digest and result";
+  }
   if (p.approval !== undefined) {
     const a = p.approval;
     if (!isObj(a) || typeof a.status !== "string" || !["approved", "denied"].includes(a.status) || (a.requiredApprovers !== 1 && a.requiredApprovers !== 2) || !iso(a.checkedAt) || !Array.isArray(a.approverKeyids) || !a.approverKeyids.every((k: unknown) => typeof k === "string") || a.provenance !== "observed") return "approval is not an approval record";
@@ -983,9 +1022,11 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
       add("delegation valid at receipt time", valid || !forwarded || !!p.reconciliation, valid ? `${d.issuedAt} .. ${d.expiresAt}` : p.reconciliation ? "operator reconciliation; the original authorization's grant window is checked separately" : `${d.issuedAt} .. ${d.expiresAt}; the call was ${p.execution.status}, so the grant ${forwarded ? "had to be" : "need not have been"} in force`);
       add("executed tool within delegated scope", !executed || inScope, inScope ? p.tool.name : `${p.tool.name} not in [${d.scopes.join(", ")}]`);
     }
+    await buildChecks(p, p.execution.status === "executed" || p.execution.status === "failed" || p.execution.status === "error", del.ok ? { build: del.delegation.build, delegated: del.chain.length > 1 } : null, opts, add);
   } else if (p.token) {
     // mirrors src/verify.ts: the gateway or the door checked the authorisation server's signature, which the receipt cannot repeat
     const t = p.token;
+    await buildChecks(p, p.execution.status === "executed" || p.execution.status === "failed" || p.execution.status === "error", null, opts, add);
     const binds = tokenBinds(p);
     add("access token binds principal and agent", binds, binds ? `subject ${t.subject}, client ${t.clientId}, from ${t.issuer}: the ${p.issuer.kind} checked the authorisation server's signature (key ${short(t.keyid)}), and the receipt does not hold the token, so the check cannot be repeated` : "on a gateway or door receipt, the principal and the agent must be oauth: and the token's subject and client, observed");
     const executed = p.execution.status === "executed" || p.execution.status === "failed";
@@ -998,6 +1039,7 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
     add("executed tool within token scope", !executed || inScope, inScope ? scope : `${scope} not in [${t.scopes.join(", ")}]`);
   } else {
     add("principal is claimed, not attested", p.principal.provenance === "claimed", "no signed delegation in this receipt");
+    await buildChecks(p, p.execution.status === "executed" || p.execution.status === "failed" || p.execution.status === "error", null, opts, add);
   }
   // Private evidence (mirrors src/verify.ts): the signed capture note names every path whose value is withheld behind
   // a commitment. The browser has no key and takes no disclosure, so a digest over withheld values passes as committed
@@ -1234,6 +1276,7 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
       const ap = ast.predicate;
       const same = ap.receiptId === p.receiptId && ap.tool?.name === p.tool.name && ap.request?.argsDigest === p.request.argsDigest && ap.agent?.id === p.agent.id && ap.principal?.id === p.principal.id && (ap.policy?.decision === "allow" || ap.policy?.decision === "deny" && ap.policy.enforced === false);
       add("authorization names this call", same, same ? `${ap.tool.name} for receipt ${short(ap.receiptId)}` : "committed for a different receipt, tool, arguments, agent, or decision");
+      if (ap.build || p.build) add("authorization names this build", ap.build?.digest === p.build?.digest && (!forwarded || ap.build?.status === "tested"));
       if (ap.approval || p.approval) {
         const stable = (approval: any) => approval ? { envelope: approval.envelope, idp: approval.idp, channel: approval.channel, requiredApprovers: approval.requiredApprovers, fields: approval.fields } : null;
         add("authorization carries this approval", canonicalize(stable(ap.approval)) === canonicalize(stable(p.approval)), "approval envelope or IdP token, signer requirement, and argument mapping must match the precommit");

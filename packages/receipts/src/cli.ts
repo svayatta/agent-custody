@@ -6,9 +6,10 @@ import { isProviderAttestation } from "./upstream.ts";
 import { parseArgs } from "node:util";
 import { closeSync, constants as fsConstants, createReadStream, existsSync, fchmodSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { loadAcsGuardianConfig, loadConfig, loadDoorConfig, loadEgressConfig, loadSdkConfig, type A2aUpstreamConfig } from "./config.ts";
-import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, writeKeyPair } from "./crypto.ts";
+import { buildFingerprint, buildPassed, DEFAULT_BUILD_RESULT_HOURS, readTestCounts, signBuildResult, writeBuildResult, type BuildResult } from "./build.ts";
+import { dsseVerify, generateKeyPair, keyidOf, loadPrivateKey, loadPublicKey, sha256Hex, writeKeyPair } from "./crypto.ts";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { DEFAULT_APPROVAL_LIFETIME_SECONDS } from "./approval.ts";
 import type { IdpKey } from "./approval-idp.ts";
@@ -18,6 +19,8 @@ import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
 import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
+import { pinTools, reportTools, scanTools, shown, toolLine, type ToolReport } from "./tool-checks.ts";
+import { readStops, resumeAgent, stopAgent, stopsFile } from "./stops.ts";
 import { vaultCommand } from "./vault-cli.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
@@ -50,7 +53,7 @@ import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
 import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
-import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig } from "./check.ts";
+import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig, withStartedHost } from "./check.ts";
 import { serveConsole } from "./console.ts";
 import { TREEHEAD_TYPE, type AuthorizationBundle, type ReceiptBundle, type TreeHead, type ReceiptStatement } from "./receipt.ts";
 import { MerkleLog } from "./log.ts";
@@ -127,6 +130,17 @@ function tokenFromFile(path: string): string {
   return v;
 }
 
+/** who ran the command, for a record of it; a container's user may have no name */
+function cliActor(): string {
+  let name: string;
+  try {
+    name = userInfo().username;
+  } catch {
+    name = `uid ${process.getuid?.()}`;
+  }
+  return `cli:${name}@${hostname()}`;
+}
+
 /** A shared secret from an environment variable; never from the command line, where it would land in shell history. */
 function secretFrom(envName: string): string {
   const v = process.env[envName];
@@ -144,9 +158,14 @@ function loadIdpKeys(path: string): IdpKey[] {
 const USAGE = `agent-custody <command>
 
   keygen  --dir <dir> --name <name>
-  grant   --key <principal.key> --principal <id> --agent <id> --scopes <a,b> [--ttl-hours 24] [--agent-key <agent.pub>] --out <file>
+  grant   --key <principal.key> --principal <id> --agent <id> --scopes <a,b> [--ttl-hours 24] [--agent-key <agent.pub>] [--build <manifest.json>] --out <file>
                                                    --agent-key names the agent's own key in the grant, so the agent may delegate;
                                                    --did-key with --agent-key and no --agent names the agent by that key's did:key
+                                                   --build puts the fingerprint of the agent's build in the grant, for a gateway with testedBuilds
+  build fingerprint <manifest.json>                one sha256 over the build's model, parameters, and files
+  build attest --manifest <manifest.json> --suite <file> --results <file> --key <evaluator.key> --dir <dir> [--ttl-hours 720]
+                                                   signs the test result of the build, from promptfoo's JSON output or {"passed","failed"},
+                                                   and puts it in the gateway's testedBuilds.dir. Exits 1 when a test failed or none ran
   delegate --key <agent.key> --parent <grant.json> --agent <sub-agent> --scopes <a,b> [--ttl-hours N] [--agent-key <sub.pub>] --out <file>
                                                    a narrower grant for a sub-agent, signed by the agent the parent names; the parent travels inside
   reveal <bundle> --capture-key-env NAME --issuer-key <pub> [--out <file>] [--include-salts]   the values a receipt withheld (capture mode encrypted), as a disclosure file
@@ -161,6 +180,12 @@ const USAGE = `agent-custody <command>
                                                    revokes a grant: its digest goes into the config's revokedGrants file. At a gateway, every
                                                    session under it or under a grant delegated from it refuses its next call, and no new session opens for them;
                                                    at a door, an arrival carrying it, or a grant delegated from it, is claimed with grant "revoked"
+  stop    --config <gateway.json> (--agent <id> | --all) --reason <text> | --list
+                                                   refuses every call of one agent, or of every agent, from the next call on, whatever grants or access
+                                                   tokens they hold; also the calls of agents that a stopped one delegated to. It does not end the agent's
+                                                   process or undo a call already sent. --list shows the stops in force
+  resume  --config <gateway.json> (--agent <id> | --all) --reason <text>
+                                                   lifts that one stop. --all lifts the stop of every agent, and leaves a stop of a single agent in force
   reconcile --config <gateway.json> --operation <uuid>   operator-only provider lookup; commits a receipt before closing an unknown/pending financial operation
   vault put|connect|list|remove|rekey --config <gateway.json> [--upstream <name> --subject <sub>] [--value-env NAME] [--name "Alex Doe"] [--expires 15m] [--json]
                                                    each user's own credential for an upstream, kept encrypted in the vault: put stores a
@@ -174,6 +199,10 @@ const USAGE = `agent-custody <command>
                                                    what the gateway would fail on at startup, found before it starts: the config and its unknown keys, the keys,
                                                    the Cedar policy, the grant, credential variables, stdio commands, and writable paths. --connect also starts the
                                                    upstreams (tool-name collisions, unreachable servers) and checks every tool name the config and grant mention. Exits 1 on an error
+  tools   list|pin [<tool>...] --config <gateway.json> [--json]
+                                                   the tool definitions that MCP servers and A2A agents wrote themselves. list: what the checks found in
+                                                   each, and its state against toolPins; exits 1 when there is something to review. pin: writes the
+                                                   definitions to toolPins, leaving out (exit 1) a tool with findings; name a tool to pin it all the same
   gateway --config <gateway.json> [--http [--port 8790] [--host 127.0.0.1] [--idle-minutes 30]] [--content-checks on|off]
                                                    stdio: one gateway for the grant the config names. --http: one shared gateway, MCP over
                                                    Streamable HTTP at /mcp, each connection presenting its own grant as Authorization: Bearer
@@ -235,7 +264,7 @@ const USAGE = `agent-custody <command>
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
   log     --file <log.jsonl> --key <log.key> [--port 8787] [--host 127.0.0.1] [--token-env <NAME>]   reference log server
-  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--findings-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
+  verify  <bundle.json> --issuer-key <pub> [--principal-key <pub>] [--approval-key <pub>] [--idp-issuer <url> --idp-keys <jwks.json> [--idp-client <id>]] [--log-key <pub> | --log-url <url>] [--log-id <id>] [--require-strict] [--upstream-key <pub>] [--findings-key <pub>] [--evaluator-key <pub>] [--policy-key <pub>] [--stripe-secret-env NAME] [--github-secret-env NAME] [--log <log.jsonl>] [--disclose <file>] [--capture-key-env NAME] [--json]
           verify --markdown <dir|bundle.json>... --issuer-key <pub>   one Markdown table for a directory of bundles; exit 1 when one does not verify or none exists
   verify-perathos <session.jsonl> [--key <hex>]... [--allow-unsigned] [--head <session.head.json>] [--json]
           check another project's record format, a Perathos session log (perathos.receipt/v1), against its spec; exit 1 when it is not valid
@@ -247,7 +276,7 @@ const USAGE = `agent-custody <command>
                                                    validator on a schema built from each tool's inputSchema, the fact lookups, and the grant; then a permit
                                                    with no condition on a precommitted tool, a rule that can never apply, and a tool that no rule reaches.
                                                    Exits 1 when the policy does not validate
-  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--policy-key <pub>]... [--findings-key <pub>]... [--json] [--out <file>]
+  policy simulate --policy <proposed.cedar|.rego> --receipts <dir> --issuer-key <pub>... [--principal-key <pub>]... [--approval-key <pub>]... [--log-key <pub>]... [--policy-key <pub>]... [--findings-key <pub>]... [--evaluator-key <pub>]... [--json] [--out <file>]
   completeness --receipts <dir> --control-point-key <pub>... [--issuer-key <pub>]... [--principal-key <pub>]... [--log-key <pub>]... [--log <log.jsonl>] [--log-id <id>]
                --provider stripe --object refunds|payouts|transfers --key-env NAME --tool <name>... --since <ISO> --until <ISO>
                (or --provider github --repo <owner>/<name> --object pushes|merges|releases)
@@ -395,6 +424,7 @@ async function main(argv: string[]): Promise<number> {
           "ttl-hours": { type: "string", default: "24" },
           "agent-key": { type: "string" },
           "did-key": { type: "boolean", default: false },
+          build: { type: "string" },
           out: { type: "string" },
         },
       });
@@ -410,10 +440,35 @@ async function main(argv: string[]): Promise<number> {
         issuedAt: new Date(now).toISOString(),
         expiresAt: new Date(now + Number(values["ttl-hours"]) * 3600_000).toISOString(),
         ...(values["agent-key"] ? { agentKey: readFileSync(values["agent-key"], "utf8") } : {}),
+        ...(values.build ? { build: buildFingerprint(values.build) } : {}),
       });
       writeFileSync(values.out, JSON.stringify(env, null, 2));
       console.log(`wrote ${values.out}${values["did-key"] ? ` for ${agent}` : ""}`);
       return 0;
+    }
+    case "build": {
+      const [sub, ...buildArgs] = rest;
+      if (sub === "fingerprint") {
+        const { positionals } = parseArgs({ args: buildArgs, allowPositionals: true, options: {} });
+        if (positionals.length !== 1) throw new Error("build fingerprint needs <manifest.json>");
+        console.log(buildFingerprint(positionals[0]!));
+        return 0;
+      }
+      if (sub === "attest") {
+        const { values } = parseArgs({ args: buildArgs, options: { manifest: { type: "string" }, suite: { type: "string" }, results: { type: "string" }, key: { type: "string" }, dir: { type: "string" }, "ttl-hours": { type: "string", default: String(DEFAULT_BUILD_RESULT_HOURS) } } });
+        if (!values.manifest || !values.suite || !values.results || !values.key || !values.dir) throw new Error("build attest needs --manifest --suite --results --key --dir");
+        const hours = Number(values["ttl-hours"]);
+        if (!(hours > 0)) throw new Error("--ttl-hours is a number of hours above 0");
+        const build = buildFingerprint(values.manifest);
+        const results = readFileSync(values.results, "utf8");
+        const now = Date.now();
+        const result: BuildResult = { version: "0.1", build, suite: { name: basename(values.suite), digest: sha256Hex(readFileSync(values.suite)) }, resultsDigest: sha256Hex(results), ...readTestCounts(results), issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + hours * 3600_000).toISOString() };
+        const file = writeBuildResult(values.dir, build, signBuildResult(loadPrivateKey(values.key), result));
+        // a failing result is signed too, so that it replaces an earlier pass of the same build
+        console.log(`${buildPassed(result) ? "PASSED" : "NOT PASSED"}  build ${build}: ${result.passed} passed, ${result.failed} failed in ${result.suite.name}; wrote ${file}`);
+        return buildPassed(result) ? 0 : 1;
+      }
+      throw new Error("build needs fingerprint or attest");
     }
     case "delegate": {
       const { values } = parseArgs({ args: rest, options: { key: { type: "string" }, parent: { type: "string" }, agent: { type: "string" }, scopes: { type: "string" }, "ttl-hours": { type: "string" }, "agent-key": { type: "string" }, out: { type: "string" } } });
@@ -438,6 +493,26 @@ async function main(argv: string[]): Promise<number> {
       await untilStopped();
       await running.close();
       return 0;
+    }
+    case "tools": {
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { config: { type: "string" }, json: { type: "boolean", default: false } } });
+      const [sub, ...names] = positionals;
+      if ((sub !== "list" && sub !== "pin") || (sub === "list" && names.length)) throw new Error("tools needs list, or pin [<tool>...]");
+      if (!values.config) throw new Error(`tools ${sub} needs --config`);
+      const { toolPins, ...cfg } = loadConfig(values.config);
+      if (sub === "pin" && !toolPins) throw new Error("tools pin needs toolPins in the config: the file the pins go to");
+      // started without the pins, so that a pin file that is missing or out of date does not stop its own repair
+      const offered = await withStartedHost(cfg, (host) => host.offered());
+      if (sub === "pin") {
+        const { pinned, refused } = pinTools(toolPins!, offered, names);
+        console.log(`pinned ${pinned.length} new or changed tool(s) in ${toolPins}${pinned.length ? `: ${pinned.map(shown).join(", ")}` : ""}`);
+        if (refused.length) console.log(`not pinned, because of what was found in them: ${refused.map(shown).join(", ")}. Read them (agent-custody tools list --json shows each definition), then name the ones to pin`);
+        return refused.length ? 1 : 0;
+      }
+      const reports: ToolReport[] = toolPins && !existsSync(toolPins) ? scanTools(offered).map((r) => ({ ...r, pin: "new" })) : reportTools(offered, toolPins);
+      if (values.json) console.log(JSON.stringify(reports.map((r) => ({ ...r, definition: offered.find((o) => o.definition.name === r.name)!.definition })), null, 2));
+      else for (const r of reports) console.log(toolLine(r) ?? `${shown(r.name)} of upstream ${r.upstream}: ${r.pin ?? "nothing found"}`);
+      return reports.some((r) => toolLine(r) !== null) ? 1 : 0;
     }
     case "check": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, connect: { type: "boolean", default: false }, json: { type: "boolean", default: false } } });
@@ -507,6 +582,36 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       throw new Error("approvals takes list, show <id>, approve <id> --key <file>, deny <id> [--reason <text>], or serve");
+    }
+    case "stop":
+    case "resume": {
+      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, agent: { type: "string" }, all: { type: "boolean", default: false }, reason: { type: "string" }, list: { type: "boolean", default: false } } });
+      if (!values.config) throw new Error(`${cmd} needs --config`);
+      const file = stopsFile(loadConfig(values.config).receiptsDir);
+      const show = () => {
+        const left = readStops(file);
+        for (const s of left) console.log(`stopped: ${s.agent === null ? "every agent" : JSON.stringify(s.agent)} since ${s.at} by ${s.by}: ${s.reason} (stop ${s.id})`);
+        if (!left.length) console.log("no agent is stopped");
+      };
+      if (cmd === "stop" && values.list) {
+        show();
+        return 0;
+      }
+      if (values.all === (values.agent !== undefined)) throw new Error(`${cmd} needs --agent <id> or --all, and not both`);
+      if (!values.reason) throw new Error(`${cmd} needs --reason: it is what the record will say`);
+      const order = { agent: values.agent ?? null, reason: values.reason, by: cliActor() };
+      const who = order.agent === null ? "every agent" : `agent ${JSON.stringify(order.agent)}`;
+      if (cmd === "stop") {
+        const { record, already } = stopAgent(file, order);
+        console.log(`${who} ${already ? `was already stopped at ${record.at} by ${record.by}` : "is stopped"} (stop ${record.id}): the gateway refuses its next call. A call already sent is not undone, and the agent's process goes on`);
+        // the gateway cannot tell a wrong id from an agent that has not called yet
+        if (order.agent !== null) console.log("The id has to be exactly the one in the agent's receipts (predicate.agent.id). If its calls still go through, use --all");
+      } else {
+        resumeAgent(file, order);
+        console.log(`lifted the stop of ${who}`);
+        show();
+      }
+      return 0;
     }
     case "revoke": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, grant: { type: "string" } } });
@@ -1118,6 +1223,7 @@ async function main(argv: string[]): Promise<number> {
           "require-strict": { type: "boolean", default: false },
           "upstream-key": { type: "string", multiple: true },
           "findings-key": { type: "string", multiple: true },
+          "evaluator-key": { type: "string", multiple: true },
           "policy-key": { type: "string", multiple: true },
           "stripe-secret-env": { type: "string" },
           "github-secret-env": { type: "string" },
@@ -1148,6 +1254,7 @@ async function main(argv: string[]): Promise<number> {
         ...(values["upstream-key"] ? { upstreamKeys: values["upstream-key"].map(loadPublicKey) } : {}),
         ...(values["policy-key"] ? { policyKeys: values["policy-key"].map(loadPublicKey) } : {}),
         ...(values["findings-key"] ? { findingsKeys: values["findings-key"].map(loadPublicKey) } : {}),
+        ...(values["evaluator-key"] ? { evaluatorKeys: values["evaluator-key"].map(loadPublicKey) } : {}),
         ...(values["stripe-secret-env"] || values["github-secret-env"] ? { providerSecrets: { ...(values["stripe-secret-env"] ? { stripe: secretFrom(values["stripe-secret-env"]) } : {}), ...(values["github-secret-env"] ? { github: secretFrom(values["github-secret-env"]) } : {}) } } : {}),
         ...(values.log ? { logFile: values.log } : {}),
         ...(captureKey ? { captureKey } : {}),
@@ -1290,6 +1397,7 @@ async function main(argv: string[]): Promise<number> {
           "log-key": { type: "string", multiple: true },
           "policy-key": { type: "string", multiple: true },
           "findings-key": { type: "string", multiple: true },
+          "evaluator-key": { type: "string", multiple: true },
           "capture-key-env": { type: "string" },
           disclose: { type: "string", multiple: true },
           json: { type: "boolean", default: false },
@@ -1305,6 +1413,7 @@ async function main(argv: string[]): Promise<number> {
         logKeys: (values["log-key"] ?? []).map(loadPublicKey),
         ...(values["policy-key"] ? { policyKeys: values["policy-key"].map(loadPublicKey) } : {}),
         ...(values["findings-key"] ? { findingsKeys: values["findings-key"].map(loadPublicKey) } : {}),
+        ...(values["evaluator-key"] ? { evaluatorKeys: values["evaluator-key"].map(loadPublicKey) } : {}),
       };
       const names = readdirSync(values.receipts, { withFileTypes: true })
         .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".json"))
