@@ -132,10 +132,18 @@ if (findings.some((f) => f.level === "error")) process.exitCode = 1;
 
 Exported from `@agent-custody/receipts`, for an adapter that wants to build on the gateway's [content checks](/receipts/content-checks):
 
-- `checkContent(content, side, maxChars?)` runs the built-in rule set (`agent-custody`, version `1`) on a JSON value and returns `{ detector, version, side, complete, categories, kinds, findings }`, where `side` is `"args"` or `"result"`. `CONTENT_RULES` lists the rules.
+- `checkContent(content, side, maxChars?, rules?)` runs the built-in rule set (`agent-custody`, version `1`) on a JSON value and returns `{ detector, version, side, complete, categories, kinds, findings }`, where `side` is `"args"` or `"result"`. `CONTENT_RULES` lists the rules.
 - `signFindings(verdict, key, receiptId, tool)` signs a verdict for the receipt and tool the gateway named, in the upstream attestation form. `checkFindingsAnswer(answer, key, expected)` is the check that the gateway applies to an engine's answer.
 - `withoutRemoved(findings, removedDotPaths)` drops the findings at or under removed fields, as the gateway does before its second decision on a redacted result.
 - `contentChecksOf(cfg)` gives the settings with their defaults (on unless `enabled` is `false`), and `withContentChecks(cfg, "on" | "off")` applies a start setting.
+
+## Tool checks
+
+The [tool checks](/receipts/tool-checks) that the gateway runs when it starts, for code of your own. `offered` is a list of `{ upstream, definition, remote }`, as `GatewayHost.offered()` gives it:
+
+- `scanTools(offered)` returns `{ name, upstream, findings }` for each remote tool. `TOOL_RULES` and `TOOL_KINDS` list the kinds.
+- `reportTools(offered, pinFile?)` adds `pin` (`"pinned"`, `"new"`, or `"changed"`) and, for a changed tool, the fields in `changed`. It throws when the pin file is missing or damaged.
+- `pinTools(pinFile, offered, names?)` writes the pins and returns `{ pinned, refused }`. Without `names`, it refuses the tools that have findings.
 
 ## Adapters
 

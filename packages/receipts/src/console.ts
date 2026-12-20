@@ -21,6 +21,7 @@ import { checkPolicy } from "./policy-check.ts";
 import { isRegoFile } from "./policy-rego.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { revokeGrant } from "./revocation.ts";
+import { readStops, resumeAgent, stopAgent, stopsFile } from "./stops.ts";
 import { simulatePolicy } from "./simulate.ts";
 import { verifyBundle } from "./verify.ts";
 
@@ -527,6 +528,22 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const r = decided(() => denyApprovalRequest(dir, requestId, reason ? { reason } : {}));
       audit("approval.deny", { requestId, agent: r.binding.agent, tool: r.binding.tool, ...(reason ? { reason } : {}) }, by);
       return { status: r.status, note: "Denied. The gateway refuses that exact call, and tells the agent so, until the request is deleted." };
+    },
+
+    "GET /api/stops": async () => ({ stops: readStops(stopsFile(loadConfig(options.configFile).receiptsDir)) }),
+
+    "POST /api/stops": async (req, _url, by) => {
+      const body = object(await readBody(req));
+      const { action, agent, reason } = body;
+      if (action !== "stop" && action !== "resume") throw new HttpError(400, 'action is "stop" or "resume"');
+      if (agent !== null && (typeof agent !== "string" || !agent.trim())) throw new HttpError(400, "agent is an agent's id, or null for every agent");
+      if (typeof reason !== "string" || !reason.trim()) throw new HttpError(400, "give a reason");
+      const file = stopsFile(loadConfig(options.configFile).receiptsDir);
+      const order = { agent, reason, by };
+      if (action === "resume" && !readStops(file).some((s) => s.agent === agent)) throw new HttpError(409, "there is no such stop to lift");
+      const { id } = action === "stop" ? stopAgent(file, order).record : resumeAgent(file, order);
+      audit(`agent.${action}`, { agent, reason, stop: id }, by);
+      return { id };
     },
 
     "GET /api/revocations": async () => ({ digests: revokedList(loadConfig(options.configFile)) }),

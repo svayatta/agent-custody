@@ -19,6 +19,8 @@ import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
 import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
+import { pinTools, reportTools, scanTools, shown, toolLine, type ToolReport } from "./tool-checks.ts";
+import { readStops, resumeAgent, stopAgent, stopsFile } from "./stops.ts";
 import { vaultCommand } from "./vault-cli.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
@@ -51,7 +53,7 @@ import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
 import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
-import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig } from "./check.ts";
+import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig, withStartedHost } from "./check.ts";
 import { serveConsole } from "./console.ts";
 import { TREEHEAD_TYPE, type AuthorizationBundle, type ReceiptBundle, type TreeHead, type ReceiptStatement } from "./receipt.ts";
 import { MerkleLog } from "./log.ts";
@@ -128,6 +130,17 @@ function tokenFromFile(path: string): string {
   return v;
 }
 
+/** who ran the command, for a record of it; a container's user may have no name */
+function cliActor(): string {
+  let name: string;
+  try {
+    name = userInfo().username;
+  } catch {
+    name = `uid ${process.getuid?.()}`;
+  }
+  return `cli:${name}@${hostname()}`;
+}
+
 /** A shared secret from an environment variable; never from the command line, where it would land in shell history. */
 function secretFrom(envName: string): string {
   const v = process.env[envName];
@@ -167,6 +180,12 @@ const USAGE = `agent-custody <command>
                                                    revokes a grant: its digest goes into the config's revokedGrants file. At a gateway, every
                                                    session under it or under a grant delegated from it refuses its next call, and no new session opens for them;
                                                    at a door, an arrival carrying it, or a grant delegated from it, is claimed with grant "revoked"
+  stop    --config <gateway.json> (--agent <id> | --all) --reason <text> | --list
+                                                   refuses every call of one agent, or of every agent, from the next call on, whatever grants or access
+                                                   tokens they hold; also the calls of agents that a stopped one delegated to. It does not end the agent's
+                                                   process or undo a call already sent. --list shows the stops in force
+  resume  --config <gateway.json> (--agent <id> | --all) --reason <text>
+                                                   lifts that one stop. --all lifts the stop of every agent, and leaves a stop of a single agent in force
   reconcile --config <gateway.json> --operation <uuid>   operator-only provider lookup; commits a receipt before closing an unknown/pending financial operation
   vault put|connect|list|remove|rekey --config <gateway.json> [--upstream <name> --subject <sub>] [--value-env NAME] [--name "Alex Doe"] [--expires 15m] [--json]
                                                    each user's own credential for an upstream, kept encrypted in the vault: put stores a
@@ -180,6 +199,10 @@ const USAGE = `agent-custody <command>
                                                    what the gateway would fail on at startup, found before it starts: the config and its unknown keys, the keys,
                                                    the Cedar policy, the grant, credential variables, stdio commands, and writable paths. --connect also starts the
                                                    upstreams (tool-name collisions, unreachable servers) and checks every tool name the config and grant mention. Exits 1 on an error
+  tools   list|pin [<tool>...] --config <gateway.json> [--json]
+                                                   the tool definitions that MCP servers and A2A agents wrote themselves. list: what the checks found in
+                                                   each, and its state against toolPins; exits 1 when there is something to review. pin: writes the
+                                                   definitions to toolPins, leaving out (exit 1) a tool with findings; name a tool to pin it all the same
   gateway --config <gateway.json> [--http [--port 8790] [--host 127.0.0.1] [--idle-minutes 30]] [--content-checks on|off]
                                                    stdio: one gateway for the grant the config names. --http: one shared gateway, MCP over
                                                    Streamable HTTP at /mcp, each connection presenting its own grant as Authorization: Bearer
@@ -471,6 +494,26 @@ async function main(argv: string[]): Promise<number> {
       await running.close();
       return 0;
     }
+    case "tools": {
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { config: { type: "string" }, json: { type: "boolean", default: false } } });
+      const [sub, ...names] = positionals;
+      if ((sub !== "list" && sub !== "pin") || (sub === "list" && names.length)) throw new Error("tools needs list, or pin [<tool>...]");
+      if (!values.config) throw new Error(`tools ${sub} needs --config`);
+      const { toolPins, ...cfg } = loadConfig(values.config);
+      if (sub === "pin" && !toolPins) throw new Error("tools pin needs toolPins in the config: the file the pins go to");
+      // started without the pins, so that a pin file that is missing or out of date does not stop its own repair
+      const offered = await withStartedHost(cfg, (host) => host.offered());
+      if (sub === "pin") {
+        const { pinned, refused } = pinTools(toolPins!, offered, names);
+        console.log(`pinned ${pinned.length} new or changed tool(s) in ${toolPins}${pinned.length ? `: ${pinned.map(shown).join(", ")}` : ""}`);
+        if (refused.length) console.log(`not pinned, because of what was found in them: ${refused.map(shown).join(", ")}. Read them (agent-custody tools list --json shows each definition), then name the ones to pin`);
+        return refused.length ? 1 : 0;
+      }
+      const reports: ToolReport[] = toolPins && !existsSync(toolPins) ? scanTools(offered).map((r) => ({ ...r, pin: "new" })) : reportTools(offered, toolPins);
+      if (values.json) console.log(JSON.stringify(reports.map((r) => ({ ...r, definition: offered.find((o) => o.definition.name === r.name)!.definition })), null, 2));
+      else for (const r of reports) console.log(toolLine(r) ?? `${shown(r.name)} of upstream ${r.upstream}: ${r.pin ?? "nothing found"}`);
+      return reports.some((r) => toolLine(r) !== null) ? 1 : 0;
+    }
     case "check": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, connect: { type: "boolean", default: false }, json: { type: "boolean", default: false } } });
       if (!values.config) throw new Error("check needs --config");
@@ -539,6 +582,36 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       throw new Error("approvals takes list, show <id>, approve <id> --key <file>, deny <id> [--reason <text>], or serve");
+    }
+    case "stop":
+    case "resume": {
+      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, agent: { type: "string" }, all: { type: "boolean", default: false }, reason: { type: "string" }, list: { type: "boolean", default: false } } });
+      if (!values.config) throw new Error(`${cmd} needs --config`);
+      const file = stopsFile(loadConfig(values.config).receiptsDir);
+      const show = () => {
+        const left = readStops(file);
+        for (const s of left) console.log(`stopped: ${s.agent === null ? "every agent" : JSON.stringify(s.agent)} since ${s.at} by ${s.by}: ${s.reason} (stop ${s.id})`);
+        if (!left.length) console.log("no agent is stopped");
+      };
+      if (cmd === "stop" && values.list) {
+        show();
+        return 0;
+      }
+      if (values.all === (values.agent !== undefined)) throw new Error(`${cmd} needs --agent <id> or --all, and not both`);
+      if (!values.reason) throw new Error(`${cmd} needs --reason: it is what the record will say`);
+      const order = { agent: values.agent ?? null, reason: values.reason, by: cliActor() };
+      const who = order.agent === null ? "every agent" : `agent ${JSON.stringify(order.agent)}`;
+      if (cmd === "stop") {
+        const { record, already } = stopAgent(file, order);
+        console.log(`${who} ${already ? `was already stopped at ${record.at} by ${record.by}` : "is stopped"} (stop ${record.id}): the gateway refuses its next call. A call already sent is not undone, and the agent's process goes on`);
+        // the gateway cannot tell a wrong id from an agent that has not called yet
+        if (order.agent !== null) console.log("The id has to be exactly the one in the agent's receipts (predicate.agent.id). If its calls still go through, use --all");
+      } else {
+        resumeAgent(file, order);
+        console.log(`lifted the stop of ${who}`);
+        show();
+      }
+      return 0;
     }
     case "revoke": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, grant: { type: "string" } } });
