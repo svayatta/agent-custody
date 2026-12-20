@@ -16,6 +16,7 @@ import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "./door-core.ts";
 import { checkTestedBuild } from "./build.ts";
+import { pinProblem, reportTools, toolLine, type OfferedTool, type ToolReport } from "./tool-checks.ts";
 import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, approvalActionDigest, consumeApproval, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
 import { createChannels, verifyChannelApproval, type ChannelResult } from "./approval-channels.ts";
 import { approverIsCaller, createIdpClient, verifyIdpApproval, type IdpKey } from "./approval-idp.ts";
@@ -292,8 +293,12 @@ export interface GatewayHost {
   revoked(): string[];
   /** sha256 of the policy in force: the one the next call is evaluated under */
   policyDigest(): string;
-  /** the names of every tool the upstreams offer, before any grant narrows them */
+  /** the names of every tool the upstreams offer, before any grant narrows them; a tool that `toolPins` refuses is among them */
   tools(): string[];
+  /** the definition of every tool the upstreams offer, as they gave it when the gateway started */
+  offered(): OfferedTool[];
+  /** what the tool checks found in each definition that an upstream wrote itself, and its state against `toolPins` */
+  toolReports(): ToolReport[];
   /** Operator-only provider lookup. Never exposed as an agent tool. Unknown/pending reservations remain held until a terminal reconciliation receipt is committed. */
   reconcile(operationId: string): Promise<ReceiptBundle>;
   /** Appends the receipts in the outbox, whose log append failed. A host opened with `autoFlush` also runs it at start and every 30 seconds; `close()` waits for a flush that runs. */
@@ -490,7 +495,10 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   }
   const vault = cfg.vault ? openVault(cfg.vault) : undefined;
   const owner = new Map<string, string>();
-  const advertised: Tool[] = [];
+  const offered: OfferedTool[] = [];
+  let reports: ToolReport[] = [];
+  /** the tools that `toolPins` refuses, and why */
+  const unpinned = new Map<string, string>();
   const cancelled = options.signal
     ? new Promise<never>((_, reject) => {
         const stop = () => reject(new Error("the gateway start was cancelled"));
@@ -554,8 +562,15 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         const other = owner.get(t.name);
         if (other) throw new Error(`tool "${t.name}" is offered by both upstream "${other}" and upstream "${name}"; a gateway needs one owner per tool`);
         owner.set(t.name, name);
-        advertised.push(t);
+        offered.push({ upstream: name, definition: t, remote: !("rest" in u) && !mcpUrls.has(name) });
       }
+    }
+    reports = reportTools(offered, cfg.toolPins);
+    for (const r of reports) {
+      const refused = pinProblem(r);
+      if (refused) unpinned.set(r.name, refused);
+      const line = toolLine(r);
+      if (line) console.error(`agent-custody gateway: ${refused ? "tool not offered" : "warning"}: ${line}`);
     }
     for (const name of cfg.testedBuilds?.tools ?? []) if (name !== "*" && !owner.has(name)) throw new Error(`testedBuilds.tools names "${name}", which no upstream offers, so it protects nothing`);
     for (const name of Object.keys(cfg.rateLimits?.tools ?? {})) if (name !== "*" && !owner.has(name)) throw new Error(`rateLimits.tools names "${name}", which no upstream offers, so its limit would limit nothing`);
@@ -637,6 +652,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const callUpstream = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>, caller?: CallerCredential): Promise<CallToolResult> => {
     const via = owner.get(name);
     if (!via) throw new Error(`no upstream offers tool "${name}"`);
+    const refused = unpinned.get(name);
+    if (refused) throw new Error(refused);
     const params = { name, arguments: args, ...(meta ? { _meta: meta } : {}) };
     const takes = exchanges.has(via) ? "exchange" : vaulted.has(via) ? "vault" : null;
     if (!takes) return (await upstreams.get(via)!.callTool(params)) as CallToolResult;
@@ -884,7 +901,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // Only the principal's own word for the build counts: an agent that delegates would choose the one it names below it.
       const checkBuild = (at: string) => checkTestedBuild(a.build, a.kind === "token" ? "an access token names no build" : delegated ? "the grant is delegated, and the principal signs only the first agent's build" : undefined, cfg.testedBuilds!.dir, evaluatorKeys, at);
       let build = needsTestedBuild(tool) && !problem && inScope ? checkBuild(timestamp) : undefined;
-      const untested = build?.status === "refused" ? `tested build required: ${build.reason}` : undefined;
+      const refusedTool = unpinned.get(tool) ?? (build?.status === "refused" ? `tested build required: ${build.reason}` : undefined);
       const rule = approvalRule(tool);
       const approvalBinding = { principal: a.principal, agent: a.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
       // Under an approval through the IdP, only the IdP's answer to the gateway's own request counts.
@@ -898,7 +915,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
       // Only for a call the grant and the rate limits allow: nobody is asked to approve a call that would be refused regardless.
-      const askable = !delegated && !problem && inScope && !rate?.over.length && !untested;
+      const askable = !delegated && !problem && inScope && !rate?.over.length && !refusedTool;
       // Through the IdP, the call is held while the configured approver is asked, once the grant and the policy allow it.
       let idp: { record?: IdpApprovalRecord; keys: IdpKey[]; problem?: string } | undefined;
       const idpRule = rule?.idp;
@@ -1004,8 +1021,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the ${a.scopesName}`], policyDigest: pDigest };
       } else if (rate?.over.length) {
         policy = { decision: "deny", reasons: [], errors: rate.over, policyDigest: pDigest };
-      } else if (untested) {
-        policy = { decision: "deny", reasons: [], errors: [untested], policyDigest: pDigest };
+      } else if (refusedTool) {
+        policy = { decision: "deny", reasons: [], errors: [refusedTool], policyDigest: pDigest };
       } else if (approvalProblem && !deferred) {
         policy = { decision: "deny", reasons: [], errors: [requested ? approvalProblem : `approval rejected: ${approvalProblem}`], policyDigest: pDigest };
       } else {
@@ -1030,7 +1047,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
       // Observe mode: the decision is recorded, never enforced. The receipt says so on every call, so a verifier can
       // tell a policy that was being tested from one that was in force.
-      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !untested && (!approvalProblem || deferred)) policy = { ...policy, enforced: false };
+      if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !refusedTool && (!approvalProblem || deferred)) policy = { ...policy, enforced: false };
       let forward = policy.decision === "allow" || policy.enforced === false;
       if (argsUnchecked && forward && cfg.mode !== "observe") {
         execution = { status: "withheld", reason: `${argsUnchecked}, so the call was not forwarded`, provenance: "observed" };
@@ -1376,7 +1393,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       async listTools() {
         const problem = grantProblem();
         if (problem) throw new Error(`${a.name} ${problem}`);
-        const inScope = advertised.filter((t) => a.scopes.includes(t.name));
+        const inScope = offered.map((o) => o.definition).filter((t) => a.scopes.includes(t.name) && !unpinned.has(t.name));
         // Rego, an OPA server, and an AuthZEN service cannot decide with the arguments unknown, and observe mode forwards what the policy denies.
         if (rego || opaServer || authzen || cfg.mode === "observe") return inScope;
         const { text } = currentPolicy();
@@ -1418,7 +1435,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     openToken,
     revoke,
     policyDigest: () => currentPolicy().digest,
-    tools: () => advertised.map((t) => t.name),
+    tools: () => offered.map((o) => o.definition.name),
+    offered: () => [...offered],
+    toolReports: () => reports,
     revoked: () => revocations.list(),
     async reconcile(operationId) {
       if (!operations) throw new Error("gateway has no financial operations configured");

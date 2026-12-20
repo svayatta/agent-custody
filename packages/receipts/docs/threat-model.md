@@ -50,6 +50,7 @@ Each row names the attacker, the move, the defence, and whether the defence is a
 | Exhaust the log so its own calls are withheld rather than recorded | A withheld call shows `allow` next to `withheld` and nothing happened upstream; there is no state in which an action occurs without a receipt when `precommit` names the tool. | evidence |
 | Carry a secret out in the arguments of a call the policy allows | The [content checks](content-checks.md) read the arguments and make what they find a fact, `context.facts.argsFindings`; a rule that denies on it refuses the call before the tool hears anything. The receipt records the kind and the field, not the secret. | deployment: the policy must read the findings, and the checks know only the formats on their list |
 | Change its prompt, model, or tools after it was tested, and go on calling a sensitive tool | With [`testedBuilds`](tested-builds.md), the grant names the build's fingerprint and the tool is refused unless a trusted evaluator signed a passing result for it. A changed build needs a new grant and its own result. | deployment: the grant is issued for what is deployed. An agent that runs another prompt under a tested build's grant is not caught |
+| Follow an instruction that an MCP server or an A2A agent put in a tool's description | The gateway [scans the definitions](tool-checks.md) when it starts and warns. With `toolPins`, a tool whose definition is new or changed since a person reviewed it is not offered, and a call to it is denied with a receipt. | deployment: set `toolPins` and read the definitions. The scan knows only the patterns on its list |
 
 ### By the operator
 
@@ -172,6 +173,7 @@ Stated plainly, because a security review that finds these itself will not belie
 
 - **Content the checks do not recognise.** The [content checks](content-checks.md) are patterns, not a model: an instruction in other words or another language, an encoded one, a secret in a format that is not on the list, and a name or an address are not found.
 - **What an agent is really running.** [`testedBuilds`](tested-builds.md) proves which build was registered and tested. The gateway does not see the agent's prompt or model, so it does not notice an agent that runs another one under the same grant.
+- **A tool that does something other than its definition says.** The [tool checks](tool-checks.md) hold a server to its words, not to its behaviour.
 - **Checks the operator turned off.** A receipt without findings says the content was not checked. Nothing proves that the checks were on when it was made.
 - **Actions outside the gateway.** A credential the agent holds directly is used directly. The gateway is a choke point only for what goes through it.
 - **Truth of SDK receipts.** An in-process receipt is the process's own report. It is history, not evidence against that process.

@@ -40,6 +40,7 @@ One name for each thing. The site, the docs, the dashboard, and the CLI use thes
 | **Grant** | A statement, signed by the principal, of what an agent may do and until when. The gateway checks it on every call. |
 | **Observe mode** | The policy decides and the decision is recorded, but nothing is blocked. Use it until the policy is right. |
 | **Policy digest** | The SHA-256 of the policy file, written into every receipt, so a verifier knows which policy decided. |
+| **Tool pins** | The tool definitions that a person reviewed. With them, the gateway does not offer a tool that a server added or changed since ([tool checks](/receipts/tool-checks)). |
 | **Principal** | The person or organisation an agent acts for, and whose key signs its grant. |
 
 ## The log

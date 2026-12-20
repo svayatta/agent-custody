@@ -17,7 +17,8 @@ import { hasPermitRule } from "./policy.ts";
 import { compileRego, isRegoFile } from "./policy-rego.ts";
 import { authzenUrlProblem } from "./authzen.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
-import { createGatewayHost } from "./gateway.ts";
+import { createGatewayHost, type GatewayHost } from "./gateway.ts";
+import { toolLine, type ToolReport } from "./tool-checks.ts";
 
 export interface CheckFinding {
   level: "ok" | "warn" | "error";
@@ -36,6 +37,25 @@ export interface CheckOptions {
   environment?: "check" | "skip";
   /** cancels --connect while it is starting the upstreams; whatever was started is closed */
   signal?: AbortSignal;
+}
+
+/** Starts the gateway's upstreams, hands the host to `fn`, and closes it. A gateway key that does not exist yet (the container creates it on first start) does not stop the upstreams being tried. */
+export async function withStartedHost<T>(cfg: GatewayConfig, fn: (host: GatewayHost) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+  let scratch: string | undefined;
+  if (!existsSync(cfg.identity.keyFile)) {
+    scratch = mkdtempSync(join(tmpdir(), "agent-custody-check-"));
+    cfg = { ...cfg, identity: { keyFile: writeKeyPair(generateKeyPair(), scratch, "check").keyFile } };
+  }
+  try {
+    const host = await createGatewayHost(cfg, signal ? { signal } : {});
+    try {
+      return await fn(host);
+    } finally {
+      await host.close();
+    }
+  } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 /** the nearest existing directory above a path, to ask whether something can be created there */
@@ -348,6 +368,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   }
   if (principals.length === cfg.trustedPrincipalKeys.length) add("ok", "principal keys", `${principals.length} trusted principal key${principals.length === 1 ? "" : "s"} load`);
 
+  if (cfg.toolPins && !existsSync(cfg.toolPins)) add("error", "tool pins", `${cfg.toolPins} does not exist, and the gateway does not start without it; \`agent-custody tools pin\` writes it`);
   if (cfg.testedBuilds) {
     let loaded = 0;
     for (const f of cfg.testedBuilds.evaluatorKeys) {
@@ -539,31 +560,24 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     return out;
   }
 
-  // a gateway key that does not exist yet (the container creates it on first start) must not stop the upstreams being tried
   if (skipEnvironment && envNames.length) {
     add("warn", "upstreams", "not started: the upstreams need credentials that this process does not hold, by design. Run `agent-custody check --connect` where the gateway runs, for example `docker compose exec gateway agent-custody check --config /config/gateway.json --connect`");
     return out;
   }
-  let connectCfg = cfg;
-  let scratch: string | undefined;
-  if (!existsSync(cfg.identity.keyFile)) {
-    scratch = mkdtempSync(join(tmpdir(), "agent-custody-check-"));
-    connectCfg = { ...cfg, identity: { keyFile: writeKeyPair(generateKeyPair(), scratch, "check").keyFile } };
-  }
   let tools: string[] | undefined;
+  let reports: ToolReport[] = [];
   try {
-    const host = await createGatewayHost(connectCfg, options.signal ? { signal: options.signal } : {});
-    try {
+    await withStartedHost(cfg, (host) => {
       tools = host.tools();
-    } finally {
-      await host.close();
-    }
-    add("ok", "upstreams", `the upstreams start and offer ${tools.length} tool${tools.length === 1 ? "" : "s"}: ${tools.join(", ")}`);
+      reports = host.toolReports();
+    }, options.signal);
+    add("ok", "upstreams", `the upstreams start and offer ${tools!.length} tool${tools!.length === 1 ? "" : "s"}: ${tools!.join(", ")}`);
   } catch (e) {
     add("error", "upstreams", `the gateway would not start: ${e instanceof Error ? e.message : String(e)}`);
-  } finally {
-    if (scratch) rmSync(scratch, { recursive: true, force: true });
   }
+  const said = reports.map(toolLine).filter((line) => line !== null);
+  for (const line of said) add("warn", "tool definitions", line);
+  if (reports.length && !said.length) add("ok", "tool definitions", `nothing found in the ${reports.length} the upstreams wrote themselves; ${cfg.toolPins ? "each is as it was pinned" : "toolPins is not set, so a later change to one is not noticed"}`);
   if (tools) {
     const unknown = mentioned().filter(([, t]) => !tools!.includes(t));
     // a scope that names nothing is harmless; a precommit name that matches nothing leaves that tool forwarded with no authorization committed first

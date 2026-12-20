@@ -101,6 +101,7 @@ function gateProblem(p: ReceiptPredicate): string | null {
     || /^tool ".*" is not in the (delegation scopes|access token's scopes)$/s.test(s)
     || /^rate limit rateLimits\./s.test(s)
     || /^tested build required: /s.test(s)
+    || /^tool definition (not pinned|changed since it was pinned): /s.test(s)
     || /^fact argument ".*" needs call argument ".*", which is missing$/s.test(s)
     || /^fact ".*" lookup via .* failed:/s.test(s));
   return gate ? `non-policy gate: ${gate}` : null;

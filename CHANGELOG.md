@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Gateway: the tool definitions that MCP servers and A2A agents send are scanned, and can be pinned** (#553). A description goes into the model's context, so a server could put instructions there, or change it after a person reviewed it, and nobody was told.
+  - **The scan is always on and refuses nothing.** When the gateway starts, it warns about instructions aimed at the model, invisible characters, names that pass for a tool of another upstream, and a description that names another upstream's tool. A warning gives the kind and the place, never the text. An operator may see new lines on stderr after the upgrade; no tool is taken away.
+  - **The pins are off until `toolPins` names a file.** `agent-custody tools list` shows each definition and what was found in it, and `agent-custody tools pin` writes the reviewed ones. A tool that is new or changed is then not offered, and a call to it is denied with a receipt, in observe mode too. A fact lookup that uses such a tool fails, so the policy denies the call that needs it. With a missing or damaged pin file the gateway does not start.
+  - `agent-custody check --connect` reports both. The receipt format does not change.
+  - **What they do not catch:** an instruction in other words or another language, a server that changes what a tool does and keeps its definition, a misspelt name.
+  - Docs: `packages/receipts/docs/tool-checks.md`; tutorial 77.
 - **Gateway: protected tools only for an agent build that passed its tests** (#550). With `testedBuilds: { tools, evaluatorKeys, dir }`, the gateway refuses the tools it names unless the build in the agent's grant has a test result that a trusted evaluator signed, that passed, and that is in force. Off unless configured: without it, calls and receipts are as before.
   - `agent-custody build fingerprint` gives a build (its model, parameters, and files) one sha256, `build attest` signs its test result from promptfoo's JSON output or plain counts, and `grant --build` names the build in the grant.
   - A grant without a build, a delegated grant, and an access token are refused on a protected tool, in observe mode too. The result is read on every call and again before the call is forwarded.

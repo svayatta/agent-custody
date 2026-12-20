@@ -19,6 +19,7 @@ import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
 import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
+import { pinTools, reportTools, scanTools, shown, toolLine, type ToolReport } from "./tool-checks.ts";
 import { vaultCommand } from "./vault-cli.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
@@ -51,7 +52,7 @@ import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
 import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
-import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig } from "./check.ts";
+import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig, withStartedHost } from "./check.ts";
 import { serveConsole } from "./console.ts";
 import { TREEHEAD_TYPE, type AuthorizationBundle, type ReceiptBundle, type TreeHead, type ReceiptStatement } from "./receipt.ts";
 import { MerkleLog } from "./log.ts";
@@ -180,6 +181,10 @@ const USAGE = `agent-custody <command>
                                                    what the gateway would fail on at startup, found before it starts: the config and its unknown keys, the keys,
                                                    the Cedar policy, the grant, credential variables, stdio commands, and writable paths. --connect also starts the
                                                    upstreams (tool-name collisions, unreachable servers) and checks every tool name the config and grant mention. Exits 1 on an error
+  tools   list|pin [<tool>...] --config <gateway.json> [--json]
+                                                   the tool definitions that MCP servers and A2A agents wrote themselves. list: what the checks found in
+                                                   each, and its state against toolPins; exits 1 when there is something to review. pin: writes the
+                                                   definitions to toolPins, leaving out (exit 1) a tool with findings; name a tool to pin it all the same
   gateway --config <gateway.json> [--http [--port 8790] [--host 127.0.0.1] [--idle-minutes 30]] [--content-checks on|off]
                                                    stdio: one gateway for the grant the config names. --http: one shared gateway, MCP over
                                                    Streamable HTTP at /mcp, each connection presenting its own grant as Authorization: Bearer
@@ -470,6 +475,26 @@ async function main(argv: string[]): Promise<number> {
       await untilStopped();
       await running.close();
       return 0;
+    }
+    case "tools": {
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { config: { type: "string" }, json: { type: "boolean", default: false } } });
+      const [sub, ...names] = positionals;
+      if ((sub !== "list" && sub !== "pin") || (sub === "list" && names.length)) throw new Error("tools needs list, or pin [<tool>...]");
+      if (!values.config) throw new Error(`tools ${sub} needs --config`);
+      const { toolPins, ...cfg } = loadConfig(values.config);
+      if (sub === "pin" && !toolPins) throw new Error("tools pin needs toolPins in the config: the file the pins go to");
+      // started without the pins, so that a pin file that is missing or out of date does not stop its own repair
+      const offered = await withStartedHost(cfg, (host) => host.offered());
+      if (sub === "pin") {
+        const { pinned, refused } = pinTools(toolPins!, offered, names);
+        console.log(`pinned ${pinned.length} new or changed tool(s) in ${toolPins}${pinned.length ? `: ${pinned.map(shown).join(", ")}` : ""}`);
+        if (refused.length) console.log(`not pinned, because of what was found in them: ${refused.map(shown).join(", ")}. Read them (agent-custody tools list --json shows each definition), then name the ones to pin`);
+        return refused.length ? 1 : 0;
+      }
+      const reports: ToolReport[] = toolPins && !existsSync(toolPins) ? scanTools(offered).map((r) => ({ ...r, pin: "new" })) : reportTools(offered, toolPins);
+      if (values.json) console.log(JSON.stringify(reports.map((r) => ({ ...r, definition: offered.find((o) => o.definition.name === r.name)!.definition })), null, 2));
+      else for (const r of reports) console.log(toolLine(r) ?? `${shown(r.name)} of upstream ${r.upstream}: ${r.pin ?? "nothing found"}`);
+      return reports.some((r) => toolLine(r) !== null) ? 1 : 0;
     }
     case "check": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, connect: { type: "boolean", default: false }, json: { type: "boolean", default: false } } });
