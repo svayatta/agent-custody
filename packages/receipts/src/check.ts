@@ -18,6 +18,7 @@ import { compileRego, isRegoFile } from "./policy-rego.ts";
 import { authzenUrlProblem } from "./authzen.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import { createGatewayHost } from "./gateway.ts";
+import { readStops, stopsFile } from "./stops.ts";
 
 export interface CheckFinding {
   level: "ok" | "warn" | "error";
@@ -487,6 +488,12 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     } catch (e) {
       add("error", "revokedGrants", `${cfg.revokedGrants}: ${e instanceof Error ? e.message : String(e)}; a revocation file that cannot be read denies every call`);
     }
+  }
+
+  try {
+    for (const s of readStops(stopsFile(cfg.receiptsDir))) add("warn", "stops", `${s.agent === null ? "every agent" : `agent ${JSON.stringify(s.agent)}`} was stopped at ${s.at} by ${s.by}: ${s.reason}. Its calls are refused until agent-custody resume`);
+  } catch (e) {
+    add("error", "stops", `${e instanceof Error ? e.message : String(e)}; a stop file that cannot be read denies every call`);
   }
 
   // the grant a single-grant gateway serves

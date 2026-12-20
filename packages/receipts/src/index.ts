@@ -76,6 +76,7 @@ export type { RestOptions, RestUpstreamClient, UpstreamClient } from "./rest.ts"
 export * from "./config.ts";
 export * from "./operations.ts";
 export { takeLock } from "./lock.ts";
+export { readStops, resumeAgent, stopAgent, stopsFile, type StopRecord } from "./stops.ts";
 export * from "./crypto.ts";
 export * from "./delegation.ts";
 export * from "./access-token.ts";

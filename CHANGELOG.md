@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Gateway: stop an agent, or every agent, with one command** (#554). `agent-custody revoke` ends one grant. An agent can hold several, and one with an OAuth access token has none, so an operator could not stop it.
+  - `agent-custody stop --agent <id> --reason <text>` refuses the agent's next call and every one after it, whatever grants and access tokens it holds, and the calls of the agents it delegated to. `--all` stops every agent, `stop --list` shows the stops in force, and `resume` lifts one. The console's Grants tab has the same actions.
+  - It needs nothing in the config and no restart, and it holds in observe mode. A call that is under way is withheld if it has not been forwarded yet.
+  - Each refused call has a receipt that names the stop by its id. When the agent was stopped, from where, and why are in `stopped-agents.jsonl` in the receipts directory. If that file is damaged, the gateway refuses every call.
+  - **What it does not do:** end the agent's process, undo a call already sent, or stop a call that does not go through this gateway. The receipt format does not change.
+  - Docs: `packages/receipts/docs/stop-an-agent.md`; tutorial 78.
 - **Gateway: protected tools only for an agent build that passed its tests** (#550). With `testedBuilds: { tools, evaluatorKeys, dir }`, the gateway refuses the tools it names unless the build in the agent's grant has a test result that a trusted evaluator signed, that passed, and that is in force. Off unless configured: without it, calls and receipts are as before.
   - `agent-custody build fingerprint` gives a build (its model, parameters, and files) one sha256, `build attest` signs its test result from promptfoo's JSON output or plain counts, and `grant --build` names the build in the grant.
   - A grant without a build, a delegated grant, and an access token are refused on a protected tool, in observe mode too. The result is read on every call and again before the call is forwarded.

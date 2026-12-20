@@ -72,6 +72,7 @@ For evidence a customer or auditor will accept, point `log` in `gateway.json` at
 | task | how |
 | --- | --- |
 | revoke a grant | `docker compose exec gateway agent-custody revoke --config /config/gateway.json --grant /path/in/container/grant.json`. The next call of every session under that grant, and every grant delegated from it, is refused; no restart. |
+| stop an agent | `docker compose exec gateway agent-custody stop --config /config/gateway.json --agent <id> --reason <text>`, or `--all` for every agent. The next call is refused, whatever grant or access token it is made with; no restart. `resume` lifts it ([stop an agent](../../packages/receipts/docs/stop-an-agent.md)). |
 | change the policy | save it through `agent-custody console`, or write `config/policy.cedar` by rename (write a temporary file, then `mv` it over). The gateway applies it from the next call with no restart, and records the change in `receipts/policy-reloads.jsonl`. A file that does not parse is refused and the old policy stays. A `policy.rego` is applied and refused the same way; the console edits Cedar only. With `opa` in the config the policy lives on your OPA server instead, and with `authzen` in your AuthZEN decision service. |
 | upgrade | take the release's `docker-compose.yaml`, which names the image of Caddy for the `tls` profile, set `AGENT_CUSTODY_GATEWAY_VERSION`, then `docker compose pull && docker compose up -d`, with `--profile tls` in both if you use it. |
 | stop | `docker compose stop`. The gateway closes on SIGTERM; `stop_grace_period` is 30 s. |

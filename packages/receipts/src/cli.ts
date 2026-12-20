@@ -19,6 +19,7 @@ import type { Envelope } from "./crypto.ts";
 import { createDelegation, decodeDelegation, delegateFrom, grantDigest } from "./delegation.ts";
 import { didKeyOf } from "./did-key.ts";
 import { createGateway, createGatewayHost, serveStdio } from "./gateway.ts";
+import { readStops, resumeAgent, stopAgent, stopsFile } from "./stops.ts";
 import { vaultCommand } from "./vault-cli.ts";
 import { postgresResolver, serveLog } from "./log-sink.ts";
 import { importLogFile, PostgresTenancy, type PostgresLike, type Plan } from "./log-store.ts";
@@ -128,6 +129,17 @@ function tokenFromFile(path: string): string {
   return v;
 }
 
+/** who ran the command, for a record of it; a container's user may have no name */
+function cliActor(): string {
+  let name: string;
+  try {
+    name = userInfo().username;
+  } catch {
+    name = `uid ${process.getuid?.()}`;
+  }
+  return `cli:${name}@${hostname()}`;
+}
+
 /** A shared secret from an environment variable; never from the command line, where it would land in shell history. */
 function secretFrom(envName: string): string {
   const v = process.env[envName];
@@ -167,6 +179,12 @@ const USAGE = `agent-custody <command>
                                                    revokes a grant: its digest goes into the config's revokedGrants file. At a gateway, every
                                                    session under it or under a grant delegated from it refuses its next call, and no new session opens for them;
                                                    at a door, an arrival carrying it, or a grant delegated from it, is claimed with grant "revoked"
+  stop    --config <gateway.json> (--agent <id> | --all) --reason <text> | --list
+                                                   refuses every call of one agent, or of every agent, from the next call on, whatever grants or access
+                                                   tokens they hold; also the calls of agents that a stopped one delegated to. It does not end the agent's
+                                                   process or undo a call already sent. --list shows the stops in force
+  resume  --config <gateway.json> (--agent <id> | --all) --reason <text>
+                                                   lifts that one stop. --all lifts the stop of every agent, and leaves a stop of a single agent in force
   reconcile --config <gateway.json> --operation <uuid>   operator-only provider lookup; commits a receipt before closing an unknown/pending financial operation
   vault put|connect|list|remove|rekey --config <gateway.json> [--upstream <name> --subject <sub>] [--value-env NAME] [--name "Alex Doe"] [--expires 15m] [--json]
                                                    each user's own credential for an upstream, kept encrypted in the vault: put stores a
@@ -539,6 +557,36 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       throw new Error("approvals takes list, show <id>, approve <id> --key <file>, deny <id> [--reason <text>], or serve");
+    }
+    case "stop":
+    case "resume": {
+      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, agent: { type: "string" }, all: { type: "boolean", default: false }, reason: { type: "string" }, list: { type: "boolean", default: false } } });
+      if (!values.config) throw new Error(`${cmd} needs --config`);
+      const file = stopsFile(loadConfig(values.config).receiptsDir);
+      const show = () => {
+        const left = readStops(file);
+        for (const s of left) console.log(`stopped: ${s.agent === null ? "every agent" : JSON.stringify(s.agent)} since ${s.at} by ${s.by}: ${s.reason} (stop ${s.id})`);
+        if (!left.length) console.log("no agent is stopped");
+      };
+      if (cmd === "stop" && values.list) {
+        show();
+        return 0;
+      }
+      if (values.all === (values.agent !== undefined)) throw new Error(`${cmd} needs --agent <id> or --all, and not both`);
+      if (!values.reason) throw new Error(`${cmd} needs --reason: it is what the record will say`);
+      const order = { agent: values.agent ?? null, reason: values.reason, by: cliActor() };
+      const who = order.agent === null ? "every agent" : `agent ${JSON.stringify(order.agent)}`;
+      if (cmd === "stop") {
+        const { record, already } = stopAgent(file, order);
+        console.log(`${who} ${already ? `was already stopped at ${record.at} by ${record.by}` : "is stopped"} (stop ${record.id}): the gateway refuses its next call. A call already sent is not undone, and the agent's process goes on`);
+        // the gateway cannot tell a wrong id from an agent that has not called yet
+        if (order.agent !== null) console.log("The id has to be exactly the one in the agent's receipts (predicate.agent.id). If its calls still go through, use --all");
+      } else {
+        resumeAgent(file, order);
+        console.log(`lifted the stop of ${who}`);
+        show();
+      }
+      return 0;
     }
     case "revoke": {
       const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, grant: { type: "string" } } });

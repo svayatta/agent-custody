@@ -256,6 +256,15 @@ Add `testedBuilds` to let an agent call a tool only when its build, meaning its 
 
 The grant names the build, and an evaluator signs the test result. It proves what was registered and tested, not what is running. [tested-builds.md](tested-builds.md) has the steps, what is refused, and the limits.
 
+## Stop an agent
+
+```bash
+agent-custody stop --config gateway.json --agent support-agent --reason "repeated refunds to one account"
+agent-custody resume --config gateway.json --agent support-agent --reason "the refunds were a test"
+```
+
+The gateway refuses the agent's next call, whatever grants and access tokens it holds, with a receipt that names the stop. `--all` stops every agent. It needs nothing in the config. [stop-an-agent.md](stop-an-agent.md) has what it reaches and what it does not.
+
 ## Private evidence
 
 A receipt carries the call as it happened: the arguments, the result, and the facts the policy decided on. Some of that a reviewer has no business seeing: the note on a refund with the caller's phone number, the customer record the policy read, the provider's full answer. `capture` in the config says, per tool, what the receipt file carries of each part:

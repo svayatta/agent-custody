@@ -39,6 +39,7 @@ import { createAuthzenPolicy } from "./authzen.ts";
 import { createContentChecks, engineFailed, withoutRemoved, type ContentFindings } from "./content-checks.ts";
 import { ARGS_FINDINGS, RESULT_FINDINGS, type ApprovalRecord, type AuthorizationBundle, type AuthorizationPredicate, type FactRecord, type OperationEvidence, type RateEvidence, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "./receipt.ts";
 import { createRevocationList } from "./revocation.ts";
+import { createStops, stopsFile } from "./stops.ts";
 export { revokeGrant, writeRevokedGrants } from "./revocation.ts";
 import { OPERATION_META_KEY, OperationClosed, OperationStore, ownerAlive, type OperationRecord, type OperationStatus } from "./operations.ts";
 
@@ -83,7 +84,7 @@ export interface Gateway {
   delegation: Delegation;
   /** sha256 over the grant's signed payload (`grantDigest` in delegation.ts): what `revoke` names */
   grantDigest: string;
-  /** null while the session's grant or access token is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked" */
+  /** null while the session's grant or access token is in force at `at` (default now); otherwise why it is not: "has expired", "is not yet valid", "has been revoked". An operator's stop is not a problem of the grant: the session stays open, and its calls are refused */
   problem(at?: string): string | null;
   /** the same as `problem` */
   grantProblem(at?: string): string | null;
@@ -469,6 +470,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   // revocation takes effect on the next call of a running session, without a key rotation.
   const revocations = createRevocationList(cfg.revokedGrants);
   const revoke = (digest: string) => revocations.add(digest);
+  const stops = createStops(stopsFile(cfg.receiptsDir));
 
   // One host, as many upstreams as the agents' jobs need. Each tool name belongs to exactly one upstream, decided at
   // startup, so a receipt's tool is unambiguous and consumed facts flow across them.
@@ -815,6 +817,14 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   /** The calls of one session, under one grant or one access token. */
   function session(a: Authority): Omit<Gateway, "kind" | "delegation" | "grantDigest"> {
     const { chain: chainAgents, delegated, problem: grantProblem } = a;
+    /**
+     * Why the session may make no call at `at`, or null. A stop is apart from `problem`, which ends an HTTP session: a
+     * stopped agent keeps its session, so that each call it tries gets a receipt, and a resume needs no new session.
+     */
+    const refusal = (at?: string): string | null => {
+      const p = grantProblem(at);
+      return p ? `${a.name} ${p}` : stops.problem(chainAgents);
+    };
     /** Every fact id an upstream has declared it served to this session, in order of first sight. A session is one agent under one grant. */
     const consumed: string[] = [];
     const noteServedFacts = (result: CallToolResult) => {
@@ -876,7 +886,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       let authorization: AuthorizationBundle | undefined;
       let approval: ApprovalRecord | undefined;
       let approvedWindow: { issuedAt: number; expiresAt: number } | undefined;
-      const problem = grantProblem(timestamp);
+      const problem = refusal(timestamp);
       const inScope = a.scopes.includes(tool);
       // Only a call the grant allows is counted. One over a rate limit is refused before it can open an approval request
       // or start a fact lookup. The principal attests only the first agent of a chain, so the agents below count as it.
@@ -999,7 +1009,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // The grant is enforced in every mode: a call outside its scopes, or after it expired or was revoked, is denied
       // and never forwarded, observe mode or not. So are the rate limits. Observe mode suspends the Cedar policy, nothing else.
       if (problem) {
-        policy = { decision: "deny", reasons: [], errors: [`${a.name} ${problem}`], policyDigest: pDigest };
+        policy = { decision: "deny", reasons: [], errors: [problem], policyDigest: pDigest };
       } else if (!inScope) {
         policy = { decision: "deny", reasons: [], errors: [`tool "${tool}" is not in the ${a.scopesName}`], policyDigest: pDigest };
       } else if (rate?.over.length) {
@@ -1143,7 +1153,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         }
       }
 
-      let late = execution ? null : forward ? grantProblem() : null;
+      let late = execution ? null : forward ? refusal() : null;
       if (!execution && !late && forward && build) {
         // the call may have waited for an approver: the result may have expired, or a later test run failed
         build = checkBuild(new Date().toISOString());
@@ -1165,7 +1175,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             const finalCheck = checkApproval(afterConsume)!;
             // Signature verification can be slow too. Read revocations after it, immediately before the cheap
             // final window check, so a revocation made during that work still withholds this call.
-            late = grantProblem();
+            late = refusal();
             approval = { ...approval!, consumedAt: afterConsume };
             if (!finalCheck.ok) execution = { status: "withheld", reason: `approval rejected before the call was forwarded: ${finalCheck.error}`, provenance: "observed" };
             else approvedWindow = { issuedAt: Date.parse(finalCheck.approval.issuedAt), expiresAt: Date.parse(finalCheck.approval.expiresAt) };
@@ -1179,8 +1189,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       if (execution) {
         // withheld: nothing was forwarded
       } else if (late) {
-        // the grant ran out, or was revoked, while the facts were gathered or the authorization logged
-        execution = { status: "withheld", reason: `the ${a.name} ${late} before the call was forwarded`, provenance: "observed" };
+        // the grant ran out or was revoked, or the agent was stopped, while the facts were gathered or the authorization logged
+        execution = { status: "withheld", reason: `the ${late} before the call was forwarded`, provenance: "observed" };
       } else if (forward) {
         try {
           // The upstream learns which receipt this call is, and who the grant says is calling. An upstream that keeps
@@ -1374,8 +1384,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       problem: grantProblem,
       grantProblem,
       async listTools() {
-        const problem = grantProblem();
-        if (problem) throw new Error(`${a.name} ${problem}`);
+        const problem = refusal();
+        if (problem) throw new Error(problem);
         const inScope = advertised.filter((t) => a.scopes.includes(t.name));
         // Rego, an OPA server, and an AuthZEN service cannot decide with the arguments unknown, and observe mode forwards what the policy denies.
         if (rego || opaServer || authzen || cfg.mode === "observe") return inScope;

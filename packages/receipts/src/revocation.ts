@@ -6,15 +6,15 @@ import { dirname } from "node:path";
 import { withLock } from "./lock.ts";
 
 // The work under the lock takes milliseconds, so a wait or a stale age of ten seconds is ample.
-const locked = <T>(path: string, fn: () => T): T => withLock(`${path}.lock`, { staleMs: 10_000, waitMs: 10_000 }, fn);
+export const locked = <T>(path: string, fn: () => T): T => withLock(`${path}.lock`, { staleMs: 10_000, waitMs: 10_000 }, fn);
 
-/** Writes the list to a new file, synchronized to the disk, and renames it into place, so a reader never sees half a list. */
-function replaceList(path: string, digests: unknown[]): void {
+/** Writes the text to a new file, synchronized to the disk, and renames it into place, so a reader never sees half of it. */
+export function replaceFile(path: string, text: string): void {
   const tmp = `${path}.${process.pid}.tmp`;
   try {
     const fd = openSync(tmp, "w");
     try {
-      writeFileSync(fd, JSON.stringify(digests, null, 2) + "\n");
+      writeFileSync(fd, text);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -31,6 +31,8 @@ function replaceList(path: string, digests: unknown[]): void {
     closeSync(dir);
   }
 }
+
+const replaceList = (path: string, digests: unknown[]): void => replaceFile(path, JSON.stringify(digests, null, 2) + "\n");
 
 function readList(path: string): unknown[] {
   if (!existsSync(path)) return [];
