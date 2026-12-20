@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-20
+
 - **Gateway: protected tools only for an agent build that passed its tests** (#550). With `testedBuilds: { tools, evaluatorKeys, dir }`, the gateway refuses the tools it names unless the build in the agent's grant has a test result that a trusted evaluator signed, that passed, and that is in force. Off unless configured: without it, calls and receipts are as before.
   - `agent-custody build fingerprint` gives a build (its model, parameters, and files) one sha256, `build attest` signs its test result from promptfoo's JSON output or plain counts, and `grant --build` names the build in the grant.
   - A grant without a build, a delegated grant, and an access token are refused on a protected tool, in observe mode too. The result is read on every call and again before the call is forwarded.
