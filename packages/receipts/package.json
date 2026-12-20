@@ -1,6 +1,6 @@
 {
   "name": "@agent-custody/receipts",
-  "version": "0.20.0",
+  "version": "0.21.1",
   "mcpName": "io.github.svayatta/agent-custody",
   "description": "Proof of what your AI agents did. Give your agents real power, without losing control of them: signed, verifiable receipts for tool calls, an MCP gateway with Cedar or Rego policy, and a Merkle transparency log.",
   "license": "Apache-2.0",
@@ -84,9 +84,9 @@
   },
   "dependencies": {
     "@cedar-policy/cedar-wasm": "4.12.0",
-    "@modelcontextprotocol/sdk": "1.30.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@open-policy-agent/opa-wasm": "1.10.0",
-    "zod": "4.5.4"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.8",

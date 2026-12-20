@@ -179,7 +179,7 @@ function cutPointer(at: string): string {
  * strings, the keys, and the large whole numbers of a JSON value. A name that has a finding is never written into a
  * pointer: everything under it is placed at the object that holds it.
  */
-export function checkContent(content: unknown, side: ContentSide, maxChars: number = DEFAULT_MAX_CHARS): ContentFindings {
+export function checkContent(content: unknown, side: ContentSide, maxChars: number = DEFAULT_MAX_CHARS, rules: readonly ContentRule[] = CONTENT_RULES): ContentFindings {
   let budget = maxChars;
   let complete = true;
   let stop = false;
@@ -210,7 +210,7 @@ export function checkContent(content: unknown, side: ContentSide, maxChars: numb
     if (!s) return false;
     let norm: string | undefined;
     let found = false;
-    for (const rule of CONTENT_RULES) {
+    for (const rule of rules) {
       const subject = rule.normalised ? (norm ??= normalise(s)) : s;
       if (ruleFinds(rule, subject)) {
         add(rule.kind, at);

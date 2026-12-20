@@ -384,3 +384,70 @@ describe("memory server over HTTP: an erasure that the ledger's store did not re
     await close();
   });
 });
+
+describe("memory server over HTTP: the size of a request body", () => {
+  let dir: string;
+  let running: RunningMemoryServer;
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const post = (body: string, token = "gateway-secret") => fetch(running.url, { method: "POST", headers: { ...headers, authorization: `Bearer ${token}` }, body });
+  /** a message of exactly `values` values: the method, its params with one long array under an arbitrary field */
+  const messageWith = (method: string, values: number) => {
+    const base = { jsonrpc: "2.0", id: 1, method, params: { pad: [] as number[] } };
+    const inner = (m: object) => 1 + Object.values(m).reduce((n: number, c) => n + (c !== null && typeof c === "object" ? 2 : 1), 0);
+    return JSON.stringify({ ...base, params: { pad: new Array(values - inner(base)).fill(0) } });
+  };
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "memory-http-body-"));
+    running = await serveMemoryHttp(new Ledger(join(dir, "ledger.jsonl")), { port: 0, tokens: ["gateway-secret"], directTokens: ["direct-secret"], requireGateway: false });
+  });
+  afterAll(async () => {
+    await running.close();
+  });
+
+  it("a token holder's tool call of more than 100,000 values gets 413, and one with exactly that many is read", async () => {
+    for (const token of ["gateway-secret", "direct-secret"]) {
+      const over = await post(messageWith("tools/call", 100_001), token);
+      expect(over.status).toBe(413);
+      expect(await over.json()).toMatchObject({ error: expect.stringMatching(/more than 100000 values/) });
+      expect((await post(messageWith("tools/call", 100_000), token)).status).toBe(200);
+    }
+  });
+
+  it("a message that is not a tool call is bounded at 1,000 values", async () => {
+    for (const token of ["gateway-secret", "direct-secret"]) {
+      const over = await post(messageWith("tools/list", 1_001), token);
+      expect(over.status).toBe(413);
+      expect(await over.json()).toMatchObject({ error: expect.stringMatching(/more than 1000 values/) });
+      const at = await post(messageWith("tools/list", 1_000), token);
+      expect(at.status).toBe(200);
+      expect(await at.text()).toMatch(/memory\.write/);
+    }
+  });
+
+  it("a message with a member that JSON-RPC does not define gets 400, alone or in a batch, and one with every defined member is read", async () => {
+    // The SDK refuses it with 400 too, but only after its schema has built an error several times the size of the body.
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+    expect((await post(JSON.stringify({ ...list, extra: 1 }))).status).toBe(400);
+    expect((await post(JSON.stringify([list, { ...list, extra: 1 }]))).status).toBe(400);
+    expect((await post(JSON.stringify(list))).status).toBe(200);
+  });
+
+  it("a body nested deeper than 128 levels gets 413", async () => {
+    const res = await post(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":${"[".repeat(5_000)}${"]".repeat(5_000)}}}`);
+    expect(res.status).toBe(413);
+  });
+
+  it("a body over 4 MiB gets 413 and one that is not JSON gets 400, and the next request is answered", async () => {
+    expect((await post("x".repeat(4_194_305))).status).toBe(413);
+    expect((await post("not json")).status).toBe(400);
+    const ordinary = await post(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
+    expect(ordinary.status).toBe(200);
+  });
+
+  it("a caller with no known token is refused before its body is read, whatever the body", async () => {
+    expect((await post(messageWith("tools/list", 100_001), "not-a-token")).status).toBe(401);
+    expect((await post("not json", "not-a-token")).status).toBe(401);
+    expect((await fetch(running.url, { method: "GET", headers: { ...headers, authorization: "Bearer gateway-secret" } })).status).toBe(405);
+  });
+});

@@ -98,8 +98,12 @@ function gateProblem(p: ReceiptPredicate): string | null {
   if (p.policy?.reasons.some((r) => /^data\..+\.deny$/.test(r))) return null;
   const messages = Array.isArray(p.policy?.errors) ? p.policy.errors : [];
   const gate = messages.find((s) => /^(delegation grant|access token) /s.test(s)
+    || /^(agent ".*"|gateway) was stopped by an operator \(stop /s.test(s)
+    || s === "gateway cannot read its stop file"
     || /^tool ".*" is not in the (delegation scopes|access token's scopes)$/s.test(s)
     || /^rate limit rateLimits\./s.test(s)
+    || /^tested build required: /s.test(s)
+    || /^tool definition (not pinned|changed since it was pinned): /s.test(s)
     || /^fact argument ".*" needs call argument ".*", which is missing$/s.test(s)
     || /^fact ".*" lookup via .* failed:/s.test(s));
   return gate ? `non-policy gate: ${gate}` : null;

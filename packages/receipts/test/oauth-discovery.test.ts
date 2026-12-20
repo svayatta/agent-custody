@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ClientCredentialsProvider } from "@modelcontextprotocol/sdk/client/auth-extensions.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -101,6 +101,38 @@ describe("an MCP client at a gateway with oauth", () => {
       expect(p.token).toMatchObject({ issuer: as.issuer, audience: resource, scopes: ["tools:customer.lookup"], provenance: "observed" });
     } finally {
       await client.close();
+    }
+  });
+
+  it("answers a request with a body that is not JSON, or one over the limit, by its credential first: 401 with the challenge for none, invalid_token for a token that fails", async () => {
+    const send = (body: string, headers: Record<string, string> = {}) => fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body });
+    const tooMany = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { pad: new Array(100_001).fill(0) } });
+    for (const body of ["not json", tooMany]) {
+      const none = await send(body);
+      expect(none.status).toBe(401);
+      expect(none.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${metadataUrl}"`);
+      const expired = await send(body, { authorization: `Bearer ${as.mint({ claims: { exp: seconds() - 120 } })}` });
+      expect(expired.status).toBe(401);
+      expect(expired.headers.get("www-authenticate")).toBe(`Bearer error="invalid_token", resource_metadata="${metadataUrl}"`);
+    }
+  });
+
+  it("closes the session of an access token whose request is refused for its body: its token is gone", async () => {
+    const opened: { accessToken(): string }[] = [];
+    const real = host.openToken.bind(host);
+    const spy = vi.spyOn(host, "openToken").mockImplementation(async (token) => {
+      const g = await real(token);
+      opened.push(g);
+      return g;
+    });
+    try {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "0" }, pad: new Array(1_001).fill(0) } });
+      const res = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${as.mint()}` }, body });
+      expect(res.status).toBe(413);
+      expect(opened).toHaveLength(1);
+      expect(() => opened[0]!.accessToken()).toThrow();
+    } finally {
+      spy.mockRestore();
     }
   });
 

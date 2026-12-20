@@ -27,6 +27,8 @@ export const DelegationSchema = z.object({
   expiresAt: z.iso.datetime({ offset: true }),
   /** the agent's own public key, SPKI PEM; with it the agent may delegate to a sub-agent */
   agentKey: z.string().min(1).optional(),
+  /** the fingerprint of the agent build this grant was signed for (src/build.ts); `testedBuilds` in the gateway config asks for it */
+  build: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   /** the grant this one was delegated from; the chain ends at a grant signed by a trusted principal */
   parent: EnvelopeSchema.optional(),
 });

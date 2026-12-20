@@ -1,6 +1,6 @@
 {
   "name": "@agent-custody/state",
-  "version": "0.20.0",
+  "version": "0.21.1",
   "description": "Governed memory for AI agents: a fact ledger with provenance, valid time, rollback, lineage, certified forget, and a store that is a JSONL file, SQLite, or Postgres, built on @agent-custody/receipts",
   "license": "Apache-2.0",
   "repository": {
@@ -35,8 +35,8 @@
   },
   "dependencies": {
     "@agent-custody/receipts": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.30.0",
-    "zod": "4.5.4"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.8",

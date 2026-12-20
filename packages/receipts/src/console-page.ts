@@ -180,7 +180,7 @@ const SCRIPT = String.raw`
     });
   }
 
-  var ACTIONS = { 'policy.save': 'Policy saved', 'grant.revoke': 'Grant revoked', 'approval.sign': 'Approval signed', 'approval.deny': 'Approval denied' };
+  var ACTIONS = { 'policy.save': 'Policy saved', 'grant.revoke': 'Grant revoked', 'agent.stop': 'Agent stopped', 'agent.resume': 'Stop lifted', 'approval.sign': 'Approval signed', 'approval.deny': 'Approval denied' };
   function historyTable(files) {
     var t = h('table', null, h('tr', null, h('th', { text: 'saved' }), h('th', { text: 'digest' })));
     files.forEach(function (f) {
@@ -326,8 +326,40 @@ const SCRIPT = String.raw`
           revoked.appendChild(h('div', { class: 'card' }, h('h3', { text: 'Revoked grants (' + r.digests.length + ')' }), r.digests.length ? r.digests.reduce(function (t, d) { t.appendChild(h('tr', null, h('td', null, h('code', { text: d })))); return t; }, h('table', null, h('tr', null, h('th', { text: 'digest' })))) : h('p', { class: 'muted', text: 'None.' })));
         });
       }
+      var agent = h('input', { 'aria-label': 'Agent id', placeholder: 'Agent id', spellcheck: 'false' });
+      var reason = h('input', { 'aria-label': 'Reason', placeholder: 'Reason, for the record' });
+      var stopNote = h('span', { role: 'status' });
+      var stopped = h('div');
+      function listStops() {
+        return api('GET', '/api/stops').then(function (r) {
+          clear(stopped);
+          if (!r.stops.length) { stopped.appendChild(h('p', { class: 'muted', text: 'No agent is stopped.' })); return; }
+          var t = h('table', null, h('tr', null, h('th', { text: 'stopped' }), h('th', { text: 'since' }), h('th', { text: 'by' }), h('th', { text: 'reason' }), h('th')));
+          r.stops.forEach(function (s) {
+            t.appendChild(h('tr', null, h('td', null, s.agent === null ? 'every agent' : h('code', { text: s.agent })), h('td', null, when(s.at)), h('td', { text: s.by }), h('td', { text: s.reason }),
+              h('td', null, h('button', { class: 'secondary', onclick: function () { inline(stopNote, ''); order('resume', s.agent).catch(inlineFail(stopNote)); } }, 'Resume'))));
+          });
+          stopped.appendChild(t);
+        });
+      }
+      function order(action, id) {
+        if (id !== null && !id.trim()) return Promise.reject(new Error('Enter the id of the agent.'));
+        if (!reason.value.trim()) return Promise.reject(new Error('Enter a reason. The record keeps it.'));
+        var who = id === null ? 'every agent' : id;
+        var stop = action === 'stop';
+        return ask(stop ? 'Stop ' + who + '?' : 'Lift the stop of ' + who + '?', [stop ? 'The gateway refuses the next call, whatever grants or access tokens it is made with. A call already sent is not undone, and the process of the agent goes on.' : 'Its calls are decided by its grant and the policy again.'], stop ? 'Stop' : 'Resume', true).then(function (yes) {
+          if (!yes) return;
+          return api('POST', '/api/stops', { action: action, agent: id, reason: reason.value }).then(listStops).then(function () { reason.value = ''; inline(stopNote, (stop ? 'Stopped ' : 'Lifted the stop of ') + who + '.'); });
+        });
+      }
+      var stops = h('div', { class: 'card' }, h('h3', { text: 'Stop an agent' }),
+        h('p', { class: 'muted', text: 'The id has to be exactly the one in the receipts of the agent.' }),
+        h('div', { class: 'row' }, agent, reason),
+        h('div', { class: 'row' }, h('button', { class: 'danger', onclick: function () { inline(stopNote, ''); order('stop', agent.value).catch(inlineFail(stopNote)); } }, 'Stop this agent'), h('button', { class: 'danger', onclick: function () { inline(stopNote, ''); order('stop', null).catch(inlineFail(stopNote)); } }, 'Stop every agent'), stopNote),
+        stopped);
       list().catch(fail);
-      return Promise.resolve(h('div', null, h('h2', { text: 'Grants' }),
+      listStops().catch(fail);
+      return Promise.resolve(h('div', null, h('h2', { text: 'Grants' }), stops,
         h('p', { class: 'muted', text: 'The gateway does not store grants: each agent presents its own. Paste one to see whether the gateway would accept it, and to revoke it. The console never holds a principal key and cannot issue a grant.' }),
         area, h('div', { class: 'row' }, h('button', { class: 'primary', onclick: function () { inspect().catch(fail); } }, 'Inspect')), out, revoked));
     },

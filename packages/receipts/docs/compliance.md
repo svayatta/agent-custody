@@ -146,7 +146,7 @@ The OWASP Gen AI Security Project published the Top 10 for Agentic Applications 
 | ASI02, Tool Misuse and Exploitation | "Immutable logs of all tool invocations and parameter changes", and monitoring for anomalous tool chains. | A signed receipt in a Merkle log for each call through the gateway, with the digest of the arguments. | Calls that do not go through the gateway. Detection of an anomalous chain. |
 | ASI08, Cascading Failures | Tamper-evident, time-stamped logs of inter-agent messages, policy decisions, and execution outcomes, with lineage for every propagated action. | Policy decisions and execution outcomes. `explain` and the blast radius give lineage. | Inter-agent messages that are not tool calls. |
 | ASI09, Human-Agent Trust Exploitation | "Immutable logs" of user queries and agent actions. | The actions of the agent. | User queries. |
-| ASI10, Rogue Agents | "Immutable and signed audit logs of all agent actions, tool calls, and inter-agent communication". | Signed receipts of tool calls. | Inter-agent communication. A kill switch: the document lists one as a separate mitigation. |
+| ASI10, Rogue Agents | "Immutable and signed audit logs of all agent actions, tool calls, and inter-agent communication". | Signed receipts of tool calls. The document lists a kill switch as a separate mitigation: [`agent-custody stop`](stop-an-agent.md) refuses every call of an agent at the gateway, with a receipt for each. | Inter-agent communication. The end of the agent's process, and of calls that do not go through the gateway. |
 
 Source: the [OWASP document](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/), version 2026, December 2025. As of 2026-11-02.
 
