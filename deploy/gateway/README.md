@@ -77,6 +77,7 @@ For evidence a customer or auditor will accept, point `log` in `gateway.json` at
 | stop | `docker compose stop`. The gateway closes on SIGTERM; `stop_grace_period` is 30 s. |
 | other commands | anything after the image name runs through the `agent-custody` CLI: `docker compose run --rm gateway verify ...`. |
 | content checks | on by default: the gateway reads each call's arguments, and the result of each tool in `resultPolicy`, for secrets, personal data, and instructions aimed at the model, and gives what it finds to the policy ([content checks](../../packages/receipts/docs/content-checks.md)). To turn them off, set `GATEWAY_CONTENT_CHECKS=off` in `.env` (compose) or in the `gateway-env` Secret or the Deployment's `env` (Kubernetes), then restart; or set `contentChecks.enabled` to `false` in `gateway.json`. The start line says which is in force. |
+| tool checks | the gateway warns at start about instructions hidden in the tool definitions that MCP servers and A2A agents send. With `toolPins` in `gateway.json`, it offers only the definitions you reviewed. `/config` is read-only, so writing the pins takes a command of its own ([tool checks](../../packages/receipts/docs/tool-checks.md#pin-the-tools)). |
 | plain VM | [agent-custody-gateway.service](agent-custody-gateway.service) runs the same command under systemd. |
 | Kubernetes | `kubectl apply -k deploy/gateway/k8s`; the header of [k8s/kustomization.yaml](k8s/kustomization.yaml) lists the steps. |
 | TLS | `docker compose --profile tls up -d` puts Caddy in front on `GATEWAY_HOST`. |

@@ -35,6 +35,12 @@ This holds in observe mode too. The gateway's own fact lookups follow the same r
 
 The gateway reads the definitions and the pins once, when it starts, and gives agents those definitions until it stops. A server that changes its list while the gateway runs changes nothing for the agents.
 
+**Keep the file where the servers cannot write it.** A stdio server runs as the gateway's own user, so it can change any file that the gateway can, the pins included. In the gateway container, `/config` is read-only and is the right place. To write the pins there, run the command once with `/config` writable, as the user who owns the directory:
+
+```bash
+docker run --rm -u "$(stat -c %u config)" --tmpfs /data:mode=1777 -v "$PWD/config:/config" --env-file .env <image> tools pin --config /config/gateway.json
+```
+
 ## What the scan finds
 
 A finding names a kind and a place, as a JSON Pointer into the definition. It never repeats the text that matched, because a person or a model may read the log.
