@@ -562,6 +562,12 @@ export const GatewayConfigSchema = strict({
    * build's fingerprint, and `dir` holds the signed test results (`agent-custody build attest`), read on every call.
    */
   testedBuilds: strict({ tools: z.array(z.string().min(1)).min(1), evaluatorKeys: z.array(z.string().min(1)).min(1), dir: z.string().min(1) }).optional(),
+  /**
+   * The tool definitions a person reviewed, as `agent-custody tools pin` writes them. A tool that an upstream lists
+   * otherwise than the file has it, or that the file does not have, is not offered, and a call to it is denied, in every
+   * mode. Read at start, as the definitions are.
+   */
+  toolPins: z.string().min(1).optional(),
   /** a JSON file listing digests of revoked grant envelopes (`agent-custody revoke` appends to it); re-read whenever it changes, checked on every call */
   revokedGrants: z.string().min(1).optional(),
   /** private evidence: what the receipt file carries of each tool's arguments, result, and facts */
@@ -636,6 +642,7 @@ export function loadConfig(path: string): GatewayConfig {
     ...(cfg.log?.keys ? { log: { ...cfg.log, keys: cfg.log.keys.map(r) } } : {}),
     ...(cfg.revokedGrants ? { revokedGrants: r(cfg.revokedGrants) } : {}),
     ...(cfg.approvals ? { approvals: { ...cfg.approvals, trustedKeys: cfg.approvals.trustedKeys.map(r), usedDir: r(cfg.approvals.usedDir), ...(cfg.approvals.requests ? { requests: { dir: r(cfg.approvals.requests.dir) } } : {}) } } : {}),
+    ...(cfg.toolPins ? { toolPins: r(cfg.toolPins) } : {}),
     ...(cfg.testedBuilds ? { testedBuilds: { ...cfg.testedBuilds, evaluatorKeys: cfg.testedBuilds.evaluatorKeys.map(r), dir: r(cfg.testedBuilds.dir) } } : {}),
     ...(cfg.operations ? { operations: { ...cfg.operations, database: r(cfg.operations.database) } } : {}),
   };

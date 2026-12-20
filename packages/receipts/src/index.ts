@@ -89,6 +89,7 @@ export { createErc8004Resolver, decodeAbiString, ERC8004_REGISTRATION_TYPE, ERC8
 export type { Erc8004Check, Erc8004Checked, Erc8004Link, Erc8004Resolver, Erc8004ResolverOptions } from "./erc8004.ts";
 export * from "./approval.ts";
 export * from "./build.ts";
+export { pinTools, reportTools, scanTools, TOOL_KINDS, TOOL_RULES, type OfferedTool, type PinState, type ToolReport } from "./tool-checks.ts";
 export * from "./approval-requests.ts";
 export * from "./approval-idp.ts";
 export { channelMessage, channelRound, slackSignature, verifyChannelApproval, type ChannelMessage, type ChannelVia, type MessageView } from "./approval-channels.ts";
