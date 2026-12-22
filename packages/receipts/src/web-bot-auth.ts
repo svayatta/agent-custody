@@ -110,7 +110,8 @@ class SfParser {
     return { t: "boolean", v: c === "1" };
   }
   params(): Params {
-    const out: Params = [];
+    // a map, not a search of the list: the sender chooses how many there are. A later value takes the earlier one's place.
+    const out = new Map<string, BareItem>();
     while (this.peek() === ";") {
       this.i++;
       this.sp();
@@ -120,11 +121,9 @@ class SfParser {
         this.i++;
         v = this.bare();
       }
-      const at = out.findIndex(([name]) => name === k);
-      if (at >= 0) out[at] = [k, v];
-      else out.push([k, v]);
+      out.set(k, v);
     }
-    return out;
+    return [...out];
   }
   item(): SfItem {
     const item = this.bare();
@@ -228,6 +227,9 @@ export function normalizeAuthority(host: string): string {
 export function signatureBase(req: SignedRequest, input: SfInnerList): string {
   const lines: string[] = [];
   const seen = new Set<string>();
+  // Each field is read once and parsed once, however many of its members are covered: the sender chooses both, and
+  // this runs before any key is looked up.
+  const fields = new Map<string, { text: string; members?: Map<string, SfMember> }>();
   const q = req.target.indexOf("?");
   const rawPath = q >= 0 ? req.target.slice(0, q) : req.target;
   for (const c of input.list) {
@@ -246,17 +248,20 @@ export function signatureBase(req: SignedRequest, input: SfInnerList): string {
       else throw new Error(`the component ${name} is not one this door checks (it checks @method, @authority, @path, @query, and header fields)`);
     } else {
       if (name !== name.toLowerCase()) throw new Error(`the component name ${name} is not lowercase`);
-      const values = req.header(name);
-      if (!values) throw new Error(`the request has no ${name} field, which the signature covers`);
-      const joined = values.map((v) => v.trim()).join(", ");
+      let field = fields.get(name);
+      if (!field) {
+        const values = req.header(name);
+        if (!values) throw new Error(`the request has no ${name} field, which the signature covers`);
+        fields.set(name, (field = { text: values.map((v) => v.trim()).join(", ") }));
+      }
       const key = param(c.params, "key");
       if (c.params.some(([k]) => k !== "key")) throw new Error(`the component ${id} has parameters this door does not support`);
       if (key) {
         if (key.t !== "string") throw new Error(`the key of ${name} is not a string`);
-        const member = parseDictionary(joined).get(key.v);
+        const member = (field.members ??= parseDictionary(field.text)).get(key.v);
         if (!member) throw new Error(`the ${name} field has no member ${key.v}`);
         value = serializeMember(member);
-      } else value = joined;
+      } else value = field.text;
     }
     lines.push(`${id}: ${value}`);
   }
