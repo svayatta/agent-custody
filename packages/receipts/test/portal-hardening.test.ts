@@ -169,6 +169,15 @@ describe("a registration never changes a tenant that exists", () => {
     expect((await tenancy.audit({ tenant: "made-once" })).map((e) => e.action)).toEqual(["tenant.add"]);
   });
 
+  it("a registration cannot take the log id of a tenant that the operator onboarded", async () => {
+    await tenancy.addTenant("clinic", "clinic-eu", "operator");
+    const other = await account("other@clinic-eu.example", { verified: true });
+    const r = await post("api/onboard", { tenant: "clinic-eu", name: "Other", company: "Other" }, other.cookie);
+    expect(r.status).toBe(409);
+    expect(r.json.token).toBeUndefined();
+    expect(await new PostgresTenancy(db).tenant("clinic-eu")).toBeNull();
+  });
+
   it("onboarding to an id that another process created is refused, when this process still caches the id as free", async () => {
     // the portal's process read the id while it was free
     expect(await tenancy.tenant("first-co")).toBeNull();

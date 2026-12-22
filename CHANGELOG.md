@@ -4,6 +4,11 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a log id now names one tenant.** All tenants of a hosted log sign with one key, so the log id in a tree head is what tells a verifier whose log it is. Nothing kept two tenants from having one log id. Only a tenant whose log id differs from its tenant id was exposed, and an id with a dot could not be taken through the portal.
+  - **Change:** a tenant is refused when its id or its log id is the id or the log id of another tenant, a disabled one too. This holds in the portal (`409`), on the admin page, and for `log-admin tenant add`, also when two requests arrive at once.
+  - **Upgrade:** existing tenants are not changed or checked. If your log has more than one tenant, look for shared names once: `SELECT a.id, a.log_id, b.id AS other, b.log_id AS other_log_id FROM log_tenants a JOIN log_tenants b ON a.id < b.id AND (a.id = b.log_id OR a.log_id = b.id OR a.log_id = b.log_id);`. It should return no rows.
+  - Tests: `test/log-store.test.ts`, `test/log-store-postgres.test.ts` (two instances on a real Postgres, with appends going on), and `test/portal-hardening.test.ts`.
+
 ## 0.21.2 — 2026-12-20
 
 - **Deploy: the portal starts on a first install of the hosted log, and a deploy no longer fails on a host without a portal.** `deploy/.env.example` leaves `PORTAL_SECRET` empty, and the install in `deploy/README.md` did not set it. The portal does not start without a secret of at least 32 characters, so on a host installed as the README says, it restarted for ever. `deploy/upgrade.sh` waited for a healthy portal, so every deploy on such a host waited two minutes, went back to the old version, waited again, and failed after about four and a half minutes. The install now makes the secret with `openssl rand -hex 32`. `upgrade.sh` now waits for the portal only when `.env` sets `PORTAL_SECRET`, and says so when it does not. A host with a portal sees no change, in a deploy or in a rollback. `deploy/test-upgrade.sh` now runs the README's install lines and deploys on that host.

@@ -124,6 +124,18 @@ describe.skipIf(!dockerUp)("the log on Postgres in Docker: two instances, concur
     expect(verifyConsistency(40, rootAt40, 74, rootOf(leaves, 74), proof)).toBe(true);
   }, 120_000);
 
+  it("gives a log id to one tenant when two instances add tenants at once, while a tenant's appends go on", async () => {
+    const [one, two] = pools.map((p) => new PostgresTenancy(p)) as [PostgresTenancy, PostgresTenancy];
+    await one.addTenant("busy", "busy.example.test");
+    const appends = Promise.all(Array.from({ length: 10 }, (_, i) => new PostgresLog(pools[0]!, "busy").append(`leaf-${i}`)));
+    for (let i = 0; i < 10; i++) {
+      // the log id of one is the id of the other: no unique column would refuse it
+      const made = await Promise.all([one.createTenant(`own-${i}`, `shared-${i}`), two.createTenant(`shared-${i}`)]);
+      expect(made.filter(Boolean), String(i)).toHaveLength(1);
+    }
+    expect(await appends).toHaveLength(10);
+  }, 60_000);
+
   it("keeps an owner when two instances demote and remove the two owners of a tenant at once", async () => {
     await new PostgresTenancy(pools[0]!).addTenant("two-owners", "two-owners.example.test");
     const [one, two] = pools.map((p) => new PortalStore(p)) as [PortalStore, PortalStore];

@@ -557,26 +557,45 @@ export class PostgresTenancy {
   }
 
   /**
-   * Creates a tenant and never changes one that exists: null when the id is taken. The insert decides, never the
-   * cache of `tenant`, so two callers cannot both get the id. For a caller that is not the operator, such as the portal.
+   * Runs `write` when no other tenant has `id` or `logId` as its id or its log id, and returns null otherwise. All
+   * tenants sign with one key, so the log id is what tells their logs apart: two tenants must never share one. An id is
+   * compared as well as a log id, because a tenant that gives no log id signs under its id. The lock keeps every other
+   * writer of the table out until the transaction ends, so two callers cannot both find the names free. Reads go on.
+   */
+  private async withFreeNames<T>(id: string, logId: string, write: (q: PostgresLike["query"]) => Promise<T>): Promise<T | null> {
+    return transaction(this.client, async (q) => {
+      await q(`LOCK TABLE ${this.prefix}tenants IN SHARE ROW EXCLUSIVE MODE`);
+      const taken = (await q(`SELECT 1 FROM ${this.prefix}tenants WHERE id <> $1 AND (id = $2 OR log_id = $1 OR log_id = $2) LIMIT 1`, [id, logId])).rows;
+      return taken.length > 0 ? null : write(q);
+    });
+  }
+
+  /**
+   * Creates a tenant and never changes one that exists: null when the id is taken, or when another tenant has the id
+   * or the log id as either of its names. The database decides, never the cache of `tenant`, so two callers cannot
+   * both get the id. For a caller that is not the operator, such as the portal.
    */
   async createTenant(id: string, logId = id, by?: string): Promise<Tenant | null> {
     if (!/^[A-Za-z0-9_.-]+$/.test(id)) throw new Error(`tenant id must be a plain identifier; got "${id}"`);
     if (!/^[A-Za-z0-9_.-]+$/.test(logId)) throw new Error(`log id must be a plain identifier; got "${logId}"`);
     await this.init();
-    const rows = (await this.client.query(`INSERT INTO ${this.prefix}tenants (id, log_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id, log_id, plan, created_at, disabled_at`, [id, logId])).rows as Record<string, unknown>[];
+    const rows = await this.withFreeNames(id, logId, async (q) => (await q(`INSERT INTO ${this.prefix}tenants (id, log_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id, log_id, plan, created_at, disabled_at`, [id, logId])).rows as Record<string, unknown>[]);
     this.tenantCache.delete(id);
-    if (!rows[0]) return null;
+    if (!rows?.[0]) return null;
     await this.record(by, "tenant.add", id, { logId });
     return this.row(rows[0]);
   }
 
-  /** Creates a tenant, or renames its log id: for the operator only. `by` names who did it in the audit trail. */
+  /**
+   * Creates a tenant, or renames its log id: for the operator only. Throws when another tenant has the id or the log id
+   * as either of its names. `by` names who did it in the audit trail.
+   */
   async addTenant(id: string, logId = id, by?: string): Promise<Tenant> {
     if (!/^[A-Za-z0-9_.-]+$/.test(id)) throw new Error(`tenant id must be a plain identifier; got "${id}"`);
     if (!/^[A-Za-z0-9_.-]+$/.test(logId)) throw new Error(`log id must be a plain identifier; got "${logId}"`);
     await this.init();
-    const rows = (await this.client.query(`INSERT INTO ${this.prefix}tenants (id, log_id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET log_id = EXCLUDED.log_id RETURNING id, log_id, plan, created_at, disabled_at`, [id, logId])).rows as Record<string, unknown>[];
+    const rows = await this.withFreeNames(id, logId, async (q) => (await q(`INSERT INTO ${this.prefix}tenants (id, log_id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET log_id = EXCLUDED.log_id RETURNING id, log_id, plan, created_at, disabled_at`, [id, logId])).rows as Record<string, unknown>[]);
+    if (!rows) throw new Error(`the tenant ${id} with the log id ${logId} is refused: another tenant has one of these names as its id or its log id, and a log id must name one log`);
     this.tenantCache.delete(id);
     await this.record(by, "tenant.add", id, { logId });
     return this.row(rows[0]!);
