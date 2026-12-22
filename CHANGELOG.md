@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.21.3 — 2026-12-22
+
 - **Security: files in a pull request could replace the verifier that the GitHub Action runs.** The action started the verifier with `npx` in the checkout, and npm reads its settings and installed packages from there. The author of a pull request could make the check pass without the verifier, and the program that ran in its place had the job's token. A repository that lets a pull request merge because this check passed should update.
   - **Change:** the verifier runs from a new directory outside the checkout. The step that runs it has no token; a second step posts the comment. The inputs, the summary, and the comment are the same.
   - **Upgrade:** a workflow that pins the action to a commit or to a full version has to move the pin. Run the action in a job that runs no code of the pull request before it: `docs/github-action.md` says why.
