@@ -4,6 +4,9 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a release is built and published in separate jobs.** Only the two jobs that publish can ask for the token that npm and PyPI trust, and they install none of the repository's dependencies. A tag on a commit that is not on main fails before anything is built. The npm job runs in the environment `npm`, so a release can wait for a reviewer. The MCP Registry workflow checks the SHA-256 of the publisher it downloads.
+- **The log image no longer contains `npm` and `npx`.** The log never runs them, and their own packages have open advisories. An image that you build on top of it needs its own copy to install packages. The gateway image keeps them, because an upstream MCP server may start with `npx`.
+
 - **Security: a web page can no longer reach the sidecar or the memory review pages.** A page open in a browser on the same machine could send a request to `agent-custody serve`, and the sidecar signed and logged a receipt for a call that no agent made. Its fields were marked `claimed`. By DNS rebinding, a site could also read the receipts that `agent-custody-memory review` shows, if it found the port.
   - **Change:** the sidecar answers `403` to a request with an `Origin`, or with a `Sec-Fetch-Site` other than `none`. It reads at most 16 MB of a body.
   - **Change for an operator:** on a loopback address, both servers answer only to `127.0.0.1`, `localhost`, and `[::1]` with their port. Give any other name that clients use with the new `--allow-host`, for example `host.docker.internal:8788` for an agent in a container, or the name that a proxy on the same machine passes on.

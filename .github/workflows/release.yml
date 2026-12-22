@@ -10,15 +10,19 @@ on:
   push:
     tags: ["v*"]
 
+# Only the two publishing jobs may ask for an OIDC token. The jobs that install and run the lockfile's packages may not.
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: the tagged commit must be on main
+        run: .github/scripts/require-on-main.sh
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.2
@@ -43,7 +47,7 @@ jobs:
           static: true
       - run: bun run test
 
-  npm:
+  build:
     needs: check
     if: vars.PUBLISH_FROM_CI == 'true'
     runs-on: ubuntu-latest
@@ -55,30 +59,66 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
-      # trusted publishing needs npm 11.5.1 or later; the version is pinned like every action in this file
-      - run: npm install -g npm@11.21.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: bun install --frozen-lockfile
       # one after the other: state imports receipts from its dist, and a parallel build can reach it first
       - run: bun run --filter @agent-custody/receipts build
       - run: bun run --filter @agent-custody/state build
       - name: pack with bun so workspace versions are rewritten
         run: |
-          (cd packages/receipts && bun pm pack)
-          (cd packages/state && bun pm pack)
-      - run: npm publish packages/receipts/agent-custody-receipts-*.tgz --access public --provenance
-      - run: npm publish packages/state/agent-custody-state-*.tgz --access public --provenance
+          (cd packages/receipts && bun pm pack --destination "$RUNNER_TEMP/npm")
+          (cd packages/state && bun pm pack --destination "$RUNNER_TEMP/npm")
+      - run: uv build --out-dir "$RUNNER_TEMP/pypi"
+        working-directory: packages/python
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pypi
+          path: |
+            ${{ runner.temp }}/pypi/*.whl
+            ${{ runner.temp }}/pypi/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # The two jobs below hold the token that the registries trust. They install none of the repository's dependencies and
+  # run none of its code: they only publish what the build job packed.
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # trusted publishing needs npm 11.5.1 or later; the version is pinned like every action in this file
+      - run: npm install -g npm@11.21.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm
+          path: dist
+      - run: npm publish ./dist/agent-custody-receipts-*.tgz --access public --provenance
+      - run: npm publish ./dist/agent-custody-state-*.tgz --access public --provenance
 
   pypi:
-    needs: check
-    if: vars.PUBLISH_FROM_CI == 'true'
+    needs: build
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv build
-        working-directory: packages/python
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pypi
+          path: dist
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
-          packages-dir: packages/python/dist
+          packages-dir: dist
