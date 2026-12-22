@@ -215,7 +215,7 @@ Register the hook command in `.claude/settings.json`. The same command handles a
 {
   "hooks": {
     "PreToolUse": [
-      { "matcher": "mcp__.*|Bash|Write|Edit", "hooks": [{ "type": "command", "command": "node /abs/path/agent-custody/packages/receipts/src/cli.ts hook --config /abs/path/sdk.json" }] }
+      { "matcher": "mcp__.*|Bash|Monitor|PowerShell|Write|Edit", "hooks": [{ "type": "command", "command": "node /abs/path/agent-custody/packages/receipts/src/cli.ts hook --config /abs/path/sdk.json" }] }
     ],
     "PostToolUse": [
       { "hooks": [{ "type": "command", "command": "node /abs/path/agent-custody/packages/receipts/src/cli.ts hook --config /abs/path/sdk.json" }] }
