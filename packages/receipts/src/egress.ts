@@ -375,6 +375,8 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
   });
 
   async function handleConnect(req: IncomingMessage, client: Duplex, head: Buffer): Promise<void> {
+    // before any answer: a client that resets its connection makes the write fail, and an error that nothing handles ends the witness
+    client.on("error", () => undefined);
     if (closing || inFlight >= cfg.maxInFlight) {
       answerSocket(client, 503, "Service Unavailable", { "retry-after": "1" }, { error: `the witness is handling ${cfg.maxInFlight} connections; this one was not decided, relayed, or receipted. Retry` });
       return;
@@ -393,7 +395,6 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
   }
 
   async function tunnel(req: IncomingMessage, client: Duplex, head: Buffer, target: { host: string; port: number }): Promise<void> {
-    client.on("error", () => undefined);
     const d = decide(req, "connect", target.host, target.port);
     if (!d.forward) {
       const r = await record(d, { status: "denied", reason: d.refusal!.reason, provenance: "observed" });
@@ -555,7 +556,14 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
         else settle({ ok: false, error: e.message });
       });
       up.on("response", (answer) => {
-        status = answer.statusCode ?? 502;
+        const answered = answer.statusCode ?? 0;
+        // Node reads a status that it cannot write, and writeHead would throw here, where nothing catches it
+        if (answered < 200 || answered > 599) {
+          answer.on("error", () => undefined);
+          up.destroy();
+          return settle({ ok: false, error: `it answered with the status ${answered}, which is not a final HTTP status` });
+        }
+        status = answered;
         const back: Record<string, string | string[]> = {};
         for (const [name, value] of Object.entries(answer.headers)) if (value !== undefined && !HOP_BY_HOP.has(name)) back[name] = value;
         res.writeHead(status, { ...back, [RECEIPT_HEADER]: d.receiptId });

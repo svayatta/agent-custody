@@ -8,6 +8,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
   - **Change:** the verifier runs from a new directory outside the checkout. The step that runs it has no token; a second step posts the comment. The inputs, the summary, and the comment are the same.
   - **Upgrade:** a workflow that pins the action to a commit or to a full version has to move the pin. Run the action in a job that runs no code of the pull request before it: `docs/github-action.md` says why.
   - Tests: `test/action.test.ts` (where the verifier starts, and which step has the token), and the `action` workflow runs the action in a checkout with each kind of file, and the run must fail.
+- **Security: one connection could end the egress witness.** Two things ended the process, and with it every open tunnel: a client that reset its connection while the witness refused its `CONNECT`, and a plain-HTTP destination that answered with a status that is not an HTTP status. The witness failed closed, so no agent got out while it was down, but calls in progress had no closing receipt.
+  - **Change:** the witness handles an error on the agent's socket from the start, before any answer. A destination whose status is not from 200 to 599 is receipted as an `error`, and the agent gets `504`.
+  - Tests: `test/egress.test.ts` (the handler on each way that a `CONNECT` is refused, connections that reset, and the two kinds of status).
+- **Security: a request with crafted signature headers could keep a door with `webBotAuth` busy for seconds.** The door read a header again for each part of it that a signature covered, before it looked at the signature, and it answered nobody else while it did. A door without `webBotAuth` in its config is not affected. The middleware and the Cloudflare Worker use the same code.
+  - **Change:** each header is read once for a request, and the cost follows the size of the headers. No signature that was accepted is refused now, and none that was refused is accepted.
+  - Tests: `test/web-bot-auth.test.ts` (one read for each header, a time limit on the worst request that fits in Node's header limit, and the order of repeated parameters).
 
 ## 0.21.2 — 2026-12-20
 
