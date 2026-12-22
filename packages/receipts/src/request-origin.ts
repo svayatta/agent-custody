@@ -1,7 +1,7 @@
-// Who may talk to a front of the gateway from a browser, and under which names. A page on any site can send a request to
+// Who may talk to a local server from a browser, and under which names. A page on any site can send a request to
 // a port on the reader's machine or network, and DNS rebinding can make the page's own name lead there. So a request
-// with an Origin that is not listed is refused, and so is one whose Host is not a name of the gateway. The MCP front
-// (gateway-http.ts) and the A2A front (a2a.ts) use the same checks.
+// with an Origin that is not listed is refused, and so is one whose Host is not a name of the gateway. The two
+// fronts of the gateway (gateway-http.ts, a2a.ts), the sidecar, and the memory package's review pages use these checks.
 import { inRange } from "./addresses.ts";
 import { normalizeAuthority } from "./web-bot-auth.ts";
 
@@ -27,7 +27,21 @@ export interface OriginChecks {
   listening(address: string, port: number): void;
 }
 
-export function originChecks(opts: OriginOptions): OriginChecks {
+/** the server's name, and where its operator lists a host, for the text of a refusal */
+export interface OriginNames {
+  server: string;
+  hosts: string;
+}
+
+const GATEWAY: OriginNames = { server: "gateway", hosts: "allowedHosts in the gateway config" };
+
+/** the values of `--allow-host`, each checked to be a name or an address with an optional port */
+export function hostNames(values: string[] | undefined): string[] {
+  for (const h of values ?? []) if (!/^(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:\d+)?$/i.test(h) || !URL.canParse(`http://${h}`)) throw new Error(`--allow-host takes a name or an address, with a port if clients send one, got "${h}"`);
+  return values ?? [];
+}
+
+export function originChecks(opts: OriginOptions, names: OriginNames = GATEWAY): OriginChecks {
   const origins = new Set((opts.allowedOrigins ?? []).map((o) => new URL(o).origin));
   // undefined while the Host is not checked; set once the bound address is known
   let hosts: Set<string> | undefined;
@@ -37,8 +51,8 @@ export function originChecks(opts: OriginOptions): OriginChecks {
     return URL.canParse(o) && new URL(o).origin === o && origins.has(o);
   };
   return {
-    originRefusal: (origin) => (origin !== undefined && !originAllowed(origin) ? `the origin ${origin} may not use this gateway: a browser client's origin must be in allowedOrigins in the gateway config` : null),
-    hostRefusal: (name) => (hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config` : null),
+    originRefusal: (origin) => (origin !== undefined && !originAllowed(origin) ? `the origin ${origin} may not use this ${names.server}: a browser client's origin must be in allowedOrigins in the gateway config` : null),
+    hostRefusal: (name) => (hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this ${names.server}: a name that clients use must be in ${names.hosts}` : null),
     listening(address, port) {
       // on any other bind a container or a proxy reaches the gateway under names it cannot know, so only allowedHosts is checked there
       const loopback = inRange(address, "127.0.0.0/8") || inRange(address, "::1");

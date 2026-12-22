@@ -17,7 +17,9 @@ permissions:
   id-token: write
 
 env:
+  # to change the version, take the checksum from registry_<version>_checksums.txt of that release
   MCP_PUBLISHER_VERSION: v1.8.1
+  MCP_PUBLISHER_SHA256: a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc
 
 jobs:
   publish:
@@ -33,7 +35,9 @@ jobs:
         run: .github/scripts/wait-for-npm.sh "$(jq -r .version packages/receipts/server.json)"
       - name: Install mcp-publisher
         run: |
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
+          echo "$MCP_PUBLISHER_SHA256  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" mcp-publisher
           ./mcp-publisher --help > /dev/null
       - name: Log in with GitHub OIDC
         run: ./mcp-publisher login github-oidc

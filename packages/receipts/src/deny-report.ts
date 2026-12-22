@@ -7,6 +7,7 @@ import { loadPrivateKey, loadPublicKey } from "./crypto.ts";
 import { policyDigest, policyReasons, policyRules } from "./policy.ts";
 import type { ReceiptBundle } from "./receipt.ts";
 import { verifyBundle } from "./verify.ts";
+import { oneLine } from "./one-line.ts";
 
 export interface DeniedCall {
   receiptId: string;
@@ -123,7 +124,7 @@ export function formatDenyReport(r: DenyReport): string {
   };
   if (!r.verified && !r.unverified.length) {
     lines.push(`No receipts in ${r.receiptsDir} yet.`, "Start a Claude Code session with the hooks registered, then run this report again.");
-    return lines.join("\n");
+    return lines.map(oneLine).join("\n");
   }
   lines.push(`would have denied ${plural(r.wouldDeny.length, "call")}${r.wouldDeny.length ? " (the policy recorded each one and blocked nothing)" : ""}`);
   list(r.wouldDeny);
@@ -140,5 +141,5 @@ export function formatDenyReport(r: DenyReport): string {
   lines.push(r.observe
     ? `To enforce this policy, remove the "mode": "observe" line from ${r.configFile}. A denied call is then blocked before it runs.`
     : `The config ${r.configFile} has no "mode": "observe" line, so the policy already blocks a denied call.`);
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { ruleTexts, targetOf } from "./deny-report.ts";
 import { evaluate, policyDigest, policyParseErrors, policyReasons, policyRules } from "./policy.ts";
+import { oneLine } from "./one-line.ts";
 
 export interface AuditedCall {
   session: string;
@@ -167,5 +168,5 @@ export function formatSessionAudit(a: SessionAudit, opts: { counts?: boolean } =
   }
   if (a.unreadable) lines.push(`${plural(a.unreadable, "transcript line")} could not be read.`);
   lines.push("", PREVIEW);
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

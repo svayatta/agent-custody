@@ -1373,11 +1373,15 @@ export async function auditExtends(older: Envelope, newer: Envelope, proof: stri
   return { ok: checks.every((c) => c.ok), checks };
 }
 
+// a copy of packages/receipts/src/one-line.ts: this file imports nothing
+/** Shows each control character, a line break and a bidirectional control too, as an escape, so that a value cannot start a line of its own or change the order of the text around it. */
+const oneLine = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
 /** The human-readable report, the same shape the CLI prints. */
 export function formatReport(r: Result): string {
   const lines = r.checks.map((c) => `${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`);
   lines.push("", r.ok ? "RESULT: VERIFIED" : "RESULT: NOT VERIFIED");
-  if (!r.statement) return lines.join("\n");
+  if (!r.statement) return lines.map(oneLine).join("\n");
   const p = r.statement.predicate;
   lines.push("", `ISSUER: ${p.issuer.kind}${p.issuer.framework ? ` (${p.issuer.framework})` : ""}${p.issuer.strict ? ", strict mode" : ""}, ${r.issuerNote}`, "", "field           provenance  value");
   const row = (f: string, prov: string, v: unknown) => lines.push(`${f.padEnd(15)} ${prov.padEnd(11)} ${typeof v === "string" ? v : JSON.stringify(v)}`);
@@ -1425,5 +1429,5 @@ export function formatReport(r: Result): string {
       row(`result.${k}`, f.provenance, `${JSON.stringify(f.value)}${note}`);
     }
   }
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

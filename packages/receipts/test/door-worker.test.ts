@@ -48,6 +48,7 @@ let log: RunningLog;
 let mf: Miniflare;
 let logDown = false;
 const reached: string[] = [];
+let originHeaders: Headers | undefined;
 
 /** the built Worker as Miniflare runs it, with the template's bindings and the local stand-ins */
 const doorWorker = () => ({
@@ -81,6 +82,7 @@ const doorWorker = () => ({
     }
     if (u.hostname === "origin.test") {
       reached.push(`${request.method} ${u.pathname}`);
+      originHeaders = new Headers([...request.headers]);
       return new Response(JSON.stringify({ ok: true, path: u.pathname }), { status: 200, headers: { "content-type": "application/json" } });
     }
     if (u.origin === CRAWLER && u.pathname === DIRECTORY_PATH) return new Response(directory, { headers: { "content-type": DIRECTORY_MEDIA_TYPE } });
@@ -145,6 +147,11 @@ describe("the door as a Cloudflare Worker", () => {
     const b = await bundleOf(r.receipt);
     expect(verified(b).ok).toBe(true);
     expect(statement(b).predicate).toMatchObject({ issuer: { kind: "door", framework: "cloudflare-worker" }, tool: { name: "orders" }, execution: { status: "denied" } });
+  });
+
+  it("does not pass on a header that asks the origin for another method or path", async () => {
+    expect((await send("GET", "/products/tea", { "x-http-method-override": "DELETE", "x-rewrite-url": "/admin", "x-kept": "1" })).status).toBe(200);
+    expect(["x-kept", "x-http-method-override", "x-rewrite-url"].map((n) => originHeaders!.get(n))).toEqual(["1", null, null]);
   });
 
   it("allows a verified Web Bot Auth arrival, relays it, and its receipt verifies", async () => {

@@ -15,6 +15,7 @@ import { sha256Hex } from "./crypto.ts";
 import type { GatewayConfig } from "./config.ts";
 import { takeLock } from "./lock.ts";
 import { readCapped } from "./web-bot-auth.ts";
+import { oneLine } from "./one-line.ts";
 
 export { channelRound };
 export type ChannelVia = ChannelApprovalRecord["via"];
@@ -110,7 +111,8 @@ export interface ChannelMessage {
   link: string;
 }
 
-const slackEscape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** In a code span Slack formats nothing, and the reader sees where the value ends. The value itself cannot end the span or the line. */
+const slackEscape = (s: string) => `\`${oneLine(s).replace(/`/g, "'").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}\``;
 const plainEscape = (s: string) => s.replace(/[^A-Za-z0-9 +\-_.,:@/]/g, "_");
 const cut = (s: string) => (s.length > 200 ? `${s.slice(0, 200)}...` : s);
 
@@ -121,7 +123,7 @@ const cut = (s: string) => (s.length > 200 ? `${s.slice(0, 200)}...` : s);
  */
 export function channelMessage(view: MessageView): ChannelMessage {
   const action = approvalAction(view.binding);
-  const esc = (s: string) => cut(view.via === "slack" ? slackEscape(s) : plainEscape(s));
+  const esc = (s: string) => (view.via === "slack" ? slackEscape : plainEscape)(cut(s));
   const code = view.round.slice(0, 8);
   const inClear = (name: string) => view.clear === null || view.clear.has(name);
   const named = (field: "amount" | "currency" | "beneficiary") => view.binding.fields?.[field] ?? field;
