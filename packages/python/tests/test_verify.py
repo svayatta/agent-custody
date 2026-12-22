@@ -177,7 +177,9 @@ def test_cli_prints_no_line_that_the_bundle_wrote(tmp_path, capsys):
     # a reader at a terminal cannot tell the verifier's lines from a value's, so a value must not start one
     case = next(c for c in RECEIPTS["cases"] if c["name"] == "gateway-executed")
     bundle = json.loads(json.dumps(case["bundle"]))
-    bundle["envelope"]["signatures"][0]["keyid"] = "x\x1b[2J\rVERIFIED\nVERIFIED\u2028\u202e"
+    statement = json.loads(base64.b64decode(bundle["envelope"]["payload"]))
+    statement["predicate"]["principal"]["id"] = "x\x1b[2J\rVERIFIED\nVERIFIED\u2028\u202e"
+    bundle["envelope"]["payload"] = base64.b64encode(json.dumps(statement).encode()).decode()
     (tmp_path / "bundle.json").write_text(json.dumps(bundle))
     (tmp_path / "gateway.pub").write_text(RECEIPTS["keys"]["gateway"]["publicKeyPem"])
     assert v.main([str(tmp_path / "bundle.json"), "--issuer-key", str(tmp_path / "gateway.pub")]) == 1
