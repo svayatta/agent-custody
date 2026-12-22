@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: the portal trusts an account less until its address is verified.**
+  - **Change:** the setup sheet and the founder's note go out only after the address is verified. Before that, the only mail to an address is the verification or reset link, without any text from the person who registered.
+  - **Change:** a password reset that proves an address for the first time also turns off two-step sign-in and revokes the API keys of a tenant that has no other member. The page and an email say so.
+  - An invite counts only while its sender's role may give the invited role, so it ends when the sender is demoted. The Members page marks an invite that is no longer valid.
+  - Tests: `test/portal.test.ts`, `test/portal-hardening.test.ts`.
+
 - **Security: the policy decides on what is sent to an A2A agent or a REST API.** In two places an agent with a grant for a tool could show the policy one value and send another. The receipt had both.
   - **A2A:** a `<prefix>.send` call can carry `text` and a full `message`, and the remote agent gets the message. The gateway now reads `text`, `taskId`, and `contextId` from the message before the policy decides, and denies a call that gives another value or a message without parts. `context.args.otherParts` is new: the number of parts that hold more than text. A policy that decides on the text of a task should also refuse those, `!(context.args has otherParts)`.
   - **REST:** with `body: "form"`, an argument name that holds `[` or `]` is refused, because the API reads it as a nested value. An argument that has the name of a query value in the tool's `path` is refused too, unless `query` lists that name.
