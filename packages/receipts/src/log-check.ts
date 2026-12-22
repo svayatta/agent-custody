@@ -240,9 +240,10 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
                   : null;
         add(tenant, "witness has countersigned", wrong === null, wrong ?? `at size ${wHead!.treeSize}`);
         // Behind, the witness must sign the new checkpoint within maxLag. On a log that always grows the newest checkpoint
-        // is always new, so the head that the witness did sign must not be old either.
+        // is always new, so the head that the witness did sign must not be old either. As for the checkpoint above, a
+        // signed time that is not a time, or is far ahead of this clock, is late.
         const wAge = wHead ? now() - Date.parse(wHead.timestamp) : NaN;
-        const late = wAge > (o.maxWitnessLagMs ?? 24 * 3_600_000);
+        const late = !(wAge >= -MAX_SKEW_MS && wAge <= (o.maxWitnessLagMs ?? 24 * 3_600_000));
         add(tenant, "witness keeps up with the checkpoints", wrong === null && (wHead!.treeSize >= cp.treeSize || (within(maxLag) && !late)), `witness at ${wHead?.treeSize ?? "no signed size"}, checkpoint at ${cp.treeSize}${late ? `; the witness's head was signed ${wHead!.timestamp}` : ""}${future}`);
         // The witness keeps the evidence of a rewrite only if somebody compares: the log must prove that its head extends
         // the head the witness signed, also when the witness has not run since.
