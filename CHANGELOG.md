@@ -9,6 +9,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
   - **Change for an operator:** a request whose `Content-Type` is not JSON gets `415`. On a loopback bind, a name other than `127.0.0.1`, `localhost`, and `[::1]` must be in `allowedHosts`, for example the public name that a reverse proxy on the same machine passes on. A page's origin must be in `allowedOrigins`.
   - **API:** `serveA2a` takes `allowedOrigins` and `allowedHosts`.
   - Tests: `test/a2a.test.ts` (a page's requests, listed names, the order of the checks, each limit, and a split character).
+- **Security: one connection could end the egress witness.** Two things ended the process, and with it every open tunnel: a client that reset its connection while the witness refused its `CONNECT`, and a plain-HTTP destination that answered with a status that is not an HTTP status. The witness failed closed, so no agent got out while it was down, but calls in progress had no closing receipt.
+  - **Change:** the witness handles an error on the agent's socket from the start, before any answer. A destination whose status is not from 200 to 599 is receipted as an `error`, and the agent gets `504`.
+  - Tests: `test/egress.test.ts` (the handler on each way that a `CONNECT` is refused, connections that reset, and the two kinds of status).
+- **Security: a request with crafted signature headers could keep a door with `webBotAuth` busy for seconds.** The door read a header again for each part of it that a signature covered, before it looked at the signature, and it answered nobody else while it did. A door without `webBotAuth` in its config is not affected. The middleware and the Cloudflare Worker use the same code.
+  - **Change:** each header is read once for a request, and the cost follows the size of the headers. No signature that was accepted is refused now, and none that was refused is accepted.
+  - Tests: `test/web-bot-auth.test.ts` (one read for each header, a time limit on the worst request that fits in Node's header limit, and the order of repeated parameters).
 
 ## 0.21.2 — 2026-12-20
 
