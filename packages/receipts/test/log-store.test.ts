@@ -496,6 +496,36 @@ describe("PostgresTenancy plans, usage, and policies", () => {
     await expect(t.usage("2026-13")).rejects.toThrow(/month must be YYYY-MM/);
   });
 
+  // A free tenant can ask for its own usage at any time. If that read every tenant's rows, its cost would grow with the
+  // whole log, on the process that answers appends.
+  it("a tenant's own usage is read from its own rows only", async () => {
+    const t = new PostgresTenancy(db, { prefix: "own_" });
+    for (const id of ["small", "large"]) await t.addTenant(id);
+    await (await t.log("large")).append("theirs");
+    const month = new Date().toISOString().slice(0, 7);
+    expect((await t.usage(month, "small")).tenants).toEqual([expect.objectContaining({ id: "small", appends: 0, totalLeaves: 0 })]);
+    // the leaves are counted for that tenant, and not once for each tenant of the log
+    let asked: [string, unknown[]] | undefined;
+    const spy = new PostgresTenancy({ query: (text, values) => { if (text.includes("AS appends")) asked = [text, values ?? []]; return db.query(text, values); } }, { prefix: "own_" });
+    const counted = async (tenant?: string) => {
+      await spy.usage(month, tenant);
+      const [{ "QUERY PLAN": plan }] = (await db.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${asked![0]}`, asked![1])).rows as [{ "QUERY PLAN": unknown }];
+      const loops: number[] = [];
+      JSON.stringify(plan, (_k, node) => { if (node?.["Relation Name"] === "own_leaves") loops.push(node["Actual Loops"]); return node; });
+      return loops;
+    };
+    expect(await counted()).toEqual([2, 2]);
+    expect(await counted("small")).toEqual([1, 1]);
+  });
+
+  // Anyone can ask for any id. An id that names no tenant must leave nothing behind in the process.
+  it("keeps no unknown tenant id in memory", async () => {
+    const t = new PostgresTenancy(db, { prefix: "own_" });
+    for (let i = 0; i < 50; i++) expect(await t.tenant(`nobody-${i}`)).toBeNull();
+    expect(await t.tenant("small")).not.toBeNull();
+    expect([...(t as unknown as { tenantCache: Map<string, unknown> }).tenantCache.keys()]).toEqual(["small"]);
+  });
+
   it("publishes policies, refuses the same text twice, and removes them", async () => {
     const t = new PostgresTenancy(db, { prefix: "pol_" });
     await t.addTenant("acme");

@@ -1681,8 +1681,7 @@ document.getElementById("f").onsubmit = async (e) => {
         for (let i = 5; i >= 0; i--) {
           const d = new Date();
           const month = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1)).toISOString().slice(0, 7);
-          const u = await o.tenancy.usage(month);
-          months.push({ month, appends: u.tenants.find((t) => t.id === tenantId)?.appends ?? 0 });
+          months.push({ month, appends: (await o.tenancy.usage(month, tenantId)).tenants[0]?.appends ?? 0 });
         }
         const keys = await keyList(tenantId);
         const audit = await o.tenancy.audit({ tenant: tenantId, limit: 50 });
