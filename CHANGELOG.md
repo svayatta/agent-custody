@@ -4,6 +4,11 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: files in a pull request could replace the verifier that the GitHub Action runs.** The action started the verifier with `npx` in the checkout, and npm reads its settings and installed packages from there. The author of a pull request could make the check pass without the verifier, and the program that ran in its place had the job's token. A repository that lets a pull request merge because this check passed should update.
+  - **Change:** the verifier runs from a new directory outside the checkout. The step that runs it has no token; a second step posts the comment. The inputs, the summary, and the comment are the same.
+  - **Upgrade:** a workflow that pins the action to a commit or to a full version has to move the pin. Run the action in a job that runs no code of the pull request before it: `docs/github-action.md` says why.
+  - Tests: the `action` workflow runs the action in a checkout with each kind of file, and the run must fail.
+
 ## 0.21.2 — 2026-12-20
 
 - **Deploy: the portal starts on a first install of the hosted log, and a deploy no longer fails on a host without a portal.** `deploy/.env.example` leaves `PORTAL_SECRET` empty, and the install in `deploy/README.md` did not set it. The portal does not start without a secret of at least 32 characters, so on a host installed as the README says, it restarted for ever. `deploy/upgrade.sh` waited for a healthy portal, so every deploy on such a host waited two minutes, went back to the old version, waited again, and failed after about four and a half minutes. The install now makes the secret with `openssl rand -hex 32`. `upgrade.sh` now waits for the portal only when `.env` sets `PORTAL_SECRET`, and says so when it does not. A host with a portal sees no change, in a deploy or in a rollback. `deploy/test-upgrade.sh` now runs the README's install lines and deploys on that host.

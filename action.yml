@@ -36,7 +36,12 @@ runs:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: 22
-    - name: Verify the receipts and report the result
+        # else a package.json in the checkout turns npm's cache on
+        package-manager-cache: false
+    # The checkout belongs to the author of the pull request, and npm reads the directory that it runs in: a .npmrc, a
+    # package.json, node_modules. So the verifier runs from a new directory, and this step has no token.
+    - name: Verify the receipts
+      id: verify
       shell: bash
       env:
         INPUT_PATH: ${{ inputs.path }}
@@ -45,24 +50,27 @@ runs:
         INPUT_LOG_URL: ${{ inputs.log-url }}
         INPUT_LOG_ID: ${{ inputs.log-id }}
         INPUT_VERSION: ${{ inputs.version }}
-        GH_TOKEN: ${{ inputs.github-token }}
-        COMMENT_AUTHOR: ${{ inputs.comment-author }}
-        REPO: ${{ github.repository }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
         set -uo pipefail
         marker='<!-- agent-custody -->'
         summary="$RUNNER_TEMP/agent-custody-summary.md"
 
-        args=(verify --markdown "$INPUT_PATH")
+        # a path in the inputs starts at the workspace, which is not the directory that the verifier runs in
+        absolute() { case "$1" in /* | [A-Za-z]:*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
+
+        args=(verify --markdown "$(absolute "$INPUT_PATH")")
         while IFS= read -r key; do
-          if [ -n "$key" ]; then args+=(--issuer-key "$key"); fi
+          if [ -n "$key" ]; then args+=(--issuer-key "$(absolute "$key")"); fi
         done <<< "$INPUT_ISSUER_KEY"
         while IFS= read -r key; do
-          if [ -n "$key" ]; then args+=(--principal-key "$key"); fi
+          if [ -n "$key" ]; then args+=(--principal-key "$(absolute "$key")"); fi
         done <<< "$INPUT_PRINCIPAL_KEY"
         if [ -n "$INPUT_LOG_URL" ]; then args+=(--log-url "$INPUT_LOG_URL"); fi
         if [ -n "$INPUT_LOG_ID" ]; then args+=(--log-id "$INPUT_LOG_ID"); fi
+
+        clean=$(mktemp -d "$RUNNER_TEMP/agent-custody.XXXXXX") && cd "$clean" || exit 1
+        # npm looks in the parent directories for a package, unless this one has a package.json
+        printf '{ "private": true }\n' > package.json
 
         status=0
         npx --yes "@agent-custody/receipts@${INPUT_VERSION}" "${args[@]}" > "$summary" || status=$?
@@ -72,6 +80,20 @@ runs:
         fi
 
         cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+
+    - name: Report the result
+      shell: bash
+      env:
+        STATUS: ${{ steps.verify.outputs.status }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        COMMENT_AUTHOR: ${{ inputs.comment-author }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -uo pipefail
+        marker='<!-- agent-custody -->'
+        summary="$RUNNER_TEMP/agent-custody-summary.md"
 
         if [ -n "$PR_NUMBER" ] && [ -z "$GH_TOKEN" ]; then
           echo "No github-token was given. The result is in the job summary only."
@@ -91,4 +113,4 @@ runs:
           fi
         fi
 
-        exit "$status"
+        exit "${STATUS:-1}"

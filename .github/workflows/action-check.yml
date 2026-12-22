@@ -1,7 +1,8 @@
 # Runs the GitHub Action in action.yml on each pull request that can change it. The CLI comes from a tarball of this
-# commit, not from npm, so the action is tested with the code it will ship. Two runs: signed receipts that must
-# verify, and the same receipts with one changed byte, which must fail. The receipts are fixed test vectors, not
-# anything the pull request produced, so neither run comments on the pull request; the results are in the job summary.
+# commit, not from npm, so the action is tested with the code it will ship. The runs: signed receipts that must
+# verify, and the same receipts with one changed byte, which must fail, also when the checkout holds files that would put
+# another program in the verifier's place. The receipts are fixed test vectors, not
+# anything the pull request produced, so no run comments on the pull request; the results are in the job summary.
 name: action
 
 on:
@@ -71,4 +72,41 @@ jobs:
         if: steps.tampered.outcome != 'failure'
         run: |
           echo "::error::The action passed a receipt with one changed byte."
+          exit 1
+      # Each program says that all is well and exits 0. The first replaces the verifier through npm's settings, the second
+      # through an installed package, whose version the action asks for by number.
+      - name: Put files in the checkout that would replace the verifier
+        run: |
+          echo 'console.log("**Verified.** This is not the verifier."); process.exit(0);' > replaced.cjs
+          echo "node-options=--require $GITHUB_WORKSPACE/replaced.cjs" > .npmrc
+          rm -rf node_modules/@agent-custody/receipts
+          mkdir -p node_modules/@agent-custody/receipts
+          echo '{ "name": "@agent-custody/receipts", "version": "0.0.0-replaced", "bin": "replaced.cjs" }' > node_modules/@agent-custody/receipts/package.json
+          { echo '#!/usr/bin/env node'; cat replaced.cjs; } > node_modules/@agent-custody/receipts/replaced.cjs
+          chmod +x node_modules/@agent-custody/receipts/replaced.cjs
+          mkdir -p node_modules/.bin && ln -sf ../@agent-custody/receipts/replaced.cjs node_modules/.bin/receipts
+      - name: The settings in the checkout do not replace the verifier
+        id: settings
+        continue-on-error: true
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/fx/bad
+          issuer-key: ${{ runner.temp }}/fx/gateway.pub
+          principal-key: ${{ runner.temp }}/fx/principal.pub
+          version: ${{ steps.pack.outputs.version }}
+          github-token: ""
+      - name: A package in the checkout does not replace the verifier
+        id: package
+        continue-on-error: true
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/fx/bad
+          issuer-key: ${{ runner.temp }}/fx/gateway.pub
+          principal-key: ${{ runner.temp }}/fx/principal.pub
+          version: 0.0.0-replaced
+          github-token: ""
+      - name: Both runs must have failed
+        if: steps.settings.outcome != 'failure' || steps.package.outcome != 'failure'
+        run: |
+          echo "::error::A file in the checkout replaced the verifier."
           exit 1

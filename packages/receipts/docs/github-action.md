@@ -72,6 +72,8 @@ A `verified` row proves that the issuer key you gave signed the receipt, that th
 
 Keep the key files out of reach of the pull request. With the `pull_request` event, the workflow checks out the merge of the pull request. An author who changes `.custody/keys/agent.pub` in the same pull request can sign a receipt with a key of their own. Protect the key path with a code owner rule, or keep the key in a repository that the author cannot change.
 
+The action runs the verifier from a directory of its own, so npm settings and packages in the pull request do not reach it. It cannot protect itself from code that ran before it in the same job. Run it in a job that only checks out the pull request, and does not install, build, or test it.
+
 ## How receipts get into the pull request
 
 Receipts stay on the machine of the developer, in the `receiptsDir` of the gateway or the SDK. The action reads a directory in the checkout, so the receipts you want reviewed must be in the branch. The `export` command puts them there.
