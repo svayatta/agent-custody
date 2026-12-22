@@ -263,112 +263,133 @@ function acd_refuse( $status, array $head, $message, $stored = true ) {
 	);
 }
 
-add_action(
-	'init',
-	function () {
-		global $pagenow;
-		$method  = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( (string) $_SERVER['REQUEST_METHOD'] ) : 'GET';
-		$headers = acd_request_headers();
-		// A request that reads is not decided. The REST API runs a GET as another method when the request asks for it.
-		// phpcs:ignore WordPress.Security.NonceVerification -- the door reads what the request is; it changes nothing itself.
-		if ( in_array( $method, array( 'GET', 'HEAD', 'OPTIONS' ), true ) && ! isset( $_GET['_method'] ) && ! isset( $headers['x-http-method-override'] ) ) {
-			return;
+/**
+ * Decides a request to a protected form before WordPress acts on it. It runs on `init`, from the script and the path.
+ * It runs again on `parse_request`, when WordPress has found the REST route, and decides a request that `init` let by:
+ * then the route is the one that WordPress will run, whatever path led to it.
+ */
+function acd_decide_request( $wp = null ) {
+	global $pagenow;
+	static $decided = false;
+	if ( ! $wp instanceof WP ) {
+		$decided = false;
+	} elseif ( $decided ) {
+		return;
+	}
+	$method  = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( (string) $_SERVER['REQUEST_METHOD'] ) : 'GET';
+	$headers = acd_request_headers();
+	// A request that reads is not decided. The REST API runs a GET as another method when the request asks for it.
+	// phpcs:ignore WordPress.Security.NonceVerification -- the door reads what the request is; it changes nothing itself.
+	if ( in_array( $method, array( 'GET', 'HEAD', 'OPTIONS' ), true ) && ! isset( $_GET['_method'] ) && ! isset( $headers['x-http-method-override'] ) ) {
+		return;
+	}
+	$s = acd_active();
+	if ( ! $s ) {
+		return;
+	}
+	// Not wp_parse_url: it reads the first segment of a path that starts with `//` as a host.
+	$path  = preg_replace( '/[?#].*$/s', '', isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '/' );
+	$paths = array( $path );
+	// phpcs:disable WordPress.Security.NonceVerification -- the door reads which form this is; it changes nothing itself.
+	if ( isset( $_REQUEST['rest_route'] ) && is_string( $_REQUEST['rest_route'] ) ) {
+		$paths[] = '/' . rest_get_url_prefix() . '/' . wp_unslash( $_REQUEST['rest_route'] );
+	}
+	if ( $wp instanceof WP && isset( $wp->query_vars['rest_route'] ) && is_string( $wp->query_vars['rest_route'] ) ) {
+		$paths[] = '/' . rest_get_url_prefix() . '/' . $wp->query_vars['rest_route'];
+	}
+	$action = isset( $_REQUEST['action'] ) && is_string( $_REQUEST['action'] ) ? $_REQUEST['action'] : '';
+	// phpcs:enable
+	// $pagenow is WordPress's reading of the path. The web server names the script that it runs, and the two can differ.
+	$scripts = array( (string) $pagenow );
+	foreach ( array( 'SCRIPT_NAME', 'SCRIPT_FILENAME' ) as $name ) {
+		if ( isset( $_SERVER[ $name ] ) && is_string( $_SERVER[ $name ] ) ) {
+			$scripts[] = basename( $_SERVER[ $name ] );
 		}
-		$s = acd_active();
-		if ( ! $s ) {
-			return;
-		}
-		// Not wp_parse_url: it reads the first segment of a path that starts with `//` as a host.
-		$path  = preg_replace( '/[?#].*$/s', '', isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '/' );
-		$paths = array( $path );
-		// phpcs:disable WordPress.Security.NonceVerification -- the door reads which form this is; it changes nothing itself.
-		if ( isset( $_REQUEST['rest_route'] ) && is_string( $_REQUEST['rest_route'] ) ) {
-			$paths[] = '/' . rest_get_url_prefix() . '/' . wp_unslash( $_REQUEST['rest_route'] );
-		}
-		$action = isset( $_REQUEST['action'] ) && is_string( $_REQUEST['action'] ) ? $_REQUEST['action'] : '';
-		// phpcs:enable
-		$home  = (string) wp_parse_url( home_url(), PHP_URL_PATH );
-		$route = Agent_Custody_Door::route( (string) $pagenow, $action, $paths, (array) $s['protect'], acd_paths( $s ), $home, rest_get_url_prefix() );
-		if ( null === $route ) {
-			return;
-		}
-		$key       = get_option( ACD_KEY_OPTION );
-		$challenge = acd_challenge( $s );
-		$outcome   = null;
-		$remote    = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '';
-		if ( $challenge ) {
-			$field = Agent_Custody_Door::TOKEN_FIELD[ $challenge['provider'] ];
-			// phpcs:ignore WordPress.Security.NonceVerification -- the token is checked with the provider.
-			$token   = isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) ? wp_unslash( $_POST[ $field ] ) : ( isset( $headers[ Agent_Custody_Door::CHALLENGE_HEADER ] ) ? $headers[ Agent_Custody_Door::CHALLENGE_HEADER ] : '' );
-			$outcome = Agent_Custody_Door::check_challenge( $challenge, $token, acd_challenge_http( $remote ) );
-		}
-		$arrival = Agent_Custody_Door::arrival( $headers, $remote, $method, $path, $route, $outcome );
-		// The REST API takes the login cookie only with its nonce. Without the nonce, WordPress handles the request as a
-		// visitor's, so the door decides it as a visitor's.
-		$signed_in = is_user_logged_in();
-		if ( $signed_in && ( isset( $paths[1] ) || 0 === strpos( Agent_Custody_Door::normal_path( $path, $home ) . '/', '/' . rest_get_url_prefix() . '/' ) ) ) {
-			// phpcs:ignore WordPress.Security.NonceVerification -- this is the check.
-			$nonce     = isset( $headers['x-wp-nonce'] ) ? $headers['x-wp-nonce'] : ( isset( $_REQUEST['_wpnonce'] ) && is_string( $_REQUEST['_wpnonce'] ) ? wp_unslash( $_REQUEST['_wpnonce'] ) : '' );
-			$signed_in = (bool) wp_verify_nonce( $nonce, 'wp_rest' );
-		}
-		$d       = Agent_Custody_Door::decide( $key, $s['preset'], $arrival, $headers, $signed_in );
-		$head    = $d['head'];
-		$watch   = isset( $head['policy']['enforced'] );
-		$allowed = 'allow' === $head['policy']['decision'];
-		$room    = function () {
-			return acd_pending() < (int) apply_filters( 'agent_custody_door_max_pending', 500 );
-		};
+	}
+	$home  = (string) wp_parse_url( home_url(), PHP_URL_PATH );
+	$route = Agent_Custody_Door::route( $scripts, $action, $paths, (array) $s['protect'], acd_paths( $s ), $home, rest_get_url_prefix() );
+	if ( null === $route ) {
+		return;
+	}
+	$decided = true;
+	$key       = get_option( ACD_KEY_OPTION );
+	$challenge = acd_challenge( $s );
+	$outcome   = null;
+	$remote    = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+	if ( $challenge ) {
+		$field = Agent_Custody_Door::TOKEN_FIELD[ $challenge['provider'] ];
+		// phpcs:ignore WordPress.Security.NonceVerification -- the token is checked with the provider.
+		$token   = isset( $_POST[ $field ] ) && is_string( $_POST[ $field ] ) ? wp_unslash( $_POST[ $field ] ) : ( isset( $headers[ Agent_Custody_Door::CHALLENGE_HEADER ] ) ? $headers[ Agent_Custody_Door::CHALLENGE_HEADER ] : '' );
+		$outcome = Agent_Custody_Door::check_challenge( $challenge, $token, acd_challenge_http( $remote ) );
+	}
+	$arrival = Agent_Custody_Door::arrival( $headers, $remote, $method, $path, $route, $outcome );
+	// The REST API takes the login cookie only with its nonce. Without the nonce, WordPress handles the request as a
+	// visitor's, so the door decides it as a visitor's.
+	$signed_in = is_user_logged_in();
+	if ( $signed_in && ( isset( $paths[1] ) || 0 === strpos( Agent_Custody_Door::normal_path( $path, $home ) . '/', '/' . rest_get_url_prefix() . '/' ) ) ) {
+		// phpcs:ignore WordPress.Security.NonceVerification -- this is the check.
+		$nonce     = isset( $headers['x-wp-nonce'] ) ? $headers['x-wp-nonce'] : ( isset( $_REQUEST['_wpnonce'] ) && is_string( $_REQUEST['_wpnonce'] ) ? wp_unslash( $_REQUEST['_wpnonce'] ) : '' );
+		$signed_in = (bool) wp_verify_nonce( $nonce, 'wp_rest' );
+	}
+	$d       = Agent_Custody_Door::decide( $key, $s['preset'], $arrival, $headers, $signed_in );
+	$head    = $d['head'];
+	$watch   = isset( $head['policy']['enforced'] );
+	$allowed = 'allow' === $head['policy']['decision'];
+	$room    = function () {
+		return acd_pending() < (int) apply_filters( 'agent_custody_door_max_pending', 500 );
+	};
 
-		if ( ! $d['forward'] ) {
-			// A submission that the policy does not allow costs the sender nothing, so it makes no request to the log here: the
-			// timed flush sends its receipt. When the queue is full, the door still refuses, and it signs no receipt.
-			$stored = $room();
-			if ( $stored ) {
-				acd_record( $head, $d['denied'], null );
+	if ( ! $d['forward'] ) {
+		// A submission that the policy does not allow costs the sender nothing, so it makes no request to the log here: the
+		// timed flush sends its receipt. When the queue is full, the door still refuses, and it signs no receipt.
+		$stored = $room();
+		if ( $stored ) {
+			acd_record( $head, $d['denied'], null );
+		}
+		acd_refuse( 403, $head, $challenge ? __( 'This form needs the challenge. Go back, complete the challenge, and send the form again.', 'agent-custody-door' ) : __( 'This form does not accept this request.', 'agent-custody-door' ), $stored );
+	}
+
+	// The decision is in the log before WordPress acts on the request. If the log does not take it, the request stops here.
+	$authorization = null;
+	// In Watch, a submission that the policy does not allow goes on. It gets no authorization: see above.
+	try {
+		if ( $allowed ) {
+			$envelope      = Agent_Custody_Door::authorization( $head, $key );
+			$authorization = array( 'envelope' => $envelope ) + Agent_Custody_Door::append( $envelope, acd_log( $s ), 'acd_http' );
+			acd_store( $head['receiptId'], $head, 'authorized', $authorization );
+		}
+	} catch ( Exception $e ) {
+		if ( ! $watch ) {
+			$execution = array( 'status' => 'withheld', 'reason' => 'the log did not commit the authorization, so WordPress did not get the request: ' . $e->getMessage(), 'provenance' => 'observed' );
+			$envelope  = acd_record( $head, $execution, null );
+			register_shutdown_function( 'acd_finish', $head['receiptId'], $envelope, $s );
+			acd_refuse( 503, $head, __( 'The form could not be recorded, so it was not sent. Try again in a minute.', 'agent-custody-door' ) );
+		}
+		error_log( 'agent-custody door (watch): the log did not commit the authorization for receipt ' . $head['receiptId'] . ': ' . $e->getMessage() );
+	}
+	// In Watch, a submission that the policy does not allow gets no receipt while the queue is full, so its answer names none.
+	$stored = $allowed || $room();
+	if ( ! headers_sent() ) {
+		if ( $stored ) {
+			header( 'X-Agent-Custody-Receipt: ' . $head['receiptId'] );
+		}
+		header( 'X-Agent-Custody-Class: ' . $arrival['class'] );
+	}
+	register_shutdown_function(
+		function () use ( $head, $authorization, $s, $allowed, $stored ) {
+			if ( ! $stored ) {
+				return;
 			}
-			acd_refuse( 403, $head, $challenge ? __( 'This form needs the challenge. Go back, complete the challenge, and send the form again.', 'agent-custody-door' ) : __( 'This form does not accept this request.', 'agent-custody-door' ), $stored );
-		}
-
-		// The decision is in the log before WordPress acts on the request. If the log does not take it, the request stops here.
-		$authorization = null;
-		// In Watch, a submission that the policy does not allow goes on. It gets no authorization: see above.
-		try {
+			$envelope = acd_record( $head, Agent_Custody_Door::answered( http_response_code() ), $authorization );
 			if ( $allowed ) {
-				$envelope      = Agent_Custody_Door::authorization( $head, $key );
-				$authorization = array( 'envelope' => $envelope ) + Agent_Custody_Door::append( $envelope, acd_log( $s ), 'acd_http' );
-				acd_store( $head['receiptId'], $head, 'authorized', $authorization );
+				acd_finish( $head['receiptId'], $envelope, $s );
 			}
-		} catch ( Exception $e ) {
-			if ( ! $watch ) {
-				$execution = array( 'status' => 'withheld', 'reason' => 'the log did not commit the authorization, so WordPress did not get the request: ' . $e->getMessage(), 'provenance' => 'observed' );
-				$envelope  = acd_record( $head, $execution, null );
-				register_shutdown_function( 'acd_finish', $head['receiptId'], $envelope, $s );
-				acd_refuse( 503, $head, __( 'The form could not be recorded, so it was not sent. Try again in a minute.', 'agent-custody-door' ) );
-			}
-			error_log( 'agent-custody door (watch): the log did not commit the authorization for receipt ' . $head['receiptId'] . ': ' . $e->getMessage() );
 		}
-		// In Watch, a submission that the policy does not allow gets no receipt while the queue is full, so its answer names none.
-		$stored = $allowed || $room();
-		if ( ! headers_sent() ) {
-			if ( $stored ) {
-				header( 'X-Agent-Custody-Receipt: ' . $head['receiptId'] );
-			}
-			header( 'X-Agent-Custody-Class: ' . $arrival['class'] );
-		}
-		register_shutdown_function(
-			function () use ( $head, $authorization, $s, $allowed, $stored ) {
-				if ( ! $stored ) {
-					return;
-				}
-				$envelope = acd_record( $head, Agent_Custody_Door::answered( http_response_code() ), $authorization );
-				if ( $allowed ) {
-					acd_finish( $head['receiptId'], $envelope, $s );
-				}
-			}
-		);
-	},
-	1
-);
+	);
+}
+add_action( 'init', 'acd_decide_request', 1 );
+// Before WordPress serves the REST API, which it does on the same action at priority 10.
+add_action( 'parse_request', 'acd_decide_request', 1 );
 
 /**
  * HTTP for the challenge check of one address. The visitor waits for the provider, so the timeout is short. An address

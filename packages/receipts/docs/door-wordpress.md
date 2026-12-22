@@ -63,14 +63,14 @@ If step 5 fails and you cannot sign in, see "When the door locks you out".
 | form | the request | route in the receipt |
 | --- | --- | --- |
 | Comments | `POST /wp-comments-post.php`, a trackback (`/wp-trackback.php`), and the REST route that makes a comment (`/wp-json/wp/v2/comments`) | `comment` |
-| Login | `POST /wp-login.php`, with no `action` or with an `action` that WordPress does not know: WordPress signs in on each of them | `login` |
+| Login | `POST /wp-login.php`, with no `action` or with an `action` that WordPress has no page for: WordPress signs in on each of them | `login` |
 | Registration | `POST /wp-login.php?action=register`, and `/wp-signup.php` on a network | `register` |
 | Lost password | `POST /wp-login.php?action=lostpassword` | `lostpassword` |
 | More protected paths | a request to a path in the list, exact or with `/*` at the end | `form` |
 
 Each stock form has a checkbox. The plugin puts the challenge widget in each protected stock form. **More protected paths** is for the forms of other plugins, for example `/wp-json/contact-form-7/*`. With a path in the list, the plugin also puts the widget in each form on a page that posts to the site, so the token goes with the form's fields. A client that is not a browser sends the token in the `X-Agent-Custody-Challenge` header.
 
-The door decides each request that is not a `GET`, a `HEAD`, or an `OPTIONS`, and each request that asks the REST API for another method (`_method`, `X-HTTP-Method-Override`). A path in the list starts after the site's address: on a site at `https://example.com/blog/`, write `/wp-json/contact-form-7/*`. The door compares paths as WordPress and the web server read them, so these all match that entry: `//WP-JSON/Contact-Form-7/...`, `/index.php/wp-json/contact-form-7/...`, and `/?rest_route=/contact-form-7/...`. An exact entry also matches with a `/` at the end, and an entry for a script matches the script with a path after it. A REST route with a backslash or a line break at its end also matches, because WordPress also reaches the route with them.
+The door decides each request that is not a `GET`, a `HEAD`, or an `OPTIONS`, and each request that asks the REST API for another method (`_method`, `X-HTTP-Method-Override`). A path in the list starts after the site's address: on a site at `https://example.com/blog/`, write `/wp-json/contact-form-7/*`. The door brings each spelling of a path to one form before it compares it, so these all match that entry: `//WP-JSON/Contact-Form-7/...`, `/index.php/wp-json/contact-form-7/...`, and `/?rest_route=/contact-form-7/...`. An exact entry also matches with a `/` at the end, and an entry for a script matches the script with a path after it. A REST route with a backslash or a line break at its end also matches, because WordPress also reaches the route with them.
 
 ### XML-RPC, trackbacks, and REST batch requests
 
