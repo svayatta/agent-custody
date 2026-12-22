@@ -4,24 +4,22 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.21.4 — 2026-12-22
+
 - **Security: a receipt cannot call its own claims attested.** The issuer writes the provenance labels, and the verifiers printed most of them unchecked. All three now refuse a label that is stronger than its evidence: `attested` on anything but the principal, the delegation, a fact, the policy decision, or an agent beside a delegation; `observed` on an SDK receipt; and a label that the format does not have. They also refuse a `policy.errors` that is not a list. No released version wrote such a receipt, and every earlier conformance vector keeps its verdict. An issuer of your own that writes such labels must change them.
   - A verifier now says when an upstream's signature does not cover the result's `structuredContent`.
   - Ten vectors: `resigned-*-labelled-attested`, `resigned-agent-attested-without-delegation`, `resigned-tool-label-unknown`, `resigned-policy-errors-string`, and `sdk-*-labelled-observed-resigned`.
-
 - **Security: over `gateway --http`, a session refuses another caller's credential.** A request with a session id and a credential was served as the session's caller, whoever the credential was for. It now gets `403`, unless it is the session's own credential or a renewed one for the same principal, agent, and tools. A request with the session id alone is served as before, so keep the id secret. Tests: `test/gateway-http.test.ts`, `test/oauth-discovery.test.ts`.
 - **Security: the Claude Code hook sees every tool that takes a shell command.** `init claude-code` now registers `Monitor` and `PowerShell` beside `Bash`, and the starter policy's rules cover all three. Run `init claude-code` again to update the matcher. It does not change your `policy.cedar`, and says so when the rules there cover `Bash` only. Tests: `test/claude-init.test.ts`.
 - **Security: the egress witness sends a chunked body on in chunks for every method.** The body of a `GET` followed the headers without a frame, so a destination could read it as another request. Test: `test/egress.test.ts`.
-
 - **Security: a release is built and published in separate jobs.** Only the two jobs that publish can ask for the token that npm and PyPI trust, and they install none of the repository's dependencies. A tag on a commit that is not on main fails before anything is built. The npm job runs in the environment `npm`, so a release can wait for a reviewer. The MCP Registry workflow checks the SHA-256 of the publisher it downloads.
 - **The log image no longer contains `npm` and `npx`.** The log never runs them, and their own packages have open advisories. An image that you build on top of it needs its own copy to install packages. The gateway image keeps them, because an upstream MCP server may start with `npx`.
-
 - **Security: a receipt can no longer write its own lines into a report, or into the Slack message that asks for an approval.** A name, an id or an error text with a line break or a terminal escape could add a line such as `RESULT: VERIFIED` to what a person reads. The exit code and `--json` were always right. The text reports of the TypeScript and Python verifiers, the web verifier, `log-check`, `completeness`, `simulate`, `audit`, `report`, `perathos` and the exports now show such a character as an escape (`\u000a`). In Slack each value is in a code span. `oneLine` is exported for your own reports. Tests: `test/one-line.test.ts`, `test/approval-channels.test.ts`, `packages/python/tests/test_verify.py`.
 - **Security: the portal trusts an account less until its address is verified.**
   - **Change:** the setup sheet and the founder's note go out only after the address is verified. Before that, the only mail to an address is the verification or reset link, without any text from the person who registered.
   - **Change:** a password reset that proves an address for the first time also turns off two-step sign-in and revokes the API keys of a tenant that has no other member. The page and an email say so.
   - An invite counts only while its sender's role may give the invited role, so it ends when the sender is demoted. The Members page marks an invite that is no longer valid.
   - Tests: `test/portal.test.ts`, `test/portal-hardening.test.ts`.
-
 - **Security: `log-check` fails when the witness has stopped, and when the log was rewritten below the head that it signed.** On a log that kept growing, a witness that had stopped still passed. The check now also measures the age of the head that the witness signed, against the new `--max-witness-lag` (a day by default), and asks the log to prove that its head extends that one. The new check is `head extends the witnessed checkpoint`. A log that was quiet for more than a day fails after it grows, until the witness's next run. Tests: `test/log-check.test.ts`.
 - **Security: three requests to a hosted log no longer cost more as the log grows.**
   - A tenant's `GET /usage` and the portal's overview count that tenant's leaves only.

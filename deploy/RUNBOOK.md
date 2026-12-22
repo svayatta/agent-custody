@@ -21,8 +21,8 @@ What the pieces hold, so the blast radius of each procedure is clear:
 
 ```bash
 ./backup.sh --local
-git -C .. fetch origin tag v0.21.3 && git -C .. checkout v0.21.3   # the release, here 0.21.3
-sed -i 's/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=0.21.3/' .env
+git -C .. fetch origin tag v0.21.4 && git -C .. checkout v0.21.4   # the release, here 0.21.4
+sed -i 's/^AGENT_CUSTODY_VERSION=.*/AGENT_CUSTODY_VERSION=0.21.4/' .env
 ./update-proxy.sh   # Caddy; go on only if this ends without an error
 docker compose --profile public pull && docker compose --profile public up -d
 docker compose --profile public ps

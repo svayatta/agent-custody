@@ -3,7 +3,7 @@
 # docker compose, a single VM, and Kubernetes; only the environment differs.
 FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
 
-ARG AGENT_CUSTODY_VERSION=0.21.3
+ARG AGENT_CUSTODY_VERSION=0.21.4
 # npm goes once it has installed the package: the log never runs it, and its own packages would need updates too.
 # A release installs the published package; a pull request check puts a tarball of the workspace package in pkg/.
 COPY pkg/ /tmp/pkg/
