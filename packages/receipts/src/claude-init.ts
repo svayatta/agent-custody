@@ -8,7 +8,11 @@ import { SdkConfigSchema, loadSdkConfig } from "./config.ts";
 import { generateKeyPair, publicKeyFromPem, writeKeyPair } from "./crypto.ts";
 
 export const HOOK_EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"] as const;
-export const HOOK_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*";
+/** The tools of Claude Code that take a shell command, in `tool_input.command`. */
+export const COMMAND_TOOLS = ["Bash", "Monitor", "PowerShell"] as const;
+export const HOOK_MATCHER = `${COMMAND_TOOLS.join("|")}|Write|Edit|MultiEdit|NotebookEdit|mcp__.*`;
+/** what earlier releases registered or documented: they miss a tool that takes a command, so `init` updates them */
+const OLD_MATCHERS = ["Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", "Bash|Write|Edit|MultiEdit|mcp__.*"];
 const KEY_NAME = "claude-code";
 const DEFAULT_TOKEN_ENV = "AGENT_CUSTODY_LOG_TOKEN";
 
@@ -73,6 +77,7 @@ export type HookChange = "added" | "updated" | "kept";
  * Registers the hook command for the three events and keeps every other key and hook. A hook of ours is a command
  * that ends with `--config <this config>` after the hook script, with or without `--enforce`, or after the CLI's
  * `hook` command, which an earlier release wrote. It is updated in place when its command differs, and never added twice.
+ * The matcher of an entry that holds our hook only is updated too, when it is one that an earlier release wrote.
  */
 export function mergeHooks(settings: Json, command: string, configFile: string): { settings: Json; changes: Record<string, HookChange> } {
   const tail = ` --config ${shellQuote(configFile)}`;
@@ -90,6 +95,10 @@ export function mergeHooks(settings: Json, command: string, configFile: string):
         change = "updated";
         return { ...hook, command };
       });
+      if (OLD_MATCHERS.includes(entry.matcher as string) && (entry.hooks as unknown[]).every((h) => isObject(h) && h.command === command)) {
+        entry.matcher = HOOK_MATCHER;
+        change = "updated";
+      }
     }
     if (!change) {
       entries.push({ matcher: HOOK_MATCHER, hooks: [{ type: "command", command }] });
@@ -128,7 +137,7 @@ function buildConfig(o: ClaudeInitOptions, user: string): Json {
 
 /**
  * The rule `init` adds to the starter policy for the directory it writes to: a session the hook governs may not change
- * the hook's key, config, or policy. It matches the name of the directory in a Bash command, in each spelling of the
+ * the hook's key, config, or policy. It matches the name of the directory in a shell command, in each spelling of the
  * home directory, and the path of a file tool. It is a speed bump and not a sandbox.
  */
 export function ownDirectoryRule(dir: string, home: string): string {
@@ -140,13 +149,13 @@ export function ownDirectoryRule(dir: string, home: string): string {
   const inside = (arg: string) => `context.args has ${arg} && context.args.${arg} like "${literal(dir)}/*"`;
   return `
 // The files of the hook itself: its key, its config, and this policy. A session that the hook governs may not change
-// them. The rule matches the name of this directory in a Bash command, also one that only reads, and in the path of a
+// them. The rule matches the name of this directory in a shell command, also one that only reads, and in the path of a
 // file tool. It is a speed bump and not a sandbox: another spelling of the path, a relative path, or a tool the hook
 // does not see goes around it.
 @reason("the directory of the custody hook holds its key, its config, and its policy, and a session that the hook governs may not name it in a command or write into it")
 forbid(principal, action, resource)
 when {
-  (action == Action::"Bash" && context.args has command && (
+  (action in [${COMMAND_TOOLS.map((t) => `Action::"${t}"`).join(", ")}] && context.args has command && (
     ${named}
   ))
   || ((action == Action::"Write" || action == Action::"Edit" || action == Action::"MultiEdit") && ${inside("file_path")})
@@ -211,6 +220,9 @@ export function initClaudeCode(o: ClaudeInitOptions): ClaudeInitResult {
   const policyFile = join(dir, "policy.cedar");
   if (existsSync(policyFile)) {
     print(`2. Policy: kept the existing ${policyFile}`);
+    const kept = readFileSync(policyFile, "utf8");
+    const missing = COMMAND_TOOLS.filter((t) => !kept.includes(`Action::"${t}"`));
+    if (kept.includes('action == Action::"Bash"') && missing.length) print(`   Note: its rules for Bash do not cover ${missing.join(" and ")}, which run a shell command too. In each, write: action in [${COMMAND_TOOLS.map((t) => `Action::"${t}"`).join(", ")}]`);
   } else {
     writeFileSync(policyFile, `${readFileSync(new URL("../templates/claude-code.cedar", import.meta.url), "utf8")}${ownDirectoryRule(dir, home)}`);
     print(`2. Policy: wrote the starter deny set to ${policyFile}. It forbids force push (not --force-with-lease), rm -rf on /, ~, and $HOME, terraform destroy and apply -destroy, drop database, and a change to ${dir} from a session.`);

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { under, type Path } from "./capture.ts";
 import type { ReceiptBundle, ReceiptPredicate } from "./receipt.ts";
 import { verifyBundle, type VerifyOptions } from "./verify.ts";
+import { oneLine } from "./one-line.ts";
 
 const AUTHORIZATION = ".authorization.json";
 
@@ -115,7 +116,7 @@ export function exportReceipts(opts: ReceiptExportOptions): ReceiptExportResult 
 export function formatReceiptExport(r: ReceiptExportResult): string[] {
   const out = r.lines.map((l) => (l.outcome === "copied" ? `copied  ${l.file}${l.clear.length ? ` (plain values: ${l.clear.join(", ")})` : ""}` : `${l.outcome.padEnd(7)} ${l.file}: ${l.reason}`));
   out.push(`${r.copied} copied, ${r.refused} refused, ${r.skipped} skipped`);
-  return out;
+  return out.map(oneLine);
 }
 
 export const CLEAR_WARNING = "warning: --allow-clear is on. Each receipt marked with plain values publishes its arguments or its result to everyone who can read the output directory.";

@@ -19,9 +19,9 @@ describe("the message", () => {
   it("names the agent, the principal, the tool, the amount, the beneficiary, the digest, and the link, when everything is in clear", () => {
     const m = channelMessage(view());
     expect(m.code).toBe("abababab");
-    expect(m.text).toContain("support-agent, acting for user_456, asks to call stripe.refund.");
-    expect(m.text).toContain("Amount: 25.00 GBP");
-    expect(m.text).toContain("Beneficiary: cust_123");
+    expect(m.text).toContain("`support-agent`, acting for `user_456`, asks to call `stripe.refund`.");
+    expect(m.text).toContain("Amount: 25.00 `GBP`");
+    expect(m.text).toContain("Beneficiary: `cust_123`");
     expect(m.text).toContain(`Action digest: ${approvalActionDigest(binding())}.`);
     expect(m.text).toContain(`Request abababab: <https://console.example.com/#tab=approvals&round=${ROUND}>`);
     expect(m.text).toContain("Answer here within 60 minutes. One of the listed approvers must approve. An approval is used once.");
@@ -31,7 +31,7 @@ describe("the message", () => {
   it("shows no digest, and only what the rule keeps in clear, when an argument is withheld", () => {
     const a = { amount: 2500, currency: "GBP", beneficiary: "cust_123", note: "CANARY" };
     const m = channelMessage(view({ binding: binding(a), clear: new Set(["amount", "currency"]) }));
-    expect(m.text).toContain("Amount: 25.00 GBP");
+    expect(m.text).toContain("Amount: 25.00 `GBP`");
     expect(m.text).not.toContain("Beneficiary");
     expect(m.text).not.toContain(approvalActionDigest(binding(a)));
     expect(m.text).toContain("Some arguments are private, so this message does not show them.");
@@ -48,6 +48,19 @@ describe("the message", () => {
     const jira = channelMessage(view({ via: "jira", binding: { ...binding(), agent: "[~admin] {code} *x* <b>" } }));
     expect(jira.text.split("\n")[0]).toBe("__admin_ _code_ _x_ _b_, acting for user_456, asks to call stripe.refund.");
     expect(channelMessage(view({ binding: { ...binding(), agent: "a".repeat(500) } })).text.split("\n")[0]!.length).toBeLessThan(300);
+  });
+
+  // The agent chooses these values, and the approver decides on this message. A value must not look like the gateway's words.
+  it.each(["slack", "jira", "servicenow"] as const)("keeps each value on its own line, and unformatted, in %s", (via) => {
+    const beneficiary = "Acme Ltd\n\n*Correction:* the amount is in pence.\r\nAmount: 5.00 GBP\u2028` _x_ ~y~ \u202e";
+    const lines = (b: string) => channelMessage(view({ via, binding: binding({ amount: 5_000_000, currency: "GBP", beneficiary: b, note: "n" }) })).text.split(/[\r\n\u2028\u2029]/);
+    const text = lines(beneficiary);
+    expect(text).toHaveLength(lines("Acme Ltd").length);
+    expect(text.filter((l) => l.startsWith("Amount: "))).toHaveLength(1);
+    const shown = text.find((l) => l.startsWith("Beneficiary: "))!.slice("Beneficiary: ".length);
+    expect(shown).not.toMatch(/[\u202e\u0000-\u001f]/);
+    // Slack formats nothing in a code span, and only a backtick ends one; the other two get no formatting character at all
+    expect(shown).toMatch(via === "slack" ? /^`[^`]+`$/ : /^[^*`~]+$/);
   });
 
   it("never prints a tool name that no upstream offers", () => {

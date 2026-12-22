@@ -61,8 +61,8 @@ npm install @agent-custody/receipts && npx @agent-custody/receipts keygen --dir 
 ```json [Claude Code]
 // .claude/settings.json: one hook command records each shell command, file edit, and MCP tool call, and can deny one before it runs
 { "hooks": {
-  "PreToolUse":  [{ "matcher": "Bash|Write|Edit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }],
-  "PostToolUse": [{ "matcher": "Bash|Write|Edit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }]
+  "PreToolUse":  [{ "matcher": "Bash|Monitor|PowerShell|Write|Edit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }],
+  "PostToolUse": [{ "matcher": "Bash|Monitor|PowerShell|Write|Edit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }]
 } }
 ```
 

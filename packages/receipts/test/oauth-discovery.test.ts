@@ -117,6 +117,25 @@ describe("an MCP client at a gateway with oauth", () => {
     }
   });
 
+  it("a session takes a refreshed token of its own client and subject, as an MCP client sends, and refuses the token of another", async () => {
+    const opened = await initialize(running.url, { authorization: `Bearer ${as.mint()}` });
+    expect(opened.status).toBe(200);
+    await opened.text();
+    const list = async (token: string) => {
+      const res = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": opened.headers.get("mcp-session-id")!, authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) });
+      await res.text();
+      return res;
+    };
+    expect((await list(as.mint({ claims: { jti: "refreshed" } }))).status).toBe(200);
+    expect((await list(as.mint({ claims: { sub: "someone-else" } }))).status).toBe(403);
+    expect((await list(as.mint({ claims: { client_id: "another-client" } }))).status).toBe(403);
+    // a token that fails its check is challenged, so that the client fetches another
+    const failed = await list(as.mint({ claims: { exp: seconds() - 3_600 } }));
+    expect(failed.status).toBe(401);
+    expect(failed.headers.get("www-authenticate")).toContain("invalid_token");
+    expect((await list(as.mint({ claims: { jti: "refreshed" } }))).status).toBe(200);
+  });
+
   it("closes the session of an access token whose request is refused for its body: its token is gone", async () => {
     const opened: { accessToken(): string }[] = [];
     const real = host.openToken.bind(host);

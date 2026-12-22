@@ -20,7 +20,7 @@ The command makes an agent key, writes `sdk.json` with `"mode": "observe"`, writ
 | `--log-token-env NAME` | the NAME of the environment variable that holds the log token. Default: `AGENT_CUSTODY_LOG_TOKEN`. The token never goes into a flag or a file |
 | `--log-key <pub>` | the log's public key file, in PEM form. `--log-url` needs it, because `report` cannot check the tree head of a receipt without it. The command refuses a private key and any other file. It copies the file to `log.pub` and pins it in `log.keys` when it writes a new `sdk.json`. A second run does not replace `log.pub` |
 
-The starter deny set permits every call and forbids these Bash commands: `git push` with `--force`, `-f`, or a `+refspec` (also `git -C <dir> push`), `rm -rf` and its flag variants (`-fr`, `-Rf`, `-r -f`) on `/`, `~`, or `$HOME` (also in double quotes), `terraform destroy`, `terraform apply -destroy`, and `drop database` or `DROP DATABASE` (the Cedar `like` operator is case-sensitive). Each rule has a `@reason`, which the denial text shows. The file ships in the package as `templates/claude-code.cedar`.
+The starter deny set permits every call and forbids these shell commands, in the `Bash`, `Monitor`, and `PowerShell` tools: `git push` with `--force`, `-f`, or a `+refspec` (also `git -C <dir> push`), `rm -rf` and its flag variants (`-fr`, `-Rf`, `-r -f`) on `/`, `~`, or `$HOME` (also in double quotes), `terraform destroy`, `terraform apply -destroy`, and `drop database` or `DROP DATABASE` (the Cedar `like` operator is case-sensitive). Each rule has a `@reason`, which the denial text shows. The file ships in the package as `templates/claude-code.cedar`.
 
 `init` adds one more rule at the end of the `policy.cedar` it writes, for the directory it writes to (`--dir`), which holds the hook's key, config, and policy. The rule forbids a Bash command that names the directory, as its absolute path or, under the home directory, with `~`, `$HOME`, `${HOME}`, `"$HOME"`, or `"${HOME}"`, and a `Write`, `Edit`, `MultiEdit`, or `NotebookEdit` whose path is inside it. A session that the hook governs could otherwise move the policy away or rewrite the config with one allowed call. The rule matches a command that only reads as well, such as `report --config` on that directory: run those in a terminal of your own. It is a speed bump, not a sandbox: a relative path after `cd` to the parent, another spelling of the path, an MCP tool, and the settings file that registers the hook all go around it. `init` does not add the rule to a `policy.cedar` that exists; `ownDirectoryRule(dir, home)` returns its text.
 
@@ -54,9 +54,9 @@ An [incident replay](/guide/incident-replay) runs the hook in enforce mode and s
 
 ```json
 { "hooks": {
-  "PreToolUse":         [{ "matcher": "Bash|Write|Edit|MultiEdit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }],
-  "PostToolUse":        [{ "matcher": "Bash|Write|Edit|MultiEdit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }],
-  "PostToolUseFailure": [{ "matcher": "Bash|Write|Edit|MultiEdit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }]
+  "PreToolUse":         [{ "matcher": "Bash|Monitor|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }],
+  "PostToolUse":        [{ "matcher": "Bash|Monitor|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }],
+  "PostToolUseFailure": [{ "matcher": "Bash|Monitor|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", "hooks": [{ "type": "command", "command": "agent-custody hook --config /abs/path/sdk.json" }] }]
 } }
 ```
 

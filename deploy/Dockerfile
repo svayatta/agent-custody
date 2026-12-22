@@ -4,10 +4,11 @@
 FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
 
 ARG AGENT_CUSTODY_VERSION=0.21.3
+# npm goes once it has installed the package: the log never runs it, and its own packages would need updates too.
 # A release installs the published package; a pull request check puts a tarball of the workspace package in pkg/.
 COPY pkg/ /tmp/pkg/
 RUN if ls /tmp/pkg/*.tgz > /dev/null 2>&1; then npm install -g /tmp/pkg/*.tgz pg@8 @node-saml/node-saml@5; else npm install -g "@agent-custody/receipts@${AGENT_CUSTODY_VERSION}" pg@8 @node-saml/node-saml@5; fi \
-  && rm -rf /tmp/pkg \
+  && rm -rf /tmp/pkg /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
   && adduser -D -u 10001 custody \
   && mkdir -p /data/keys /checkpoints /witnessed \
   && chown -R custody:custody /data /checkpoints /witnessed

@@ -10,6 +10,7 @@ import { dsseVerify, type Envelope } from "./crypto.ts";
 import { rootOf } from "./log.ts";
 import { TREEHEAD_TYPE, treeHeadOf } from "./receipt.ts";
 import { fetchLogKeys, type KeyDocument } from "./signer.ts";
+import { oneLine } from "./one-line.ts";
 
 export interface ExportOptions {
   logUrl: string;
@@ -128,5 +129,5 @@ export function formatExport(r: ExportResult): string {
     "log.jsonl is a log copy the verifier reads: agent-custody verify <receipt> --log <outDir>/log.jsonl --issuer-key ...",
     ...(r.problems.length ? ["", ...r.problems.map((p) => `PROBLEM: ${p}`), "", "RESULT: EXPORT DOES NOT ADD UP"] : ["", "RESULT: EXPORT VERIFIED"]),
   ];
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

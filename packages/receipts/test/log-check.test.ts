@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
-import { dirCheckpoints } from "../src/checkpoints.ts";
-import { generateKeyPair, loadPrivateKey, loadPublicKey, writeKeyPair } from "../src/crypto.ts";
+import { dirCheckpoints, postgresCheckpoints } from "../src/checkpoints.ts";
+import { dsseCountersign, dsseSign, generateKeyPair, loadPrivateKey, loadPublicKey, publicKeyToPem, writeKeyPair } from "../src/crypto.ts";
 import { leafHash, rootOf } from "../src/log.ts";
+import { consistencyProof } from "../src/merkle.ts";
 import { checkLog, checkStoredHeads, formatLogCheck } from "../src/log-check.ts";
 import { CheckpointPublisher, fileResolver, serveLog, type RunningLog } from "../src/log-sink.ts";
 import { fileBackend, PostgresTenancy } from "../src/log-store.ts";
@@ -68,7 +69,7 @@ describe("log-check", () => {
     await witness.runOnce();
     const r = await checkLog({ logUrl: log.url, checkpointsUrl: cpHost.url, witnessUrl: wHost.url });
     expect(failing(r)).toEqual([]);
-    expect(r.checks.map((c) => c.name)).toEqual(["key document served", "witness key document served", "head verifies against the trusted keys", "latest checkpoint verifies", "checkpoint keeps up with the head", "head extends the checkpoint", "witness has countersigned", "witness keeps up with the checkpoints", "witness has raised no alarm"]);
+    expect(r.checks.map((c) => c.name)).toEqual(["key document served", "witness key document served", "head verifies against the trusted keys", "latest checkpoint verifies", "checkpoint keeps up with the head", "head extends the checkpoint", "witness has countersigned", "witness keeps up with the checkpoints", "head extends the witnessed checkpoint", "witness has raised no alarm"]);
     expect(formatLogCheck(r)).toMatch(/RESULT: LOG HEALTHY/);
     const health = await (await fetch(new URL("health", log.url))).json();
     expect(health).toMatchObject({ ok: true, checkpoints: true });
@@ -102,6 +103,91 @@ describe("log-check", () => {
     const dead = await checkLog({ logUrl: "http://127.0.0.1:1/" });
     expect(failing(dead)).toEqual(["key document served"]);
     expect(formatLogCheck(dead)).toMatch(/NEEDS ATTENTION/);
+  });
+});
+
+// Anyone can read a log's checkpoints, and they grow for as long as the log runs.
+describe("GET /checkpoints", () => {
+  it("answers in pages of at most 1,000, and since continues after the last one", async () => {
+    const key = generateKeyPair();
+    const all = Array.from({ length: 1_005 }, (_, i) => ({ tenant: "default", logId: "paged", treeSize: i + 1, rootHash: "ab".repeat(32), signedAt: new Date(0).toISOString(), envelope: dsseSign(TREEHEAD_TYPE, {}, key) }));
+    const asked: (number | undefined)[] = [];
+    const dir = mkdtempSync(join(tmpdir(), "cp-pages-"));
+    const log = await serveLog(fileResolver(join(dir, "log.jsonl")), localSigner(key), { port: 0, checkpoints: { save: async () => {}, latest: async () => null, list: async (_t, since = -1, limit) => (asked.push(limit), all.filter((c) => c.treeSize > since).slice(0, limit)) } });
+    const sizes = async (query: string) => ((await (await fetch(new URL(`checkpoints${query}`, log.url))).json()) as { checkpoints: { treeSize: number }[] }).checkpoints.map((c) => c.treeSize);
+    try {
+      const first = await sizes("");
+      expect([first.length, first.at(-1)]).toEqual([1_000, 1_000]);
+      expect(await sizes("?since=1000")).toEqual([1_001, 1_002, 1_003, 1_004, 1_005]);
+      expect(await sizes("?since=3&limit=2")).toEqual([4, 5]);
+      // the store is asked for the page, not for everything
+      expect(asked).toEqual([1_000, 1_000, 2]);
+      for (const bad of ["0", "1001", "x"]) expect((await fetch(new URL(`checkpoints?limit=${bad}`, log.url))).status).toBe(400);
+    } finally { await log.close(); }
+  });
+
+  it("both stores return the oldest checkpoints after since, up to the limit", async () => {
+    const db = new PGlite();
+    const key = generateKeyPair();
+    for (const store of [dirCheckpoints(mkdtempSync(join(tmpdir(), "cp-limit-"))), postgresCheckpoints(db)]) {
+      for (const treeSize of [30, 4, 200]) await store.save({ tenant: "acme", logId: "acme", treeSize, rootHash: "ab".repeat(32), signedAt: new Date(0).toISOString(), envelope: dsseSign(TREEHEAD_TYPE, {}, key) });
+      expect((await store.list("acme", 4, 1)).map((c) => c.treeSize)).toEqual([30]);
+      expect((await store.list("acme")).map((c) => c.treeSize)).toEqual([4, 30, 200]);
+    }
+    await db.close();
+  });
+});
+
+// The witness is there for a log whose operator cannot be trusted. It must not count as running because the log is
+// busy, and what it signed must be compared with the log also after it stopped: that is when a rewrite can pass.
+describe("log-check with a witness that has stopped", () => {
+  const logKey = generateKeyPair();
+  const witnessKey = generateKeyPair();
+  const DAY = 24 * 3_600_000;
+  const doc = (k: typeof logKey) => ({ keys: [{ keyid: k.keyid, alg: "ed25519", publicKeyPem: publicKeyToPem(k.publicKey), validFrom: new Date(0).toISOString() }] });
+  const leaves = (n: number, prefix = "leaf") => Array.from({ length: n }, (_, i) => leafHash(`${prefix}-${i}`));
+  /** A log of `now` leaves with a checkpoint one leaf behind, and a witness that last signed `seen` leaves `age` ms ago, or at a time given as text. */
+  const probe = (now: Buffer[], seen: Buffer[], age: number | string) => {
+    const head = (l: Buffer[], at: number | string) => dsseSign(TREEHEAD_TYPE, { treeSize: l.length, rootHash: rootOf(l), timestamp: typeof at === "string" ? at : new Date(Date.now() - at).toISOString(), log: "watched" }, logKey);
+    const answer = (url: URL): unknown => {
+      if (url.host === "log.test") {
+        if (url.pathname === "/head") return { treeHead: head(now, 0) };
+        if (url.pathname === "/consistency") return { hashes: consistencyProof(now, Number(url.searchParams.get("old")), Number(url.searchParams.get("new"))) };
+        if (url.pathname.startsWith("/.well-known/")) return doc(logKey);
+      }
+      if (url.href === "https://checkpoints.test/default/latest.json") return { envelope: head(now.slice(0, -1), 60_000) };
+      if (url.href === "https://witness.test/.well-known/agent-custody-witness.json") return doc(witnessKey);
+      if (url.href === "https://witness.test/default/latest.json") return { envelope: dsseCountersign(head(seen, age), witnessKey) };
+      return undefined;
+    };
+    const f = (async (input: URL | string) => {
+      const body = answer(new URL(String(input)));
+      return body === undefined ? new Response("", { status: 404 }) : Response.json(body);
+    }) as typeof fetch;
+    return checkLog({ logUrl: "https://log.test/", checkpointsUrl: "https://checkpoints.test/", witnessUrl: "https://witness.test/", fetch: f });
+  };
+
+  it("fails on a log that keeps growing, however new the log's own checkpoint is", async () => {
+    const log = leaves(100);
+    expect(failing(await probe(log, log.slice(0, 5), 60_000))).toEqual([]); // the witness has some minutes for the newest checkpoint
+    expect(failing(await probe(log, log.slice(0, 5), 365 * DAY))).toEqual(["witness keeps up with the checkpoints"]);
+    // a quiet log gives the witness nothing to sign, so an old head at the current size is no failure
+    expect(failing(await probe(log, log.slice(0, 99), 365 * DAY))).toEqual([]);
+  });
+
+  // The log chooses the time in its head. One that has no age must not make a stopped witness look current for ever.
+  it("fails when the time in the witnessed head is in the future or is not a time", async () => {
+    const log = leaves(100);
+    for (const age of [-365 * DAY, "soon"]) expect(failing(await probe(log, log.slice(0, 5), age))).toEqual(["witness keeps up with the checkpoints"]);
+    expect(failing(await probe(log, log.slice(0, 5), -60_000))).toEqual([]); // two clocks may differ by some minutes
+  });
+
+  it("fails when the log was rewritten below the head that the witness signed", async () => {
+    const seen = leaves(5);
+    const rewritten = [...leaves(5, "other"), ...leaves(100).slice(5)];
+    const r = await probe(rewritten, seen, 60_000);
+    expect(failing(r)).toEqual(["head extends the witnessed checkpoint"]);
+    expect(r.checks.find((c) => !c.ok)!.detail).toBe("the head at 100 does not extend the witnessed 5: history was rewritten");
   });
 });
 

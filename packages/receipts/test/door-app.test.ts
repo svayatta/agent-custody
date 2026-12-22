@@ -151,6 +151,13 @@ describe("the door as Express middleware", () => {
     expect(await raw.json()).toEqual({ bytes: "exact bytes" });
   });
 
+  it("a header that asks for another method or path is gone before the app and its method-override parser run", async () => {
+    await fetch(`${base}/catalogue/override`, { headers: { "x-http-method-override": "DELETE", "x-original-url": "/admin" } });
+    const seen = ran.find((r) => r.path === "/catalogue/override")!;
+    expect([seen.headers["x-http-method-override"], seen.headers["x-original-url"], seen.distinct["x-http-method-override"]]).toEqual([undefined, undefined, undefined]);
+    expect(seen.rawHeaders.map((h) => h.toLowerCase())).not.toContain("x-http-method-override");
+  });
+
   it("an allowed body above maxBodyBytes is 413 and never reaches the app; a refused one is 403 whatever its size", async () => {
     const before = ran.length;
     const big = JSON.stringify({ pad: "x".repeat(4096) });

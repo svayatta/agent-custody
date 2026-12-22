@@ -202,6 +202,9 @@ const tokenMatches = (tokens: string[], token: string | null): boolean => {
   });
 };
 
+/** the most checkpoints that one answer of `GET /checkpoints` holds */
+const CHECKPOINT_PAGE = 1_000;
+
 /** The reference server's logs: one file for the root paths and, optionally, a file per tenant from the options. */
 export function fileResolver(file: string, opts: LogServerOptions = {}): LogResolver {
   const root: ResolvedLog = { backend: fileBackend(file), logId: opts.logId, authorize: async (t) => tokenMatches(opts.tokens ?? [], t) };
@@ -235,8 +238,7 @@ export function postgresResolver(tenancy: PostgresTenancy, opts: { defaultTenant
         disabled: !!t.disabledAt,
         authorize: async (tok) => (tenant === null && (opts.staticTokens?.length ?? 0) > 0 && tokenMatches(opts.staticTokens!, tok)) || (await tenancy.authorize(id, tok)),
         usage: async (month) => {
-          const u = await tenancy.usage(month);
-          const row = u.tenants.find((t) => t.id === id);
+          const row = (await tenancy.usage(month, id)).tenants[0];
           return { month, appends: row?.appends ?? 0, totalLeaves: row?.totalLeaves ?? 0, liveTokens: row?.liveTokens ?? 0 };
         },
         audit: (limit) => tenancy.audit({ tenant: id, limit }),
@@ -319,6 +321,7 @@ export class CheckpointPublisher {
  *   GET  /root?size=N      -> {treeSize, rootHash}, for auditors checking a tree head against the log
  *   GET  /consistency?old=M&new=N -> {oldSize, newSize, hashes}, proof that the log at N extends the log at M
  *   GET  /head             -> {treeHead}, the current tree head signed with the log's key
+ *   GET  /checkpoints?since=S&limit=N -> {checkpoints}, oldest first, at most CHECKPOINT_PAGE; the next page starts after the last treeSize
  */
 export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | Signer, opts: LogServerOptions = {}): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const resolver = typeof source === "string" ? fileResolver(source, opts) : source;
@@ -462,9 +465,11 @@ export function logHandler(source: string | LogResolver, keyOrSigner: KeyPair | 
       }
       if (req.method === "GET" && url.pathname.endsWith("/checkpoints")) {
         const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : -1;
+        const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : CHECKPOINT_PAGE;
         if (!Number.isInteger(since)) return json(400, { error: "since must be an integer tree size" });
-        const list = opts.checkpoints ? await opts.checkpoints.list(m ? m[1]! : "default", since) : [];
-        return json(200, { checkpoints: list.map((c) => ({ treeSize: c.treeSize, rootHash: c.rootHash, signedAt: c.signedAt, treeHead: c.envelope })) });
+        if (!Number.isInteger(limit) || limit < 1 || limit > CHECKPOINT_PAGE) return json(400, { error: `limit must be an integer in 1..${CHECKPOINT_PAGE}` });
+        const list = opts.checkpoints ? await opts.checkpoints.list(m ? m[1]! : "default", since, limit) : [];
+        return json(200, { checkpoints: list.slice(0, limit).map((c) => ({ treeSize: c.treeSize, rootHash: c.rootHash, signedAt: c.signedAt, treeHead: c.envelope })) });
       }
       return json(404, { error: "not found" });
     } catch (e) {

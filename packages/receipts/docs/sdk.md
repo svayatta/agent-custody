@@ -202,7 +202,7 @@ The hook stops a shell command, a file edit, or an MCP tool call that the agent 
 - **The rule for the hook's own directory is a speed bump.** See [The starter deny set](#the-starter-deny-set) for what goes around it.
 - **A credential in the agent's environment goes around the hook.** If the shell of the agent holds a cloud key or a database password, a process that the agent starts can use it. The hook does not stop that process.
 - **The starter list matches the text of a command.** It catches the plain form of each command. It is not a sandbox.
-- **Some tools are not seen.** The hook matches `Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and MCP tools. It does not see `Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, or `Task`. The starter deny list has rules for `Bash` only.
+- **Some tools are not seen.** The hook matches the tools that take a shell command (`Bash`, `Monitor`, and `PowerShell`), `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and MCP tools. It does not see `Read`, `Grep`, `Glob`, `WebFetch`, `WebSearch`, `Task`, or a tool that a later version of Claude Code adds. The starter deny list has rules for shell commands only, and it knows the names of Unix commands: PowerShell's own, such as `Remove-Item`, pass. A second `init` updates the matcher of an earlier release, but not a `policy.cedar` that exists: it says when the rules there cover `Bash` only.
 - **The record is the agent's own report.** Every field is `claimed`. The signature shows that the record did not change after the hook wrote it. It does not show that the hook saw every call.
 
 To cover more, keep production credentials out of the agent's environment, and put a gateway between the agent and the tools that touch production. [Credential custody and egress lockdown](../../../site/guide/credential-custody.md) shows how. The [threat model](threat-model.md) lists what each part defends, and what it does not. No independent witness runs yet, and the hosted log is not anchored on mainnet yet.
@@ -215,7 +215,7 @@ Register the hook command in `.claude/settings.json`. The same command handles a
 {
   "hooks": {
     "PreToolUse": [
-      { "matcher": "mcp__.*|Bash|Write|Edit", "hooks": [{ "type": "command", "command": "node /abs/path/agent-custody/packages/receipts/src/cli.ts hook --config /abs/path/sdk.json" }] }
+      { "matcher": "mcp__.*|Bash|Monitor|PowerShell|Write|Edit", "hooks": [{ "type": "command", "command": "node /abs/path/agent-custody/packages/receipts/src/cli.ts hook --config /abs/path/sdk.json" }] }
     ],
     "PostToolUse": [
       { "hooks": [{ "type": "command", "command": "node /abs/path/agent-custody/packages/receipts/src/cli.ts hook --config /abs/path/sdk.json" }] }

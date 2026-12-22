@@ -241,6 +241,26 @@ describe("an account that never verified its address does not keep the address f
     expect((await post("api/invites/accept", { tenant: "parting-co" }, friend.cookie)).status).toBe(404);
   });
 
+  it("an invite whose sender may no longer give its role does not count, and the list says so", async () => {
+    await tenancy.addTenant("demoting-co", "demoting-co", "test");
+    const owner = await account("owner@demoting-co.example", { verified: true, tenant: "demoting-co" });
+    const second = await account("second@demoting-co.example", { verified: true });
+    await store.addMember(second.id, "demoting-co", "owner");
+    expect((await post("api/members", { email: "asowner@elsewhere.example", role: "owner" }, second.cookie)).status).toBe(200);
+    expect((await post("api/members", { email: "asadmin@elsewhere.example", role: "admin" }, second.cookie)).status).toBe(200);
+    const listed = async () => Object.fromEntries((await get("api/members", owner.cookie)).json.invites.map((i: { email: string; valid: boolean }) => [i.email.split("@")[0], i.valid]));
+    const [asOwner, asAdmin] = [await account("asowner@elsewhere.example", { verified: true }), await account("asadmin@elsewhere.example", { verified: true })];
+    expect(await listed()).toEqual({ asowner: true, asadmin: true });
+    // an admin gives admin, but not owner
+    expect((await post(`api/members/${second.id}/role`, { role: "admin" }, owner.cookie)).status).toBe(200);
+    expect(await listed()).toEqual({ asowner: false, asadmin: true });
+    expect((await post("api/invites/accept", { tenant: "demoting-co" }, asOwner.cookie)).status).toBe(404);
+    expect((await post(`api/members/${second.id}/role`, { role: "readonly" }, owner.cookie)).status).toBe(200);
+    expect(await listed()).toEqual({ asowner: false, asadmin: false });
+    expect((await get("api/me", asAdmin.cookie)).json.invites).toEqual([]);
+    expect((await post("api/invites/accept", { tenant: "demoting-co" }, asAdmin.cookie)).status).toBe(404);
+  });
+
   it("an invite whose sender never verified their address does not count: it is not shown and not accepted", async () => {
     await tenancy.addTenant("early-co", "early-co", "test");
     const sender = await account("sender@early-co.example", { tenant: "early-co" });

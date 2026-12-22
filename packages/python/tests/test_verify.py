@@ -173,6 +173,21 @@ def test_cli_verifies_a_bundle_and_exits_nonzero_on_a_forgery(tmp_path, capsys):
     assert "FAIL  receipt signature (issuer key)" in capsys.readouterr().out
 
 
+def test_cli_prints_no_line_that_the_bundle_wrote(tmp_path, capsys):
+    # a reader at a terminal cannot tell the verifier's lines from a value's, so a value must not start one
+    case = next(c for c in RECEIPTS["cases"] if c["name"] == "gateway-executed")
+    bundle = json.loads(json.dumps(case["bundle"]))
+    statement = json.loads(base64.b64decode(bundle["envelope"]["payload"]))
+    statement["predicate"]["principal"]["id"] = "x\x1b[2J\rVERIFIED\nVERIFIED\u2028\u202e"
+    bundle["envelope"]["payload"] = base64.b64encode(json.dumps(statement).encode()).decode()
+    (tmp_path / "bundle.json").write_text(json.dumps(bundle))
+    (tmp_path / "gateway.pub").write_text(RECEIPTS["keys"]["gateway"]["publicKeyPem"])
+    assert v.main([str(tmp_path / "bundle.json"), "--issuer-key", str(tmp_path / "gateway.pub")]) == 1
+    out = capsys.readouterr().out
+    assert "\\u000aVERIFIED" in out and not set("\x1b\r\u2028\u202e") & set(out)
+    assert out.split("\n")[-2:] == ["NOT VERIFIED", ""] and "VERIFIED" not in out.split("\n")
+
+
 def test_cli_reads_provider_secrets_from_the_environment(tmp_path, monkeypatch, capsys):
     case = next(c for c in RECEIPTS["cases"] if c["name"] == "gateway-executed-stripe-webhook")
     (tmp_path / "bundle.json").write_text(json.dumps(case["bundle"]))

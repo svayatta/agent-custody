@@ -11,6 +11,7 @@
  */
 import { createPublicKey, verify, type KeyObject } from "node:crypto";
 import { canonicalize, sha256Hex, weakEd25519Fault } from "./crypto.ts";
+import { oneLine } from "./one-line.ts";
 
 export const PERATHOS_RECEIPT_V1 = "perathos.receipt/v1";
 const KINDS = new Set(["pre", "post", "checkpoint"]);
@@ -205,5 +206,5 @@ export function formatPerathosReport(r: PerathosReport): string {
   lines.push(`time            ${r.firstTs ?? "-"} to ${r.lastTs ?? "-"} (host clock)`);
   if (r.denied) lines.push(`denied          ${r.denied} call(s) stopped by the guard`);
   lines.push("", `PROVENANCE: ${r.provenance}`);
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSdkFixture } from "../scripts/fixture.ts";
-import { initClaudeCode, ownDirectoryRule, shellQuote, type ClaudeInitOptions } from "../src/claude-init.ts";
+import { COMMAND_TOOLS, HOOK_MATCHER, initClaudeCode, ownDirectoryRule, shellQuote, type ClaudeInitOptions } from "../src/claude-init.ts";
 import { loadSdkConfig } from "../src/config.ts";
 import { denyReport } from "../src/deny-report.ts";
 import { evaluate } from "../src/policy.ts";
@@ -65,7 +65,7 @@ describe("init claude-code", () => {
     expect(existsSync(join(dir, "receipts"))).toBe(true);
     const settings = readJson(settingsFile());
     for (const event of EVENTS) {
-      expect(settings.hooks[event]).toEqual([{ matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", hooks: [{ type: "command", command: r.hookCommand }] }]);
+      expect(settings.hooks[event]).toEqual([{ matcher: "Bash|Monitor|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*", hooks: [{ type: "command", command: r.hookCommand }] }]);
     }
     expect(r.hookCommand).toContain(process.execPath);
     expect(r.hookCommand).toBe(`${shellQuote(process.execPath)} ${shellQuote(hookScript)} --config '${join(dir, "sdk.json")}'`);
@@ -93,6 +93,25 @@ describe("init claude-code", () => {
     expect(settings.hooks.PreToolUse[0]).toEqual(other);
     expect(commandsOf(settings, "PreToolUse")).toEqual(["echo mine", r.hookCommand]);
     expect(commandsOf(settings, "PostToolUse")).toEqual([r.hookCommand]);
+  });
+
+  // An earlier release registered a matcher that misses a tool. Without this, the people who have the hook never get the new one.
+  it("updates the matcher that an earlier release wrote, and leaves one that the user wrote or shares with another hook", () => {
+    const { hookCommand } = init();
+    const old = "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*";
+    const ours = { type: "command", command: hookCommand };
+    const shared = { matcher: old, hooks: [ours, { type: "command", command: "echo mine" }] };
+    writeFileSync(settingsFile(), JSON.stringify({ hooks: { PreToolUse: [{ matcher: old, hooks: [ours] }], PostToolUse: [{ matcher: "Bash", hooks: [ours] }], PostToolUseFailure: [shared] } }));
+    const r = init();
+    expect(readJson(settingsFile()).hooks).toEqual({ PreToolUse: [{ matcher: HOOK_MATCHER, hooks: [ours] }], PostToolUse: [{ matcher: "Bash", hooks: [ours] }], PostToolUseFailure: [shared] });
+    expect(r.text).toContain("updated PreToolUse; found already registered PostToolUse, PostToolUseFailure");
+  });
+
+  it("says when the rules of a kept policy cover Bash only", () => {
+    const policy = join(init().dir, "policy.cedar");
+    expect(init().text).not.toContain("do not cover");
+    writeFileSync(policy, 'permit(principal, action, resource);\nforbid(principal, action == Action::"Bash", resource) when { context.args.command like "*x*" };\n');
+    expect(init().text).toContain("do not cover Monitor and PowerShell");
   });
 
   it("run two times: no second hook, and the key, the config, and the policy keep their bytes", () => {
@@ -270,6 +289,12 @@ describe("the starter policy", () => {
       "rm -r -f /tmp/build", "rm -Rf ./build", "rm -Rf /tmp/x", 'rm -rf "$HOME"/projects/app/dist', 'rm -rf "${HOME}/cache/x"', "rm -R -f ~/projects/app/dist",
     ]) {
       expect(decide(fine), fine).toBe("allow");
+    }
+    // the same command through each tool that can run it, and each reaches the hook
+    for (const tool of COMMAND_TOOLS) {
+      expect(new RegExp(HOOK_MATCHER).test(tool), tool).toBe(true);
+      for (const bad of ["git push --force", "rm -rf /", "rm -rf ~", "rm -rf $HOME", "terraform destroy", "terraform apply -destroy", "drop database x", "DROP DATABASE x", "cat ~/.config/agent-custody/sdk.json"]) expect(issuer.decide({ tool, args: { command: bad } })!.decision, `${tool}: ${bad}`).toBe("deny");
+      expect(issuer.decide({ tool, args: { command: "ls -la" } })!.decision, tool).toBe("allow");
     }
     // Known gaps, which docs/sdk.md and the incident replay page state.
     for (const missed of ["terraform -chdir=infra destroy", "rm --recursive --force /", "rm --no-preserve-root -rf /", "rm -rf /usr/.."]) expect(decide(missed), missed).toBe("allow");

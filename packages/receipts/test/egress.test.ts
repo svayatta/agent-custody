@@ -216,6 +216,25 @@ describe("the witness, enforcing", () => {
     expect(failing(verified(w.fx, b))).toEqual([]);
   });
 
+  // The receipt covers one request. Bytes that follow the headers with no length and no chunks are a second one to a
+  // server that reads them, and the policy never saw it.
+  it("frames the body of a GET that came in chunks, so the destination cannot read it as another request", async () => {
+    let seen = "";
+    const origin = createTcpServer((s) => { s.on("error", () => undefined); s.on("data", (c) => { seen += c; if (seen.endsWith("0\r\n\r\n")) s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"); }); setTimeout(() => s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"), 1_000).unref(); });
+    const oport = await new Promise<number>((r) => origin.listen(0, "127.0.0.1", () => r((origin.address() as AddressInfo).port)));
+    const hidden = "POST /admin/delete HTTP/1.1\r\nHost: other.internal\r\n\r\n";
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port: w.port, method: "GET", path: `http://127.0.0.1:${oport}/`, headers: { "proxy-authorization": good, "transfer-encoding": "chunked" } }, (res) => { res.resume(); resolve(res.statusCode!); });
+      req.on("error", reject);
+      req.end(hidden);
+    });
+    await new Promise<void>((r) => origin.close(() => r()));
+    expect(status).toBe(200);
+    const [head, ...body] = seen.split("\r\n\r\n");
+    expect(head!.toLowerCase()).toContain("transfer-encoding: chunked");
+    expect(body.join("\r\n\r\n")).toBe(`${hidden.length.toString(16)}\r\n${hidden}\r\n0\r\n\r\n`);
+  });
+
   it("a destination that answers with a status that is not one is an error on the receipt, and the witness goes on", async () => {
     for (const status of ["000", "999"]) {
       const origin = createTcpServer((s) => { s.on("error", () => undefined); s.once("data", () => s.end(`HTTP/1.1 ${status} X\r\ncontent-length: 2\r\n\r\nok`)); });
