@@ -431,6 +431,37 @@ describe("PostgresLog bounds", () => {
   });
 });
 
+describe("a log id names one tenant", () => {
+  // every tenant's heads are signed with one key, so a verifier that pins the log id must reach one log and no other
+  const tenancy = () => new PostgresTenancy(db, { prefix: "names_" });
+  it("refuses a tenant whose id or log id is a name of another tenant, and changes nothing", async () => {
+    const t = tenancy();
+    await t.addTenant("acme", "acme-eu", "op");
+    await t.addTenant("plain", "plain", "op");
+    for (const [id, logId] of [["acme-eu", "acme-eu"], ["other", "acme-eu"], ["other", "acme"], ["acme-eu", "other"], ["other", "plain"]] as const) {
+      expect(await t.createTenant(id, logId, "portal"), `${id} ${logId}`).toBeNull();
+      await expect(t.addTenant(id, logId, "op"), `${id} ${logId}`).rejects.toThrow(/another tenant has one of these names/);
+    }
+    expect((await t.listTenants()).map((x) => [x.id, x.logId])).toEqual([["acme", "acme-eu"], ["plain", "plain"]]);
+    expect((await t.audit()).filter((e) => e.action === "tenant.add")).toHaveLength(2);
+  });
+
+  it("keeps a disabled tenant's names, and lets the operator repeat or rename a tenant's own", async () => {
+    const t = tenancy();
+    await t.disableTenant("acme", "op");
+    expect(await t.createTenant("acme-eu", "acme-eu", "portal")).toBeNull();
+    expect((await t.addTenant("acme", "acme-eu", "op")).logId).toBe("acme-eu");
+    expect((await t.addTenant("plain", "plain-us", "op")).logId).toBe("plain-us");
+    await expect(t.addTenant("plain", "acme-eu", "op")).rejects.toThrow(/another tenant/);
+  });
+
+  it("gives a name to one of two callers that ask at once", async () => {
+    const [a, b] = [tenancy(), tenancy()];
+    const made = await Promise.all([a.createTenant("race-one", "race", "x"), b.createTenant("race-two", "race", "y")]);
+    expect(made.filter(Boolean)).toHaveLength(1);
+  });
+});
+
 describe("PostgresTenancy plans, usage, and policies", () => {
   it("refuses bad tenant ids and moves a tenant between plans", async () => {
     const t = new PostgresTenancy(db, { prefix: "pu_" });

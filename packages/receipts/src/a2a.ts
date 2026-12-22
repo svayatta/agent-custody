@@ -27,6 +27,8 @@ import type { A2aUpstreamConfig } from "./config.ts";
 import type { Envelope } from "./crypto.ts";
 import { RECEIPT_META_KEY, type Gateway, type GatewayHost } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./gateway-http.ts";
+import { BodyRefused, MAX_BODY_DEPTH, MAX_CALL_VALUES, scanProblem } from "./request-body.ts";
+import { originChecks, type OriginOptions } from "./request-origin.ts";
 import { CREDENTIAL_WITHHELD, copiesOf, RestRequestRefused, withheldCopies, type RestUpstreamClient } from "./rest.ts";
 
 export const A2A_CARD_PATH = "/.well-known/agent-card.json";
@@ -307,7 +309,7 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
   };
 }
 
-export interface A2aServerOptions {
+export interface A2aServerOptions extends OriginOptions {
   port: number;
   host?: string;
   /** the grant every request without a grant header runs under; without it, a grant header is required */
@@ -319,6 +321,32 @@ export interface RunningA2aServer {
   /** the base URL: the card is at /.well-known/agent-card.json, JSON-RPC at / */
   url: string;
   close(): Promise<void>;
+}
+
+/** the most bytes of a request body that are read: a message can carry a file */
+const MAX_A2A_BODY_BYTES = 16_777_216;
+
+/** Reads the body of an A2A request as JSON, bounded in bytes while it is read, and in values and depth before it is parsed. */
+async function readA2aBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const tooLong = () => new BodyRefused(413, "body larger than 16 MB");
+  if (Number(req.headers["content-length"]) > MAX_A2A_BODY_BYTES) throw tooLong();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    if ((size += chunk.length) > MAX_A2A_BODY_BYTES) throw tooLong();
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  const problem = scanProblem(text);
+  if (problem) throw new BodyRefused(413, problem === "values" ? `body holds more than ${MAX_CALL_VALUES} values` : `body nests deeper than ${MAX_BODY_DEPTH} levels`);
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new BodyRefused(400, "parse error");
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw new BodyRefused(400, "the body is not a JSON object");
+  return body as Record<string, unknown>;
 }
 
 const sendBody = (res: ServerResponse, status: number, type: string, body: string) => {
@@ -372,6 +400,7 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
   const headers = resolveHeaders("a2a", cfg, process.env);
   const upstream = await fetchAgentCard(cfg.url, headers, f, cfg.timeoutMs, cfg.endpointOrigins);
   const sessions = new Map<string, Gateway>();
+  const { originRefusal, hostRefusal, listening } = originChecks(opts);
   let self = "";
 
   const session = (req: IncomingMessage): Gateway => {
@@ -404,30 +433,33 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", self);
     if (req.method === "GET" && url.pathname === "/health") return sendBody(res, 200, "application/json", JSON.stringify({ ok: true, agent: upstream.card.name, keyid: host.keyid }));
+    // the card is public, so its Origin is not checked; its Host is, against DNS rebinding
+    const refused = (req.method === "POST" ? originRefusal(req.headers.origin) : null) ?? hostRefusal(req.headers.host);
+    if (refused) return sendBody(res, 403, "application/json", JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: refused } }));
     if (req.method === "GET" && (url.pathname === A2A_CARD_PATH || url.pathname === A2A_LEGACY_CARD_PATH)) return sendBody(res, 200, "application/json", JSON.stringify(await servedCard()));
     if (req.method !== "POST") return sendBody(res, 405, "application/json", JSON.stringify({ error: "POST JSON-RPC here; the agent card is at /.well-known/agent-card.json" }));
-    let body = "";
-    for await (const chunk of req) {
-      body += chunk;
-      if (body.length > 16_777_216) return sendBody(res, 413, "application/json", JSON.stringify({ error: "body larger than 16 MB" }));
-    }
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(body) as Record<string, unknown>;
-    } catch {
-      return sendBody(res, 400, "application/json", JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }));
-    }
     // the HTTP+JSON binding of 1.0 puts the request directly in the body
     const restSend = url.pathname === "/message:send" ? "SendMessage" : url.pathname === "/message:stream" ? "SendStreamingMessage" : null;
-    const method = restSend ?? (typeof parsed.method === "string" ? parsed.method : "");
-    const id = restSend ? null : (parsed.id as string | number | null | undefined) ?? null;
-    const rpcError = (status: number, code: number, message: string, receipt?: string) => sendBody(res, status, "application/json", JSON.stringify(restSend ? { error: message } : { jsonrpc: "2.0", id, error: { code, message, ...(receipt ? { data: { receipt } } : {}) } }));
+    const early = (status: number, code: number, message: string) => sendBody(res, status, "application/json", JSON.stringify(restSend ? { error: message } : { jsonrpc: "2.0", id: null, error: { code, message } }));
+    // a page can send any other type, or none, to another site without asking first; the A2A types are JSON
+    if (!/^application\/([\w.-]+\+)?json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) return early(415, -32600, "send the request as application/json");
+    // the grant first: a caller that has none, or whose is refused, is not read
     let gw: Gateway;
     try {
       gw = session(req);
     } catch (e) {
-      return rpcError(403, -32000, e instanceof Error ? e.message : String(e));
+      return early(403, -32000, e instanceof Error ? e.message : String(e));
     }
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = await readA2aBody(req);
+    } catch (e) {
+      if (!(e instanceof BodyRefused)) throw e;
+      return early(e.status, e.status === 400 ? -32700 : -32600, e.message);
+    }
+    const method = restSend ?? (typeof parsed.method === "string" ? parsed.method : "");
+    const id = restSend ? null : (parsed.id as string | number | null | undefined) ?? null;
+    const rpcError = (status: number, code: number, message: string, receipt?: string) => sendBody(res, status, "application/json", JSON.stringify(restSend ? { error: message } : { jsonrpc: "2.0", id, error: { code, message, ...(receipt ? { data: { receipt } } : {}) } }));
     // Only a method with a tool goes on: what is sent to the remote agent carries the gateway's own credential.
     const tool = TOOL_OF.get(method);
     if (!tool) {
@@ -480,7 +512,8 @@ export async function serveA2a(host: GatewayHost, cfg: A2aUpstreamConfig, opts: 
     });
   });
   await new Promise<void>((resolve) => server.listen(opts.port, bind, resolve));
-  const { port } = server.address() as AddressInfo;
+  const { address, port } = server.address() as AddressInfo;
+  listening(address, port);
   self = `http://${bind}:${port}`;
   return {
     url: self,

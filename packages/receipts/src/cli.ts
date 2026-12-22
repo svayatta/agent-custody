@@ -642,7 +642,7 @@ async function main(argv: string[]): Promise<number> {
         const a2a = (candidates[0] as { a2a: A2aUpstreamConfig }).a2a;
         const host = await createGatewayHost(cfg, { autoFlush: true });
         const grant = cfg.grantFile ? (JSON.parse(readFileSync(cfg.grantFile, "utf8")) as Envelope) : undefined;
-        const running = await serveA2a(host, a2a, { port: Number(values.port), host: values.host, ...(grant ? { grant } : {}) });
+        const running = await serveA2a(host, a2a, { port: Number(values.port), host: values.host, allowedOrigins: cfg.allowedOrigins, allowedHosts: cfg.allowedHosts, ...(grant ? { grant } : {}) });
         console.error(`agent-custody gateway (a2a): ${running.url} keyid=${host.keyid} fronting ${a2a.url} as the ${a2a.prefix}.* tools; card at ${running.url}/.well-known/agent-card.json; ${describeContentChecks(cfg)}`);
         await untilStopped();
         await running.close();
