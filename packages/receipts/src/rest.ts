@@ -83,16 +83,23 @@ function fillsOneSegment(value: string): boolean {
   return !["", ".", ".."].includes(text.replace(/\p{Z}/gu, ""));
 }
 
-/** Form-encodes an object, nesting as `a[b]=` and `a[0]=`; null and undefined are left out. */
+/**
+ * Form-encodes an object, nesting as `a[b]=` and `a[0]=`; null and undefined are left out. A name that holds a bracket
+ * throws `RestRequestRefused`: it would be read as a nested value that the policy saw under another name, or not at all.
+ */
 export function formEncode(value: Record<string, unknown>): string {
   const pairs: [string, string][] = [];
   const walk = (key: string, v: unknown): void => {
     if (v === null || v === undefined) return;
     if (Array.isArray(v)) return v.forEach((item, i) => walk(`${key}[${i}]`, item));
-    if (typeof v === "object") return Object.entries(v as Record<string, unknown>).forEach(([k, item]) => walk(`${key}[${k}]`, item));
+    if (typeof v === "object") return Object.entries(v as Record<string, unknown>).forEach(([k, item]) => walk(`${key}[${plain(k)}]`, item));
     pairs.push([key, String(v)]);
   };
-  for (const [k, v] of Object.entries(value)) walk(k, v);
+  const plain = (name: string) => {
+    if (/[[\]]/.test(name)) throw new RestRequestRefused(`the argument name ${JSON.stringify(name.slice(0, 80))} holds a bracket, which a form body reads as nesting`);
+    return name;
+  };
+  for (const [k, v] of Object.entries(value)) walk(plain(k), v);
   return new URLSearchParams(pairs).toString();
 }
 
@@ -100,7 +107,7 @@ export function formEncode(value: Record<string, unknown>): string {
  * Builds the request for one tool call: path parameters substituted, the rest of the arguments as query or body.
  * An argument fills its parameter and nothing else: the request has the origin of the base URL, the segment count of
  * the template, the template's literal segments, and no empty parameter segment, or the call throws
- * `RestRequestRefused` and nothing is sent.
+ * `RestRequestRefused` and nothing is sent. A query value that the template sets stays, unless `query` lists its name.
  */
 export function buildRequest(base: string, tool: RestToolConfig, args: Record<string, unknown>): { url: URL; method: string; body: string | null } {
   const rest = { ...args };
@@ -133,6 +140,7 @@ export function buildRequest(base: string, tool: RestToolConfig, args: Record<st
   const queryNames = tool.query ?? (method === "GET" || method === "DELETE" ? Object.keys(rest) : []);
   for (const name of queryNames) {
     if (rest[name] === undefined) continue;
+    if (!tool.query && url.searchParams.has(name)) throw new RestRequestRefused(`tool ${tool.name}: argument "${name.slice(0, 80)}" would replace a query value that the tool's path sets`);
     url.searchParams.set(name, typeof rest[name] === "string" ? (rest[name] as string) : JSON.stringify(rest[name]));
     delete rest[name];
   }

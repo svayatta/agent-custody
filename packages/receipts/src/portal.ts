@@ -398,9 +398,10 @@ export class PortalStore {
   private static asUser(r: Record<string, unknown>): PortalUser {
     return { id: String(r.id), email: String(r.email), createdAt: new Date(r.created_at as string).toISOString(), emailVerifiedAt: r.email_verified_at ? new Date(r.email_verified_at as string).toISOString() : null, ...(r.sessions_after != null ? { sessionsAfter: Number(r.sessions_after) } : {}) };
   }
-  async markEmailVerified(userId: string, at = new Date()): Promise<void> {
+  /** True when the address was not verified before. */
+  async markEmailVerified(userId: string, at = new Date()): Promise<boolean> {
     await this.init();
-    await this.client.query(`UPDATE ${this.p}users SET email_verified_at = COALESCE(email_verified_at, $2) WHERE id = $1`, [userId, at.toISOString()]);
+    return (await this.client.query(`UPDATE ${this.p}users SET email_verified_at = $2 WHERE id = $1 AND email_verified_at IS NULL RETURNING id`, [userId, at.toISOString()])).rows.length > 0;
   }
   /**
    * Links a provider identity to a signed-in account: the account proved itself with its session, so the provider's
@@ -423,12 +424,12 @@ export class PortalStore {
     const str = (v: unknown) => (v == null ? null : String(v));
     return { name: str(r.name), company: str(r.company), role: str(r.role), phone: str(r.phone), telegram: str(r.telegram) };
   }
-  /** Accounts with a tenant, a name, and no founder's note yet, registered inside the window: the hourly job's work list. */
+  /** Accounts with a verified address, a tenant, a name, and no founder's note yet, registered inside the window: the hourly job's work list. */
   async pendingFollowUps(o: { now: Date; minAgeMs: number; maxAgeMs: number }): Promise<{ id: string; email: string; name: string; company: string | null; tenantId: string; createdAt: string }[]> {
     await this.init();
     const rows = (await this.client.query(
       `SELECT u.id, u.email, u.name, u.company, m.tenant_id, u.created_at FROM ${this.p}users u JOIN ${this.p}members m ON m.user_id = u.id
-       WHERE u.followed_up_at IS NULL AND u.follow_up_opt_out_at IS NULL AND u.name IS NOT NULL AND u.created_at <= $1 AND u.created_at >= $2 ORDER BY u.created_at`,
+       WHERE u.email_verified_at IS NOT NULL AND u.followed_up_at IS NULL AND u.follow_up_opt_out_at IS NULL AND u.name IS NOT NULL AND u.created_at <= $1 AND u.created_at >= $2 ORDER BY u.created_at`,
       [new Date(o.now.getTime() - o.minAgeMs).toISOString(), new Date(o.now.getTime() - o.maxAgeMs).toISOString()],
     )).rows as Record<string, unknown>[];
     return rows.map((r) => ({ id: String(r.id), email: String(r.email), name: String(r.name), company: r.company == null ? null : String(r.company), tenantId: String(r.tenant_id), createdAt: new Date(r.created_at as string).toISOString() }));
@@ -559,18 +560,18 @@ export class PortalStore {
     await this.init();
     await this.client.query(`INSERT INTO ${this.p}invites (tenant_id, email, role, invited_by) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, email) DO UPDATE SET role = EXCLUDED.role, invited_by = EXCLUDED.invited_by, created_at = now()`, [tenantId, email, role, by]);
   }
-  async invitesOf(tenantId: string): Promise<{ email: string; role: Role; invitedBy: string; createdAt: string }[]> {
+  async invitesOf(tenantId: string): Promise<{ email: string; role: Role; invitedBy: string; createdAt: string; valid: boolean }[]> {
     await this.init();
-    const rows = (await this.client.query(`SELECT email, role, invited_by, created_at FROM ${this.p}invites WHERE tenant_id = $1 ORDER BY created_at`, [tenantId])).rows as Record<string, unknown>[];
-    return rows.map((r) => ({ email: String(r.email), role: r.role as Role, invitedBy: String(r.invited_by), createdAt: new Date(r.created_at as string).toISOString() }));
+    const rows = (await this.client.query(`SELECT email, role, invited_by, created_at, ${this.counts} AS valid FROM ${this.p}invites WHERE tenant_id = $1 ORDER BY created_at`, [tenantId])).rows as Record<string, unknown>[];
+    return rows.map((r) => ({ email: String(r.email), role: r.role as Role, invitedBy: String(r.invited_by), createdAt: new Date(r.created_at as string).toISOString(), valid: r.valid === true }));
   }
-  // An invite counts only while its sender has a verified address and is a member of the invite's tenant. POST /api/members checks the address when it stores one.
-  private get fromVerified(): string {
-    return `EXISTS (SELECT 1 FROM ${this.p}users s JOIN ${this.p}members m ON m.user_id = s.id AND m.tenant_id = ${this.p}invites.tenant_id WHERE s.email = ${this.p}invites.invited_by AND s.email_verified_at IS NOT NULL)`;
+  // An invite counts for seven days, and only while its sender has a verified address and a role in the invite's tenant that may give the invited one. POST /api/members checks the same when it stores one.
+  private get counts(): string {
+    return `(created_at > now() - interval '7 days' AND EXISTS (SELECT 1 FROM ${this.p}users s JOIN ${this.p}members m ON m.user_id = s.id AND m.tenant_id = ${this.p}invites.tenant_id WHERE s.email = ${this.p}invites.invited_by AND s.email_verified_at IS NOT NULL AND (m.role = 'owner' OR (m.role = 'admin' AND ${this.p}invites.role <> 'owner'))))`;
   }
   async invitesFor(email: string): Promise<{ tenant: string; role: Role }[]> {
     await this.init();
-    const rows = (await this.client.query(`SELECT tenant_id, role FROM ${this.p}invites WHERE email = $1 AND created_at > now() - interval '7 days' AND ${this.fromVerified} ORDER BY created_at`, [email])).rows as { tenant_id: string; role: Role }[];
+    const rows = (await this.client.query(`SELECT tenant_id, role FROM ${this.p}invites WHERE email = $1 AND ${this.counts} ORDER BY created_at`, [email])).rows as { tenant_id: string; role: Role }[];
     return rows.map((r) => ({ tenant: r.tenant_id, role: r.role }));
   }
   async removeInvite(tenantId: string, email: string): Promise<boolean> {
@@ -579,7 +580,7 @@ export class PortalStore {
   }
   async takeInvite(tenantId: string, email: string): Promise<Role | null> {
     await this.init();
-    const rows = (await this.client.query(`DELETE FROM ${this.p}invites WHERE tenant_id = $1 AND email = $2 AND created_at > now() - interval '7 days' AND ${this.fromVerified} RETURNING role`, [tenantId, email])).rows as { role: Role }[];
+    const rows = (await this.client.query(`DELETE FROM ${this.p}invites WHERE tenant_id = $1 AND email = $2 AND ${this.counts} RETURNING role`, [tenantId, email])).rows as { role: Role }[];
     return rows[0]?.role ?? null;
   }
   async mfa(userId: string): Promise<{ secret: string | null; enabled: boolean; recoveryCodes: number }> {
@@ -1048,6 +1049,19 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
     button: { label: "Open the dashboard", url: portalBase },
     footer: ["Getting started: https://agent-custody.dev/guide/getting-started", "Questions? Reply to this email."],
   }) });
+  /** Sent when the account proves its address with the link or a provider. Before that the mail would carry the registrant's words to an address that may not be theirs. */
+  const welcomeVerified = async (u: PortalUser) => {
+    const tenant = await store.tenantOf(u.id);
+    const t = tenant ? await o.tenancy.tenant(tenant) : null;
+    if (t) await welcomeMail(u.email, (await store.profile(u.id)).name ?? u.email, t.id, t.logId);
+  };
+  const removedMail = (to: string, removed: string[]) => ({ to, subject: "Your agent-custody password was reset", ...renderMail({
+    heading: "Your password was reset",
+    preheader: "The reset also removed what was set up before this address was confirmed.",
+    paragraphs: ["Hello,", `The password of your agent-custody account was reset with a link sent to this address. Nobody had confirmed the address before, so the reset also removed what somebody else could have set up: ${removed.join(", and ")}.`, "If you set these up yourself, sign in and set them up again."],
+    button: { label: "Open the dashboard", url: portalBase },
+    footer: ["Questions? Reply to this email."],
+  }) });
   const notifyMail = (p: Profile & { email: string; tenant: string }) => o.mail?.notify ? send({ to: o.mail.notify, subject: `New registration: ${p.company} (${p.tenant})`, ...renderMail({
     heading: `New registration: ${p.company}`,
     paragraphs: [`${p.name}${p.role ? `, ${p.role}` : ""} at ${p.company} registered tenant "${p.tenant}".`, "The Registrations section of the admin page has the same, with their usage."],
@@ -1257,7 +1271,7 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
         await store.addMember(user.id, tenant);
         const minted = await o.tenancy.addToken(tenant, "first key", `portal:${user.email}`);
         log(`agent-custody portal: ${user.email} registered tenant ${tenant}`);
-        void welcomeMail(user.email, profile.name!, t.id, t.logId);
+        if (user.emailVerifiedAt) void welcomeMail(user.email, profile.name!, t.id, t.logId);
         void notifyMail({ ...profile, email: user.email, tenant: t.id });
         return { status: 200, body: { tenant: t.id, logId: t.logId, plan: t.plan, token: minted.token, tokenHash: minted.tokenHash.slice(0, 12), welcome: sheet(t.id, t.logId), setup: setupFor(t.id, t.logId), exportCommand: exportCommand(t.id) } };
       };
@@ -1473,7 +1487,7 @@ fetch("/api/verify-email", { method: "POST", headers: { "content-type": "applica
           if (!owner) return json(401, { error: "the account that started the link no longer exists" }, { "set-cookie": stateCookie(null) });
           const Name = name === "github" ? "GitHub" : "Google";
           if (!(await store.linkIdentity(name, subject, email, owner.id))) return page(409, "Linked to another account", `This ${Name} account is linked to another agent-custody account. <a href="/">Continue</a>.`, { "set-cookie": stateCookie(null) });
-          if (email === owner.email) await store.markEmailVerified(owner.id);
+          if (email === owner.email && (await store.markEmailVerified(owner.id))) void welcomeVerified(owner);
           log(`agent-custody portal: ${owner.email} linked ${name}`);
           return page(200, "Linked", `${Name} is linked to ${esc(owner.email)}. <a href="/">Continue</a>.`, { "set-cookie": stateCookie(null) });
         }
@@ -1535,7 +1549,7 @@ document.getElementById("f").onsubmit = async (e) => {
   const m = document.getElementById("m");
   const r = await fetch("/api/password/reset", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: ${JSON.stringify(token).replace(/</g, "\\u003c")}, password: document.getElementById("pw").value }) });
   const b = await r.json().catch(() => ({}));
-  if (r.ok) { document.getElementById("f").hidden = true; m.innerHTML = "Your password is set. Other sessions of this account are signed out. <a href='/'>Sign in</a>."; }
+  if (r.ok) { document.getElementById("f").hidden = true; m.innerHTML = "Your password is set. Other sessions of this account are signed out." + (b.mfaOff ? " Two-step sign-in is off, because it was set up before this address was confirmed." : "") + (b.keysRevoked ? " The API keys made before this address was confirmed no longer work. Create a new one under API keys." : "") + " <a href='/'>Sign in</a>."; }
   else m.textContent = b.error || "The password was not set.";
 };
 </script>`);
@@ -1551,14 +1565,25 @@ document.getElementById("f").onsubmit = async (e) => {
         if (await enforcedFor(u.id)) return json(403, { error: ENFORCED });
         await store.setPassword(u.id, password);
         // The link proves the mailbox, and the new password replaces any password set before that proof. A provider
-        // linked before the address was proved was linked by whoever held that password, so it goes.
+        // linked before the address was proved was linked by whoever held that password, so it goes. So do two-step
+        // sign-in, which would lock the mailbox's owner out, and the keys of a tenant that nobody else is a member of.
+        // The profile is that person's text too, so no mail repeats it.
+        let mfaOff = false;
+        let keysRevoked = 0;
         if (!u.emailVerifiedAt) {
+          mfaOff = (await store.mfa(u.id)).enabled;
+          await store.resetMfa(u.email);
           await store.unlinkIdentities(u.id);
+          await store.optOutOfFollowUps(u.id);
+          const own = await store.tenantOf(u.id);
+          if (own && (await store.members(own)).length === 1) for (const k of await o.tenancy.listTokens(own)) if (!k.revokedAt) keysRevoked += await o.tenancy.revokeToken(own, k.tokenHash, `portal:${u.email}`);
           await store.markEmailVerified(u.id);
+          const removed = [...(mfaOff ? ["two-step sign-in"] : []), ...(keysRevoked ? [`${keysRevoked} API key${keysRevoked === 1 ? "" : "s"}`] : [])];
+          if (removed.length) void send(removedMail(u.email, removed));
         }
         log(`agent-custody portal: ${u.email} reset their password`);
         // no session here: the user signs in with the new password, and two-step sign-in still applies
-        return json(200, { ok: true });
+        return json(200, { ok: true, mfaOff, keysRevoked });
       }
       if (req.method === "POST" && url.pathname === "/api/logout") {
         // the cross-site guard of every write: a page on another site cannot send this content type without the browser asking first
@@ -1585,7 +1610,7 @@ document.getElementById("f").onsubmit = async (e) => {
         const who = readSession(o.secret, String((await jsonBody()).token ?? ""));
         if (!who?.startsWith("verify:")) return json(400, { error: "this verification link is not valid or has expired" });
         if (who.slice("verify:".length) !== user.id) return json(403, { error: "this link belongs to another account; sign in to the account it was sent for" });
-        await store.markEmailVerified(user.id);
+        if (await store.markEmailVerified(user.id)) void welcomeVerified(user);
         log(`agent-custody portal: ${user.email} verified their address`);
         return json(200, { ok: true, emailVerified: true });
       }
@@ -1681,8 +1706,7 @@ document.getElementById("f").onsubmit = async (e) => {
         for (let i = 5; i >= 0; i--) {
           const d = new Date();
           const month = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1)).toISOString().slice(0, 7);
-          const u = await o.tenancy.usage(month);
-          months.push({ month, appends: u.tenants.find((t) => t.id === tenantId)?.appends ?? 0 });
+          months.push({ month, appends: (await o.tenancy.usage(month, tenantId)).tenants[0]?.appends ?? 0 });
         }
         const keys = await keyList(tenantId);
         const audit = await o.tenancy.audit({ tenant: tenantId, limit: 50 });
@@ -2541,7 +2565,7 @@ ${DESIGN_CSS}
       const mine = can("admin") && (m.role !== "owner" || can("owner")), last = m.role === "owner" && owners === 1;
       return "<tr><td>" + esc(m.email) + "</td><td>" + esc(ROLE_LABEL[m.role]) + (mine && !last ? " <button class=link data-setrole=" + m.id + " data-role=" + m.role + ">Change</button>" : "") + "</td><td>" + esc(m.joinedAt.slice(0, 10)) + "</td><td>" + (m.mfa ? "on" : "off") + "</td><td>" + (last ? "<span class=muted>Last owner</span>" : mine ? "<button class=link data-rmmember=" + m.id + ">Remove</button>" : "") + "</td></tr>";
     }).join("");
-    $("inviteRows").innerHTML = r.invites.map((i) => "<tr><td>" + esc(i.email) + "</td><td>" + esc(ROLE_LABEL[i.role]) + "</td><td class=mono>" + esc(i.invitedBy) + "</td><td>" + esc(i.createdAt.slice(0, 10)) + "</td><td>" + (can("admin") ? "<button class=link data-rminvite=\\"" + esc(i.email) + "\\">Cancel</button>" : "") + "</td></tr>").join("") || "<tr><td colspan=5 class=muted>none</td></tr>";
+    $("inviteRows").innerHTML = r.invites.map((i) => "<tr><td>" + esc(i.email) + "</td><td>" + esc(ROLE_LABEL[i.role]) + (i.valid ? "" : " <span class=muted>(no longer valid: older than seven days, or its sender can no longer give this role)</span>") + "</td><td class=mono>" + esc(i.invitedBy) + "</td><td>" + esc(i.createdAt.slice(0, 10)) + "</td><td>" + (can("admin") ? "<button class=link data-rminvite=\\"" + esc(i.email) + "\\">Cancel</button>" : "") + "</td></tr>").join("") || "<tr><td colspan=5 class=muted>none</td></tr>";
   };
   const membersDo = async (path, body, done) => { try { await api("POST", path, body); toast(done, true); } catch (err) { toast(err.message, false); } await loadMembers(); };
   $("inviteForm").onsubmit = async (e) => { e.preventDefault(); const to = $("inviteEmail").value; try { const r = await api("POST", "/api/members", { email: to, role: $("inviteRole").value }); toast(r.emailSent ? "Invite sent to " + to + "." : "The invite is saved, but the email did not go out to " + to + ". Ask them to sign in at " + location.origin + "/ with that address and accept the invite.", r.emailSent); $("inviteEmail").value = ""; } catch (err) { toast(err.message, false); } await loadMembers(); };

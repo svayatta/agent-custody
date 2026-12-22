@@ -107,6 +107,7 @@ export * from "./verify.ts";
 export * from "./sdk/index.ts";
 export * from "./sidecar.ts";
 export { oneLine } from "./one-line.ts";
+export { hostNames, originChecks, type OriginChecks, type OriginNames, type OriginOptions } from "./request-origin.ts";
 export * from "./upstream.ts";
 export * from "./retention.ts";
 export * from "./simulate.ts";

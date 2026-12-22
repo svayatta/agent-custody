@@ -375,10 +375,10 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
       }
       const discovery = core.resourceMetadata();
       if (discovery && request.method === "GET" && url.pathname === discovery.path) return answer(jsonAnswer(200, {}, discovery.metadata));
-      if (!core.admit()) return answer(core.busy());
+      const req = doorRequestOf(request);
+      if (!core.admit(req)) return answer(core.busy());
       const receiptId = crypto.randomUUID();
       try {
-        const req = doorRequestOf(request);
         const decision = await core.decide(req, receiptId, (max) => readStream(request.body, max), undefined, cloudflareFacts((request as { cf?: CfProperties }).cf));
         const relayed = await relayToOrigin(core, cfg, decision, req, { ...d.target, proto: url.protocol.slice(0, -1) }, options.fetch ?? ((input, init) => fetch(input, init)));
         const recorded = await core.record(decision, relayed.execution);
@@ -388,7 +388,7 @@ export function createDoorWorker(options: DoorWorkerOptions = {}) {
         console.error(`agent-custody door: ${e instanceof Error ? e.message : String(e)}`);
         return answer(jsonAnswer(500, { [RECEIPT_HEADER]: receiptId }, { error: "the door failed before it could answer; whether the origin acted on the request is unknown", receipt: receiptId }));
       } finally {
-        core.release();
+        core.release(req);
       }
     },
     async scheduled(_event: unknown, env: DoorWorkerEnv, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {

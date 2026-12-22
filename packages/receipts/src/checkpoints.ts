@@ -18,8 +18,8 @@ export interface Checkpoint {
 
 export interface CheckpointStore {
   save(c: Checkpoint): Promise<void>;
-  /** checkpoints of a tenant with treeSize > since, oldest first */
-  list(tenant: string, since?: number): Promise<Checkpoint[]>;
+  /** checkpoints of a tenant with treeSize > since, oldest first, at most `limit` of them */
+  list(tenant: string, since?: number, limit?: number): Promise<Checkpoint[]>;
   latest(tenant: string): Promise<Checkpoint | null>;
 }
 
@@ -51,7 +51,7 @@ export function dirCheckpoints(dir: string, options: { strict?: boolean } = {}):
       writeFileSync(join(folder(c.tenant), `${c.treeSize}.json`), text);
       writeFileSync(join(folder(c.tenant), "latest.json"), text);
     },
-    async list(tenant, since = -1) {
+    async list(tenant, since = -1, limit = Infinity) {
       let names: string[];
       try {
         names = readdirSync(folder(tenant));
@@ -61,13 +61,18 @@ export function dirCheckpoints(dir: string, options: { strict?: boolean } = {}):
         if (options.strict && (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
         return [];
       }
-      return names
+      const sizes = names
         .filter((n) => /^\d+\.json$/.test(n))
         .map((n) => Number(n.slice(0, -5)))
         .filter((n) => n > since)
-        .sort((a, b) => a - b)
-        .map((n) => read(tenant, `${n}.json`) ?? unreadable(tenant, n))
-        .filter((c): c is Checkpoint => c !== null);
+        .sort((a, b) => a - b);
+      const out: Checkpoint[] = [];
+      for (const n of sizes) {
+        if (out.length >= limit) break;
+        const c = read(tenant, `${n}.json`) ?? unreadable(tenant, n);
+        if (c) out.push(c);
+      }
+      return out;
     },
     async latest(tenant) {
       return read(tenant, "latest.json");
@@ -87,9 +92,9 @@ export function postgresCheckpoints(client: PostgresLike, prefix = "log_"): Chec
       await init();
       await client.query(`INSERT INTO ${table} (tenant_id, tree_size, log_id, root_hash, signed_at, envelope) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (tenant_id, tree_size) DO UPDATE SET signed_at = EXCLUDED.signed_at, envelope = EXCLUDED.envelope WHERE ${table}.root_hash = EXCLUDED.root_hash`, [c.tenant, c.treeSize, c.logId ?? null, c.rootHash, c.signedAt, JSON.stringify(c.envelope)]);
     },
-    async list(tenant, since = -1) {
+    async list(tenant, since = -1, limit) {
       await init();
-      return ((await client.query(`SELECT tenant_id, tree_size, log_id, root_hash, signed_at, envelope FROM ${table} WHERE tenant_id = $1 AND tree_size > $2 ORDER BY tree_size`, [tenant, since])).rows as Record<string, unknown>[]).map(row);
+      return ((await client.query(`SELECT tenant_id, tree_size, log_id, root_hash, signed_at, envelope FROM ${table} WHERE tenant_id = $1 AND tree_size > $2 ORDER BY tree_size LIMIT $3`, [tenant, since, limit ?? null])).rows as Record<string, unknown>[]).map(row);
     },
     async latest(tenant) {
       await init();
@@ -109,7 +114,7 @@ export function bothCheckpoints(...stores: CheckpointStore[]): CheckpointStore {
     async save(c) {
       for (const s of stores) await s.save(c);
     },
-    list: (t, since) => stores[0]!.list(t, since),
+    list: (t, since, limit) => stores[0]!.list(t, since, limit),
     async latest(t) {
       let behind: Checkpoint | undefined;
       for (const s of stores) {

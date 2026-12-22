@@ -104,17 +104,15 @@ describe("the tenant portal", () => {
     expect((await browser().call("POST", "/api/register", { email: "dana@example.com", password: "a-long-enough-password", tenant: "other", name: "Someone", company: "Somewhere" })).status).toBe(409);
     expect((await browser().call("POST", "/api/register", { email: "x@example.com", password: "a-long-enough-password", tenant: "acme", name: "Someone", company: "Somewhere" })).status).toBe(409);
 
-    // one email to the person with the sheet and never the key, one to the operator with the contact details
+    // one email to the operator with the contact details, and only the verification link to an address that nobody confirmed
     await new Promise((r) => setTimeout(r, 50));
-    expect(mails.map((m) => [m.to[0], m.subject])).toEqual([["dana@example.com", 'Your agent-custody log "acme" is ready'], ["sales@example.test", "New registration: Acme Ltd (acme)"], ["dana@example.com", "Verify your email address for agent-custody"]]);
-    expect(mails[2]!.text).toMatch(/verify-email\?token=/);
-    expect(mails[0]!.text).toContain("t/acme/");
-    expect(mails[0]!.text).toContain("Hello Dana Ortiz");
+    expect(mails.map((m) => [m.to[0], m.subject])).toEqual([["sales@example.test", "New registration: Acme Ltd (acme)"], ["dana@example.com", "Verify your email address for agent-custody"]]);
+    expect(mails[1]!.text).toMatch(/verify-email\?token=/);
+    expect(mails[1]!.text).not.toMatch(/Dana|Acme/);
     expect(mails.every((m) => m.reply_to === "team@example.test" && m.html.startsWith("<!doctype html>"))).toBe(true);
-    expect(mails[2]!.html).toContain("Confirm email address");
-    expect(mails[0]!.text).not.toContain(r.json.token);
-    expect(mails[1]!.text).toContain("+44 20 7946 0000");
-    expect(mails[1]!.text).toContain("@dana_ortiz");
+    expect(mails[1]!.html).toContain("Confirm email address");
+    expect(mails[0]!.text).toContain("+44 20 7946 0000");
+    expect(mails[0]!.text).toContain("@dana_ortiz");
     const pageRes = await fetch(portal.url);
     const page = await pageRes.text();
     // the page's own script must parse: a quote escaped once inside the TypeScript template literal once left the page blank
@@ -336,9 +334,16 @@ describe("two-step registration and provider sign-in", () => {
     expect((await b.call("GET", "/api/me")).json).toMatchObject({ email: "two@example.com", tenant: "twoco", plan: "free" });
     expect((await b.call("POST", "/api/onboard", { tenant: "twoco2", name: "Tu", company: "Two" })).status).toBe(409); // one tenant per account
     await new Promise((r) => setTimeout(r, 50));
-    expect(mails.slice(before).map((m) => [m.to[0], m.subject])).toEqual([["two@example.com", 'Your agent-custody log "twoco" is ready'], ["sales@example.test", "New registration: Two Co (twoco)"]]);
-    expect(mails[before]!.text).toContain("Hello Tu Two");
+    expect(mails.slice(before).map((m) => [m.to[0], m.subject])).toEqual([["sales@example.test", "New registration: Two Co (twoco)"]]);
+    // the setup sheet goes when the address is verified, once, and never holds the key
     const store = new PortalStore(db);
+    const link = signSession(SECRET, `verify:${(await store.userByEmail("two@example.com"))!.id}`);
+    for (let i = 0; i < 2; i++) expect((await b.call("POST", "/api/verify-email", { token: link })).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(mails.slice(before + 1).map((m) => [m.to[0], m.subject])).toEqual([["two@example.com", 'Your agent-custody log "twoco" is ready']]);
+    expect(mails.at(-1)!.text).toContain("Hello Tu Two");
+    expect(mails.at(-1)!.text).toContain("t/twoco/");
+    expect(mails.at(-1)!.text).not.toContain(on.json.token);
     expect((await store.registrations()).find((x) => x.tenantId === "twoco")).toMatchObject({ email: "two@example.com", name: "Tu Two", company: "Two Co", role: "CTO" });
   });
 
@@ -582,6 +587,7 @@ describe("the founder's note", () => {
     const t0 = new Date("2026-09-29T07:00:00Z");
     const mk = async (email: string, name: string, tenant: string, at: Date) => {
       const u = await store.createUser(email, "a-long-enough-password", { name, company: "Co " + tenant });
+      await store.markEmailVerified(u.id);
       await tenancy.addTenant(tenant, tenant, "test");
       await store.addMember(u.id, tenant);
       await db.query("UPDATE portal_users SET created_at = $2 WHERE id = $1", [u.id, at.toISOString()]);
@@ -630,6 +636,7 @@ describe("the founder's note", () => {
     const t0 = new Date("2026-10-05T07:00:00Z");
     const mk = async (email: string, tenant: string) => {
       const u = await store.createUser(email, "a-long-enough-password", { name: "Quiet One", company: "Quiet" });
+      await store.markEmailVerified(u.id);
       await tenancy.addTenant(tenant, tenant, "test");
       await store.addMember(u.id, tenant);
       await db.query("UPDATE portal_users SET created_at = $2 WHERE id = $1", [u.id, new Date(t0.getTime() - 2 * 3_600_000).toISOString()]);
@@ -771,6 +778,8 @@ describe("roles, invites, and two-step sign-in", () => {
     const before = mails.length;
     const r = await hit("POST", "/api/register", { email: "evil@hostile.example", password: "a-long-enough-password", tenant: "hostile-co", name: `<script>alert(1)</script> "Eve"`, company: `<img src=x onerror=alert(2)> & Co` }, undefined, "10.7.7.7");
     expect(r.status).toBe(200);
+    const evil = (await new PortalStore(db).userByEmail("evil@hostile.example"))!;
+    expect((await hit("POST", "/api/verify-email", { token: signSession(SECRET, `verify:${evil.id}`) }, `custody_session=${signSession(SECRET, evil.id)}`)).status).toBe(200);
     await new Promise((res) => setTimeout(res, 50));
     const welcome = mails.slice(before).find((m) => m.to[0] === "evil@hostile.example" && /is ready/.test(m.subject))!;
     expect(welcome.html).not.toMatch(/<script|<img src=x/);
@@ -1079,7 +1088,7 @@ describe("password reset and password change", () => {
     // a short password does not spend the link
     expect((await hit("POST", "/api/password/reset", { token, password: "short" })).status).toBe(400);
     const done = await hit("POST", "/api/password/reset", { token, password: "the-new-password" });
-    expect(done.json).toEqual({ ok: true });
+    expect(done.json).toEqual({ ok: true, mfaOff: false, keysRevoked: 0 });
     expect(session(done.cookies)).toBeUndefined();
     expect((await hit("POST", "/api/password/reset", { token, password: "another-password" })).status).toBe(400);
     expect((await hit("GET", "/api/me", undefined, oldSession)).status).toBe(401);
@@ -1108,23 +1117,61 @@ describe("password reset and password change", () => {
     expect(statuses).toEqual([200, 200, 200, 200, 200, 429]);
   });
 
-  it("keeps two-step sign-in after a reset, and a reset proves the address: an unverified account becomes verified and loses providers linked before", async () => {
+  it("keeps two-step sign-in, a linked provider, and the keys after a reset of a verified account", async () => {
     const step = Math.floor(Date.now() / 30_000);
-    const u = await account("reset3@example.com", { verified: false });
-    await store().linkIdentity("github", "reset3-gh", "attacker@example.com", u.id);
+    await tenancy.addTenant("reset-three", "reset-three", "test");
+    const key3 = await tenancy.addToken("reset-three", "k", "test");
+    const u = await account("reset3@example.com", { tenant: "reset-three" });
+    await store().linkIdentity("github", "reset3-gh", "reset3@example.com", u.id);
     const key = Buffer.from("r".repeat(20));
     await store().setMfaSecret(u.id, key.toString("hex"));
     await store().enableMfa(u.id);
     const half = cookieOf((await login("reset3@example.com", "the-old-password")).cookies, "custody_mfa")!.split(";")[0]!;
     const token = await store().createPasswordReset(u.id);
-    expect((await hit("POST", "/api/password/reset", { token, password: "the-new-password" })).json).toEqual({ ok: true });
+    expect((await hit("POST", "/api/password/reset", { token, password: "the-new-password" })).json).toEqual({ ok: true, mfaOff: false, keysRevoked: 0 });
     // a half sign-in from before the reset is over
     expect((await hit("POST", "/api/login/mfa", { code: totp(key, step) }, half)).status).toBe(401);
     const again = await login("reset3@example.com", "the-new-password");
     expect(again.json).toEqual({ mfa: true });
     expect(session(again.cookies)).toBeUndefined();
-    expect((await store().user(u.id))!.emailVerifiedAt).toBeTruthy();
+    expect(await store().identities(u.id)).toEqual(["github"]);
+    expect((await tenancy.listTokens("reset-three")).filter((t) => !t.revokedAt).map((t) => t.tokenHash)).toEqual([key3.tokenHash]);
+  });
+
+  // Anyone can register an address. When its owner takes the account over through the mailbox, nothing that the first
+  // person set up may keep working, or keep the owner out.
+  it("a reset that proves the address first removes the providers, two-step sign-in, and the keys from before, and says so", async () => {
+    await tenancy.addTenant("reset-four", "reset-four", "test");
+    const old = await tenancy.addToken("reset-four", "k", "test");
+    const u = await account("reset4@example.com", { verified: false, tenant: "reset-four" });
+    await store().updateProfile(u.id, { name: "Visit evil.example", company: "Evil", role: null, phone: null, telegram: null });
+    await store().linkIdentity("github", "reset4-gh", "attacker@example.com", u.id);
+    await store().setMfaSecret(u.id, Buffer.from("r".repeat(20)).toString("hex"));
+    await store().enableMfa(u.id);
+    const before = mails.length;
+    const token = await store().createPasswordReset(u.id);
+    expect((await hit("POST", "/api/password/reset", { token, password: "the-new-password" })).json).toEqual({ ok: true, mfaOff: true, keysRevoked: 1 });
+    expect(await tenancy.authorize("reset-four", old.token)).toBe(false);
     expect(await store().identities(u.id)).toEqual([]);
+    const signedIn = await login("reset4@example.com", "the-new-password");
+    expect(session(signedIn.cookies)).toBeDefined();
+    expect((await hit("GET", "/api/me", undefined, session(signedIn.cookies))).json).toMatchObject({ emailVerified: true, mfa: false, tenant: "reset-four" });
+    await new Promise((r) => setTimeout(r, 50));
+    const told = mails.slice(before);
+    expect(told.map((m) => [m.to[0], m.subject])).toEqual([["reset4@example.com", "Your agent-custody password was reset"]]);
+    expect(told[0]!.text).toContain("two-step sign-in, and 1 API key");
+    // nor does the founder's note repeat what the first person typed
+    const due = await store().pendingFollowUps({ now: new Date(Date.now() + 7_200_000), minAgeMs: 0, maxAgeMs: 86_400_000 });
+    expect(due.map((d) => d.email)).not.toContain("reset4@example.com");
+  });
+
+  it("such a reset leaves the keys of a tenant that has another member", async () => {
+    await tenancy.addTenant("reset-five", "reset-five", "test");
+    await tenancy.addToken("reset-five", "k", "test");
+    const u = await account("reset5@example.com", { verified: false, tenant: "reset-five" });
+    await account("other5@example.com", { tenant: "reset-five" });
+    const token = await store().createPasswordReset(u.id);
+    expect((await hit("POST", "/api/password/reset", { token, password: "the-new-password" })).json).toEqual({ ok: true, mfaOff: false, keysRevoked: 0 });
   });
 
   it("gives no password to a member of a tenant that enforces single sign-on", async () => {
