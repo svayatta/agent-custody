@@ -736,6 +736,21 @@ function notePaths(p: { capture?: unknown } | undefined): string[][] {
   const note = p?.capture;
   return note === undefined || noteProblem(note) !== null ? [] : (note as { withheld: string[][] }).withheld;
 }
+/** mirrors src/verify.ts labelProblem: a label stronger than its evidence, or null */
+function labelProblem(p: Record<string, unknown>): string | null {
+  const sdk = (isObj(p.issuer) ? p.issuer.kind : undefined) === "sdk";
+  const facts = (f: unknown): [string, unknown][] => (isObj(f) ? Object.values(f).map((x) => ["fact", x]) : []);
+  const parts: [string, unknown][] = [...Object.entries(p), ...facts(p.facts), ...facts(isObj(p.resultPolicy) ? p.resultPolicy.facts : undefined)];
+  for (const [name, part] of parts) {
+    const label = isObj(part) ? part.provenance : undefined;
+    if (label === undefined) continue;
+    if (label !== "attested" && label !== "observed" && label !== "claimed") return `${name} has a provenance that is not attested, observed, or claimed`;
+    if (label === "attested" && !["principal", "delegation", "fact", "policy"].includes(name) && !(name === "agent" && p.delegation !== undefined)) return `${name} is labelled attested, and nothing in the receipt attests it`;
+    if (label === "observed" && sdk) return `${name} is labelled observed, and an SDK only claims`;
+  }
+  return null;
+}
+
 /** mirrors src/verify.ts structuralProblem: a capture note may never name what a verifier reads to run its checks, and those parts must be what every check assumes */
 export function structuralProblem(p: unknown): string | null {
   if (!isObj(p)) return "the predicate is not an object";
@@ -750,6 +765,7 @@ export function structuralProblem(p: unknown): string | null {
   if (!isObj(p.request) || typeof p.request.argsDigest !== "string" || !isObj(p.request.args)) return "request.args or request.argsDigest is not what it should be";
   if (!isObj(p.execution) || typeof p.execution.status !== "string" || !["executed", "failed", "denied", "error", "withheld"].includes(p.execution.status)) return "execution.status is not a status";
   if (p.policy !== null && (!isObj(p.policy) || (p.policy.decision !== "allow" && p.policy.decision !== "deny") || !Array.isArray(p.policy.reasons) || typeof p.policy.policyDigest !== "string")) return "policy is neither null nor a decision";
+  if (isObj(p.policy) && p.policy.errors !== undefined && !Array.isArray(p.policy.errors) && !isCommitment(p.policy.errors)) return "policy.errors is not a list";
   if (!isObj(p.facts) || Object.values(p.facts).some((f) => !isObj(f) || typeof f.tool !== "string")) return "facts is not a map of facts";
   if (p.consumed !== undefined && !isObj(p.consumed)) return "consumed is not an object";
   if (p.delegation !== undefined && (!isObj(p.delegation) || !isObj(p.delegation.envelope))) return "delegation is not a signed envelope";
@@ -801,7 +817,7 @@ export function structuralProblem(p: unknown): string | null {
     if (r.facts !== undefined && !isCommitment(r.facts) && (!isObj(r.facts) || Object.values<any>(r.facts).some((f) => !isObj(f) || typeof f.tool !== "string"))) return "resultPolicy.facts is not a map of facts";
     if (isCommitment(r.facts) && !(p.capture?.withheld ?? []).some((w: string[]) => JSON.stringify(w) === JSON.stringify(["resultPolicy", "facts"]))) return "resultPolicy.facts is a commitment that the capture note does not name";
   }
-  return null;
+  return labelProblem(p);
 }
 
 /** Strict human-approval envelope and payload checks, mirroring src/approval.ts without a runtime dependency. */
@@ -1176,7 +1192,9 @@ export async function verifyBundle(bundle: Bundle, opts: Options): Promise<Resul
     else {
       const u = await dsseVerify(p.execution.upstream.envelope, opts.upstreamKeys!);
       let ok = u.ok && p.execution.upstream.envelope.payloadType === UPSTREAM_TYPE;
-      let detail = u.ok ? `keyid ${short(u.keyid)}` : u.error;
+      // the attestation covers content and isError only
+      const unsigned = p.execution.result.structuredContent !== undefined ? "; it does not cover structuredContent" : "";
+      let detail = u.ok ? `keyid ${short(u.keyid)}${unsigned}` : u.error;
       if (u.ok) {
         const expectedDigest = await digestOf({ content: p.execution.result.content, isError: !!p.execution.result.isError });
         if (u.payload.receiptId !== p.receiptId) { ok = false; detail = "signed for a different receipt"; }

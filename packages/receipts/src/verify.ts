@@ -425,6 +425,26 @@ function notePaths(p: { capture?: unknown } | undefined): string[][] {
   return note === undefined || noteProblem(note) !== null ? [] : (note as { withheld: string[][] }).withheld;
 }
 /**
+ * A label stronger than its evidence, or null. A reader relies on the provenance column, and the issuer writes it. What
+ * may be attested has a check of its own: the principal, the grant, a fact, and the policy decision. The agent is
+ * attested by the grant. An execution that an upstream signed is labelled observed, and the report raises it when the
+ * signature verifies. An SDK runs inside the agent's process, so everything it says is claimed.
+ */
+function labelProblem(p: Record<string, unknown>): string | null {
+  const sdk = (isObject(p.issuer) ? p.issuer.kind : undefined) === "sdk";
+  const facts = (f: unknown): [string, unknown][] => (isObject(f) ? Object.values(f).map((x) => ["fact", x]) : []);
+  const parts: [string, unknown][] = [...Object.entries(p), ...facts(p.facts), ...facts(isObject(p.resultPolicy) ? p.resultPolicy.facts : undefined)];
+  for (const [name, part] of parts) {
+    const label = isObject(part) ? part.provenance : undefined;
+    if (label === undefined) continue;
+    if (label !== "attested" && label !== "observed" && label !== "claimed") return `${name} has a provenance that is not attested, observed, or claimed`;
+    if (label === "attested" && !["principal", "delegation", "fact", "policy"].includes(name) && !(name === "agent" && p.delegation !== undefined)) return `${name} is labelled attested, and nothing in the receipt attests it`;
+    if (label === "observed" && sdk) return `${name} is labelled observed, and an SDK only claims`;
+  }
+  return null;
+}
+
+/**
  * Why a statement cannot be verified at all, or null: the capture note is malformed, names a structural part, or a
  * structural part is not what every check assumes it to be. Checked once, before anything reads the statement, so that
  * a crafted note cannot hide the status, the tool, the decision, or the digests behind a commitment and still verify.
@@ -442,6 +462,7 @@ export function structuralProblem(p: unknown): string | null {
   if (!isObject(p.request) || typeof p.request.argsDigest !== "string" || !isObject(p.request.args)) return "request.args or request.argsDigest is not what it should be";
   if (!isObject(p.execution) || typeof p.execution.status !== "string" || !["executed", "failed", "denied", "error", "withheld"].includes(p.execution.status)) return "execution.status is not a status";
   if (p.policy !== null && (!isObject(p.policy) || (p.policy.decision !== "allow" && p.policy.decision !== "deny") || !Array.isArray(p.policy.reasons) || typeof p.policy.policyDigest !== "string")) return "policy is neither null nor a decision";
+  if (isObject(p.policy) && p.policy.errors !== undefined && !Array.isArray(p.policy.errors) && !isCommitment(p.policy.errors)) return "policy.errors is not a list";
   if (!isObject(p.facts) || Object.values(p.facts).some((f) => !isObject(f) || typeof f.tool !== "string")) return "facts is not a map of facts";
   if (p.consumed !== undefined && !isObject(p.consumed)) return "consumed is not an object";
   if (p.delegation !== undefined && (!isObject(p.delegation) || !isObject(p.delegation.envelope))) return "delegation is not a signed envelope";
@@ -494,7 +515,7 @@ export function structuralProblem(p: unknown): string | null {
     if (r.facts !== undefined && !isCommitment(r.facts) && (!isObject(r.facts) || Object.values(r.facts).some((f) => !isObject(f) || typeof f.tool !== "string"))) return "resultPolicy.facts is not a map of facts";
     if (isCommitment(r.facts) && !((p.capture as { withheld?: string[][] } | undefined)?.withheld ?? []).some((w) => pathKey(w) === pathKey(["resultPolicy", "facts"]))) return "resultPolicy.facts is a commitment that the capture note does not name";
   }
-  return null;
+  return labelProblem(p);
 }
 
 export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): VerifyResult {
@@ -767,7 +788,9 @@ export function verifyBundle(bundle: ReceiptBundle, opts: VerifyOptions): Verify
       else if (!wellFormed) add("upstream signature (upstream key)", false, "the receipt carries no upstream envelope to check, and the capture note does not say it is withheld");
       else {
         const u = checkUpstream(env, opts.upstreamKeys!, { receiptId: p.receiptId, tool: p.tool.name, contentDigest: contentDigest(result) });
-        add("upstream signature (upstream key)", u.ok, u.ok ? `keyid ${short(u.keyid)}` : u.error);
+        // the attestation covers content and isError only
+        const unsigned = (result as { structuredContent?: unknown }).structuredContent !== undefined ? "; it does not cover structuredContent" : "";
+        add("upstream signature (upstream key)", u.ok, u.ok ? `keyid ${short(u.keyid)}${unsigned}` : u.error);
       }
     }
   }

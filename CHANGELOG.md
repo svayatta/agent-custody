@@ -4,6 +4,10 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a receipt cannot call its own claims attested.** The issuer writes the provenance labels, and the verifiers printed most of them unchecked. All three now refuse a label that is stronger than its evidence: `attested` on anything but the principal, the delegation, a fact, the policy decision, or an agent beside a delegation; `observed` on an SDK receipt; and a label that the format does not have. They also refuse a `policy.errors` that is not a list. No released version wrote such a receipt, and every earlier conformance vector keeps its verdict. An issuer of your own that writes such labels must change them.
+  - A verifier now says when an upstream's signature does not cover the result's `structuredContent`.
+  - Ten vectors: `resigned-*-labelled-attested`, `resigned-agent-attested-without-delegation`, `resigned-tool-label-unknown`, `resigned-policy-errors-string`, and `sdk-*-labelled-observed-resigned`.
+
 - **Security: a web page can no longer reach the sidecar or the memory review pages.** A page open in a browser on the same machine could send a request to `agent-custody serve`, and the sidecar signed and logged a receipt for a call that no agent made. Its fields were marked `claimed`. By DNS rebinding, a site could also read the receipts that `agent-custody-memory review` shows, if it found the port.
   - **Change:** the sidecar answers `403` to a request with an `Origin`, or with a `Sec-Fetch-Site` other than `none`. It reads at most 16 MB of a body.
   - **Change for an operator:** on a loopback address, both servers answer only to `127.0.0.1`, `localhost`, and `[::1]` with their port. Give any other name that clients use with the new `--allow-host`, for example `host.docker.internal:8788` for an agent in a container, or the name that a proxy on the same machine passes on.

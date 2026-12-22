@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { auditExtends, canonicalize, digestOf, dsseVerify, formatReport, publicKeyFromPem, verifyBundle, verifyConsistency, verifyInclusion } from "./verify-web.ts";
 import { canonicalize as cliCanonicalize, digestOf as cliDigestOf, dsseSign, generateKeyPair, publicKeyFromPem as cliKeyFromPem } from "../../packages/receipts/src/crypto.ts";
+import { signResult, upstreamSignatureOf } from "../../packages/receipts/src/upstream.ts";
 import { formatReport as cliFormatReport, verifyBundle as cliVerifyBundle } from "../../packages/receipts/src/verify.ts";
 
 const dir = join(import.meta.dirname, "..", "..", "packages", "receipts", "vectors");
@@ -154,6 +155,27 @@ describe("browser verifier against the conformance vectors", () => {
     };
     for (const peer of ["169.254.169.254", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "2002:7f00:1::", "fec0::1", "::10.0.0.1"]) expect(await peerPasses(peer), peer).toEqual([false, false]);
     for (const peer of ["104.16.1.1", "2606:4700::1111", "2002:808:808::1"]) expect(await peerPasses(peer), peer).toEqual([true, true]);
+  });
+  // An upstream signs `content` and `isError`. A gateway could change the structured copy beside them, so the report must
+  // not let the signature stand for it.
+  it("both reports say when an upstream's signature leaves a structured result uncovered", async () => {
+    const vector = receipts.cases.find((c: any) => c.name === "gateway-executed").bundle;
+    const [issuer, upstream] = [generateKeyPair(), generateKeyPair()];
+    const web = (kp: typeof issuer) => publicKeyFromPem(kp.publicKey.export({ type: "spki", format: "pem" }) as string);
+    const rows = async (structuredContent?: unknown) => {
+      const st = JSON.parse(Buffer.from(vector.envelope.payload, "base64").toString());
+      const p = st.predicate;
+      p.issuer.keyid = issuer.keyid;
+      const result = { content: [{ type: "text" as const, text: "refunded 50" }], ...(structuredContent ? { structuredContent } : {}) };
+      p.execution = { ...p.execution, result, resultDigest: cliDigestOf(result), upstream: { envelope: upstreamSignatureOf(signResult(result as any, upstream, p.receiptId, p.tool.name)) } };
+      const bundle = { ...vector, envelope: dsseSign(vector.envelope.payloadType, st, issuer) };
+      const row = (report: string) => report.split("\n").find((l) => l.startsWith("execution "))!;
+      return [row(formatReport(await verifyBundle(bundle, { issuerKeys: [await web(issuer)], principalKeys: [], logKeys: [], upstreamKeys: [await web(upstream)] }))), row(cliFormatReport(cliVerifyBundle(bundle, { issuerKeys: [issuer], principalKeys: [], logKeys: [], upstreamKeys: [upstream] })))];
+    };
+    const [webRow, cliRow] = await rows({ refunded: 5_000_000 });
+    expect(webRow).toBe(cliRow);
+    expect(cliRow).toMatch(/^execution +attested +executed \(signed by upstream keyid \w+; it does not cover structuredContent\)$/);
+    expect((await rows()).join()).not.toContain("structuredContent");
   });
   // A digest, and a memory write compared with what the gateway observed, hold only if both encoders write the same bytes for a value.
   it("the browser encoder and the reference encoder write the same bytes: every vector file, and the keys an encoder is most likely to lose", () => {

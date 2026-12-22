@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createGateway, createIssuer, digestOf, generateKeyPair, loadConfig, loadPublicKey, RECEIPT_META_KEY, verifyBundle, type CaptureConfig, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement } from "@agent-custody/receipts";
+import { createDelegation } from "../../receipts/src/delegation.ts";
 import { buildFixture } from "../../receipts/scripts/fixture.ts";
 import { matchesReceiptSearch, receiptSearchTerms, validateReceiptSearch } from "../src/search.ts";
 
@@ -21,13 +22,28 @@ function predicate(args: Record<string, unknown> = {}, result: unknown = {}): Re
   };
 }
 
+const principalKey = generateKeyPair();
+
+/** the same call as a gateway records it: only a gateway looks up facts */
+function byGateway(p: ReceiptPredicate): ReceiptPredicate {
+  const envelope = createDelegation(principalKey, { version: "0.1", principal: "user-1", agent: p.agent.id, scopes: [p.tool.name], issuedAt: "2026-10-15T00:00:00.000Z", expiresAt: "2026-10-16T00:00:00.000Z" });
+  return {
+    ...p,
+    issuer: { ...p.issuer, kind: "gateway" },
+    principal: { id: "user-1", keyid: principalKey.keyid, provenance: "attested" },
+    agent: { id: p.agent.id, provenance: "attested" },
+    delegation: { envelope, provenance: "attested" },
+    policy: { decision: "allow", reasons: [], errors: [], policyDigest: digestOf("policy"), provenance: "observed" },
+  };
+}
+
 async function issue(p: ReceiptPredicate, rules?: CaptureConfig) {
   const dir = mkdtempSync(join(tmpdir(), "receipt-search-"));
   const key = generateKeyPair();
   p.issuer.keyid = key.keyid;
   const issuer = createIssuer(key, join(dir, "receipts"), join(dir, "log.jsonl"), { capture: { rules, key: randomBytes(32) } });
   const bundle = await issuer.issue(p);
-  expect(verifyBundle(bundle, { issuerKeys: [{ keyid: key.keyid, publicKey: key.publicKey }], principalKeys: [] }).ok).toBe(true);
+  expect(verifyBundle(bundle, { issuerKeys: [{ keyid: key.keyid, publicKey: key.publicKey }], principalKeys: [principalKey] }).ok).toBe(true);
   return { p: decode(bundle), dir };
 }
 
@@ -68,7 +84,7 @@ describe("receipt search", () => {
       customer: { tool: "customer.lookup", args: { customer_id: "customer-lookup" }, value: { id: "customer-fact", nested: { transactionId: "tx_fact" } }, resultDigest: "unused", provenance: "observed" },
       payment: { tool: "payment.lookup", args: { payment_intent_id: "pi_lookup" }, value: { id: "ch_fact", customer: { id: "customer-fact-nested" } }, resultDigest: "unused", provenance: "observed" },
     };
-    const terms = receiptSearchTerms((await issue(p)).p);
+    const terms = receiptSearchTerms((await issue(byGateway(p))).p);
     expect(terms).toEqual({
       transactionIds: ["tx_request", "pi_request", "tx_camel", "ch_request", "re_argument", "re_result", "pi_result", "ch_result", "tx_expanded", "pi_structured", "tx_fact", "pi_lookup", "ch_fact"].sort(),
       customerIds: ["customer-expanded", "customer-camel", "customer-result", "customer-structured", "customer-lookup", "customer-fact", "customer-fact-nested"].sort(),
@@ -110,7 +126,7 @@ describe("receipt search", () => {
       raw.facts = {
         customer: { tool: "customer.lookup", args: { customer_id: "customer-hidden-lookup" }, value: { id: "customer-hidden-fact", refund_id: "re_hidden_fact" }, resultDigest: "unused", provenance: "observed" },
       };
-      const { p, dir } = await issue(raw, { "*": { args: { mode, clear: ["transaction_id", "customer_id"] }, result: { mode, clear: ["structuredContent"] } } });
+      const { p, dir } = await issue(byGateway(raw), { "*": { args: { mode, clear: ["transaction_id", "customer_id"] }, result: { mode, clear: ["structuredContent"] } } });
       expect(p.capture?.mode).toBe(mode);
       expect(receiptSearchTerms(p)).toEqual({ transactionIds: ["re_public_result", "tx_public"], customerIds: ["customer-public", "customer-public-result"] });
       for (const transaction of ["re_hidden_argument", "re_hidden_result", "re_hidden_fact"]) {

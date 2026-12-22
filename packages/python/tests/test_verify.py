@@ -281,6 +281,7 @@ STRUCTURE, HUMANS, GRANT, CHAIN = "structural parts in clear", "approval signatu
 PROVIDER, ORIGINAL = "upstream signature (provider secret)", "reconciliation original "
 NO_STATE = "provider state missing maps to None; the gateway observed the read, no provider signature is implied"
 CHECKS = [
+    ("upstream-signed-structured-content", "upstream signature (upstream key)", True, "it does not cover structuredContent"),
     ("predicate-not-an-object", STRUCTURE, False, "statement has no predicate"),
     ("subject-empty", STRUCTURE, False, "statement has no single subject"),
     ("subject-without-digest", STRUCTURE, False, "subject has no name and sha256 digest"),
@@ -348,7 +349,7 @@ CHECKS = [
     ("reconciliation-over-authorization-private", "reconciliation provider status", True, "provider result withheld; disclose it to recompute the observed status"),
     ("reconciliation-original-other-predicate-type", ORIGINAL + "authorization signature (issuer key)", False, ""),
     ("reconciliation-original-tool-without-name", ORIGINAL + STRUCTURE, False, "tool name is not a string"),
-    ("reconciliation-original-without-delegation", ORIGINAL + GRANT, False, "no delegation"),
+    ("reconciliation-original-without-delegation", ORIGINAL + STRUCTURE, False, "agent is labelled attested, and nothing in the receipt attests it"),
     ("reconciliation-original-operation-pending", ORIGINAL + "authorization operation is submitted", False, ""),
     ("reconciliation-original-without-tree-head", ORIGINAL + STRUCTURE, False, "the authorization has no tree head and inclusion proof"),
     ("reconciliation-result-without-text", "reconciliation provider status", False, NO_STATE),
@@ -364,11 +365,9 @@ TS_DIFFERS = {
     "subject-without-digest": None,
     "issuer-keyid-not-a-string": ["issuer keyid matches signer"],
     "issuer-strict-not-a-boolean": [],
-    "principal-provenance-unknown": ["delegation binds principal and agent"],
     "agent-id-not-a-string": ["delegation binds principal and agent"],
     "executed-without-result": None,
     "policy-enforced-not-a-boolean": [],
-    "policy-errors-not-a-list": [],
     "bundle-without-tree-head": ["tree head signature"],
     "reconciliation-original-without-tree-head": ["structural parts in clear"],
 }

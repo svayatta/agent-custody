@@ -266,7 +266,8 @@ describe("offline case files", () => {
     const { fact } = await ledger!.assert({ subject: "acct:42", predicate: "plan", value: "enterprise", space: "org", actor: "test", provenance: "attested", source: { receiptId: source.id } });
     const issuerKey = generateKeyPair();
     const issuer = createIssuer(issuerKey, dir, join(dir, "log.jsonl"));
-    const predicate = decodeStatement(file.pack.receipt).predicate;
+    // a gateway's receipt: only a gateway records what the session had been shown
+    const predicate = { ...decodeStatement(source.file.pack.receipt).predicate, receiptId: file.receiptId };
     predicate.issuer.keyid = issuerKey.keyid;
     predicate.consumed = { factIds: [fact.factId], provenance: "observed" };
     await issuer.issue(predicate);

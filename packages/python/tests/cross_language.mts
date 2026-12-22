@@ -9,7 +9,7 @@ import { DELEGATION_TYPE } from "../../receipts/src/delegation.ts";
 import { createIssuer } from "../../receipts/src/issue.ts";
 import { MerkleLog } from "../../receipts/src/log.ts";
 import { RECEIPT_TYPE, TREEHEAD_TYPE } from "../../receipts/src/receipt.ts";
-import { githubSignature, stripeSignature } from "../../receipts/src/upstream.ts";
+import { githubSignature, signResult, stripeSignature, upstreamSignatureOf } from "../../receipts/src/upstream.ts";
 import { verifyBundle } from "../../receipts/src/verify.ts";
 
 type Json = any;
@@ -164,7 +164,17 @@ const github = (name: string, delivery: (raw: string) => Json, rawBody = JSON.st
 }, { ...noTrust, providerSecrets: { github: GITHUB_SECRET } });
 const stripe = (name: string, edit: (u: Json, p: Json) => void) => fault(name, "gateway-executed-stripe-webhook", (st) => edit(st.predicate.execution.upstream, st.predicate), { ...noTrust, providerSecrets: { stripe: STRIPE_SECRET } });
 
+// The result with a second, structured copy, and the upstream's signature over what it covers: `content` and `isError`.
+const structured = fault("upstream-signed-structured-content", "gateway-executed", (st) => {
+  const p = st.predicate;
+  const result = { content: [{ type: "text", text: "refunded 50" }], structuredContent: { refunded: 5_000_000 } };
+  p.execution.result = result;
+  p.execution.resultDigest = digestOf(result);
+  p.execution.upstream = { envelope: upstreamSignatureOf(signResult(result as Json, keys.upstream!, p.receiptId, p.tool.name)) };
+}, { approval: [], upstream: ["upstream"] });
+
 const faults = [
+  structured,
   fault("predicate-not-an-object", "gateway-executed", (st) => { st.predicate = "none"; }),
   fault("subject-empty", "gateway-executed", (st) => { st.subject = []; }),
   fault("subject-without-digest", "gateway-executed", (st) => { st.subject = [{ name: "tool-call" }]; }),

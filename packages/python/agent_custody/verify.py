@@ -582,6 +582,26 @@ def _is_str(value: Any) -> bool:
     return isinstance(value, str)
 
 
+def _label_fault(p: dict) -> str:
+    """Empty unless a label is stronger than its evidence (labelProblem in src/verify.ts)."""
+    sdk = p["issuer"].get("kind") == "sdk"
+    parts = list(p.items())
+    for facts in (p.get("facts"), p["resultPolicy"].get("facts") if "resultPolicy" in p else None):
+        if isinstance(facts, dict):
+            parts += [("fact", fact) for fact in facts.values()]
+    for name, part in parts:
+        if not isinstance(part, dict) or "provenance" not in part:
+            continue
+        label = part["provenance"]
+        if label not in ("attested", "observed", "claimed"):
+            return f"{name} has a provenance that is not attested, observed, or claimed"
+        if label == "attested" and name not in ("principal", "delegation", "fact", "policy") and not (name == "agent" and "delegation" in p):
+            return f"{name} is labelled attested, and nothing in the receipt attests it"
+        if label == "observed" and sdk:
+            return f"{name} is labelled observed, and an SDK only claims"
+    return ""
+
+
 def _structural(statement: Any) -> str:
     """Empty when every part the checks read is present and typed, else the fault."""
     if not isinstance(statement, dict) or not isinstance(statement.get("predicate"), dict):
@@ -634,7 +654,7 @@ def _structural(statement: Any) -> str:
             return "policy has no policyDigest"
         if "enforced" in policy and not isinstance(policy["enforced"], bool):
             return "policy.enforced is not a boolean"
-        if not isinstance(policy.get("errors", []), (list, dict)):
+        if not isinstance(policy.get("errors", []), list) and not is_commitment(policy["errors"]):
             return "policy errors is not a list"
     if "authorization" in p:
         a = p["authorization"]
@@ -671,7 +691,7 @@ def _structural(statement: Any) -> str:
         note = p.get("capture")
         if is_commitment(rf) and not (isinstance(note, dict) and isinstance(note.get("withheld"), list) and ["resultPolicy", "facts"] in note["withheld"]):
             return "resultPolicy.facts is a commitment that the capture note does not name"
-    return ""
+    return _label_fault(p)
 
 
 def _is_token_record(t: Any) -> bool:
@@ -1770,7 +1790,9 @@ def _upstream_checks(p: dict, paths: list, trust: Trust, add) -> None:
         and payload.get("tool") == p["tool"]["name"]
         and payload.get("contentDigest") == digest(content)
     )
-    add("upstream signature (upstream key)", ok)
+    # the attestation covers content and isError only
+    unsigned = ok and isinstance(result, dict) and "structuredContent" in result
+    add("upstream signature (upstream key)", ok, "it does not cover structuredContent" if unsigned else "")
 
 
 _WORD = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")

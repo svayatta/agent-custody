@@ -191,7 +191,14 @@ describe("custody pack", () => {
 
     // An SDK's key checks its own receipt, and certifies nothing, given as an issuer key or as a gateway key.
     const sdkKp = generateKeyPair();
-    const bySdk = await forged(writes[0]!, "00000000-0000-4000-8000-000000000002", sdkKp, (p) => (p.issuer = { ...p.issuer, kind: "sdk", keyid: sdkKp.keyid }));
+    const bySdk = await forged(writes[0]!, "00000000-0000-4000-8000-000000000002", sdkKp, (p) => {
+      p.issuer = { kind: "sdk", keyid: sdkKp.keyid, version: "0" };
+      p.principal = { id: p.principal.id, provenance: "claimed" };
+      for (const part of [p.agent, p.tool, p.execution, p.policy!]) part.provenance = "claimed";
+      p.facts = {};
+      delete p.delegation;
+      delete p.consumed;
+    });
     expect(bySdk({ ...keys, issuerKeys: [sdkKp] })).toEqual(failed("the forget receipt is not signed by a given gateway key as the gateway"));
     expect(bySdk({ ...keys, gatewayKeys: [gatewayKp, sdkKp] })).toEqual(failed("the forget receipt is not signed by a given gateway key as the gateway"));
     // The gateway's key on a receipt that records the tool as claimed, not observed, certifies nothing either.
