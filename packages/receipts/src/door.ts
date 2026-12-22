@@ -148,14 +148,14 @@ export async function createDoorHost(cfg: DoorConfig, options: DoorOptions = {})
   const core = createDoorCore(cfg, options, "http");
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!core.admit()) {
+    if (!core.admit(req)) {
       req.resume();
       return sendAnswer(res, core.busy());
     }
     try {
       await decideAndAnswer(req, res);
     } finally {
-      core.release();
+      core.release(req);
     }
   }
 
@@ -200,11 +200,11 @@ function createAuthzHost(cfg: DoorConfig, options: DoorOptions): DoorHost {
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     // a check carries no body: the proxy holds the original's and relays it after the answer
     req.resume();
-    if (!core.admit()) return sendAnswer(res, core.busy());
+    if (!core.admit(req)) return sendAnswer(res, core.busy());
     try {
       await answerCheck(req, res);
     } finally {
-      core.release();
+      core.release(req);
     }
   }
 

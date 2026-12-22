@@ -26,6 +26,11 @@ export interface LogCheckOptions {
   tenants?: string[];
   /** how far a checkpoint may trail the head, in milliseconds, before that is a failure; default fifteen minutes */
   maxLagMs?: number;
+  /**
+   * how old the witness's last countersigned head may be while the log has a later checkpoint, by the time the log
+   * signed in it; default a day. A witness signs nothing for a log that does not grow, so its head may be older then.
+   */
+  maxWitnessLagMs?: number;
   /** how old a checkpoint may be while the head has not moved; default a day, since an idle log is not a broken one */
   maxIdleMs?: number;
   /** where the anchor publishes its records; with it, `anchorAddress` and `anchorRpcUrls` are required */
@@ -234,7 +239,23 @@ export async function checkLog(o: LogCheckOptions): Promise<LogCheckResult> {
                   ? "latest witnessed checkpoint carries no witness signature"
                   : null;
         add(tenant, "witness has countersigned", wrong === null, wrong ?? `at size ${wHead!.treeSize}`);
-        add(tenant, "witness keeps up with the checkpoints", wrong === null && (wHead!.treeSize >= cp.treeSize || within(maxLag)), `witness at ${wHead?.treeSize ?? "no signed size"}, checkpoint at ${cp.treeSize}${future}`);
+        // Behind, the witness must sign the new checkpoint within maxLag. On a log that always grows the newest checkpoint
+        // is always new, so the head that the witness did sign must not be old either. As for the checkpoint above, a
+        // signed time that is not a time, or is far ahead of this clock, is late.
+        const wAge = wHead ? now() - Date.parse(wHead.timestamp) : NaN;
+        const late = wHead !== null && !(wAge >= -MAX_SKEW_MS && wAge <= (o.maxWitnessLagMs ?? 24 * 3_600_000));
+        add(tenant, "witness keeps up with the checkpoints", wrong === null && (wHead!.treeSize >= cp.treeSize || (within(maxLag) && !late)), `witness at ${wHead?.treeSize ?? "no signed size"}, checkpoint at ${cp.treeSize}${late ? `; the witness's head was signed ${wHead!.timestamp}` : ""}${future}`);
+        // The witness keeps the evidence of a rewrite only if somebody compares: the log must prove that its head extends
+        // the head the witness signed, also when the witness has not run since.
+        if (wrong === null) {
+          try {
+            const proof = (await get(path(`consistency?old=${wHead!.treeSize}&new=${head.treeSize}`))) as { hashes: string[] };
+            const extends_ = verifyConsistency(wHead!.treeSize, wHead!.rootHash, head.treeSize, head.rootHash, proof.hashes);
+            add(tenant, "head extends the witnessed checkpoint", extends_, extends_ ? `${wHead!.treeSize} -> ${head.treeSize}` : `the head at ${head.treeSize} does not extend the witnessed ${wHead!.treeSize}: history was rewritten`);
+          } catch (e) {
+            add(tenant, "head extends the witnessed checkpoint", false, e instanceof Error ? e.message : String(e));
+          }
+        }
         const alarm = await f(new URL(`${folder}/ALARM.json`, wBase), { signal: AbortSignal.timeout(10_000) });
         add(tenant, "witness has raised no alarm", alarm.status === 404, alarm.status === 404 ? undefined : `ALARM.json is present (${alarm.status})`);
       } catch (e) {

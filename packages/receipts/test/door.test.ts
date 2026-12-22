@@ -11,7 +11,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -937,6 +937,87 @@ describe("the door", () => {
       await d.close();
       await h.close();
       await slow.close();
+    }
+  });
+
+  // A client that sends its headers and never its body costs itself nothing and holds a slot. If one client could hold
+  // them all, it would close the door to everyone.
+  it("clients that hold back their bodies do not keep out an ordinary request, and each gets 408 with a receipt", async () => {
+    const f = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-held-")), origin.url, { maxInFlight: 8, bodyTimeoutMs: 400 });
+    const h = await createDoorHost(loadDoorConfig(f.configFile));
+    const d = await serveDoor(h, { port: 0, log: () => {} });
+    const held: { socket: Socket; answer: string; closed: boolean }[] = [];
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (let i = 0; i < 12; i++) {
+        const one = { socket: connect(Number(new URL(d.url).port), "127.0.0.1"), answer: "", closed: false };
+        one.socket.on("data", (c) => (one.answer += c)).on("close", () => (one.closed = true)).on("error", () => {});
+        one.socket.write("GET /catalogue/shoes HTTP/1.1\r\nHost: shop\r\nContent-Length: 10\r\n\r\n");
+        held.push(one);
+      }
+      // a quarter of the slots waits for bodies from this address, and the others are refused at once
+      await vi.waitFor(() => expect(held.filter((o) => o.answer.startsWith("HTTP/1.1 503"))).toHaveLength(10));
+      expect(held.filter((o) => o.answer === "")).toHaveLength(2);
+      expect((await fetch(`${d.url}/catalogue/shoes`)).status).toBe(200);
+
+      await vi.waitFor(() => expect(held.filter((o) => o.answer.startsWith("HTTP/1.1 408") && o.closed)).toHaveLength(2), { timeout: 5000 });
+      const id = /x-agent-custody-receipt: (\S+)/i.exec(held.find((o) => o.answer.startsWith("HTTP/1.1 408"))!.answer)![1]!;
+      const bundle = JSON.parse(readFileSync(join(f.receiptsDir, `${id}.json`), "utf8")) as ReceiptBundle;
+      expect(verifyBundle(bundle, { issuerKeys: [loadPublicKey(f.doorPub)], principalKeys: [], logFile: f.logFile }).ok).toBe(true);
+      expect(decode(bundle).predicate.execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("did not arrive within 400 ms") });
+
+      // the places are free again: a body that arrives is read and decided
+      const posted = await fetch(`${d.url}/refunds`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      expect(posted.status).toBe(403);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+      for (const o of held) o.socket.destroy();
+      await d.close();
+      await h.close();
+    }
+  });
+
+  // The door decides on the request line. An origin that takes the method or the path from a header would act on
+  // something that the door never decided, and the receipt would name the wrong act.
+  it("no header that asks the origin for another method or path is passed on", async () => {
+    const names = ["X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override", "X-Original-URL", "X-Rewrite-URL", "X_HTTP_Method_Override", "x_original_url"];
+    const before = origin.seen.length;
+    const r = await call("GET", "/catalogue/shoes", { headers: { ...Object.fromEntries(names.map((n) => [n, n.toLowerCase().includes("ur") ? "/admin/users" : "DELETE"])), "x-kept": "1" } });
+    expect(r.res.status).toBe(200);
+    const seen = origin.seen.slice(before)[0]!;
+    expect(seen.headers["x-kept"]).toBe("1");
+    expect(names.map((n) => n.toLowerCase()).filter((n) => n in seen.headers)).toEqual([]);
+  });
+
+  // The threat model promises a record of every attempt. A body that made the digest throw left none.
+  it("a JSON body that nests too deep for the policy is receipted by its digest", async () => {
+    const deep = `{"a":${"[".repeat(30_000)}${"]".repeat(30_000)}}`;
+    const send = (path: string, headers: Record<string, string> = {}) => fetch(`${door.url}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: deep });
+    const refused = await send("/refunds");
+    expect(refused.status).toBe(403);
+    const bundle = receipt(refused.headers.get(RECEIPT_HEADER));
+    expect(verified(bundle).ok).toBe(true);
+
+    // the policy for refunds reads the amount: an agent that may refund is refused too, because the policy was not given the body
+    const f = buildDoorFixture(mkdtempSync(join(tmpdir(), "agent-custody-door-deep-")), origin.url, { capture: { "*": { args: { mode: "clear" }, result: { mode: "clear" }, facts: { mode: "clear" } } } });
+    writeFileSync(join(f.configFile, "..", "policy.cedar"), 'permit(principal, action, resource) unless { context.args has body && context.args.body has blocked };');
+    const h = await createDoorHost(loadDoorConfig(f.configFile));
+    const d = await serveDoor(h, { port: 0, log: () => {} });
+    const hits = origin.seen.length;
+    try {
+      const res = await fetch(`${d.url}/refunds`, { method: "POST", headers: { "content-type": "application/json" }, body: deep });
+      expect(res.status).toBe(403);
+      const b = bundleAt(f.receiptsDir, res);
+      expect(verifyBundle(b, { issuerKeys: [loadPublicKey(f.doorPub)], principalKeys: [], logFile: f.logFile }).ok).toBe(true);
+      const p = decode(b).predicate;
+      expect(p.execution).toMatchObject({ status: "withheld", reason: expect.stringContaining("nests deeper than 64 levels") });
+      expect(p.request.args).toMatchObject({ bodyBytes: deep.length, bodyDigest: sha256Hex(Buffer.from(deep)) });
+      expect(p.request.args).not.toHaveProperty("body");
+      expect(origin.seen.length).toBe(hits);
+    } finally {
+      await d.close();
+      await h.close();
     }
   });
 
