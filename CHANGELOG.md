@@ -4,6 +4,7 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **An SBOM for each package.** After a release, a workflow writes a CycloneDX 1.5 file for `@agent-custody/receipts`, `@agent-custody/state`, and the Python package, from what npm and PyPI serve, and checks it against the format. The files go with the GitHub release. The container images already carry their own. `.github/scripts/sbom.sh <version> <directory>` writes them for any published version.
 - **Security: the door closes three gaps between what it decides and what happens.**
   - **Method and path headers.** Some origins take the method or the path from a header such as `X-HTTP-Method-Override` or `X-Original-URL`, which the policy never saw. The relay, the middleware, the route wrapper, the Worker, and the nginx and Envoy files no longer pass these on. If you copied `deploy/door/nginx.conf` or `envoy.yaml`, copy the new lines. **Change:** a client that sends `POST` with an override header now reaches the origin as `POST`.
   - **Bodies that never arrive.** One client could hold every slot of a door that faces it directly. The door now waits for a body for 30 seconds for each MiB of `maxBodyBytes`, then answers `408` with a receipt, and one address holds at most a quarter of `maxInFlight` this way. The new `bodyTimeoutMs` and `maxBodiesPerAddress` set both. Behind a proxy, set `trustProxy`, or all clients count as one address.
