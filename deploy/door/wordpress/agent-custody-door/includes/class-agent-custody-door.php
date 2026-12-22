@@ -25,7 +25,7 @@ class Agent_Custody_Door {
 	const MAX_RECORDED           = 1024;
 	const ROUTES                 = array( 'comment', 'login', 'register', 'lostpassword' );
 	// The actions of wp-login.php that are not a login, a registration, or a lost password. The door does not decide them.
-	const LOGIN_OTHER = array( 'logout', 'postpass', 'resetpass', 'rp', 'checkemail', 'confirmaction', 'confirm_admin_email', 'entered_recovery_mode' );
+	const LOGIN_OTHER = array( 'logout', 'postpass', 'resetpass', 'rp', 'checkemail', 'confirmaction', 'confirm_admin_email' );
 
 	// The SPKI DER encoding of an Ed25519 public key is this prefix and the 32 bytes of the key.
 	const SPKI_PREFIX = '302a300506032b6570032100';
@@ -291,7 +291,7 @@ CEDAR;
 
 	/**
 	 * A path as the web server and WordPress read it: its segments after the path of the site's address (`home`), with
-	 * no `index.php` at the start, no trailing slash, and nothing after a script name. Two paths that reach one form
+	 * no `index.php` at the start, however many, no trailing slash, and nothing after a script name. Two paths that reach one form
 	 * have one normal path, so a sender cannot spell a protected path in a way that the list does not match.
 	 */
 	public static function normal_path( $path, $home = '' ) {
@@ -300,7 +300,7 @@ CEDAR;
 		if ( $home && array_slice( $segments, 0, count( $home ) ) === $home ) {
 			$segments = array_slice( $segments, count( $home ) );
 		}
-		if ( $segments && 'index.php' === $segments[0] ) {
+		while ( $segments && 'index.php' === $segments[0] ) {
 			array_shift( $segments );
 		}
 		foreach ( $segments as $i => $segment ) {
@@ -312,31 +312,43 @@ CEDAR;
 		return '/' . implode( '/', $segments );
 	}
 
+	/** The route of a stock form by the name of its script, or null. */
+	private static function script_route( $script, $action ) {
+		$script = strtolower( (string) $script );
+		if ( 'wp-comments-post.php' === $script || 'wp-trackback.php' === $script ) {
+			return 'comment';
+		}
+		if ( 'wp-signup.php' === $script ) {
+			return 'register';
+		}
+		if ( 'wp-login.php' !== $script ) {
+			return null;
+		}
+		// wp-login.php signs in on each action that it does not know, so each action that is not in a list here is a login.
+		if ( 'register' === $action ) {
+			return 'register';
+		}
+		if ( in_array( $action, array( 'lostpassword', 'retrievepassword' ), true ) ) {
+			return 'lostpassword';
+		}
+		return in_array( $action, self::LOGIN_OTHER, true ) ? null : 'login';
+	}
+
 	/**
-	 * The route of a request, or null when the door does not protect it. `protect` lists the stock forms that are
+	 * The route of a request, or null when the door does not protect it. `scripts` is the name of the script that runs,
+	 * or a list of the names that WordPress and the web server give for it: one that names a protected form is enough.
+	 * `protect` lists the stock forms that are
 	 * protected. `paths` are more paths, each exact or with a `/*` suffix, under the route `form`. `path` is the
 	 * request path, or a list of the paths that the request reaches (the REST route can also come in the query).
 	 * `home` is the path of the site's address: the listed paths start after it. `rest` is the prefix of the REST API:
 	 * the REST route that makes a comment is under the route `comment`.
 	 */
-	public static function route( $pagenow, $action, $path, array $protect, array $paths, $home = '', $rest = 'wp-json' ) {
-		$route = null;
-		if ( 'wp-comments-post.php' === $pagenow || 'wp-trackback.php' === $pagenow ) {
-			$route = 'comment';
-		} elseif ( 'wp-signup.php' === $pagenow ) {
-			$route = 'register';
-		} elseif ( 'wp-login.php' === $pagenow ) {
-			// wp-login.php signs in on each action that it does not know, so each action that is not in a list here is a login.
-			if ( 'register' === $action ) {
-				$route = 'register';
-			} elseif ( in_array( $action, array( 'lostpassword', 'retrievepassword' ), true ) ) {
-				$route = 'lostpassword';
-			} elseif ( ! in_array( $action, self::LOGIN_OTHER, true ) ) {
-				$route = 'login';
+	public static function route( $scripts, $action, $path, array $protect, array $paths, $home = '', $rest = 'wp-json' ) {
+		foreach ( (array) $scripts as $script ) {
+			$route = self::script_route( $script, $action );
+			if ( null !== $route && in_array( $route, $protect, true ) ) {
+				return $route;
 			}
-		}
-		if ( null !== $route && in_array( $route, $protect, true ) ) {
-			return $route;
 		}
 		$comments = rtrim( self::normal_path( '/' . $rest . '/wp/v2/comments' ), '/' ) . '/';
 		foreach ( (array) $path as $candidate ) {

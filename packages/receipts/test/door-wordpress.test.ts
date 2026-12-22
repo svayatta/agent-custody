@@ -242,6 +242,33 @@ describe.skipIf(!hasPhp)("the WordPress door (PHP)", () => {
     expect(answers.map((a) => a.result)).toEqual(["comment", "login", "register", "lostpassword", "lostpassword", null, "login", "login", null, null, null, null, "form", "form", "form", null, "form", "form", "form", "form", null, "form", null, "form", "form", "form", "form", "comment", "register", "comment", "comment", "comment", "comment", "comment", null, null]);
   });
 
+  it("protects a form when either name of its script names it, and any action that can sign in", () => {
+    const all = ["comment", "login", "register", "lostpassword"];
+    const scripts = (names: string[], action = "", protect = all) => ({ fn: "route", args: [names, action, "/x", protect, []] });
+    const answers = php([
+      // WordPress reads the script's name from the path, and can read another one than the web server runs
+      scripts(["index.php", "wp-login.php", "wp-login.php"]),
+      scripts(["index.php", "wp-login.php"], "register"),
+      scripts(["index.php", "wp-comments-post.php"]),
+      scripts(["wp-login.php", "index.php"]),
+      scripts(["index.php", "WP-Login.php"]),
+      scripts(["index.php", "index.php"]),
+      scripts(["index.php", "wp-login.php"], "", ["comment"]),
+      // WordPress lists this action and has no case for it, so it signs in
+      scripts(["wp-login.php"], "entered_recovery_mode"),
+      scripts(["wp-login.php"], "checkemail"),
+    ]);
+    expect(answers.map((a) => a.result)).toEqual(["login", "register", "comment", "login", "login", null, null, "login", null]);
+  });
+
+  it("removes each index.php at the start of a path: WordPress reaches the same route with more than one", () => {
+    const answers = php([
+      { fn: "route", args: ["index.php", "", "/index.php/index.php/wp-json/wp/v2/comments", ["comment"], []] },
+      { fn: "route", args: ["index.php", "", "/blog/index.php//INDEX.php/index.php/wp-json/x/v1/y", [], ["/wp-json/x/*"], "/blog"] },
+    ]);
+    expect(answers.map((a) => a.result)).toEqual(["comment", "form"]);
+  });
+
   it("matches a REST route with a backslash or a line break at its end: WordPress reaches the route with them", () => {
     const answers = php([
       { fn: "route", args: ["index.php", "", ["/", "/wp-json//wp/v2/comments\n"], ["comment"], []] },

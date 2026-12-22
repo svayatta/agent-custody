@@ -158,6 +158,27 @@ post "$site/wp-comments-post.php" -d comment_post_ID=1 -d author=Flood -d email=
 post "$site/?rest_route=/wp/v2/comments%0A" -d post=1 -d content="a comment through another spelling of the route"
 [ "$(status)" = 403 ] || fail "a REST comment at the route with a line break got $(status), want 403"
 [ -z "$(receipt)" ] || fail "a REST comment while the queue was full names receipt $(receipt), which the door did not store"
+# Other addresses at which the web server or WordPress reaches the same forms. The queue is full, so none adds a receipt.
+for way in "wp-login.php?action=entered_recovery_mode" "wp-login.php/x" "wp-login.php/%0Ax"; do
+  post "$site/$way" -d log=owner -d pwd=smoke-owner-pass
+  [ "$(status)" = 403 ] || fail "a login at $way without the challenge got $(status), want 403"
+done
+post "$site/wp-login.php/%0Ax?action=register" -d user_login=bot -d user_email=bot@example.com
+[ "$(status)" = 403 ] || fail "a registration at a path with a line break got $(status), want 403"
+post "$site/wp-comments-post.php/%0Ax" -d comment_post_ID=1 -d author=Bot -d email=bot@example.com -d comment="another address"
+[ "$(status)" = 403 ] || fail "a comment at a path with a line break got $(status), want 403"
+for way in "index.php/index.php/wp-json" "index.php/wp-json"; do
+  post "$site/$way/wp/v2/comments" -d post=1 -d content="another address"
+  [ "$(status)" = 403 ] || fail "a REST comment under $way got $(status), want 403"
+  [ "$(tr -d '\r' < "$work/answer" | grep -ci '^x-agent-custody-class:')" = 1 ] || fail "a REST comment under $way was not decided by the door"
+done
+# A rewrite rule of the site leads to the REST route from a path that says nothing about it: only WordPress knows the route.
+wp eval 'file_put_contents( WPMU_PLUGIN_DIR . "/short.php", "<?php add_action( \"init\", function () { add_rewrite_rule( \"^short/?$\", \"index.php?rest_route=/wp/v2/comments\", \"top\" ); } );" );'
+wp rewrite flush > /dev/null 2>&1 || fail "the rewrite rules did not change"
+post "$site/short" -d post=1 -d content="a comment through a rewrite rule"
+[ "$(status)" = 403 ] || fail "a REST comment through a rewrite rule got $(status), want 403"
+[ "$(tr -d '\r' < "$work/answer" | grep -ci '^x-agent-custody-class:')" = 1 ] || fail "a REST comment through a rewrite rule was not decided by the door"
+wp eval 'unlink( WPMU_PLUGIN_DIR . "/short.php" );'
 wp eval 'update_option( "agent_custody_door", array( "preset" => "watch" ) + get_option( "agent_custody_door" ) );'
 post "$site/wp-login.php" -d log=owner -d pwd=wrong
 [ "$(status)" = 200 ] || fail "a login in Watch while the queue was full got $(status), want 200 from WordPress"

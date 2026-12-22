@@ -4,6 +4,11 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: the WordPress door did not decide some requests that reach a protected form.** A request could reach the login, registration, or comment form, or a REST route in **More protected paths**, by an address that the plugin did not recognise. WordPress then handled it with no challenge, no policy, and no receipt. A login still needed a valid password. If you use the plugin, install the new zip.
+  - **Change:** the plugin takes the name of the script from the web server as well as from WordPress, and protects a form when either names it. It treats every `wp-login.php` action that ends in a login as a login. It reads a path the same way however many times it starts with `index.php`.
+  - **Change:** the plugin looks at a request again when WordPress has found its REST route, before the route runs. A protected route is decided whatever path leads to it, also through a rewrite rule of the site.
+  - Tests: `test/door-wordpress.test.ts` (the script's names, the actions, the paths), and `deploy/door/wordpress/smoke.sh`, which sends each kind of request to a real WordPress.
+
 ## 0.21.2 — 2026-12-20
 
 - **Deploy: the portal starts on a first install of the hosted log, and a deploy no longer fails on a host without a portal.** `deploy/.env.example` leaves `PORTAL_SECRET` empty, and the install in `deploy/README.md` did not set it. The portal does not start without a secret of at least 32 characters, so on a host installed as the README says, it restarted for ever. `deploy/upgrade.sh` waited for a healthy portal, so every deploy on such a host waited two minutes, went back to the old version, waited again, and failed after about four and a half minutes. The install now makes the secret with `openssl rand -hex 32`. `upgrade.sh` now waits for the portal only when `.env` sets `PORTAL_SECRET`, and says so when it does not. A host with a portal sees no change, in a deploy or in a rollback. `deploy/test-upgrade.sh` now runs the README's install lines and deploys on that host.
