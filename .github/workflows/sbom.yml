@@ -1,0 +1,49 @@
+# Writes a CycloneDX SBOM for each package of a release: the two npm packages and the one on PyPI. The container images
+# get theirs where they are built (image.yml, gateway-image.yml). Runs when the release workflow has finished for a
+# version tag, or by hand with any published version. The files are the run's artifact `sbom`: attach them to the GitHub
+# release (CONTRIBUTING.md, "Release and publish").
+name: sbom
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "published version, e.g. 0.21.3"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: write the SBOMs of the published packages
+        env:
+          VERSION: ${{ github.event.inputs.version || github.event.workflow_run.head_branch }}
+        run: |
+          .github/scripts/wait-for-npm.sh "${VERSION#v}"
+          .github/scripts/sbom.sh "${VERSION#v}" "$RUNNER_TEMP/sbom"
+      - name: each file is valid CycloneDX
+        run: |
+          for file in "$RUNNER_TEMP"/sbom/*.cdx.json; do
+            docker run --rm --network none -v "$RUNNER_TEMP/sbom:/sbom:ro" cyclonedx/cyclonedx-cli@sha256:252c2e26f468c25fea1e63ecde1bc3198ad6e9dbb57f5ed3236bddcb2281b3a7 validate --input-file "/sbom/$(basename "$file")" --input-version v1_5 --fail-on-errors
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom/*.cdx.json
+          if-no-files-found: error
+          retention-days: 90
