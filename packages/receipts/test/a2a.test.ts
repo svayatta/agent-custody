@@ -232,6 +232,34 @@ describe("a remote agent as an upstream, behind the MCP gateway", () => {
     expect(b!.predicate.execution.status).toBe("denied");
   });
 
+  // The remote agent gets the message, so a policy on the text of the task has to read the text of the message.
+  it("decides on what a full message says, and refuses a call that describes the message as something else", async () => {
+    const posts = () => agent.seen.filter((s) => s.method === "POST").length;
+    const before = posts();
+    const message = (text: string, more: Record<string, unknown> = {}, parts: unknown[] = []) => ({ role: "ROLE_USER", messageId: "m1", parts: [{ text }, ...parts], ...more });
+    for (const [args, why] of [
+      [{ text: "summarise the evidence", message: message("summarise the privileged memo") }, /text is not the text of message/],
+      [{ message: message("summarise the privileged memo") }, /Denied by policy/],
+      [{ taskId: "task-1", message: message("summarise the evidence", { taskId: "task-2" }) }, /taskId is not the taskId of message/],
+      [{ contextId: "c-1", message: message("summarise the evidence") }, /contextId is not the contextId of message/],
+      [{ otherParts: 0, message: message("summarise the evidence", {}, [{ data: { memo: "privileged" } }]) }, /otherParts is not/],
+      [{ message: { role: "ROLE_USER" } }, /not an A2A message with parts/],
+      [{ message: "summarise the privileged memo" }, /not an A2A message with parts/],
+    ] as [Record<string, unknown>, RegExp][]) {
+      const r = await gw.handleCall({ name: "docs.send", arguments: args });
+      expect(r.isError, JSON.stringify(args)).toBe(true);
+      expect((r.content[0] as { text: string }).text).toMatch(why);
+      const [s] = await verifyAll(fx, [String(r._meta![RECEIPT_META_KEY])]);
+      expect(s!.predicate.execution.status).toBe("denied");
+    }
+    expect(posts()).toBe(before);
+
+    const ok = await gw.handleCall({ name: "docs.send", arguments: { message: message("summarise the evidence", { contextId: "c-1" }, [{ url: "https://files.example/a.pdf" }, { text: "in brief", data: {} }]) } });
+    expect(ok.isError).toBeFalsy();
+    const [s] = await verifyAll(fx, [String(ok._meta![RECEIPT_META_KEY])]);
+    expect(s!.predicate.request.args).toMatchObject({ text: "summarise the evidence\nin brief", contextId: "c-1", otherParts: 2 });
+  });
+
   it("sends a method's own tool as that method with the call's arguments as params, and no tool sends another tool's method", async () => {
     const before = agent.seen.filter((s) => s.method === "POST").length;
     const got = await gw.handleCall({ name: "docs.get", arguments: { id: "task-9", historyLength: 2 } });

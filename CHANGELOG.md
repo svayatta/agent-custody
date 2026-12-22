@@ -4,6 +4,11 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: the policy decides on what is sent to an A2A agent or a REST API.** In two places an agent with a grant for a tool could show the policy one value and send another. The receipt had both.
+  - **A2A:** a `<prefix>.send` call can carry `text` and a full `message`, and the remote agent gets the message. The gateway now reads `text`, `taskId`, and `contextId` from the message before the policy decides, and denies a call that gives another value or a message without parts. `context.args.otherParts` is new: the number of parts that hold more than text. A policy that decides on the text of a task should also refuse those, `!(context.args has otherParts)`.
+  - **REST:** with `body: "form"`, an argument name that holds `[` or `]` is refused, because the API reads it as a nested value. An argument that has the name of a query value in the tool's `path` is refused too, unless `query` lists that name.
+  - Tests: `test/a2a.test.ts` and `test/rest.test.ts`.
+
 ## 0.21.3 — 2026-12-22
 
 - **Security: files in a pull request could replace the verifier that the GitHub Action runs.** The action started the verifier with `npx` in the checkout, and npm reads its settings and installed packages from there. The author of a pull request could make the check pass without the verifier, and the program that ran in its place had the job's token. A repository that lets a pull request merge because this check passed should update.
