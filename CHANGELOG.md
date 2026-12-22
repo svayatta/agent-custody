@@ -4,6 +4,10 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: over `gateway --http`, a session refuses another caller's credential.** A request with a session id and a credential was served as the session's caller, whoever the credential was for. It now gets `403`, unless it is the session's own credential or a renewed one for the same principal, agent, and tools. A request with the session id alone is served as before, so keep the id secret. Tests: `test/gateway-http.test.ts`, `test/oauth-discovery.test.ts`.
+- **Security: the Claude Code hook sees every tool that takes a shell command.** `init claude-code` now registers `Monitor` and `PowerShell` beside `Bash`, and the starter policy's rules cover all three. Run `init claude-code` again to update the matcher. It does not change your `policy.cedar`, and says so when the rules there cover `Bash` only. Tests: `test/claude-init.test.ts`.
+- **Security: the egress witness sends a chunked body on in chunks for every method.** The body of a `GET` followed the headers without a frame, so a destination could read it as another request. Test: `test/egress.test.ts`.
+
 - **Security: the policy decides on what is sent to an A2A agent or a REST API.** In two places an agent with a grant for a tool could show the policy one value and send another. The receipt had both.
   - **A2A:** a `<prefix>.send` call can carry `text` and a full `message`, and the remote agent gets the message. The gateway now reads `text`, `taskId`, and `contextId` from the message before the policy decides, and denies a call that gives another value or a message without parts. `context.args.otherParts` is new: the number of parts that hold more than text. A policy that decides on the text of a task should also refuse those, `!(context.args has otherParts)`.
   - **REST:** with `body: "form"`, an argument name that holds `[` or `]` is refused, because the API reads it as a nested value. An argument that has the name of a query value in the tool's `path` is refused too, unless `query` lists that name.

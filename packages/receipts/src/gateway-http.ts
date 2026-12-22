@@ -20,7 +20,8 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, isJSONRPCRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
-import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
+import { sha256Hex } from "./crypto.ts";
+import { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 import { BodyRefused, readJsonBody } from "./request-body.ts";
 import { originChecks, type OriginOptions } from "./request-origin.ts";
 import type { ConsentAnswer } from "./vault-oauth.ts";
@@ -50,12 +51,28 @@ interface Session {
   gateway: Gateway | TokenGateway;
   transport: StreamableHTTPServerTransport;
   server: Server;
+  /** the digest of the credential last accepted for the session: a request that presents this one needs no second check */
+  credential: string;
   since: string;
   lastSeen: number;
 }
 
 /** whom a session acts for, and the tools it may call: from its grant, or from its access token */
 const authority = (g: Gateway | TokenGateway) => (g.kind === "token" ? { principal: `${OAUTH_ID_PREFIX}${g.token.subject}`, scopes: g.token.scopes } : { principal: g.delegation.principal, scopes: g.delegation.scopes });
+
+/** the digest of the credential that a request presents, the same in either header; null when it presents none */
+const credentialOf = (req: IncomingMessage, oauth: boolean): string | null => {
+  const envelope = parseGrantHeader(req);
+  const presented = envelope ? grantHeader(envelope) : oauth ? bearerAccessToken(req.headers.authorization) : null;
+  return presented === null ? null : sha256Hex(presented);
+};
+
+/** Whether `other` is a credential of the session's own caller, such as a renewed one: the same principal and agent, and every tool of the session. */
+const sameCaller = (session: Gateway | TokenGateway, other: Gateway | TokenGateway): boolean => {
+  const [mine, theirs] = [authority(session), authority(other)];
+  const build = (g: Gateway | TokenGateway) => (g.kind === "grant" ? g.delegation.build : undefined);
+  return mine.principal === theirs.principal && session.agentId === other.agentId && build(session) === build(other) && mine.scopes.every((s) => theirs.scopes.includes(s));
+};
 
 /** Serves a gateway host as an MCP server over Streamable HTTP, a session per grant or access token. */
 export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Promise<RunningHttpGateway> {
@@ -126,12 +143,13 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   };
 
   const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown, gateway: Gateway | TokenGateway): Promise<void> => {
+    const credential = credentialOf(req, !!host.oauth)!;
     let registered = false;
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
         registered = true;
-        sessions.set(id, { gateway, transport, server, since: new Date().toISOString(), lastSeen: Date.now() });
+        sessions.set(id, { gateway, transport, server, credential, since: new Date().toISOString(), lastSeen: Date.now() });
         const { principal, scopes } = authority(gateway);
         log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${principal} scopes=[${scopes.join(", ")}]${gateway.kind === "token" ? ` by an access token from ${gateway.token.issuer}` : ""}`);
       },
@@ -218,6 +236,16 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       const sid = req.headers["mcp-session-id"];
       const existing = typeof sid === "string" ? sessions.get(sid) : undefined;
       if (existing) {
+        // A session id alone is accepted, because clients may send the credential on initialize only. A request that
+        // does present one has to be the session's own caller: the call would be made, and receipted, as that caller's.
+        const presented = credentialOf(req, !!host.oauth);
+        if (presented !== null && presented !== existing.credential) {
+          const other = await authenticate(req, res);
+          if (!other) return;
+          await other.close();
+          if (!sameCaller(existing.gateway, other)) return rpcError(res, 403, "this session was opened with another credential; initialize a session with your own");
+          existing.credential = presented;
+        }
         // the grant is checked again on every request of a session; an expired or revoked one ends the session here
         const problem = existing.gateway.problem();
         if (problem) {

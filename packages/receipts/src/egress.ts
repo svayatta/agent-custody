@@ -531,6 +531,9 @@ export async function createEgressHost(cfg: EgressConfig, options: EgressOptions
     const headers: Record<string, string | string[]> = {};
     for (const [name, value] of Object.entries(req.headers)) if (value !== undefined && !HOP_BY_HOP.has(name) && name !== "host" && name !== "expect") headers[name] = value;
     // the destination the policy decided on is the one the request names, whatever Host the agent wrote
+    // Node frames a body by itself only for a method that usually has one; for a GET the bytes would follow the headers
+    // raw, and the destination could read them as a second request
+    if (req.headers["transfer-encoding"] !== undefined) headers["transfer-encoding"] = "chunked";
     headers.host = port === 80 ? (isIP(host) === 6 ? `[${host}]` : host) : destinationName(host, port);
     const openedAt = new Date().toISOString();
     let bytesUp = 0;

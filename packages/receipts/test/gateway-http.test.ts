@@ -213,6 +213,32 @@ describe("the HTTP gateway session reaper and pre-initialize errors", () => {
     }
   }, 15_000);
 
+  // The id may leak where the credential does not, for example in a proxy's log. A caller with a credential of their own
+  // must not have their calls made, and receipted, as someone else's.
+  it("a session refuses another caller's credential and goes on for its own caller, with the same credential, a renewed one, or none", async () => {
+    const { client, transport } = await connect(grantFor("owner-agent", ["customer.lookup"]));
+    const as = async (headers: Record<string, string>) => {
+      const res = await fetch(running.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": transport.sessionId!, ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list", params: {} }) });
+      return { status: res.status, text: await res.text() };
+    };
+    const bearer = (g: ReturnType<typeof grantFor>) => ({ authorization: `Bearer ${grantHeader(g)}` });
+    try {
+      const other = await as(bearer(grantFor("other-agent", ["customer.lookup", "stripe.refund"])));
+      expect(other).toMatchObject({ status: 403, text: expect.stringContaining("opened with another credential") });
+      // the same agent under a grant for less than the session may do
+      expect((await as(bearer(grantFor("owner-agent", ["stripe.refund"])))).status).toBe(403);
+      // a grant for the right agent that no trusted principal signed, in the other header too
+      const forged = grantFor("owner-agent", ["customer.lookup"], generateKeyPair());
+      expect((await as(bearer(forged))).status).toBe(403);
+      expect((await as({ "x-agent-custody-grant": grantHeader(forged) })).status).toBe(403);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["customer.lookup"]);
+      expect((await as(bearer(grantFor("owner-agent", ["customer.lookup"], principalKey, 2)))).status).toBe(200);
+      expect((await as({})).status).toBe(200);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("a non-POST first request and a first request that is not initialize both answer 400", async () => {
     const get = await fetch(running.url, { method: "GET" });
     expect(get.status).toBe(400);
