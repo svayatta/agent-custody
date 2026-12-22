@@ -14,6 +14,7 @@ import { canonicalize, type PublicKeyRef } from "./crypto.ts";
 import type { AuthorizationBundle, IssuerKind, ReceiptBundle, ReceiptPredicate } from "./receipt.ts";
 import { verifyOrphanAuthorization } from "./simulate.ts";
 import { verifyBundle, type VerifyOptions } from "./verify.ts";
+import { oneLine } from "./one-line.ts";
 
 /** One provider object, reduced to what the comparison reads. */
 export interface ProviderObject {
@@ -428,5 +429,5 @@ export function formatCompleteness(r: CompletenessReport): string {
   section("UNMATCHABLE", r.unmatchable.map((x) => `${x.receiptId}: ${x.reason}`));
   section("NOT VERIFIED, NOT MATCHED", r.unverified.map((x) => `${x.file}: ${x.failing.join("; ")}`));
   lines.push("", r.complete ? "RESULT: COMPLETE" : "RESULT: INCOMPLETE");
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

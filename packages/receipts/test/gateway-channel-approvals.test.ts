@@ -255,8 +255,8 @@ describe("approvals asked in Slack", () => {
     const body = slack.posts[0]!.blocks[0].text.text as string;
     const binding = { principal: "user_456", agent: "support-agent", tool: "stripe.refund", args: args() };
     expect(body).toContain(`Action digest: ${approvalActionDigest(binding)}`);
-    expect(body).toContain("Amount: 25.00 GBP");
-    expect(body).toContain("Beneficiary: cust_123");
+    expect(body).toContain("Amount: 25.00 `GBP`");
+    expect(body).toContain("Beneficiary: `cust_123`");
     expect(body).not.toContain(approvalRequestId(binding));
   });
 });

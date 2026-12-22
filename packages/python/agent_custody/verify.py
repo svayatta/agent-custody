@@ -2263,11 +2263,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(report.to_dict(), indent=2))
     else:
         for c in report.checks:
-            print(f"{'PASS' if c.ok else 'FAIL'}  {c.name}" + (f"  ({c.detail})" if c.detail else ""))
+            print(_one_line(f"{'PASS' if c.ok else 'FAIL'}  {c.name}" + (f"  ({c.detail})" if c.detail else "")))
         for name, provenance, value in report.fields:
-            print(f"{name:<15} {provenance:<11} {value}")
+            print(_one_line(f"{name:<15} {provenance:<11} {value}"))
         print("VERIFIED" if report.ok else "NOT VERIFIED")
     return 0 if report.ok else 1
+
+
+def _one_line(text: str) -> str:
+    """The text with each control character, line break, and bidirectional control as an escape: a value from the bundle cannot start a line of the report."""
+    return re.sub("[\\x00-\\x1f\\x7f-\\x9f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]", lambda m: f"\\u{ord(m[0]):04x}", text)
 
 
 def _jwks(path: str) -> list:

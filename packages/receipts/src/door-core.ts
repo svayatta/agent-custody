@@ -5,6 +5,7 @@
 // from its files; a Worker builds one from its bindings. Both decide with this code, so their receipts are the same.
 import type { IncomingHttpHeaders } from "node:http";
 import type { CaptureConfig } from "./capture.ts";
+import { scanProblem } from "./request-body.ts";
 import type { DoorConfig, DoorRouteConfig } from "./config.ts";
 import { captureKeyFrom } from "./capture.ts";
 import { digestOf, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } from "./crypto.ts";
@@ -365,6 +366,13 @@ const RECORDED_BODY_BYTES = 64 * 1024;
  * are dropped, and the door sets `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Real-IP` itself.
  */
 const CLIENT_ADDRESS_HEADERS = new Set(["forwarded", "x-real-ip", "true-client-ip", "cf-connecting-ip", "x-client-ip", "x-cluster-client-ip", "fastly-client-ip"]);
+/**
+ * Headers in which a client can ask the origin for another method or path than the request line's. The door decides on
+ * the request line, so none of them is passed on, whatever `trustProxy` says.
+ */
+const OVERRIDE_HEADERS = new Set(["x-http-method-override", "x-http-method", "x-method-override", "x-original-url", "x-rewrite-url"]);
+/** the deepest JSON body that is given to the policy and recorded: the digest and the policy's copy are made by recursion */
+const RECORDED_BODY_DEPTH = 64;
 /** connection failures in which the request never left the door: the origin cannot have acted on it */
 const UNREACHED_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN"]);
 
@@ -390,7 +398,7 @@ export function cedarArgs(value: unknown): unknown {
  * recorded headers, and the body's size in clear; the query and the body withheld, each a salted commitment. A query can
  * carry an API key and a form body a password. Set a rule for the route (or `"*"`) to record more in clear.
  */
-export const DOOR_DEFAULT_CAPTURE = { args: { mode: "digest" as const, clear: ["method", "path", "headers", "bodyBytes", "bodyOversized"] }, result: { mode: "clear" as const }, facts: { mode: "clear" as const } };
+export const DOOR_DEFAULT_CAPTURE = { args: { mode: "digest" as const, clear: ["method", "path", "headers", "bodyBytes", "bodyOversized", "bodyIncomplete"] }, result: { mode: "clear" as const }, facts: { mode: "clear" as const } };
 
 /**
  * The path as the origin will read it: each segment percent-decoded once, so that `/%61dmin` falls under `/admin/*`, and
@@ -694,9 +702,13 @@ export interface DoorCore {
   policyDigest(): string;
   /** the check of an access token, with the authorisation server's metadata it keeps (`metadata()`); absent without `oauth` */
   accessTokens: AccessTokenVerifier | undefined;
-  /** false when `maxInFlight` arrivals are already being handled: answer `busy()` before the body is read. Every admitted arrival is released */
-  admit(): boolean;
-  release(): void;
+  /**
+   * false when `maxInFlight` arrivals are already being handled, or when the arrival has a body and the door already waits
+   * for the bodies of `maxBodiesPerAddress` others from its address: answer `busy()` before the body is read. Every
+   * admitted arrival is released, with the same `req` that `decide` gets.
+   */
+  admit(req: DoorRequest): boolean;
+  release(req: DoorRequest): void;
   busy(): DoorAnswer;
   /**
    * `framework`, when given, is the receipt's `issuer.framework` in place of the core's. `read` is null when the door never
@@ -705,7 +717,7 @@ export interface DoorCore {
    * `context.facts.<name>`. A name the door uses itself (`arrival`, `partner`) is refused.
    */
   decide(req: DoorRequest, receiptId: string, read: ((max: number) => Promise<BodyRead>) | null, framework?: string, observed?: Record<string, ObservedFact>): Promise<DoorDecision>;
-  /** a header the door consumed and never passes on: the grant (and `Authorization` when it holds a grant), the declared agent, the challenge token, and with `behaviour` the form report */
+  /** a header the door never passes on: the grant (and `Authorization` when it holds a grant), the declared agent, the challenge token, with `behaviour` the form report, and one that asks the origin for another method or path */
   consumed(name: string, req: DoorRequest, arrival: Arrival): boolean;
   /** writes the receipt; null when it could not be written, after saying why on stderr */
   record(d: DoorDecision, execution: Execution): Promise<{ logPending: boolean } | null>;
@@ -885,7 +897,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const keyAgents = [...(grantAgent ? [grantAgent] : []), ...(passportAgent ? [passportAgent] : [])];
     const signature = webBotAuth ? await webBotAuth.verify(signedRequestOf(req), keyAgents) : undefined;
     // the body is read before the arrival is classified: a passport on a write binds to it through Content-Digest
-    const read = readArrivalBody ? await readArrivalBody(cfg.maxBodyBytes) : null;
+    const read = readArrivalBody ? await arrivalBody(req, readArrivalBody) : null;
     const body = read === null ? Buffer.alloc(0) : "body" in read ? read.body : null;
     // every value of the field, joined as `signedRequestOf` gives it to the signature base
     const digestField = [req.headers["content-digest"] ?? []].flat().join(", ");
@@ -951,8 +963,11 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const contentType = req.headers["content-type"] ?? "";
     const jsonBody = /^application\/json\b/i.test(contentType);
     let recordedBody: unknown;
+    let tooDeep = false;
     if (body && body.length > 0 && body.length <= RECORDED_BODY_BYTES && jsonBody) {
-      try { recordedBody = JSON.parse(body.toString("utf8")); } catch { recordedBody = undefined; }
+      const text = body.toString("utf8");
+      tooDeep = scanProblem(text, Infinity, RECORDED_BODY_DEPTH) !== null;
+      if (!tooDeep) try { recordedBody = JSON.parse(text); } catch { recordedBody = undefined; }
     }
     // A policy that reads the body decides only on a body that it is given, whatever the client's Content-Type says: a
     // body too large for the policy, one that is not JSON, or one the door never sees (authz mode, where the door does
@@ -961,17 +976,17 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     if (recordedBody === undefined && readsBody(route)) {
       if (read === null) unreadBody = "in authz mode the door does not see the body";
       else if (body && body.length > RECORDED_BODY_BYTES) unreadBody = `the body is larger than ${RECORDED_BODY_BYTES} bytes, the most the door gives the policy`;
-      else if (body && body.length > 0) unreadBody = jsonBody ? "the JSON body does not parse" : "the door gives the policy only an application/json body";
+      else if (body && body.length > 0) unreadBody = tooDeep ? `the JSON body nests deeper than ${RECORDED_BODY_DEPTH} levels, the most the door gives the policy` : jsonBody ? "the JSON body does not parse" : "the door gives the policy only an application/json body";
     }
-    // An oversized body is dropped before anything is decided: the receipt records how far it was read and that there
-    // is no digest of it, rather than a digest of nothing.
+    // An oversized body is dropped before anything is decided, and one that did not arrive in time is not waited for: the
+    // receipt says so, and that there is no digest of it, rather than a digest of nothing.
     const args: Record<string, unknown> = {
       method,
       path,
       query: queryOf(url),
       headers,
       ...(recordedBody !== undefined ? { body: recordedBody } : {}),
-      ...(read === null ? {} : body ? { bodyBytes: body.length, bodyDigest: sha256Hex(body) } : { bodyBytes: (read as { bytes: number }).bytes, bodyOversized: true }),
+      ...(read === null ? {} : body ? { bodyBytes: body.length, bodyDigest: sha256Hex(body) } : "bytes" in read ? { bodyBytes: read.bytes, bodyOversized: true } : { bodyIncomplete: true }),
     };
     const facts: Record<string, FactRecord> = {
       ...Object.fromEntries(Object.entries(observed).map(([name, o]) => [name, { tool: o.tool, args: {}, value: o.value, resultDigest: digestOf(o.value), provenance: "observed" as const }])),
@@ -1020,6 +1035,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       decision.refused = { status: 503, execution: { status: "withheld", reason: `not relayed: ${partnerRefusal}`, provenance: "observed" } };
     } else if ("problem" in norm) {
       decision.refused = { status: 400, execution: { status: "withheld", reason: `the path was not relayed: ${norm.problem}`, provenance: "observed" } };
+    } else if (read && "incomplete" in read) {
+      decision.refused = { status: 408, execution: { status: "withheld", reason: `the request body did not arrive within ${bodyTimeoutMs} ms, so the request was not relayed`, provenance: "observed" } };
     } else if (body === null) {
       decision.refused = { status: 413, execution: { status: "withheld", reason: `the request body is larger than ${cfg.maxBodyBytes} bytes and was not relayed`, provenance: "observed" } };
     } else if (unreadBody && cfg.mode !== "observe") {
@@ -1041,6 +1058,29 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
   const mark = (d: DoorDecision, logPending: boolean): Record<string, string> => ({ [RECEIPT_HEADER]: d.receiptId, [CLASS_HEADER]: d.arrival.class, ...(logPending ? { "x-agent-custody-log-pending": "true" } : {}) });
 
   let inFlight = 0;
+  // A client that holds back its body holds a slot at no cost to itself, so one address may do it only a few times.
+  const maxBodiesPerAddress = cfg.maxBodiesPerAddress ?? Math.max(1, Math.floor(cfg.maxInFlight / 4));
+  const bodyTimeoutMs = cfg.bodyTimeoutMs ?? Math.min(2_147_483_647, 30_000 * Math.ceil(cfg.maxBodyBytes / (1024 * 1024)));
+  const awaited = new Map<string, number>();
+  const awaiting = new WeakMap<DoorRequest, string>();
+  const bodySettled = (req: DoorRequest): void => {
+    const source = awaiting.get(req);
+    if (source === undefined) return;
+    awaiting.delete(req);
+    const left = awaited.get(source)! - 1;
+    if (left > 0) awaited.set(source, left);
+    else awaited.delete(source);
+  };
+  /** the body, or `incomplete` when it has not all arrived in `bodyTimeoutMs` */
+  async function arrivalBody(req: DoorRequest, read: (max: number) => Promise<BodyRead>): Promise<BodyRead | { incomplete: true }> {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([read(cfg.maxBodyBytes), new Promise<{ incomplete: true }>((resolve) => { deadline = setTimeout(() => resolve({ incomplete: true }), bodyTimeoutMs); })]);
+    } finally {
+      clearTimeout(deadline);
+      bodySettled(req);
+    }
+  }
   let timer: ReturnType<typeof setInterval> | undefined;
   if (opts.autoFlush) {
     const flush = () => void issuer.flushOutbox().then((r) => { for (const line of refusedLines(r)) console.error(`agent-custody door: ${line}`); }).catch((e: unknown) => console.error(`agent-custody door: outbox flush failed: ${e instanceof Error ? e.message : String(e)}`));
@@ -1055,11 +1095,28 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     accessTokens: tokens,
     // Each arrival holds its body (up to maxBodyBytes) in memory until it is decided. Past maxInFlight arrivals at once,
     // the next is answered 503 before its body is read: it is not decided, passed on, or receipted.
-    admit: () => (inFlight >= cfg.maxInFlight ? false : (inFlight += 1, true)),
-    release: () => void (inFlight -= 1),
-    busy: () => json(503, { "retry-after": "1" }, { error: `the door is handling ${cfg.maxInFlight} requests; this one was not read, decided, or relayed. Retry` }),
+    admit(req) {
+      if (inFlight >= cfg.maxInFlight) return false;
+      // in authz mode the proxy holds the body; a fetch handler without trustProxy does not know the address
+      const remote = cfg.authz || !(Number(req.headers["content-length"]) > 0 || req.headers["transfer-encoding"] !== undefined) ? "unknown" : remoteOf(req, !!cfg.trustProxy);
+      if (remote !== "unknown") {
+        const source = historySource(remote);
+        const waiting = awaited.get(source) ?? 0;
+        if (waiting >= maxBodiesPerAddress) return false;
+        awaited.set(source, waiting + 1);
+        awaiting.set(req, source);
+      }
+      inFlight += 1;
+      return true;
+    },
+    release(req) {
+      bodySettled(req);
+      inFlight -= 1;
+    },
+    busy: () => json(503, { "retry-after": "1" }, { error: `the door is handling ${cfg.maxInFlight} requests, or waits for ${maxBodiesPerAddress} bodies from this address; this one was not read, decided, or relayed. Retry` }),
     decide,
     consumed: (name, req) =>
+      OVERRIDE_HEADERS.has(name.replaceAll("_", "-")) ||
       name === GRANT_HEADER || name === AGENT_HEADER || name === PASSPORT_HEADER || name === challengeHeader || (!!history && name === FORM_REPORT_HEADER) ||
       // a grant in Authorization is the door's credential, not the origin's, also when another header carried a grant,
       // and in any of the Authorization lines (Node keeps only the first in `headers`; fetch joins them with ", "); so is
@@ -1089,7 +1146,8 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       const execution = d.refused!.execution as { status: "denied" | "withheld"; reason: string };
       // A refused arrival that could have passed a challenge is told how: the provider, the public site key, and the header
       if (execution.status === "denied") return json(d.refused!.status, { ...mark(d, logPending), ...(d.refused!.challenge ? { "www-authenticate": d.refused!.challenge } : {}) }, { error: "refused by the door's policy", reason: execution.reason, receipt: d.receiptId, ...(cfg.challenge && d.arrival.challenge?.outcome !== "passed" ? { challenge: { provider: cfg.challenge.provider, siteKey: cfg.challenge.siteKey, header: cfg.challenge.header } } : {}) });
-      return json(d.refused!.status, mark(d, logPending), { error: "not relayed", reason: execution.reason, receipt: d.receiptId });
+      // the rest of a body that came too late is still on its way, so the connection is of no more use
+      return json(d.refused!.status, { ...mark(d, logPending), ...(d.refused!.status === 408 ? { connection: "close" } : {}) }, { error: "not relayed", reason: execution.reason, receipt: d.receiptId });
     },
     resourceMetadata: () => discovery,
     unrecorded(d, execution, notSent) {

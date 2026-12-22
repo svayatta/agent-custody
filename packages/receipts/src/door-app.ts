@@ -157,13 +157,13 @@ export function door(config: string | DoorConfig, options: DoorAppOptions = {}):
       return;
     }
     if (discovery && req.method === "GET" && (req.url ?? "").split("?")[0] === discovery.path) return sendAnswer(res, jsonAnswer(200, {}, discovery.metadata));
-    if (!core.admit()) {
+    if (!core.admit(req)) {
       req.resume();
       return sendAnswer(res, core.busy());
     }
     let released = false;
     const release = () => {
-      if (!released) core.release();
+      if (!released) core.release(req);
       released = true;
     };
     const receiptId = randomUUID();
@@ -199,14 +199,14 @@ export function door(config: string | DoorConfig, options: DoorAppOptions = {}):
   };
 
   const route = <R extends Request, C extends unknown[]>(handler: (req: R, ...rest: C) => Response | Promise<Response>) => async (request: R, ...rest: C): Promise<Response> => {
-    if (!core.admit()) {
+    const seen = fetchRequest(request);
+    if (!core.admit(seen)) {
       await request.body?.cancel().catch(() => undefined);
       return toResponse(core.busy());
     }
     let release = true;
     try {
       const receiptId = randomUUID();
-      const seen = fetchRequest(request);
       // The door reads a copy of the body; the handler reads the request itself, as it would without the door.
       const copy = request.clone();
       const d = await core.decide(seen, receiptId, (max) => readStream(copy.body, max), ROUTE_FRAMEWORK);
@@ -260,10 +260,10 @@ export function door(config: string | DoorConfig, options: DoorAppOptions = {}):
           execution = mayHaveActed(`the app's answer (${response.status}) stopped after ${bytes} bytes: ${e instanceof Error ? e.message : String(e)}`);
         }
         await core.record(d, execution);
-      })().finally(() => core.release());
+      })().finally(() => core.release(seen));
       return new Response(toClient, { status: response.status, statusText: response.statusText, headers });
     } finally {
-      if (release) core.release();
+      if (release) core.release(seen);
     }
   };
 

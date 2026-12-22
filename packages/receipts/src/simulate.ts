@@ -12,6 +12,7 @@ import { chainDecision, evaluate, policyDigest, redactFields, resultInput, type 
 import { compileRego, evaluateRego } from "./policy-rego.ts";
 import { ARGS_FINDINGS, AUTHORIZATION_PREDICATE_TYPE, RECEIPT_TYPE, RESULT_FINDINGS, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationStatement, type ReceiptPredicate, type TreeHead } from "./receipt.ts";
 import { structuralProblem } from "./verify.ts";
+import { oneLine } from "./one-line.ts";
 
 export interface SimulationChange {
   receiptId: string;
@@ -340,5 +341,5 @@ export function formatSimulation(report: SimulationReport): string {
   if (report.withoutFindings) lines.push("", `${report.withoutFindings} receipt(s) had no content-check findings to read (made without the checks, made when an engine gave no verdict, or the findings are withheld and the draft does not name them): a rule that reads findings was not tested on them.`);
   for (const skipped of report.skipped) lines.push(`SKIPPED ${skipped.receiptId} (${skipped.tool}): ${skipped.reason}`);
   lines.push("", report.complete ? "RESULT: COMPLETE" : "RESULT: INCOMPLETE");
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

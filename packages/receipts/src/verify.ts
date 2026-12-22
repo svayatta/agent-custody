@@ -11,6 +11,7 @@ import { accessTokenProblem, OAUTH_ID_PREFIX, scopeOf, type AccessTokenRecord } 
 import { leafHash, MerkleLog, verifyConsistency, verifyInclusion } from "./log.ts";
 import { checkProvider, checkUpstream, contentDigest, isProviderAttestation, type ProviderSecrets } from "./upstream.ts";
 import { AUTHORIZATION_PREDICATE_TYPE, RECEIPT_PREDICATE_TYPE, RECEIPT_TYPE, TREEHEAD_TYPE, type AuthorizationBundle, type AuthorizationPredicate, type AuthorizationStatement, type ApprovalRecord, type ReceiptBundle, type ReceiptPredicate, type ReceiptStatement, type TreeHead } from "./receipt.ts";
+import { oneLine } from "./one-line.ts";
 
 export interface Check {
   name: string;
@@ -991,7 +992,7 @@ export function formatReport(r: VerifyResult): string {
   for (const c of r.checks) lines.push(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`);
   lines.push("");
   lines.push(r.ok ? "RESULT: VERIFIED" : "RESULT: NOT VERIFIED");
-  if (!r.statement) return lines.join("\n");
+  if (!r.statement) return lines.map(oneLine).join("\n");
   const p = r.statement.predicate;
   lines.push("");
   lines.push(`ISSUER: ${p.issuer.kind}${p.issuer.framework ? ` (${p.issuer.framework})` : ""}${p.issuer.strict ? ", strict mode" : ""}, ${issuerNote(p.issuer)}`);
@@ -1050,5 +1051,5 @@ export function formatReport(r: VerifyResult): string {
       row(`result.${k}`, f.provenance, `${JSON.stringify(f.value)}${note}`);
     }
   }
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }

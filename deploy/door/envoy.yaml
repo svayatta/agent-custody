@@ -35,6 +35,12 @@ static_resources:
                 - x-agent-custody-passport
                 - x-agent-custody-challenge
                 - x-agent-custody-form
+                # the door decides on the request line: a header that asks the origin for another method or path stops here
+                - x-http-method-override
+                - x-http-method
+                - x-method-override
+                - x-original-url
+                - x-rewrite-url
                 # and the client's other address headers, as the door's own relay drops them without trustProxy. Envoy
                 # removes a header only by name: add any other x-forwarded- name that your origin reads
                 - forwarded

@@ -698,6 +698,10 @@ export const DoorConfigSchema = strict({
   maxResponseBytes: z.number().int().positive().default(32 * 1024 * 1024),
   /** arrivals handled at once; past this the next is answered 503 before its body is read, and not receipted. Default 256 */
   maxInFlight: z.number().int().positive().default(256),
+  /** how long the door waits for the whole request body; past it, 408 and a receipt. Default 30 seconds, for each MiB of maxBodyBytes */
+  bodyTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+  /** arrivals from one address (one /64 for IPv6) whose body the door is still waiting for; past this the next with a body is answered 503. Default a quarter of maxInFlight */
+  maxBodiesPerAddress: z.number().int().positive().optional(),
   /** routes whose arrivals are committed to the log before they are relayed whatever the method, or ["*"]; every arrival whose method is not GET, HEAD, or OPTIONS is committed regardless */
   precommit: z.array(z.string().min(1)).default([]),
   /** the human branch: a Turnstile or hCaptcha token an arrival sends in `header` is verified with the provider, and the outcome is the arrival's `challenge` signal */

@@ -450,7 +450,7 @@ export class PostgresTenancy {
   private readonly client: PostgresLike;
   private readonly prefix: string;
   private readonly logs = new Map<string, PostgresLog>();
-  private readonly tenantCache = new Map<string, { at: number; tenant: Tenant | null }>();
+  private readonly tenantCache = new Map<string, { at: number; tenant: Tenant }>();
   private readonly tokenCache = new Map<string, number>();
   private readonly tokenUseNoted = new Map<string, number>();
   private readonly quotaCache = new Map<string, { at: number; used: number }>();
@@ -505,7 +505,8 @@ export class PostgresTenancy {
     const hit = this.tenantCache.get(id);
     if (hit && Date.now() - hit.at < 10_000) return hit.tenant;
     const rows = (await this.client.query(`SELECT id, log_id, plan, created_at, disabled_at FROM ${this.prefix}tenants WHERE id = $1`, [id])).rows as Record<string, unknown>[];
-    const tenant = rows[0] ? this.row(rows[0]) : null;
+    if (!rows[0]) return null; // not kept: anyone can ask for any id, and the cache must hold no more than the tenants
+    const tenant = this.row(rows[0]);
     this.tenantCache.set(id, { at: Date.now(), tenant });
     return tenant;
   }
@@ -740,9 +741,10 @@ export class PostgresTenancy {
 
   /**
    * Appends per tenant for one month, YYYY-MM in UTC, plus each tenant's total leaves and live tokens: the numbers
-   * any pricing rests on. One query on the leaves table, grouped; tenants with no appends that month show zero.
+   * any pricing rests on. Tenants with no appends that month show zero. With `tenant`, only that tenant's rows are
+   * read: what a tenant asks about itself must not cost more as the others grow.
    */
-  async usage(month: string): Promise<{ month: string; tenants: { id: string; logId: string; plan: Plan; quota: number | null; appends: number; totalLeaves: number; liveTokens: number; disabled: boolean }[] }> {
+  async usage(month: string, tenant?: string): Promise<{ month: string; tenants: { id: string; logId: string; plan: Plan; quota: number | null; appends: number; totalLeaves: number; liveTokens: number; disabled: boolean }[] }> {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error("month must be YYYY-MM");
     await this.init();
     const start = `${month}-01T00:00:00Z`;
@@ -754,8 +756,8 @@ export class PostgresTenancy {
               (SELECT COUNT(*) FROM ${p}leaves l WHERE l.tenant_id = t.id AND l.appended_at >= $1::timestamptz AND l.appended_at < $2::timestamptz) AS appends,
               (SELECT COUNT(*) FROM ${p}leaves l WHERE l.tenant_id = t.id) AS total,
               (SELECT COUNT(*) FROM ${p}tokens k WHERE k.tenant_id = t.id AND k.revoked_at IS NULL) AS live
-       FROM ${p}tenants t ORDER BY t.created_at`,
-      [start, end],
+       FROM ${p}tenants t WHERE $3::text IS NULL OR t.id = $3 ORDER BY t.created_at`,
+      [start, end, tenant ?? null],
     )).rows as Record<string, unknown>[];
     return { month, tenants: rows.map((r) => { const plan = (PLANS as readonly string[]).includes(String(r.plan)) ? (String(r.plan) as Plan) : "free"; return { id: String(r.id), logId: String(r.log_id), plan, quota: this.quotas[plan], appends: Number(r.appends), totalLeaves: Number(r.total), liveTokens: Number(r.live), disabled: !!r.disabled_at }; }) };
   }
