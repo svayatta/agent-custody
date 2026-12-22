@@ -3,7 +3,7 @@
 // speaking A2A itself in front of the remote agent, in both the 1.0 and the 0.3 wire formats. That holds for every
 // A2A method, not for a send alone: a cancel changes state at the remote agent, and a push notification config sends
 // a task's updates to a URL the caller chose. The remote agents are node:http stand-ins; nothing leaves the machine.
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -464,6 +464,79 @@ describe("the A2A front door, method by method", () => {
     await proxy.close();
     await host.close();
     agent.server.close();
+  });
+
+  /** a request as a page on another site, or any client, can send it: the default grant would apply to it */
+  const post = (url: string, headers: Record<string, string>, body: string | Buffer, method = "POST") => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = httpRequest(url, { method, headers }, (res) => {
+      let text = "";
+      res.on("data", (c) => (text += c));
+      res.on("end", () => resolve({ status: res.statusCode!, text }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+  const send = JSON.stringify({ jsonrpc: "2.0", id: "r1", method: "SendMessage", params: { message: { role: "ROLE_USER", messageId: "m1", parts: [{ text: "summarise the evidence" }] } } });
+  const JSON_TYPE = { "content-type": "application/json" };
+
+  it("sends nothing for a web page: another Origin, a Host that is not the gateway's, or a body that is not declared as JSON", async () => {
+    const before = agent.seen.length;
+    for (const [headers, status, why] of [
+      [{ ...JSON_TYPE, origin: "https://page.example" }, 403, "allowedOrigins"],
+      [{ ...JSON_TYPE, origin: "null" }, 403, "allowedOrigins"],
+      [{ ...JSON_TYPE, host: "rebound.example" }, 403, "allowedHosts"],
+      [{ "content-type": "text/plain" }, 415, "application/json"],
+      [{}, 415, "application/json"],
+    ] as [Record<string, string>, number, string][]) for (const path of ["/", "/message:send"]) {
+      const r = await post(`${proxy.url}${path}`, headers, send);
+      expect(r.status, `${path} ${JSON.stringify(headers)}`).toBe(status);
+      expect(r.text).toContain(why);
+    }
+    expect((await post(`${proxy.url}${A2A_CARD_PATH}`, { host: "rebound.example" }, "", "GET")).status).toBe(403);
+    expect(agent.seen.length).toBe(before);
+    expect((await post(`${proxy.url}/health`, { host: "10.0.0.7:8790" }, "", "GET")).status).toBe(200);
+    expect((await post(proxy.url, { ...JSON_TYPE, host: `localhost:${new URL(proxy.url).port}` }, send)).status).toBe(200);
+  });
+
+  it("serves an Origin and a Host that the config lists, and reads the grant before the body", async () => {
+    // no default grant, so a request without one has no credential
+    const open = await serveA2a(host, (loadConfig(fx.configFile).upstream as { a2a: Parameters<typeof serveA2a>[1] }).a2a, { port: 0, log: () => {}, allowedOrigins: ["https://app.example.com"], allowedHosts: ["agents.example.com"] });
+    try {
+      const listed = { ...JSON_TYPE, origin: "https://app.example.com", host: "agents.example.com" };
+      expect((await post(open.url, { ...listed, ...operator }, JSON.stringify({ jsonrpc: "2.0", id: "r1", method: "CancelTask", params: { id: "task-9" } }))).status).toBe(200);
+      // neither body would get 403 if it were read first: one is not JSON, one is over the limit
+      for (const headers of [{ ...listed }, { ...listed, "content-length": "99999999" }]) {
+        const r = await new Promise<number>((resolve, reject) => {
+          const req = httpRequest(open.url, { method: "POST", headers }, (res) => { res.resume(); resolve(res.statusCode!); req.destroy(); });
+          req.on("error", reject);
+          req.write("not json");
+        });
+        expect(r).toBe(403);
+      }
+    } finally { await open.close(); }
+  });
+
+  it("bounds a body in bytes, values, and depth before it is parsed, and keeps a character that two reads split", async () => {
+    const before = agent.seen.length;
+    const params = (filler: string) => `{"jsonrpc":"2.0","id":"r1","method":"SendMessage","params":{"filler":${filler}}}`;
+    for (const [body, why] of [[params(`[${"0,".repeat(100_001)}0]`), "100000 values"], [params(`${"[".repeat(200)}${"]".repeat(200)}`), "128 levels"], [params(`"${"é".repeat(8_400_000)}"`), "16 MB"]] as const) {
+      const r = await post(proxy.url, JSON_TYPE, body);
+      expect(r.status, why).toBe(413);
+      expect(r.text).toContain(why);
+    }
+    for (const [body, status] of [["{", 400], ["null", 400], ["[]", 400]] as const) expect((await post(proxy.url, JSON_TYPE, body)).status, body).toBe(status);
+    expect(agent.seen.length).toBe(before);
+
+    const bytes = Buffer.from(send.replace("the evidence", "the évidence"));
+    const cut = bytes.indexOf(0xc3) + 1;
+    const answer = await new Promise<string>((resolve, reject) => {
+      const req = httpRequest(proxy.url, { method: "POST", headers: JSON_TYPE }, (res) => { let t = ""; res.on("data", (c) => (t += c)); res.on("end", () => resolve(t)); });
+      req.on("error", reject);
+      req.write(bytes.subarray(0, cut));
+      setTimeout(() => req.end(bytes.subarray(cut)), 50);
+    });
+    const [s] = await verifyAll(fx, [(JSON.parse(answer) as { result: { metadata: Record<string, string> } }).result.metadata[A2A_RECEIPT_METADATA_KEY]!]);
+    expect((s!.predicate.request.args as { text: string }).text).toBe("summarise the évidence");
   });
 
   // every method the gateway sends other than a send, under both names it has, with the tool a grant must list for it
