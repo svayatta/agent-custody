@@ -152,6 +152,26 @@ export function textOf(message: Message | undefined): string {
   return (message?.parts ?? []).filter((p) => typeof p.text === "string").map((p) => p.text as string).join("\n");
 }
 
+/**
+ * The arguments of a `<prefix>.send` call as the policy and the receipt get them. A full message is what the remote
+ * agent receives, so `text`, `taskId` and `contextId` are read from it, and `otherParts` counts the parts with content
+ * other than text. A call that gives one of them another value, or a message without parts, is a problem: the policy
+ * would decide on what is not sent.
+ */
+export function sendArguments(args: Record<string, unknown>): { args: Record<string, unknown> } | { problem: string } {
+  if (args.message === undefined) return { args };
+  const message = args.message as Message | null;
+  if (typeof message !== "object" || message === null || !Array.isArray(message.parts) || message.parts.some((p) => typeof p !== "object" || p === null)) return { problem: "message is not an A2A message with parts" };
+  const other = message.parts.filter((p) => typeof p.text !== "string" || ["raw", "url", "data", "file"].some((k) => p[k] !== undefined)).length;
+  const read: Record<string, unknown> = { text: textOf(message), taskId: message.taskId || undefined, contextId: message.contextId || undefined, otherParts: other || undefined };
+  const out = { ...args };
+  for (const [name, value] of Object.entries(read)) {
+    if (args[name] !== undefined && args[name] !== value) return { problem: `${name} is not the ${name} of message, which is what the agent would receive` };
+    if (value !== undefined) out[name] = value;
+  }
+  return { args: out };
+}
+
 function buildMessage(text: string, legacy: boolean, taskId?: string, contextId?: string): Message {
   const ids = { ...(taskId ? { taskId } : {}), ...(contextId ? { contextId } : {}) };
   return legacy
@@ -271,7 +291,7 @@ export function a2aUpstream(name: string, cfg: A2aUpstreamConfig, opts: A2aOptio
             type: "object",
             properties: {
               text: { type: "string", description: "the task, as text" },
-              message: { type: "object", description: "a full A2A message, forwarded as is; text is derived from it" },
+              message: { type: "object", description: "a full A2A message, forwarded as is; text, taskId and contextId are read from it, and a call that gives another value is refused" },
               taskId: { type: "string", description: "the id of an earlier task to continue; used with text only, because a full message carries its own" },
               contextId: { type: "string", description: "the id of the conversation context to continue; used with text only" },
               configuration: { type: "object", description: "the A2A send configuration, forwarded as is" },

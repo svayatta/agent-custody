@@ -112,6 +112,27 @@ describe("buildRequest", () => {
     await client.callTool({ name: form.name, arguments: { amount: 1 } });
     expect(contentType).toBe("application/x-www-form-urlencoded");
   });
+
+  // a policy that limits `transfer_data.amount` says nothing about an argument that is called `transfer_data[amount]`
+  it("refuses a name that a form body would read as nesting, at any depth", () => {
+    const form = { ...tool, method: "POST" as const, path: "/v1/transfers", body: "form" as const };
+    const good = { transfer_data: { amount: 100, destination: "acct_good" } };
+    for (const args of [{ ...good, "transfer_data[amount]": 999999 }, { ...good, "transfer_data[destination]": "acct_evil" }, { transfer_data: { "a][destination": "acct_evil" } }, { list: [{ "x]": 1 }] }]) {
+      expect(() => buildRequest("https://api.stripe.example", form, args), JSON.stringify(args)).toThrow(RestRequestRefused);
+    }
+    // in JSON a bracket is only a character
+    expect(JSON.parse(buildRequest("https://api.example.com", { ...form, body: "json" }, { "a[b]": 1 }).body!)).toEqual({ "a[b]": 1 });
+  });
+
+  // the operator wrote the account into the path, and a policy has no reason to name an argument that the tool does not have
+  it("keeps a query value that the path sets, unless the config lists its name in query", () => {
+    const fixed = { ...tool, path: "/customers/{id}?account=acct_fixed" };
+    expect(() => buildRequest("https://api.example.com", fixed, { id: "c1", account: "acct_other" })).toThrow(/would replace a query value/);
+    expect(buildRequest("https://api.example.com", fixed, { id: "c1", limit: 5 }).url.search).toBe("?account=acct_fixed&limit=5");
+    const page = { ...tool, path: "/customers/{id}?limit=10", query: ["limit"] };
+    expect(buildRequest("https://api.example.com", page, { id: "c1" }).url.search).toBe("?limit=10");
+    expect(buildRequest("https://api.example.com", page, { id: "c1", limit: 5 }).url.search).toBe("?limit=5");
+  });
 });
 
 describe("REST durable operation keys", () => {
