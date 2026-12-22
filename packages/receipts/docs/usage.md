@@ -326,7 +326,7 @@ The limits. A signed human approval carries its action fields and an unsalted fu
 
 ## The gateway as an A2A agent
 
-`agent-custody gateway --config gateway.json --a2a --port 8790 --host 127.0.0.1` serves the gateway as an A2A agent itself, in front of the config's one `a2a` upstream (exactly one is required). An agent that delegates over A2A is pointed at the gateway instead of at the remote agent and needs no other change. With Google ADK:
+`agent-custody gateway --config gateway.json --a2a --port 8790 --host 127.0.0.1` serves the gateway as an A2A agent itself, in front of the config's one `a2a` upstream (exactly one is required). An agent that delegates over A2A is pointed at the gateway instead of at the remote agent and needs no other change. A name other than `127.0.0.1` or `localhost` that agents use for a gateway on a loopback address goes in [`allowedHosts`](configuration.md#browsers-and-host-names-over-http). With Google ADK:
 
 ```python
 from google.adk.agents.remote_a2a_agent import RemoteA2aAgent

@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: `gateway --a2a` now checks a request as `gateway --http` does.** 0.21.1 fixed the HTTP gateway, and its entry did not say that the A2A front still had the weakness. `--a2a` read and parsed a body of up to 16 MB before it looked at the grant, so a caller with no grant could exhaust the memory of the process and end it. It also did not check the `Origin` or the `Host`, as the reference said, so with a `grantFile` in the config a web page open in a browser that could reach the port could delegate a task under the default grant. Scopes, policy, and receipts applied to such a task. If you run `gateway --a2a`, upgrade.
+  - **Change:** the `Origin` and the `Host` are checked first, with `allowedOrigins` and `allowedHosts` from the config, then the grant, and only then is the body read. It is read up to 16 MB of bytes, and refused with `413` over 100,000 JSON values or 128 levels, before it is parsed. A character that arrives in two parts is no longer damaged.
+  - **Change for an operator:** a request whose `Content-Type` is not JSON gets `415`. On a loopback bind, a name other than `127.0.0.1`, `localhost`, and `[::1]` must be in `allowedHosts`, for example the public name that a reverse proxy on the same machine passes on. A page's origin must be in `allowedOrigins`.
+  - **API:** `serveA2a` takes `allowedOrigins` and `allowedHosts`.
+  - Tests: `test/a2a.test.ts` (a page's requests, listed names, the order of the checks, each limit, and a split character).
+
 ## 0.21.2 — 2026-12-20
 
 - **Deploy: the portal starts on a first install of the hosted log, and a deploy no longer fails on a host without a portal.** `deploy/.env.example` leaves `PORTAL_SECRET` empty, and the install in `deploy/README.md` did not set it. The portal does not start without a secret of at least 32 characters, so on a host installed as the README says, it restarted for ever. `deploy/upgrade.sh` waited for a healthy portal, so every deploy on such a host waited two minutes, went back to the old version, waited again, and failed after about four and a half minutes. The install now makes the secret with `openssl rand -hex 32`. `upgrade.sh` now waits for the portal only when `.env` sets `PORTAL_SECRET`, and says so when it does not. A host with a portal sees no change, in a deploy or in a rollback. `deploy/test-upgrade.sh` now runs the README's install lines and deploys on that host.

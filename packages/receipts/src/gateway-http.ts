@@ -19,17 +19,16 @@ import type { AddressInfo } from "node:net";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, isJSONRPCRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { inRange } from "./addresses.ts";
 import { AccessTokenRejected, GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
 import { BodyRefused, readJsonBody } from "./request-body.ts";
-import { normalizeAuthority } from "./web-bot-auth.ts";
+import { originChecks, type OriginOptions } from "./request-origin.ts";
 import type { ConsentAnswer } from "./vault-oauth.ts";
 import { accessTokenIssuer, bearerAccessToken, bearerChallenge, OAUTH_ID_PREFIX, resourceMetadata } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 
-export interface HttpGatewayOptions {
+export interface HttpGatewayOptions extends OriginOptions {
   port: number;
   host?: string;
   /** the MCP endpoint path; default /mcp */
@@ -38,16 +37,6 @@ export interface HttpGatewayOptions {
   idleMs?: number;
   /** where session events are reported; default stderr */
   log?: (message: string) => void;
-  /**
-   * The origins of the browser pages the gateway serves, each `scheme://host[:port]`. A request with any other Origin
-   * header gets 403, and with none listed so does every request that has one. A request without Origin is served.
-   */
-  allowedOrigins?: string[];
-  /**
-   * The Host values the gateway serves, each `host` or `host:port`, checked on any bind once set. Unset, the Host is
-   * checked only on a loopback bind, where 127.0.0.1, localhost, and [::1] at the bound port are served.
-   */
-  allowedHosts?: string[];
 }
 
 export interface RunningHttpGateway {
@@ -75,18 +64,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   const idleMs = opts.idleMs ?? 30 * 60_000;
   const log = opts.log ?? ((m) => console.error(m));
   const sessions = new Map<string, Session>();
-  const origins = new Set((opts.allowedOrigins ?? []).map((o) => new URL(o).origin));
-  // undefined while the Host is not checked; set once the bound address is known
-  let hosts: Set<string> | undefined;
-
-  const originAllowed = (origin: string) => {
-    const o = origin.toLowerCase();
-    // only a serialised origin, as browsers send it: no path, query, fragment, or default port
-    return URL.canParse(o) && new URL(o).origin === o && origins.has(o);
-  };
-  /** why a request's Host is refused, or null when the Host is a name of this gateway or is not checked */
-  const hostRefusal = (name: string | undefined) =>
-    hosts && (name === undefined || !hosts.has(normalizeAuthority(name))) ? `the Host ${name ?? "(none)"} is not a name of this gateway: a name that clients use must be in allowedHosts in the gateway config` : null;
+  const { originRefusal, hostRefusal, listening } = originChecks(opts);
   const oauth = host.oauth;
   const discovery = oauth ? resourceMetadata(oauth, []) : undefined;
   const consent = host.vaultConsent;
@@ -235,9 +213,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     }
     if (url.pathname !== path) return json(res, 404, { error: "not found" });
     try {
-      const origin = req.headers.origin;
-      if (origin !== undefined && !originAllowed(origin)) return rpcError(res, 403, `the origin ${origin} may not use this gateway: a browser client's origin must be in allowedOrigins in the gateway config`);
-      const refused = hostRefusal(req.headers.host);
+      const refused = originRefusal(req.headers.origin) ?? hostRefusal(req.headers.host);
       if (refused) return rpcError(res, 403, refused);
       const sid = req.headers["mcp-session-id"];
       const existing = typeof sid === "string" ? sessions.get(sid) : undefined;
@@ -298,12 +274,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
 
   await new Promise<void>((resolve) => server.listen(opts.port, bind, resolve));
   const { address, port } = server.address() as AddressInfo;
-  // on any other bind a container or a proxy reaches the gateway under names it cannot know, so only allowedHosts is checked there
-  const loopback = inRange(address, "127.0.0.0/8") || inRange(address, "::1");
-  if (loopback || opts.allowedHosts) {
-    const local = loopback ? ["127.0.0.1", "localhost", "[::1]", address.includes(":") ? `[${address}]` : address].map((h) => `${h}:${port}`) : [];
-    hosts = new Set([...local, ...(opts.allowedHosts ?? [])].map(normalizeAuthority));
-  }
+  listening(address, port);
   return {
     url: `http://${bind}:${port}${path}`,
     sessions: () => [...sessions.entries()].map(([id, s]) => ({ id, agent: s.gateway.agentId, principal: authority(s.gateway).principal, since: s.since })),
