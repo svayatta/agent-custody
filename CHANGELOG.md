@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a web page can no longer reach the sidecar or the memory review pages.** A page open in a browser on the same machine could send a request to `agent-custody serve`, and the sidecar signed and logged a receipt for a call that no agent made. Its fields were marked `claimed`. By DNS rebinding, a site could also read the receipts that `agent-custody-memory review` shows, if it found the port.
+  - **Change:** the sidecar answers `403` to a request with an `Origin`, or with a `Sec-Fetch-Site` other than `none`. It reads at most 16 MB of a body.
+  - **Change for an operator:** on a loopback address, both servers answer only to `127.0.0.1`, `localhost`, and `[::1]` with their port. Give any other name that clients use with the new `--allow-host`, for example `host.docker.internal:8788` for an agent in a container, or the name that a proxy on the same machine passes on.
+  - **API:** `serveSidecar` and `serveReview` take `allowedHosts`, and `originChecks` and `hostNames` are exported.
+  - Tests: `test/sidecar.test.ts`, and `test/review.test.ts` in the state package.
+
 ## 0.21.3 — 2026-12-22
 
 - **Security: files in a pull request could replace the verifier that the GitHub Action runs.** The action started the verifier with `npx` in the checkout, and npm reads its settings and installed packages from there. The author of a pull request could make the check pass without the verifier, and the program that ran in its place had the job's token. A repository that lets a pull request merge because this check passed should update.

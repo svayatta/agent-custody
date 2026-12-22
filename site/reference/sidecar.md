@@ -2,11 +2,13 @@
 
 The SDK issuer behind a local HTTP API, so an agent written in any language can decide and record. Same config file, same receipts, same key as the in-process SDK. Everything it records is `claimed`: the sidecar trusts what the agent's process tells it. Bind it to localhost; it is a per-host companion, not a service.
 
+Its caller is the agent's own process, so a request that a web page sent gets `403`: one with an `Origin` header, or with a `Sec-Fetch-Site` other than `none`. On a loopback address the `Host` must be `127.0.0.1`, `localhost`, or `[::1]` with the sidecar's port, or a name given with `--allow-host`, for example `--allow-host host.docker.internal:8788` for an agent in a container. On any other address the `Host` is checked only when `--allow-host` is given. A body over 16 MB gets `413`.
+
 ```bash
-agent-custody serve --config sdk.json --port 8788 --host 127.0.0.1
+agent-custody serve --config sdk.json --port 8788 --host 127.0.0.1 [--allow-host <name[:port]>]...
 ```
 
-The config is the [SDK config](./sdk-typescript#the-config-file). Programmatically: `serveSidecar(createSdkIssuer(loadSdkConfig("sdk.json")), { port, host }): Promise<{ url, close() }>`.
+The config is the [SDK config](./sdk-typescript#the-config-file). Programmatically: `serveSidecar(createSdkIssuer(loadSdkConfig("sdk.json")), { port, host, allowedHosts }): Promise<{ url, close() }>`.
 
 ## `GET /health`
 
