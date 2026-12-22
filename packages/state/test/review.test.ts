@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -269,6 +270,29 @@ describe("a record that was changed after it was issued", () => {
       expect(index).toContain("partially indexed");
     } finally {
       await running.close();
+    }
+  });
+});
+
+// The pages have no sign-in. DNS rebinding makes a website's own name lead to 127.0.0.1, and the browser then lets the
+// site read what the server answers, so the server must know its own names.
+describe("a request under a name that is not the review server's", () => {
+  it("gets 403 on every route, unless the operator lists the name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "review-host-"));
+    const get = (url: string, path: string, host: string) => new Promise<number>((resolve, reject) => {
+      request(new URL(path, url), { headers: { host } }, (res) => { res.resume(); resolve(res.statusCode!); }).on("error", reject).end();
+    });
+    const running = await serveReview({ receiptsDir: dir }, { port: 0 });
+    const { port } = new URL(running.url);
+    const named = await serveReview({ receiptsDir: dir }, { port: 0, allowedHosts: ["review.example.com"] });
+    try {
+      for (const path of ["/", `/r/${randomUUID()}`, `/r/${randomUUID()}.json`, `/r/${randomUUID()}.case.json`]) expect(await get(running.url, path, "rebound.example"), path).toBe(403);
+      for (const host of [`127.0.0.1:${port}`, `localhost:${port}`]) expect(await get(running.url, "/", host)).toBe(200);
+      expect(await get(named.url, "/", "review.example.com")).toBe(200);
+      expect(await get(named.url, "/", "rebound.example")).toBe(403);
+    } finally {
+      await running.close();
+      await named.close();
     }
   });
 });

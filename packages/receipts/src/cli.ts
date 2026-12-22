@@ -53,6 +53,7 @@ import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
 import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
+import { hostNames } from "./request-origin.ts";
 import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig, withStartedHost } from "./check.ts";
 import { serveConsole } from "./console.ts";
 import { TREEHEAD_TYPE, type AuthorizationBundle, type ReceiptBundle, type TreeHead, type ReceiptStatement } from "./receipt.ts";
@@ -260,7 +261,7 @@ const USAGE = `agent-custody <command>
                                        Claude Code hook command; reads the event on stdin (or AGENT_CUSTODY_CONFIG). --enforce blocks a
                                        denied call whatever mode the config has. A hook that cannot decide refuses the call, unless the
                                        config says observe. --check reads no event: it says whether the hook can decide, and exits 1 if not
-  serve   --config <sdk.json> [--port 8788] [--host 127.0.0.1]   the SDK as a local HTTP API for agents in other languages
+  serve   --config <sdk.json> [--port 8788] [--host 127.0.0.1] [--allow-host <name[:port]>]...   the SDK as a local HTTP API for agents in other languages
   prune   --log <log.jsonl> --before <ISO instant> [--receipts <dir>]
           retention on the receipt log: replaces older leaves with their hashes, so proofs still verify and the content is gone
   log     --file <log.jsonl> --key <log.key> [--port 8787] [--host 127.0.0.1] [--token-env <NAME>]   reference log server
@@ -837,10 +838,10 @@ async function main(argv: string[]): Promise<number> {
     case "hook":
       return runHook(rest);
     case "serve": {
-      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, port: { type: "string", default: "8788" }, host: { type: "string", default: "127.0.0.1" } } });
+      const { values } = parseArgs({ args: rest, options: { config: { type: "string" }, port: { type: "string", default: "8788" }, host: { type: "string", default: "127.0.0.1" }, "allow-host": { type: "string", multiple: true } } });
       if (!values.config) throw new Error("serve needs --config");
       const issuer = createSdkIssuer(loadSdkConfig(values.config));
-      const running = await serveSidecar(issuer, { port: Number(values.port), host: values.host });
+      const running = await serveSidecar(issuer, { port: Number(values.port), host: values.host, allowedHosts: hostNames(values["allow-host"]) });
       console.error(`agent-custody serve: ${running.url} agent=${issuer.agentId} keyid=${issuer.keyid} log=${issuer.log.kind}:${issuer.log.where}`);
       await untilStopped();
       await running.close();

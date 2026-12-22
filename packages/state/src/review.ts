@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { APP_HEADER_CSS, appHeader, DESIGN_CSS, THEME_SCRIPT, structuralProblem, verifyBundle, type ReceiptBundle, type VerifyOptions, type VerifyResult } from "@agent-custody/receipts";
+import { APP_HEADER_CSS, appHeader, DESIGN_CSS, THEME_SCRIPT, originChecks, structuralProblem, verifyBundle, type ReceiptBundle, type VerifyOptions, type VerifyResult } from "@agent-custody/receipts";
 import { buildActionPack, decodeStatement, formatExplain, oneLine, type ActionPack } from "./explain.ts";
 import type { Ledger } from "./ledger.ts";
 import { matchesReceiptSearch, receiptSearchTerms, validateReceiptSearch, type ReceiptSearch } from "./search.ts";
@@ -288,10 +288,17 @@ export interface RunningReview {
   close(): Promise<void>;
 }
 
-export function serveReview(o: ReviewOptions, opts: { port: number; host?: string }): Promise<RunningReview> {
+/**
+ * Serves the review pages. They have no sign-in, so on a loopback bind a request whose Host is neither a loopback name
+ * nor in `allowedHosts` is refused: DNS rebinding would let a website read the pages under its own name.
+ */
+export function serveReview(o: ReviewOptions, opts: { port: number; host?: string; allowedHosts?: string[] }): Promise<RunningReview> {
   const host = opts.host ?? "127.0.0.1";
   const handler = reviewHandler(o);
+  const checks = originChecks(opts.allowedHosts?.length ? { allowedHosts: opts.allowedHosts } : {}, { server: "review page", hosts: "--allow-host" });
   const server = createServer((req, res) => {
+    const refusal = checks.hostRefusal(req.headers.host);
+    if (refusal) return void res.writeHead(403, { "content-type": "text/plain", "cache-control": "no-store" }).end(refusal);
     // A handler that rejects answers 500. A rejection that nothing handles ends the process.
     void handler(req, res).catch((e) => {
       console.error(`agent-custody-memory review: ${req.method} request failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
@@ -301,7 +308,8 @@ export function serveReview(o: ReviewOptions, opts: { port: number; host?: strin
   });
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {
-      const { port } = server.address() as AddressInfo;
+      const { address, port } = server.address() as AddressInfo;
+      checks.listening(address, port);
       resolve({ url: `http://${host}:${port}/`, close: () => new Promise((r) => server.close(() => r())) });
     });
   });
