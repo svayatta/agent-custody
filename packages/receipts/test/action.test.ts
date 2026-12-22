@@ -1,7 +1,7 @@
-// The comment step of action.yml. The test runs the script of the action with a fake `gh` and a fake `npx` on the PATH,
-// so it needs no network. The fake `gh` applies the --jq filter of the action to a list of comments that the test gives.
+// The two steps of action.yml. The test runs their scripts in order with a fake `gh` and a fake `npx` on the PATH, so it
+// needs no network. The fake `gh` applies the --jq filter of the action to a list of comments that the test gives.
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,20 +9,21 @@ import { describe, expect, it } from "vitest";
 const MARKER = "<!-- agent-custody -->";
 const BOT = "github-actions[bot]";
 
-/** The `run:` script of the action, taken from the file as it is. */
-function actionScript(): string {
-  const lines = readFileSync(join(import.meta.dirname, "..", "..", "..", "action.yml"), "utf8").split("\n");
-  const start = lines.findIndex((l) => /^ {6}run: \|$/.test(l));
-  const body: string[] = [];
-  for (const l of lines.slice(start + 1)) {
-    if (l.trim() !== "" && !l.startsWith(" ".repeat(8))) break;
-    body.push(l.slice(8));
-  }
-  return body.join("\n");
+/** The steps of the action that run a script: the text of the step and its `run:` script, taken from the file as it is. */
+function actionSteps(): { text: string; script: string }[] {
+  const steps = readFileSync(join(import.meta.dirname, "..", "..", "..", "action.yml"), "utf8").split(/^(?= {4}- )/m);
+  return steps.filter((s) => s.includes("\n      run: |\n")).map((text) => {
+    const body: string[] = [];
+    for (const l of text.split("\n      run: |\n")[1]!.split("\n")) {
+      if (l.trim() !== "" && !l.startsWith(" ".repeat(8))) break;
+      body.push(l.slice(8));
+    }
+    return { text, script: body.join("\n") };
+  });
 }
 
-/** Runs the script on a pull request with the given comments. Returns the calls that it made to `gh`. */
-function run(comments: { id: number; login: string; body: string }[], author = BOT): string[] {
+/** Runs the steps on a pull request with the given comments and a verifier that exits with `verifier`. */
+function runAction(comments: { id: number; login: string; body: string }[], author = BOT, verifier = 0) {
   const dir = mkdtempSync(join(tmpdir(), "action-"));
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -41,34 +42,82 @@ done
 if [ -n "$expr" ]; then jq -r "$expr" "$COMMENTS"; fi
 `,
   );
-  writeFileSync(join(bin, "npx"), `#!/usr/bin/env bash\nprintf '%s\\n## agent-custody receipts\\n\\n**Verified.**\\n' '${MARKER}'\n`);
+  writeFileSync(join(bin, "npx"), `#!/usr/bin/env bash\nprintf '%s\\n## agent-custody receipts\\n\\n**Verified.**\\n' '${MARKER}'\npwd -P > "$RUNNER_TEMP/npx-cwd"\nprintf '%s\\n' "$@" > "$RUNNER_TEMP/npx-args"\nexit ${verifier}\n`);
   chmodSync(join(bin, "gh"), 0o755);
   chmodSync(join(bin, "npx"), 0o755);
-  writeFileSync(join(dir, "script.sh"), actionScript());
-  const r = spawnSync("bash", [join(dir, "script.sh")], {
-    encoding: "utf8",
-    timeout: 30_000,
-    env: {
-      PATH: `${bin}:${process.env.PATH}`,
-      CALLS: calls,
-      COMMENTS: join(dir, "comments.json"),
-      RUNNER_TEMP: dir,
-      GITHUB_STEP_SUMMARY: join(dir, "step-summary.md"),
-      INPUT_PATH: "receipts",
-      INPUT_ISSUER_KEY: "issuer.pub",
-      INPUT_PRINCIPAL_KEY: "",
-      INPUT_LOG_URL: "",
-      INPUT_LOG_ID: "",
-      INPUT_VERSION: "0.0.0",
-      GH_TOKEN: "unused",
-      COMMENT_AUTHOR: author,
-      REPO: "owner/repo",
-      PR_NUMBER: "7",
-    },
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "workspace-")));
+  const output = join(dir, "output.txt");
+  writeFileSync(output, "");
+  const [verify, report] = actionSteps().map(({ script }, i) => {
+    writeFileSync(join(dir, `step-${i}.sh`), script);
+    return () => spawnSync("bash", [join(dir, `step-${i}.sh`)], {
+      cwd: workspace,
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        CALLS: calls,
+        COMMENTS: join(dir, "comments.json"),
+        RUNNER_TEMP: dir,
+        GITHUB_STEP_SUMMARY: join(dir, "step-summary.md"),
+        GITHUB_OUTPUT: output,
+        INPUT_PATH: "receipts",
+        INPUT_ISSUER_KEY: "issuer.pub",
+        INPUT_PRINCIPAL_KEY: "",
+        INPUT_LOG_URL: "",
+        INPUT_LOG_ID: "",
+        INPUT_VERSION: "0.0.0",
+        STATUS: /^status=(.*)$/m.exec(readFileSync(output, "utf8"))?.[1] ?? "",
+        GH_TOKEN: "unused",
+        COMMENT_AUTHOR: author,
+        REPO: "owner/repo",
+        PR_NUMBER: "7",
+      },
+    });
   });
-  expect(r.status, r.stderr).toBe(0);
-  return readFileSync(calls, "utf8").split("\n").filter((l) => l.includes("--method"));
+  const first = verify!();
+  expect(first.status, first.stderr).toBe(0); // the second step decides, once the comment is there
+  const second = report!();
+  return {
+    status: second.status,
+    stderr: second.stderr,
+    calls: readFileSync(calls, "utf8").split("\n").filter((l) => l.includes("--method")),
+    workspace,
+    cwd: readFileSync(join(dir, "npx-cwd"), "utf8").trim(),
+    args: readFileSync(join(dir, "npx-args"), "utf8").trim().split("\n"),
+  };
 }
+
+/** The calls that a successful run made to `gh`. */
+function run(comments: { id: number; login: string; body: string }[], author = BOT): string[] {
+  const r = runAction(comments, author);
+  expect(r.status, r.stderr).toBe(0);
+  return r.calls;
+}
+
+// The checkout belongs to the author of the pull request that the action checks.
+describe("the verify step of the action", () => {
+  it("starts npx outside the checkout, on the paths in the checkout", () => {
+    const r = runAction([]);
+    expect(r.cwd.startsWith(r.workspace)).toBe(false);
+    expect(r.args).toEqual(["--yes", "@agent-custody/receipts@0.0.0", "verify", "--markdown", join(r.workspace, "receipts"), "--issuer-key", join(r.workspace, "issuer.pub")]);
+  });
+
+  it("has no token, and the step that has the token does not start npx", () => {
+    const [verify, report, ...others] = actionSteps();
+    expect(others).toEqual([]);
+    expect(verify!.script).toContain("npx ");
+    expect(verify!.text).not.toMatch(/token \}\}|GH_TOKEN/);
+    expect(report!.text).toContain("inputs.github-token");
+    expect(report!.script).not.toMatch(/\b(npx|npm|node) /);
+  });
+
+  it("fails the action when the verifier fails, after the comment is posted", () => {
+    const r = runAction([], BOT, 1);
+    expect(r.status).toBe(1);
+    expect(r.calls).toHaveLength(1);
+  });
+});
 
 describe("the comment step of the action", () => {
   const bot = { id: 1, login: BOT, body: `${MARKER}\nold result` };
