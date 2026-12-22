@@ -8,6 +8,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import type { Outcome, SdkIssuer, ToolEvent } from "./sdk/index.ts";
 import type { PolicyDecision } from "./policy.ts";
+import { originChecks } from "./request-origin.ts";
+
+/** the most bytes of a request body that are read: a tool's result can be long, and the sidecar holds it in memory */
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
@@ -52,11 +56,15 @@ export function sidecarHandler(issuer: SdkIssuer): (req: IncomingMessage, res: S
     try {
       if (req.method === "GET" && url.pathname === "/health") return json(200, { agentId: issuer.agentId, keyid: issuer.keyid, log: { kind: issuer.log.kind, where: issuer.log.where } });
       if (req.method !== "POST") return json(404, { error: "not found" });
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req as AsyncIterable<Buffer>) {
+        if ((size += chunk.length) > MAX_BODY_BYTES) return json(413, { error: "body larger than 16 MB" });
+        chunks.push(chunk);
+      }
       let body: unknown;
       try {
-        body = JSON.parse(raw);
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       } catch {
         return json(400, { error: "body must be JSON" });
       }
@@ -79,11 +87,20 @@ export interface RunningSidecar {
   close(): Promise<void>;
 }
 
-/** Starts the sidecar. Port 0 picks a free port. Host defaults to loopback on purpose. */
-export function serveSidecar(issuer: SdkIssuer, opts: { port: number; host?: string }): Promise<RunningSidecar> {
+/**
+ * Starts the sidecar. Port 0 picks a free port. Host defaults to loopback on purpose. Its caller is the agent's own
+ * process, so a request that a web page sent is refused: one with an Origin or a Sec-Fetch-Site of another site, and,
+ * on a loopback bind, one whose Host is neither a loopback name nor in `allowedHosts`.
+ */
+export function serveSidecar(issuer: SdkIssuer, opts: { port: number; host?: string; allowedHosts?: string[] }): Promise<RunningSidecar> {
   const host = opts.host ?? "127.0.0.1";
   const handler = sidecarHandler(issuer);
+  const checks = originChecks(opts.allowedHosts?.length ? { allowedHosts: opts.allowedHosts } : {}, { server: "sidecar", hosts: "--allow-host" });
   const server = createServer((req, res) => {
+    const site = req.headers["sec-fetch-site"];
+    const refusal = checks.hostRefusal(req.headers.host)
+      ?? (req.headers.origin !== undefined || (site !== undefined && site !== "none") ? "the sidecar serves the agent's own process, and no web page" : null);
+    if (refusal) return void res.writeHead(403, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error: refusal }));
     // A handler that rejects answers 500. A rejection that nothing handles ends the process.
     void handler(req, res).catch((e) => {
       console.error(`agent-custody sidecar: ${req.method} request failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
@@ -93,7 +110,8 @@ export function serveSidecar(issuer: SdkIssuer, opts: { port: number; host?: str
   });
   return new Promise((resolve) => {
     server.listen(opts.port, host, () => {
-      const { port } = server.address() as AddressInfo;
+      const { address, port } = server.address() as AddressInfo;
+      checks.listening(address, port);
       resolve({ url: `http://${host}:${port}/`, close: () => new Promise((r) => server.close(() => r())) });
     });
   });

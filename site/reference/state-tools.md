@@ -29,7 +29,7 @@ In code: `buildActionPack(receiptsDir, receiptId, ledger?)`, `signActionPack(pac
 Search receipts and read the ten answers in a browser, then export a portable case for another reviewer.
 
 ```bash
-agent-custody-memory review --receipts receipts [--ledger ledger.sqlite] [--issuer-key …] [--principal-key …] [--approval-key …] [--log-key …] [--upstream-key …] [--log-id …] [--port 8791] [--host 127.0.0.1] [--title "Support agents, September"]
+agent-custody-memory review --receipts receipts [--ledger ledger.sqlite] [--issuer-key …] [--principal-key …] [--approval-key …] [--log-key …] [--upstream-key …] [--log-id …] [--port 8791] [--host 127.0.0.1] [--allow-host <name[:port]>]... [--title "Support agents, September"]
 agent-custody-memory review … [--transaction re_123] [--customer cust_123] [--agent support-agent] [--from 2026-10-01T00:00:00Z] [--to 2026-10-31T23:59:59Z]
 agent-custody-memory review … --out review-site/
 agent-custody-memory review … --case <receiptId> --out refund.case.html

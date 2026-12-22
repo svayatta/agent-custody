@@ -8,7 +8,7 @@ import { captureKeyFrom } from "@agent-custody/receipts";
 const keyFromEnv = (name: string | undefined): Buffer | undefined => (name ? captureKeyFrom(process.env[name] ?? (() => { throw new Error(`${name} is not set`); })()) : undefined);
 import { blastRadius, formatBlastRadius, loadReceipts } from "./blast.ts";
 import { serveMemoryHttp } from "./http.ts";
-import { loadPrivateKey, loadPublicKey, verifyBundle } from "@agent-custody/receipts";
+import { hostNames, loadPrivateKey, loadPublicKey, verifyBundle } from "@agent-custody/receipts";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -141,7 +141,7 @@ const USAGE = `agent-custody-memory <command>
   explain ... --out <action.json> --sign <key>     the same as one signed action pack, every downstream receipt inside
   explain --verify <action.json> --key <pub> [--issuer-key <pub>] [--principal-key <pub>] [--log-key <pub>]
                                                    checks the pack, the receipt inside it, and every downstream receipt
-  review --receipts <dir> [--ledger <ledger>] [--issuer-key <pub>] [--principal-key <pub>] [--approval-key <pub>] [--log-key <pub>] [--log-id <id>] [--port 8791] [--host 127.0.0.1] [--title <text>]
+  review --receipts <dir> [--ledger <ledger>] [--issuer-key <pub>] [--principal-key <pub>] [--approval-key <pub>] [--log-key <pub>] [--log-id <id>] [--port 8791] [--host 127.0.0.1] [--allow-host <name[:port]>]... [--title <text>]
                                                    the explain output as pages, for the reviewer who will not open a terminal: an index of every
                                                    receipt with its verdict, one page per receipt with the ten answers and the verification report.
                                                    Serves on loopback; put it behind your own login if you expose it.
@@ -322,7 +322,7 @@ async function main(argv: string[]): Promise<number> {
       return verification && !verification.ok ? 1 : pack.missingReceipts.length ? 1 : 0;
     }
     case "review": {
-      const { values } = parseArgs({ args: rest, options: { receipts: { type: "string" }, ledger: { type: "string" }, "issuer-key": { type: "string", multiple: true }, "principal-key": { type: "string", multiple: true }, "approval-key": { type: "string", multiple: true }, "log-key": { type: "string", multiple: true }, "upstream-key": { type: "string", multiple: true }, "log-id": { type: "string" }, port: { type: "string", default: "8791" }, host: { type: "string", default: "127.0.0.1" }, title: { type: "string" }, out: { type: "string" }, transaction: { type: "string" }, customer: { type: "string" }, agent: { type: "string" }, from: { type: "string" }, to: { type: "string" }, case: { type: "string" }, "verify-case": { type: "string" }, json: { type: "boolean", default: false } } });
+      const { values } = parseArgs({ args: rest, options: { receipts: { type: "string" }, "allow-host": { type: "string", multiple: true }, ledger: { type: "string" }, "issuer-key": { type: "string", multiple: true }, "principal-key": { type: "string", multiple: true }, "approval-key": { type: "string", multiple: true }, "log-key": { type: "string", multiple: true }, "upstream-key": { type: "string", multiple: true }, "log-id": { type: "string" }, port: { type: "string", default: "8791" }, host: { type: "string", default: "127.0.0.1" }, title: { type: "string" }, out: { type: "string" }, transaction: { type: "string" }, customer: { type: "string" }, agent: { type: "string" }, from: { type: "string" }, to: { type: "string" }, case: { type: "string" }, "verify-case": { type: "string" }, json: { type: "boolean", default: false } } });
       const hasKeys = [values["issuer-key"], values["principal-key"], values["approval-key"], values["log-key"], values["upstream-key"]].some((k) => k?.length) || !!values["log-id"];
       const keys = hasKeys ? { issuerKeys: (values["issuer-key"] ?? []).map(loadPublicKey), principalKeys: (values["principal-key"] ?? []).map(loadPublicKey), ...(values["approval-key"]?.length ? { approvalKeys: values["approval-key"].map(loadPublicKey) } : {}), ...(values["log-key"]?.length ? { logKeys: values["log-key"].map(loadPublicKey) } : {}), ...(values["upstream-key"]?.length ? { upstreamKeys: values["upstream-key"].map(loadPublicKey) } : {}), ...(values["log-id"] ? { logId: values["log-id"] } : {}) } : undefined;
       if (values["verify-case"]) {
@@ -360,7 +360,7 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       const stopped = untilStopped();
-      const running = await serveReview(o, { port: Number(values.port), host: values.host });
+      const running = await serveReview(o, { port: Number(values.port), host: values.host, allowedHosts: hostNames(values["allow-host"]) });
       console.error(`agent-custody-memory review: ${running.url} receipts=${values.receipts}${ledger ? ` ledger=${values.ledger}` : ""}${keys ? " verifying" : " not verifying (no keys given)"}`);
       await stopped;
       await running.close();

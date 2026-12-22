@@ -31,7 +31,7 @@ import { createTokenExchange, sessionCredentials, tokenEndpointOf, type Credenti
 import { mcpCallerUpstream, type McpCallerUpstream } from "./mcp-upstream.ts";
 import { openVault } from "./vault.ts";
 import { createVaultConsent, createVaultCredentials, upstreamOAuth, type UpstreamOAuth, type VaultConsent } from "./vault-oauth.ts";
-import { a2aUpstream } from "./a2a.ts";
+import { a2aUpstream, sendArguments } from "./a2a.ts";
 import { argsInClear, captureKeyFrom, effectiveRule } from "./capture.ts";
 import { chainDecision, couldAllow, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
@@ -497,6 +497,8 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   }
   const vault = cfg.vault ? openVault(cfg.vault) : undefined;
   const owner = new Map<string, string>();
+  /** the tools that send a task to a remote agent, whose arguments are read from the message they carry */
+  const a2aSends = new Set<string>();
   const offered: OfferedTool[] = [];
   let reports: ToolReport[] = [];
   /** the tools that `toolPins` refuses, and why */
@@ -533,6 +535,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         upstreams.set(name, client);
       } else if ("a2a" in u) {
         client = a2aUpstream(name, u.a2a);
+        a2aSends.add(`${u.a2a.prefix}.send`);
         upstreams.set(name, client);
       } else if ("url" in u && credential) {
         // not connected, and not asked for its tools: there is no caller yet. Each session connects with its caller's credential
@@ -868,7 +871,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // An embedding caller can mutate its objects while a lookup or log append is awaited. Snapshot the call and
       // approval before the first await, so the approved bytes are the bytes evaluated, logged, and forwarded. A caller
       // also cannot change the payment after its reservation was bound.
-      const args = structuredClone(params.arguments ?? {});
+      const given = structuredClone(params.arguments ?? {});
+      const send = a2aSends.has(tool) ? sendArguments(given) : { args: given };
+      const args = "args" in send ? send.args : given;
       const operationId = params._meta?.[OPERATION_META_KEY];
       const suppliedApproval = params._meta?.[APPROVAL_META_KEY];
       let approvalEnvelope: unknown;
@@ -911,7 +916,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // Only the principal's own word for the build counts: an agent that delegates would choose the one it names below it.
       const checkBuild = (at: string) => checkTestedBuild(a.build, a.kind === "token" ? "an access token names no build" : delegated ? "the grant is delegated, and the principal signs only the first agent's build" : undefined, cfg.testedBuilds!.dir, evaluatorKeys, at);
       let build = needsTestedBuild(tool) && !problem && inScope ? checkBuild(timestamp) : undefined;
-      const refusedTool = unpinned.get(tool) ?? (build?.status === "refused" ? `tested build required: ${build.reason}` : undefined);
+      const refusedTool = unpinned.get(tool) ?? (build?.status === "refused" ? `tested build required: ${build.reason}` : undefined) ?? ("problem" in send ? `the call was not forwarded: ${send.problem}` : undefined);
       const rule = approvalRule(tool);
       const approvalBinding = { principal: a.principal, agent: a.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
       // Under an approval through the IdP, only the IdP's answer to the gateway's own request counts.
