@@ -4,6 +4,10 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: one connection could end the egress witness.** Two things ended the process, and with it every open tunnel: a client that reset its connection while the witness refused its `CONNECT`, and a plain-HTTP destination that answered with a status that is not an HTTP status. The witness failed closed, so no agent got out while it was down, but calls in progress had no closing receipt.
+  - **Change:** the witness handles an error on the agent's socket from the start, before any answer. A destination whose status is not from 200 to 599 is receipted as an `error`, and the agent gets `504`.
+  - Tests: `test/egress.test.ts` (the handler on each way that a `CONNECT` is refused, connections that reset, and the two kinds of status).
+
 ## 0.21.2 — 2026-12-20
 
 - **Deploy: the portal starts on a first install of the hosted log, and a deploy no longer fails on a host without a portal.** `deploy/.env.example` leaves `PORTAL_SECRET` empty, and the install in `deploy/README.md` did not set it. The portal does not start without a secret of at least 32 characters, so on a host installed as the README says, it restarted for ever. `deploy/upgrade.sh` waited for a healthy portal, so every deploy on such a host waited two minutes, went back to the old version, waited again, and failed after about four and a half minutes. The install now makes the secret with `openssl rand -hex 32`. `upgrade.sh` now waits for the portal only when `.env` sets `PORTAL_SECRET`, and says so when it does not. A host with a portal sees no change, in a deploy or in a rollback. `deploy/test-upgrade.sh` now runs the README's install lines and deploys on that host.

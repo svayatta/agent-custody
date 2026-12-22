@@ -11,16 +11,18 @@
 // a literal is never looked up, so the same guard has to see it: the witness's own loopback, the metadata service, and
 // the private network are dialled only when the config names the address, in observe mode too, where no policy stands
 // in the way.
+// One connection, from an agent or from a destination, never ends the process that every other agent's tunnel runs through.
 // Every receipt verifies with public keys alone. A Rego policy file decides on the same request as Cedar, an unverified
 // agent is not its principal either, and a reload that does not compile leaves the policy in force: a broken edit must
 // never open, or silently close, the agent's network.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { createServer, request, type Server } from "node:http";
-import { createServer as createTcpServer, type AddressInfo, type LookupFunction } from "node:net";
+import { createServer, request, type IncomingMessage, type Server } from "node:http";
+import { connect, createServer as createTcpServer, type AddressInfo, type LookupFunction } from "node:net";
 import { internalAddress, isAddressLiteral, isAddressRange, mayDial, sameAddress } from "../src/addresses.ts";
 import type { LogSink } from "../src/log-sink.ts";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadEgressConfig } from "../src/config.ts";
@@ -212,6 +214,52 @@ describe("the witness, enforcing", () => {
     expect(p.request.args).toEqual({ method: "POST", host: "127.0.0.1", port: oport });
     expect((p.execution as { result: EgressResult }).result).toMatchObject({ status: 200, bytesUp: 3, bytesDown: 12, end: "closed" });
     expect(failing(verified(w.fx, b))).toEqual([]);
+  });
+
+  it("a destination that answers with a status that is not one is an error on the receipt, and the witness goes on", async () => {
+    for (const status of ["000", "999"]) {
+      const origin = createTcpServer((s) => { s.on("error", () => undefined); s.once("data", () => s.end(`HTTP/1.1 ${status} X\r\ncontent-length: 2\r\n\r\nok`)); });
+      const oport = await new Promise<number>((r) => origin.listen(0, "127.0.0.1", () => r((origin.address() as AddressInfo).port)));
+      const answer = await new Promise<{ status: number; id: string }>((resolve, reject) => {
+        const req = request({ host: "127.0.0.1", port: w.port, path: `http://127.0.0.1:${oport}/`, headers: { "proxy-authorization": good } }, (res) => { res.resume(); resolve({ status: res.statusCode!, id: res.headers[RECEIPT_HEADER] as string }); });
+        req.on("error", reject);
+        req.end();
+      });
+      await new Promise<void>((r) => origin.close(() => r()));
+      expect(answer.status, status).toBe(504);
+      const b = await waitForReceipt(w.fx, answer.id);
+      expect(decode(b).predicate.execution, status).toMatchObject({ status: "error", error: expect.stringContaining(`the status ${Number(status)}`) });
+      expect(failing(verified(w.fx, b)), status).toEqual([]);
+    }
+    expect((await fetch(`${w.running.url}/.well-known/agent-custody-egress`)).status).toBe(200);
+  });
+
+  it("handles an error on the agent's socket before it answers, on each way that a CONNECT is refused", async () => {
+    // a reset that arrives while the witness answers is an error event on the socket: without a handler it ends the process
+    const full = await start({ maxInFlight: 1 });
+    const echo = await startEcho();
+    try {
+      const holding = await connectThrough(full.port, `127.0.0.1:${echo.port}`, good);
+      for (const [host, target, status] of [[w.host, "nope", 400], [w.host, "api.stripe.com:443", 407], [full.host, `127.0.0.1:${echo.port}`, 503]] as const) {
+        const socket = new PassThrough();
+        let handlers = -1;
+        const end = socket.end.bind(socket) as (...a: unknown[]) => PassThrough;
+        socket.end = ((...a: unknown[]) => { handlers = socket.listenerCount("error"); return end(...a); }) as typeof socket.end;
+        await host.handleConnect({ url: target, headers: {}, method: "CONNECT", socket: {} } as unknown as IncomingMessage, socket, Buffer.alloc(0));
+        expect(handlers, target).toBeGreaterThan(0);
+        expect(String(socket.read()), target).toContain(`HTTP/1.1 ${status} `);
+      }
+      holding.socket.destroy();
+    } finally { await full.stop(); await echo.close(); }
+  });
+
+  it("goes on after connections that ask for no target and reset", async () => {
+    for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => {
+      const s = connect(w.port, "127.0.0.1", () => s.write("CONNECT nope HTTP/1.1\r\nhost: nope\r\n\r\n", () => s.resetAndDestroy()));
+      s.on("error", () => undefined);
+      s.on("close", () => resolve());
+    });
+    expect((await fetch(`${w.running.url}/.well-known/agent-custody-egress`)).status).toBe(200);
   });
 
   it("answers for itself in origin form and refuses https:// in a plain request", async () => {
