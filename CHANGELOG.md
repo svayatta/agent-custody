@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Security: a receipt can no longer write its own lines into a report, or into the Slack message that asks for an approval.** A name, an id or an error text with a line break or a terminal escape could add a line such as `RESULT: VERIFIED` to what a person reads. The exit code and `--json` were always right. The text reports of the TypeScript and Python verifiers, the web verifier, `log-check`, `completeness`, `simulate`, `audit`, `report`, `perathos` and the exports now show such a character as an escape (`\u000a`). In Slack each value is in a code span. `oneLine` is exported for your own reports. Tests: `test/one-line.test.ts`, `test/approval-channels.test.ts`, `packages/python/tests/test_verify.py`.
+
 ## 0.21.3 — 2026-12-22
 
 - **Security: files in a pull request could replace the verifier that the GitHub Action runs.** The action started the verifier with `npx` in the checkout, and npm reads its settings and installed packages from there. The author of a pull request could make the check pass without the verifier, and the program that ran in its place had the job's token. A repository that lets a pull request merge because this check passed should update.

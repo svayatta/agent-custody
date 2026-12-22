@@ -106,6 +106,7 @@ export * from "./receipt.ts";
 export * from "./verify.ts";
 export * from "./sdk/index.ts";
 export * from "./sidecar.ts";
+export { oneLine } from "./one-line.ts";
 export * from "./upstream.ts";
 export * from "./retention.ts";
 export * from "./simulate.ts";

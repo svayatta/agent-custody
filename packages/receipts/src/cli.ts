@@ -53,6 +53,7 @@ import { createRequire } from "node:module";
 import { pruneLog } from "./retention.ts";
 import { revokeGrant } from "./revocation.ts";
 import { serveSidecar } from "./sidecar.ts";
+import { oneLine } from "./one-line.ts";
 import { checkConfig, checkDoorConfig, checkEgressConfig, formatFindings, isDoorConfig, isEgressConfig, withStartedHost } from "./check.ts";
 import { serveConsole } from "./console.ts";
 import { TREEHEAD_TYPE, type AuthorizationBundle, type ReceiptBundle, type TreeHead, type ReceiptStatement } from "./receipt.ts";
@@ -553,7 +554,7 @@ async function main(argv: string[]): Promise<number> {
         const all = listApprovalRequests(dir).map((r) => ({ ...r, status: shown(r) as typeof r.status })).filter((r) => values.all || r.status === "pending");
         if (values.json) console.log(JSON.stringify(all, null, 2));
         else if (!all.length) console.log("no approval requests waiting");
-        else for (const r of all) console.log(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${required(r) === 2 ? `  (two approvers, ${signers(r).length} signed)` : ""}${channelOf(r) ? `  (${channelOf(r)!.mode === "answer" ? "answer" : "asked"} in ${vendorName(channelOf(r)!.via)})` : ""}`);
+        else for (const r of all) console.log(oneLine(`${r.requestId}  ${r.status.padEnd(8)}  ${r.createdAt}  ${r.binding.agent} → ${r.binding.tool}  for ${r.binding.principal}${required(r) === 2 ? `  (two approvers, ${signers(r).length} signed)` : ""}${channelOf(r) ? `  (${channelOf(r)!.mode === "answer" ? "answer" : "asked"} in ${vendorName(channelOf(r)!.via)})` : ""}`));
         return 0;
       }
       if (!id) throw new Error(`approvals ${sub ?? ""} needs a request id`);
@@ -886,7 +887,7 @@ async function main(argv: string[]): Promise<number> {
       if (!(everyMs > 0)) throw new Error("--every must be a positive number of seconds");
       if (values.once) {
         const outcomes = await w.runOnce();
-        for (const o of outcomes) console.log(`${o.tenant.padEnd(20)} ${o.outcome}${"treeSize" in o ? ` at ${o.treeSize}` : ""}${"reason" in o ? `: ${o.reason}` : ""}`);
+        for (const o of outcomes) console.log(oneLine(`${o.tenant.padEnd(20)} ${o.outcome}${"treeSize" in o ? ` at ${o.treeSize}` : ""}${"reason" in o ? `: ${o.reason}` : ""}`));
         // a log that was not checked is not a log that is in order: only "countersigned" and "unchanged" exit 0
         return outcomes.some((o) => o.outcome === "refused" || o.outcome === "unavailable") ? 1 : 0;
       }
@@ -913,7 +914,7 @@ async function main(argv: string[]): Promise<number> {
       if (values.once) {
         const run = await a.runOnce();
         if (!run.tenants.length) console.log("no log checked: this pass only followed the transaction in flight, and wrote no key pin; run it again");
-        for (const t of run.tenants) console.log(`${t.tenant.padEnd(20)} ${t.outcome}${"treeSize" in t ? ` at ${t.treeSize}` : ""}${"reason" in t ? `: ${t.reason}` : ""}`);
+        for (const t of run.tenants) console.log(oneLine(`${t.tenant.padEnd(20)} ${t.outcome}${"treeSize" in t ? ` at ${t.treeSize}` : ""}${"reason" in t ? `: ${t.reason}` : ""}`));
         const tx = run.tx;
         console.log(`transaction: ${tx.outcome}${"txHash" in tx ? ` ${tx.txHash}` : ""}${"blockNumber" in tx ? ` in block ${tx.blockNumber}` : ""}${"reason" in tx ? `: ${tx.reason}` : ""}`);
         return run.tenants.some((t) => t.outcome === "refused") ? 1 : 0;
@@ -1132,8 +1133,8 @@ async function main(argv: string[]): Promise<number> {
       if (!values.log || !values.before) throw new Error("prune needs --log and --before");
       const r = pruneLog(values.log, values.before, values.receipts);
       console.log(`pruned ${r.pruned.length} leaf(s), kept ${r.kept}, removed ${r.bundlesRemoved} bundle file(s)`);
-      for (const p of r.pruned) console.log(`  leaf ${p.leafIndex}  ${p.timestamp}  receipt ${p.receiptId ?? "?"}`);
-      for (const p of r.invalidTime) console.log(`  leaf ${p.leafIndex}  kept: its time is not an ISO time with an offset  receipt ${p.receiptId ?? "?"}`);
+      for (const p of r.pruned) console.log(oneLine(`  leaf ${p.leafIndex}  ${p.timestamp}  receipt ${p.receiptId ?? "?"}`));
+      for (const p of r.invalidTime) console.log(oneLine(`  leaf ${p.leafIndex}  kept: its time is not an ISO time with an offset  receipt ${p.receiptId ?? "?"}`));
       return 0;
     }
     case "log": {
@@ -1579,7 +1580,7 @@ async function main(argv: string[]): Promise<number> {
       const result = auditExtends(older, newer, proof, auditKeys, values["log-id"], witnessKeys.length ? { witnessKeys } : {});
       if (values.json) console.log(JSON.stringify(result, null, 2));
       else {
-        for (const c of result.checks) console.log(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`);
+        for (const c of result.checks) console.log(oneLine(`${c.ok ? "PASS" : "FAIL"}  ${c.name}${c.detail ? `  (${c.detail})` : ""}`));
         console.log(`\nRESULT: ${result.ok ? "NEWER LOG EXTENDS OLDER LOG" : "NOT CONSISTENT"}`);
       }
       return result.ok ? 0 : 1;

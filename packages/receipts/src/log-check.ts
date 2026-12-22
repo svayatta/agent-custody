@@ -12,6 +12,7 @@ import { TREEHEAD_TYPE, type TreeHead } from "./receipt.ts";
 import { fetchLogKeys } from "./signer.ts";
 import { fetchWitnessKeys, tenantFolder } from "./witness.ts";
 import { treeHeadOf } from "./receipt.ts";
+import { oneLine } from "./one-line.ts";
 
 export interface LogCheckOptions {
   logUrl: string;
@@ -289,5 +290,5 @@ export async function checkStoredHeads(logOf: (tenant: string) => Promise<Pick<L
 export function formatLogCheck(r: LogCheckResult, verdict: [ok: string, failed: string] = ["LOG HEALTHY", "LOG NEEDS ATTENTION"]): string {
   const lines = r.checks.map((c) => `${c.ok ? "PASS" : "FAIL"}  ${c.tenant ? `${c.tenant.padEnd(16)} ` : "".padEnd(17)}${c.name}${c.detail ? `  (${c.detail})` : ""}`);
   lines.push("", `RESULT: ${verdict[r.ok ? 0 : 1]}`);
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }
