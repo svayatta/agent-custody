@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **The SBOM workflow waits for PyPI.** For 0.21.4 it ran before PyPI's index listed the version, and failed until it was run again.
+
 ## 0.21.4 — 2026-12-22
 
 - **Security: a receipt cannot call its own claims attested.** The issuer writes the provenance labels, and the verifiers printed most of them unchecked. All three now refuse a label that is stronger than its evidence: `attested` on anything but the principal, the delegation, a fact, the policy decision, or an agent beside a delegation; `observed` on an SDK receipt; and a label that the format does not have. They also refuse a `policy.errors` that is not a list. No released version wrote such a receipt, and every earlier conformance vector keeps its verdict. An issuer of your own that writes such labels must change them.
