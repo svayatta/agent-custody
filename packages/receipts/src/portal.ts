@@ -141,6 +141,11 @@ const ident = (s: string) => {
 /** What a registration says about the person and the organisation; every field optional in the store, the route decides what it requires. */
 export interface Profile { name?: string | null; company?: string | null; role?: string | null; phone?: string | null; telegram?: string | null }
 const PROFILE_COLUMNS = ["name", "company", "role", "phone", "telegram"] as const;
+// The welcome mail and the founder's note repeat the name and the company, and a mail program turns an address in plain
+// text into a link. A company may be called Booking.com, so only a person's name is refused for a bare domain.
+const BREAK = /[\p{Cc}\u2028\u2029]/u;
+const WEB_ADDRESS = /:\/\/|\bwww\.|[\p{L}\p{N}-]{2,}\.\p{L}{2,}\//iu;
+const BARE_DOMAIN = /[\p{L}\p{N}-]{3,}\.\p{L}{2,}/u;
 
 /** Lowest first. */
 export const ROLES = ["readonly", "reviewer", "admin", "owner"] as const;
@@ -1256,6 +1261,8 @@ export function portalHandler(o: PortalOptions): (req: IncomingMessage, res: Ser
         const profile: Profile = { name: text("name", 120), company: text("company", 160), role: text("role", 120) || null, phone: text("phone", 40) || null, telegram: text("telegram", 40).replace(/^@/, "") || null };
         if (!profile.name) return { status: 400, body: { error: "your name is needed, so we know who to write to" } };
         if (!profile.company) return { status: 400, body: { error: "the company or organisation the tenant is for is needed" } };
+        if ([profile.name, profile.company].some((v) => BREAK.test(v) || WEB_ADDRESS.test(v))) return { status: 400, body: { error: "a name or a company is one line of text, without a web address" } };
+        if (BARE_DOMAIN.test(profile.name)) return { status: 400, body: { error: "your name reads as a web address; put a space after the full stop" } };
         if (profile.telegram && !/^[A-Za-z0-9_]{5,32}$/.test(profile.telegram)) return { status: 400, body: { error: "a Telegram username is five to thirty-two letters, digits, or underscores, with or without the @" } };
         if (profile.phone && !/^[+0-9 ()./-]{6,40}$/.test(profile.phone)) return { status: 400, body: { error: "a phone number is digits, with an optional + and spaces" } };
         if (await o.tenancy.tenant(tenant)) return { status: 409, body: { error: "that tenant id is taken" } };

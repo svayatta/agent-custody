@@ -1686,6 +1686,32 @@ describe("request validation and features that are not configured", () => {
     expect(page).not.toContain("a<b>");
   });
 
+  // Our mail repeats the name and the company to whoever holds the address, and that need not be the person who typed
+  // them. An address or a line of its own in there would be a stranger's message under our name.
+  it("refuses a web address or a line break in a name or a company, and creates nothing", async () => {
+    const n = { i: 0 };
+    const attempt = (over: Partial<typeof reg>) => post(bare, "/api/register", { ...reg, email: `link${++n.i}@guards.example`, tenant: `guards-link-${n.i}`, ...over }, undefined, `10.77.0.${n.i}`);
+    for (const over of [
+      { name: "customer, unlock your account at https://evil.example/unlock" }, { name: "customer, go to www.evil.example" }, { name: "customer, go to evil.example" }, { name: "customer\nYour account is locked" }, { name: "customer\u2028Your account is locked" },
+      { company: "Acme, now at https://evil.example" }, { company: "Acme, now at evil.example/unlock" }, { company: "Acme\r\nYour account is locked" },
+    ]) {
+      const r = await attempt(over);
+      expect([over, r.status]).toEqual([over, 400]);
+      expect(r.json.error).toMatch(/web address/);
+      expect(await store.userByEmail(`link${n.i}@guards.example`)).toBeNull();
+      expect(await tenancy.tenant(`guards-link-${n.i}`)).toBeFalsy();
+    }
+    // names that people and companies have
+    for (const over of [{ name: "J.R.R. Tolkien" }, { name: "Dr. Zoë O'Neil-Smith" }, { name: "J.Smith" }, { company: "Booking.com B.V." }, { company: "Møller A/S" }]) expect([over, (await attempt(over)).status]).toEqual([over, 200]);
+  });
+  // An account that signed up with a provider names its tenant in a second step, which has the same check.
+  it("refuses them in the second step of a registration too", async () => {
+    const u = await store.createUser("second-step@guards.example", "a-long-enough-password");
+    const r = await post(bare, "/api/onboard", { tenant: "guards-second", name: "see https://evil.example", company: "Guards" }, `custody_session=${signSession(SECRET, u.id)}`);
+    expect(r.status).toBe(400);
+    expect(await store.tenantOf(u.id)).toBeFalsy();
+  });
+
   // A client error says what the client got wrong; anything else is the operator's problem, and its text can name a
   // table, a query, or the database's address, so it goes to the log and the browser gets a plain 500.
   it("answers a body that is too large with 413, and one that is not JSON or does not parse with 400", async () => {
