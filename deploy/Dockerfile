@@ -1,7 +1,7 @@
 # The log server as a container: the published @agent-custody/receipts CLI on Node 24, nothing else.
 # Runs `agent-custody log` over a /data volume that holds the log file and the signing key. The same image serves
 # docker compose, a single VM, and Kubernetes; only the environment differs.
-FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 
 ARG AGENT_CUSTODY_VERSION=0.21.4
 # npm goes once it has installed the package: the log never runs it, and its own packages would need updates too.
