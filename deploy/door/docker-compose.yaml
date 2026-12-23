@@ -4,13 +4,13 @@
 # Only the proxy is published, on loopback: the door answers anyone who reaches it, so it stays on the internal network.
 services:
   origin:
-    image: node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
+    image: node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
     command: ["node", "/srv/origin.mjs"]
     volumes:
       - ./origin.mjs:/srv/origin.mjs:ro
 
   door:
-    image: node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
+    image: node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
     user: "${DOOR_USER:-1000:1000}"
     command: ["node", "/app/packages/receipts/src/cli.ts", "door", "--config", "/etc/door/door.json", "--host", "0.0.0.0", "--port", "8780"]
     volumes:
