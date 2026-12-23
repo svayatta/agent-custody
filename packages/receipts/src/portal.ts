@@ -144,7 +144,7 @@ const PROFILE_COLUMNS = ["name", "company", "role", "phone", "telegram"] as cons
 // The welcome mail and the founder's note repeat the name and the company, and a mail program turns an address in plain
 // text into a link. A company may be called Booking.com, so only a person's name is refused for a bare domain.
 const BREAK = /[\p{Cc}\u2028\u2029]/u;
-const WEB_ADDRESS = /:\/\/|\bwww\.|[\p{L}\p{N}-]{2,}\.\p{L}{2,}\//iu;
+const WEB_ADDRESS = /:\/\/|\bwww\.|[\p{L}\p{N}-]\.\p{L}[\p{L}\p{N}-]+(?:\/|:\d|[?#]\S)/iu;
 const BARE_DOMAIN = /[\p{L}\p{N}-]{3,}\.\p{L}{2,}/u;
 
 /** Lowest first. */

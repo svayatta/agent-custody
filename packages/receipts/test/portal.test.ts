@@ -1693,7 +1693,7 @@ describe("request validation and features that are not configured", () => {
     const attempt = (over: Partial<typeof reg>) => post(bare, "/api/register", { ...reg, email: `link${++n.i}@guards.example`, tenant: `guards-link-${n.i}`, ...over }, undefined, `10.77.0.${n.i}`);
     for (const over of [
       { name: "customer, unlock your account at https://evil.example/unlock" }, { name: "customer, go to www.evil.example" }, { name: "customer, go to evil.example" }, { name: "customer\nYour account is locked" }, { name: "customer\u2028Your account is locked" },
-      { company: "Acme, now at https://evil.example" }, { company: "Acme, now at evil.example/unlock" }, { company: "Acme\r\nYour account is locked" },
+      { company: "Acme, now at https://evil.example" }, { company: "Acme, now at evil.example/unlock" }, { name: "customer, go to t.co/unlock" }, { company: "Acme, now at t.co/unlock" }, { company: "Acme, now at evil.example:8080" }, { company: "Acme, now at evil.example?unlock" }, { company: "Acme\r\nYour account is locked" },
     ]) {
       const r = await attempt(over);
       expect([over, r.status]).toEqual([over, 400]);
@@ -1702,7 +1702,7 @@ describe("request validation and features that are not configured", () => {
       expect(await tenancy.tenant(`guards-link-${n.i}`)).toBeFalsy();
     }
     // names that people and companies have
-    for (const over of [{ name: "J.R.R. Tolkien" }, { name: "Dr. Zoë O'Neil-Smith" }, { name: "J.Smith" }, { company: "Booking.com B.V." }, { company: "Møller A/S" }]) expect([over, (await attempt(over)).status]).toEqual([over, 200]);
+    for (const over of [{ name: "J.R.R. Tolkien" }, { name: "Dr. Zoë O'Neil-Smith" }, { name: "J.Smith" }, { company: "Booking.com B.V." }, { company: "Møller A/S" }, { company: "Studio No.4/5" }, { company: "Acme Inc.: Tools" }]) expect([over, (await attempt(over)).status]).toEqual([over, 200]);
   });
   // An account that signed up with a provider names its tenant in a second step, which has the same check.
   it("refuses them in the second step of a registration too", async () => {
