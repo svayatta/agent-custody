@@ -35,6 +35,7 @@ jobs:
           VERSION: ${{ github.event.inputs.version || github.event.workflow_run.head_branch }}
         run: |
           .github/scripts/wait-for-npm.sh "${VERSION#v}"
+          .github/scripts/wait-for-pypi.sh "${VERSION#v}"
           .github/scripts/sbom.sh "${VERSION#v}" "$RUNNER_TEMP/sbom"
       - name: each file is valid CycloneDX
         run: |

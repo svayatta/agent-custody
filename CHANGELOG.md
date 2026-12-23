@@ -5,6 +5,7 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 ## Unreleased
 
 - **Security: the portal refuses a web address or a line break in the name and the company of a registration.** The welcome mail and the founder's note repeat them. A company may still be a bare domain, such as Booking.com. Accounts that exist are not changed. Tests: `test/portal.test.ts`.
+- **The SBOM workflow waits for PyPI.** For 0.21.4 it ran before PyPI's index listed the version, and failed until it was run again.
 
 ## 0.21.4 — 2026-12-22
 
